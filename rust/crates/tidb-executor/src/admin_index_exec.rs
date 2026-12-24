@@ -166,7 +166,7 @@ fn admin_dag(
     width: usize,
     executors: Vec<tipb::Executor>,
 ) -> tipb::DagRequest {
-    let (time_zone_name, time_zone_offset) = statement.time_zone.dag_zone();
+    let (time_zone_name, time_zone_offset) = statement.location.dag_zone();
     let (encode_type, chunk_memory_layout) = crate::dag_request::encode_type_pb(tidb_distsql::EncodeType::Chunk);
     tipb::DagRequest {
         time_zone_name: Some(time_zone_name),

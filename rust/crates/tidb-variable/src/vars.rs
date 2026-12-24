@@ -433,6 +433,21 @@ impl PrevStmtText {
     }
 }
 
+/// Go `SessionVars.GetCharsetInfo`: a connection charset and collation.
+pub type CharsetInfo = std::sync::Arc<(String, String)>;
+
+/// What `SET_VAR` hints replaced that the running statement took before they
+/// applied.
+#[derive(Clone, Debug)]
+pub struct BeforeSetVarHint {
+    /// `sql_mode` as Go's `ResetContextOfStmt` read it.
+    pub sql_mode: tidb_mysql::SqlMode,
+    /// The time zone Go's `ResetContextOfStmt` read.
+    pub time_zone: tidb_datatype::SessionTimeZone,
+    /// The charset the statement was parsed with.
+    charset_info: CharsetInfo,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionVars {
     systems: HashMap<String, String>,
@@ -441,7 +456,9 @@ pub struct SessionVars {
     /// session moves onto the statement (see `crate::set_hooks`).
     pub(crate) stmt_warnings: Vec<tidb_context::SqlWarn>,
     /// See [`Self::before_set_var_hint`].
-    before_set_var_hint: Option<(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)>,
+    before_set_var_hint: Option<BeforeSetVarHint>,
+    /// See [`Self::set_prepared_charset_info`].
+    prepared_charset_info: Option<CharsetInfo>,
     /// Go's typed `ServerStatusAutocommit` bit.
     ///
     /// The normalized system-variable text remains the SQL read authority;
@@ -1288,6 +1305,7 @@ impl Default for SessionVars {
             batch_insert: crate::vars_typed::registry_batch_insert(),
             cdc_write_source: 0,
             before_set_var_hint: None,
+            prepared_charset_info: None,
             low_resolution_tso: crate::vars_typed::registry_low_resolution_tso(),
             read_consistency_weak: crate::vars_typed::registry_read_consistency_weak(),
             plan_cache_strategy_hint_only: crate::vars_typed::registry_plan_cache_strategy_hint_only(),
@@ -2374,17 +2392,49 @@ impl SessionVars {
             .collect()
     }
 
-    /// `sql_mode` and the time zone Go's `ResetContextOfStmt` read, when a
-    /// `SET_VAR` hint of the running statement replaced one of them since.
+    /// Go `SessionVars.GetCharsetInfo`.
     #[must_use]
-    pub const fn before_set_var_hint(&self) -> Option<&(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)> {
+    pub fn charset_info(&self) -> CharsetInfo {
+        let value = |name, default: &str| self.get_system(name).unwrap_or_else(|_| default.to_owned());
+        std::sync::Arc::new((
+            value("character_set_connection", "utf8mb4"),
+            value("collation_connection", "utf8mb4_bin"),
+        ))
+    }
+
+    /// The charset the statement an EXECUTE runs was parsed with, at PREPARE;
+    /// `None` when the running statement is no prepared one.
+    pub fn set_prepared_charset_info(&mut self, info: Option<CharsetInfo>) {
+        self.prepared_charset_info = info;
+    }
+
+    /// The charset the running statement was parsed with (Go
+    /// `SessionVars.GetParseParams`), which its literals keep, where it may
+    /// differ from [`Self::charset_info`].
+    #[must_use]
+    pub fn parser_charset_info(&self) -> Option<&CharsetInfo> {
+        self.prepared_charset_info
+            .as_ref()
+            .or_else(|| self.before_set_var_hint.as_ref().map(|before| &before.charset_info))
+    }
+
+    /// What the statement took before its `SET_VAR` hints, once one of them
+    /// replaced a variable that matters to it.
+    #[must_use]
+    pub const fn before_set_var_hint(&self) -> Option<&BeforeSetVarHint> {
         self.before_set_var_hint.as_ref()
     }
 
     /// A `SET_VAR` hint is about to set `name`.
     pub fn note_set_var_hint(&mut self, name: &str) {
-        if self.before_set_var_hint.is_none() && matches!(name, "sql_mode" | "time_zone") {
-            self.before_set_var_hint = Some((self.sql_mode(), self.session_time_zone()));
+        if self.before_set_var_hint.is_none()
+            && matches!(name, "sql_mode" | "time_zone" | "character_set_connection" | "collation_connection")
+        {
+            self.before_set_var_hint = Some(BeforeSetVarHint {
+                sql_mode: self.sql_mode(),
+                time_zone: self.session_time_zone(),
+                charset_info: self.charset_info(),
+            });
         }
     }
 
@@ -2779,29 +2829,28 @@ pub fn parse_read_timestamp(
             return Ok(ts);
         }
     }
-    let invalid = || {
-        tidb_terror::MysqlError::from_sql_error(tidb_mysql::errors::SqlError::new_f(
-            tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
-            "Incorrect datetime value: '%s'",
-            &[0],
-            &[tidb_mysql::errors::FormatArg::from(value)],
-        ))
+    // Go `parseTSFromTime`: `ParseTime(TypeTimestamp, MaxFsp)` in the
+    // session zone, then `GoTime`.
+    let mut target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Timestamp);
+    target.set_decimal(6);
+    let conversion = tidb_datatype::ConversionContext::new(
+        tidb_datatype::STRICT_FLAGS,
+        tidb_datatype::ConversionLocation::from_time_zone(zone),
+        &tidb_context::IGNORE_CONVERSION_WARNINGS,
+    );
+    let parsed = tidb_datatype::Datum::new_string_datum(value)
+        .convert_to_in_context(&target, &conversion, zone)
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    if let Some(error) = parsed.error {
+        return Err(tidb_terror::MysqlError::from_owned_terror(error));
+    }
+    let tidb_datatype::Datum::Time(time) = parsed.value else {
+        unreachable!("a TIMESTAMP conversion yields a time");
     };
-    let time = tidb_datatype::parse_time(
-        value,
-        tidb_datatype::TimeType::Timestamp,
-        6,
-        false,
-        false,
-        false,
-        zone,
-    )
-    .map_err(|_| invalid())?;
     let instant = time
-        .time
         .core_time()
         .to_datetime(zone)
-        .map_err(|_| invalid())?;
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
     Ok(tikv_client::oracle::compose_ts(instant.timestamp_millis(), 0))
 }
 

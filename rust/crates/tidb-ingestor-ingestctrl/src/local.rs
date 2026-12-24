@@ -748,10 +748,10 @@ mod key_tests {
 
 /// Go `checkDiskAvail`; unknown heartbeat sizes are best-effort skips.
 pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
-    let Some(capacity) = ram_in_bytes(&store.status.capacity).filter(|n| *n > 0) else {
+    let Some(capacity) = tidb_config_configtypes::ram_in_bytes(&store.status.capacity).ok().filter(|n| *n > 0) else {
         return Ok(());
     };
-    let Some(available) = ram_in_bytes(&store.status.available) else {
+    let Some(available) = tidb_config_configtypes::ram_in_bytes(&store.status.available).ok() else {
         return Ok(());
     };
     if available.saturating_mul(100) / capacity < 10 {
@@ -770,44 +770,6 @@ pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
     Ok(())
 }
 /// Go `units.RAMInBytes`, for PD heartbeat capacities.
-fn ram_in_bytes(text: &str) -> Option<i64> {
-    let end = text
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(text.len());
-    if end == 0 {
-        return None;
-    }
-    let value = text[..end].parse::<f64>().ok()?;
-    let mut suffix = text[end..]
-        .strip_prefix(' ')
-        .unwrap_or(&text[end..])
-        .to_ascii_lowercase();
-    let power = match suffix.chars().next() {
-        Some('k') => 1,
-        Some('m') => 2,
-        Some('g') => 3,
-        Some('t') => 4,
-        Some('p') => 5,
-        _ => 0,
-    };
-    if power != 0 {
-        suffix.remove(0);
-    }
-    if suffix.starts_with('i') {
-        suffix.remove(0);
-    }
-    if suffix.starts_with('b') {
-        suffix.remove(0);
-    }
-    if !suffix.is_empty() || !value.is_finite() {
-        return None;
-    }
-    let bytes = value * 1024_f64.powi(power);
-    if bytes > i64::MAX as f64 {
-        return None;
-    }
-    Some(bytes as i64)
-}
 /// Go `GetRegionSplitSizeKeys`: exclude tombstones and TiFlash, resolve a
 /// wildcard status host against the store address, and try subsequent stores.
 pub fn get_region_split_size_keys(

@@ -190,11 +190,11 @@ fn into_outfile_clause() {
 }
 
 #[test]
-fn sole_parenthesized_select_preserves_braces_and_folds_its_tail() {
+fn a_parenthesized_select_keeps_its_tail_outside() {
     assert_eq!(r("(select 1)"), "(SELECT 1)");
     assert_eq!(
         r("(select a from t) order by 1 limit 2"),
-        "(SELECT `a` FROM `t` ORDER BY 1 LIMIT 2)"
+        "(SELECT `a` FROM `t`) ORDER BY 1 LIMIT 2"
     );
     assert!(parse("(select 1) into outfile '/tmp/x'").is_err());
 }
@@ -1269,36 +1269,24 @@ fn select_lock() {
     }
 }
 
-/// A 3+-term set operation's `ORDER BY`/`LIMIT`/locking-clause tail
-/// rules — a real, confirmed asymmetry (via `godump restore`) between
-/// the FIRST term and any LATER one: the first term can carry its own
-/// `ORDER BY`/`LIMIT`/lock together as a unit (see [`select_lock`]'s own
-/// tests for the 2-term case), but for term 2+, `ORDER BY`/`LIMIT`
-/// NEVER attach to that specific term — they always become the WHOLE
-/// statement's own, even when written on a genuinely non-final,
-/// non-first term — while the LOCKING clause still sticks to that exact
-/// term, matching the first term's own behavior. Not an assumption:
-/// each shape here was independently confirmed via `godump restore`
-/// before implementing it.
+/// A bare term keeps its own `ORDER BY`/`LIMIT` when a set operator follows
+/// (the preprocessor then refuses it with 1221); after the last term they are
+/// the statement's. The locking clause always stays on the term it follows.
 #[test]
 fn three_plus_term_union_tail() {
     assert_eq!(
         r("select a from t union select b from t2 order by b union select c from t3"),
-        "SELECT `a` FROM `t` UNION SELECT `b` FROM `t2` UNION SELECT `c` FROM `t3` ORDER BY `b`"
+        "SELECT `a` FROM `t` UNION SELECT `b` FROM `t2` ORDER BY `b` UNION SELECT `c` FROM `t3`"
     );
     assert_eq!(
         r("select a from t union select b from t2 limit 1 union select c from t3"),
-        "SELECT `a` FROM `t` UNION SELECT `b` FROM `t2` UNION SELECT `c` FROM `t3` LIMIT 1"
+        "SELECT `a` FROM `t` UNION SELECT `b` FROM `t2` LIMIT 1 UNION SELECT `c` FROM `t3`"
     );
-    // The FIRST term's own `ORDER BY` survives even when a LATER term
-    // also writes one — they're genuinely separate fields (the first
-    // term's own vs. the whole statement's own), not one overwriting
-    // the other.
     assert_eq!(
         r(
             "select a from t order by a union select b from t2 order by b union select c from t3"
         ),
-        "SELECT `a` FROM `t` ORDER BY `a` UNION SELECT `b` FROM `t2` UNION SELECT `c` FROM `t3` ORDER BY `b`"
+        "SELECT `a` FROM `t` ORDER BY `a` UNION SELECT `b` FROM `t2` ORDER BY `b` UNION SELECT `c` FROM `t3`"
     );
     // The locking clause, unlike `ORDER BY`/`LIMIT`, sticks to whichever
     // specific term it was written on — first, middle, or otherwise.

@@ -185,6 +185,11 @@ pub struct PreparedPlanCacheEnvironment {
     /// Go `NewPlanCacheKey`'s `EnableAlternativeLogicalPlans` bit
     /// (62c036ff635): alternative logical plan rounds can replace the plan.
     enable_alternative_logical_plans: bool,
+    /// Go `vars.MaxKeysRead > 0`: the limit turns index lookup push-down off
+    /// when the plan is built.
+    limits_keys_read: bool,
+    /// Go `GetEnableSkipScan()`.
+    enable_skip_scan: bool,
     time_zone: String,
     pushdown_blacklist_generation: u64,
     connection_charset: String,
@@ -249,6 +254,8 @@ impl PreparedPlanCacheEnvironment {
             enable_no_backslash_escapes_in_like,
             foreign_key_checks,
             enable_alternative_logical_plans,
+            limits_keys_read,
+            enable_skip_scan,
             time_zone,
             pushdown_blacklist_generation,
             connection_charset,
@@ -280,6 +287,8 @@ impl PreparedPlanCacheEnvironment {
         enable_no_backslash_escapes_in_like.hash(&mut h);
         foreign_key_checks.hash(&mut h);
         enable_alternative_logical_plans.hash(&mut h);
+        limits_keys_read.hash(&mut h);
+        enable_skip_scan.hash(&mut h);
         time_zone.hash(&mut h);
         pushdown_blacklist_generation.hash(&mut h);
         connection_charset.hash(&mut h);
@@ -343,6 +352,8 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             enable_no_backslash_escapes_in_like,
             foreign_key_checks,
             enable_alternative_logical_plans,
+            limits_keys_read,
+            enable_skip_scan,
             time_zone,
             pushdown_blacklist_generation,
             connection_charset,
@@ -373,6 +384,8 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             && *enable_no_backslash_escapes_in_like == other.enable_no_backslash_escapes_in_like
             && *foreign_key_checks == other.foreign_key_checks
             && *enable_alternative_logical_plans == other.enable_alternative_logical_plans
+            && *limits_keys_read == other.limits_keys_read
+            && *enable_skip_scan == other.enable_skip_scan
             && *time_zone == other.time_zone
             && *pushdown_blacklist_generation == other.pushdown_blacklist_generation
             && *connection_charset == other.connection_charset
@@ -452,6 +465,8 @@ impl PreparedPlanCacheEnvironment {
             enable_no_backslash_escapes_in_like: true,
             foreign_key_checks: true,
             enable_alternative_logical_plans: tidb_vardef::defaults::DEF_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+            limits_keys_read: false,
+            enable_skip_scan: false,
             time_zone,
             pushdown_blacklist_generation,
             connection_charset: String::new(),
@@ -510,6 +525,16 @@ impl PreparedPlanCacheEnvironment {
     #[must_use]
     pub const fn with_enable_alternative_logical_plans(mut self, enabled: bool) -> Self {
         self.enable_alternative_logical_plans = enabled;
+        self.cached_hash = CachedEnvHash::empty();
+        self
+    }
+
+    /// The variables Go `NewPlanCacheKey` keys on because the plan's access
+    /// paths depend on them.
+    #[must_use]
+    pub const fn with_access_path_switches(mut self, limits_keys_read: bool, enable_skip_scan: bool) -> Self {
+        self.limits_keys_read = limits_keys_read;
+        self.enable_skip_scan = enable_skip_scan;
         self.cached_hash = CachedEnvHash::empty();
         self
     }
@@ -1308,8 +1333,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     let read_staleness = session
         .get_session_vars()
         .system_value(tidb_vardef::tidb_vars::TIDB_READ_STALENESS);
-    let environment = (sql_select_limit.as_deref() == Ok("18446744073709551615")
-        && session.get_session_vars().snapshot_ts() == 0
+    let environment = (session.get_session_vars().snapshot_ts() == 0
         && !read_staleness
             .is_ok_and(|value| value.trim().parse::<i64>().is_ok_and(|value| value != 0)))
     .then(|| {
@@ -1339,6 +1363,10 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             .with_shared_lock_promotion(session.get_session_vars().shared_lock_promotion())
             .with_foreign_key_checks(session.fk_checks_enabled())
             .with_enable_alternative_logical_plans(session.get_session_vars().enable_alternative_logical_plans())
+            .with_access_path_switches(
+                session.get_session_vars().max_keys_read(true) > 0,
+                session.get_session_vars().enable_skip_scan_unrecorded(),
+            )
             .with_session_state(
                 session
                     .get_session_vars()

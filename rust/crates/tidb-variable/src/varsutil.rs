@@ -145,12 +145,27 @@ pub fn parse_float(text: &str) -> Result<f64, String> {
     })
 }
 
-/// Go's private `parsePercentage`: accepts exactly `N%`, and answers nothing
-/// for 0% or anything at or above 100%.
+/// `fmt.Sscanf(s, "%d...")` into a uint64: the number after leading blanks,
+/// and what follows it. A sign is no digit.
+fn scan_uint(s: &str) -> Option<(u64, &str)> {
+    let s = skip_blanks(s);
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    Some((s[..end].parse().ok()?, &s[end..]))
+}
+
+/// The scanner's `SkipSpace`; a line break is no blank to `Sscanf`.
+fn skip_blanks(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\n' | '\r'))
+}
+
+/// Go's private `parsePercentage`: `N%`, with the blanks `%d%%%s` skips, and
+/// nothing for 0% or anything at or above 100%.
 #[must_use]
 pub fn parse_percentage(s: &str) -> Option<(u64, String)> {
-    let digits = s.strip_suffix('%')?;
-    let percentage: u64 = digits.parse().ok()?;
+    let (percentage, rest) = scan_uint(s)?;
+    if !skip_blanks(skip_blanks(rest).strip_prefix('%')?).is_empty() {
+        return None;
+    }
     if percentage == 0 || percentage >= 100 {
         return None;
     }
@@ -173,16 +188,12 @@ pub fn parse_byte_size(s: &str) -> Option<(u64, String)> {
         ("TB", 40),
         ("TiB", 40),
     ];
-    for (suffix, shift) in SUFFIXES {
-        if let Some(digits) = s.strip_suffix(suffix) {
-            if let Ok(size) = digits.parse::<u64>() {
-                return size
-                    .checked_shl(shift)
-                    .map(|scaled| (scaled, format!("{size}{suffix}")));
-            }
-        }
-    }
-    None
+    let (size, rest) = scan_uint(s)?;
+    // Go scans "%dKB%s": blanks may follow the suffix, not stand before it.
+    let (suffix, shift) = SUFFIXES
+        .into_iter()
+        .find(|(suffix, _)| rest.strip_prefix(suffix).is_some_and(|rest| skip_blanks(rest).is_empty()))?;
+    Some((size << shift, format!("{size}{suffix}")))
 }
 
 /// What Go's private `parseMemoryLimit` produced.
@@ -366,64 +377,6 @@ pub fn parse_analyze_skip_column_types(val: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// `units.RAMInBytes`: `^(\d+(\.\d+)*) ?([kKmMgGtTpP])?[iI]?[bB]?$`, binary
-/// multiples, fractions truncated.
-#[must_use]
-pub fn ram_in_bytes(text: &str) -> Option<i64> {
-    let number_end = {
-        let bytes = text.as_bytes();
-        let mut end = 0;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            end += 1;
-        }
-        if end == 0 {
-            return None;
-        }
-        // `(\.\d+)*`: any number of dot-digit groups.
-        loop {
-            if end < bytes.len() && bytes[end] == b'.' {
-                let mut next = end + 1;
-                while next < bytes.len() && bytes[next].is_ascii_digit() {
-                    next += 1;
-                }
-                if next == end + 1 {
-                    break;
-                }
-                end = next;
-            } else {
-                break;
-            }
-        }
-        end
-    };
-    let mut rest = &text[number_end..];
-    rest = rest.strip_prefix(' ').unwrap_or(rest);
-    let mut multiplier = 1.0_f64;
-    if let Some(unit) = rest.chars().next() {
-        let power = match unit.to_ascii_lowercase() {
-            'k' => Some(1),
-            'm' => Some(2),
-            'g' => Some(3),
-            't' => Some(4),
-            'p' => Some(5),
-            _ => None,
-        };
-        if let Some(power) = power {
-            multiplier = 1024_f64.powi(power);
-            rest = &rest[unit.len_utf8()..];
-        }
-    }
-    rest = rest.strip_prefix(['i', 'I']).unwrap_or(rest);
-    rest = rest.strip_prefix(['b', 'B']).unwrap_or(rest);
-    if !rest.is_empty() {
-        return None;
-    }
-    // The number text is `\d+(\.\d+)*`, which `ParseFloat` rejects once it has
-    // a second fractional group.
-    let number: f64 = text[..number_end].parse().ok()?;
-    Some((number * multiplier) as i64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +429,8 @@ mod tests {
         assert_eq!(parse_percentage("0%"), None);
         assert_eq!(parse_percentage("100%"), None);
         assert_eq!(parse_percentage("150%"), None);
+        assert_eq!(parse_percentage(" 99 % "), Some((99, "99%".to_owned())));
+        assert_eq!(parse_percentage("+90%"), None);
         assert_eq!(parse_percentage("50"), None);
         assert_eq!(parse_percentage("x%"), None);
         assert_eq!(parse_percentage("50%x"), None);
@@ -495,6 +450,9 @@ mod tests {
         assert_eq!(parse_byte_size("2GiB"), Some((2 << 30, "2GiB".to_owned())));
         assert_eq!(parse_byte_size("1TB"), Some((1 << 40, "1TB".to_owned())));
         assert_eq!(parse_byte_size("10kb"), None);
+        assert_eq!(parse_byte_size(" 10KB "), Some((10 << 10, "10KB".to_owned())));
+        assert_eq!(parse_byte_size("10 KB"), None);
+        assert_eq!(parse_byte_size("+10KB"), None);
         assert_eq!(parse_byte_size("10KBx"), None);
         assert_eq!(parse_byte_size("x"), None);
     }

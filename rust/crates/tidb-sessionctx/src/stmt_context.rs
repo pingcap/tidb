@@ -1622,6 +1622,10 @@ pub struct StmtSessionScope {
     pub connection_collation: Arc<str>,
     /// Captured `@@default_collation_for_utf8mb4`.
     pub default_collation_for_utf8mb4: Arc<str>,
+    /// The charset and collation the statement was parsed with, where they
+    /// are not the connection's: PREPARE parsed it under others, or a
+    /// `SET_VAR` hint changed them.
+    pub parser_charset_info: Option<tidb_variable::vars::CharsetInfo>,
 }
 
 impl Default for StmtSessionScope {
@@ -1633,6 +1637,7 @@ impl Default for StmtSessionScope {
             connection_charset: "utf8mb4".into(),
             connection_collation: "utf8mb4_bin".into(),
             default_collation_for_utf8mb4: "utf8mb4_bin".into(),
+            parser_charset_info: None,
         }
     }
 }
@@ -2684,6 +2689,8 @@ pub struct StmtContextData {
     /// consumed only if the lazy statement clock is initialized.
     statement_timestamp: Option<f64>,
     time_zone: Option<tidb_datatype::SessionTimeZone>,
+    /// See [`Self::location`]. `None` while it is the statement's zone.
+    location: Option<tidb_datatype::SessionTimeZone>,
     /// Go `DistSQLContext`'s `InRestrictedSQL` / `RequestSourceType` /
     /// `ExplicitRequestSourceType`, from the session vars.
     request_source: tidb_kv::RequestSource,
@@ -2693,6 +2700,9 @@ pub struct StmtContextData {
     /// fixes it (a stale read's); `None` follows `replica_read`.
     read_replica_scope: Option<String>,
     is_staleness: bool,
+    /// The date modes of the statement's type flags, where a
+    /// `SET_VAR(sql_mode=...)` hint changed the mode after they were built.
+    type_flag_date_modes: Option<tidb_datatype::DateModes>,
     /// Go `StmtCtx.Priority` (`mysql.PriorityEnum`): the statement's own
     /// `LOW_PRIORITY`/`HIGH_PRIORITY`/`DELAYED` modifier, which
     /// `ResetContextOfStmt` copies off the AST and
@@ -4056,6 +4066,13 @@ context_configuration! {
         self
     }
 
+    /// Sets [`StmtContext::location`] where it is not the statement's zone.
+    #[must_use]
+    pub fn with_location(mut self, location: Option<tidb_datatype::SessionTimeZone>) -> Self {
+        self.location = location;
+        self
+    }
+
     /// Sets Go `SessionVars.GetReplicaRead()` for this statement.
     #[must_use]
     pub fn with_replica_read(mut self, replica_read: ReplicaReadType) -> Self {
@@ -4093,6 +4110,25 @@ context_configuration! {
         self.set_sql_mode_bits(m::ModeNoZeroDate, date_modes.no_zero_date);
         self.set_sql_mode_bits(m::ModeNoZeroInDate, date_modes.no_zero_in_date);
         self.set_sql_mode_bits(m::ModeAllowInvalidDates, date_modes.allow_invalid_dates);
+        self
+    }
+
+    /// For a statement whose `SET_VAR(sql_mode=...)` changed the mode from
+    /// `before` to `hinted`: Go's `ResetContextOfStmt` had turned `before`
+    /// into type flags and error levels, while what reads
+    /// `SessionVars.SQLMode` itself (`handleZeroDatetime`) sees `hinted`.
+    #[must_use]
+    pub fn with_type_flags_before_hint(
+        mut self,
+        before: tidb_mysql::SqlMode,
+        hinted: tidb_mysql::SqlMode,
+    ) -> Self {
+        self.type_flag_date_modes = Some(date_modes_of(before));
+        self.set_sql_mode_bits(
+            tidb_mysql::consts::ModeAllowInvalidDates,
+            before.has_allow_invalid_dates_mode(),
+        );
+        self.set_strict_sql_mode(hinted.has_strict_mode());
         self
     }
 
@@ -4947,10 +4983,12 @@ statement_context_fields! {
             statement_clock: None,
             statement_timestamp: None,
             time_zone: None,
+            location: None,
             request_source: tidb_kv::RequestSource::default(),
             replica_read: ReplicaReadType::Leader,
             read_replica_scope: None,
             is_staleness: false,
+            type_flag_date_modes: None,
             not_fill_cache: false,
             tiflash_replica_read: tidb_tiflash::get_tiflash_replica_read_by_str(
                 tidb_vardef::defaults::DEF_TIFLASH_REPLICA_READ,
@@ -8116,9 +8154,16 @@ impl StmtContext {
         self.ignore_err
     }
 
-    /// The statement's `time_zone`: Go's `SessionVars.Location()`, which
-    /// `types.Context` carries and the storage codecs convert `TIMESTAMP`
-    /// values with. Inherent so the storage seam can ask for it without
+    /// Go `SessionVars.Location()`: the zone stored `TIMESTAMP` values are
+    /// read in, by TiKV and by the row decoders. It follows a
+    /// `SET_VAR(time_zone=...)` hint; [`Self::session_zone`] does not.
+    #[must_use]
+    pub fn location(&self) -> tidb_datatype::SessionTimeZone {
+        self.location.clone().unwrap_or_else(|| self.session_zone())
+    }
+
+    /// Go `StmtCtx.TimeZone()`: the zone the statement evaluates in and
+    /// encodes keys and constants with. Inherent so the storage seam can ask for it without
     /// pulling the whole [`tidb_exprctx::Columns`] trait into scope.
     #[must_use]
     pub fn session_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -8161,12 +8206,12 @@ impl StmtContext {
     /// The SQL mode's temporal bits; see Go `pkg/table`'s zero-date checks.
     #[must_use]
     pub fn date_modes(&self) -> tidb_datatype::DateModes {
-        let mode = self.session_sql_mode();
-        tidb_datatype::DateModes {
-            no_zero_date: mode.has_no_zero_date_mode(),
-            no_zero_in_date: mode.has_no_zero_in_date_mode(),
-            allow_invalid_dates: mode.has_allow_invalid_dates_mode(),
-        }
+        date_modes_of(self.session_sql_mode())
+    }
+
+    /// The date modes the statement's type flags were built from.
+    fn type_flag_date_modes(&self) -> tidb_datatype::DateModes {
+        self.type_flag_date_modes.unwrap_or_else(|| self.date_modes())
     }
 
     /// `base` with this statement's string-validation bits: Go's
@@ -8206,7 +8251,7 @@ impl StmtContext {
                 .with_allow_negative_to_unsigned(false)
                 .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
                 .with_truncate_as_warning(self.truncate == ErrorLevel::Warn),
-            self.date_modes(),
+            self.type_flag_date_modes(),
             self.strict,
         )
     }
@@ -8895,6 +8940,10 @@ use tidb_tblctx::resolve_statement_clock;
 
 /// Go `table.MutateContext` over this statement.
 impl tidb_tblctx::MutateContext for StmtContext {
+    fn location(&self) -> tidb_datatype::SessionTimeZone {
+        Self::location(self)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -9233,6 +9282,11 @@ impl Columns for StmtContext {
         StmtContext::connection_charset_info(self)
     }
 
+    fn parser_charset_info(&self) -> Option<(&str, &str)> {
+        let info = self.scope.parser_charset_info.as_deref()?;
+        Some((&info.0, &info.1))
+    }
+
     fn no_unsigned_subtraction(&self) -> bool {
         StmtContext::no_unsigned_subtraction(self)
     }
@@ -9516,6 +9570,15 @@ impl Columns for StmtContext {
 
 
 
+}
+
+/// The three date bits of a SQL mode.
+fn date_modes_of(mode: tidb_mysql::SqlMode) -> tidb_datatype::DateModes {
+    tidb_datatype::DateModes {
+        no_zero_date: mode.has_no_zero_date_mode(),
+        no_zero_in_date: mode.has_no_zero_in_date_mode(),
+        allow_invalid_dates: mode.has_allow_invalid_dates_mode(),
+    }
 }
 
 /// A sequence error as its producer raised it.

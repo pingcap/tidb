@@ -207,7 +207,7 @@ impl Session {
         // `StalenessTxnContextProvider` over `is`), and `SnapshotTS` /
         // `SnapshotInfoschema` are the query's.
         self.bind_snapshot(q.read_ts, is);
-        self.open_stale_transaction(q.read_ts, false)?;
+        self.open_stale_transaction(q.read_ts, false, false)?;
         Ok((tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(Box::new(import_stmt)))), node))
     }
 

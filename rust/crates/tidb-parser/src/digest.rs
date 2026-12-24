@@ -205,7 +205,8 @@ impl<'a> Normalizer<'a> {
             Lexer::new(sql).with_keep_hint()
         } else {
             Lexer::new(sql)
-        };
+        }
+        .with_scan_only();
         // `NewScanner` leaves window-function keyword recognition disabled;
         // the parser enables it separately, while the digester does not.
         lexer.set_support_window_func(false);

@@ -1319,7 +1319,7 @@ pub fn filter_sem_restricted_hints(stmt: &mut Stmt) -> Vec<String> {
 
 use crate::plan_cache::PlanCacheStmt;
 use crate::plan_cacheable_checker::{
-    MAX_NUM_PARAM, ParameterizedSelect, Refusal, get_param_sql_from_ast, parameterize_dml,
+    ParameterizedSelect, Refusal, cacheable_context, get_param_sql_from_ast,
 };
 use tidb_charset::Collation;
 use tidb_driver_error::DriverError;
@@ -1438,6 +1438,17 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// The context a prepared EXECUTE's plan-cache miss plans `statement`
     /// under.
     fn prepared_miss_statement_context(&self, statement: &Stmt) -> StmtContext;
+    /// Go `optimizeNoCache`'s start for the prepared `statement` it plans:
+    /// the statement's hints apply, its `SET_VAR`s included. Answers their
+    /// warnings.
+    ///
+    /// # Errors
+    ///
+    /// When the catalog is unavailable.
+    fn apply_hints_of_new_plan(&mut self, statement: &Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError>;
+    /// Go `TryAddExtraLimit`: `statement` with the `LIMIT` that
+    /// `sql_select_limit` adds.
+    fn with_extra_limit<'a>(&self, statement: &'a Stmt) -> std::borrow::Cow<'a, Stmt>;
     /// The executor's half of planning over `catalog`.
     fn planning_hooks<'a>(
         &self,
@@ -1505,7 +1516,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// # Errors
     /// A miss whose plan the optimizer refused (Go `generateNewPlan`).
     fn get_plan_from_plan_cache(
-        &self,
+        &mut self,
         plan: &std::sync::Arc<PlanCacheStmt>,
         values: &[tidb_datatype::Datum],
         statement: &Stmt,
@@ -1555,6 +1566,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 return Ok(Some(cached));
             }
         }
+        // The key above holds the session's own variables; the new plan is
+        // built under the statement's `SET_VAR`s.
+        let mut hint_warnings = self
+            .apply_hints_of_new_plan(statement)
+            .map_err(|error| crate::plan_cache::GenerateNewPlanError { error, warnings: Vec::new() })?;
+        let limited = self.with_extra_limit(statement);
         // The statement context snapshots sequence/key-decode metadata from
         // this same catalog: build it after releasing the cache-probe guard,
         // as the PREPARE path does, then reacquire the catalog.
@@ -1575,18 +1592,18 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             &planner_context,
             &crate::plan_cache_utils::plan_cache_dirty_tables(self),
             &environment,
-            statement,
+            &limited,
         )
-        .map_err(|error| crate::plan_cache::GenerateNewPlanError {
-            error,
-            warnings: planner_context.take_warnings(),
+        .map_err(|error| {
+            hint_warnings.extend(planner_context.take_warnings());
+            crate::plan_cache::GenerateNewPlanError { error, warnings: hint_warnings }
         })
     }
 
     /// [`Self::get_plan_from_plan_cache`] over the prepared statement itself,
     /// without a binding.
     fn bind_cached_prepared(
-        &self,
+        &mut self,
         plan: &std::sync::Arc<PlanCacheStmt>,
         values: &[tidb_datatype::Datum],
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
@@ -1595,59 +1612,39 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             .flatten()
     }
 
-    /// Parameterizes one admitted non-prepared SELECT. Refused statements use
-    /// the ordinary planner and publish no cache hit.
-    fn parameterize_non_prepared_select(&mut self, stmt: &Stmt) -> Option<ParameterizedSelect> {
+    /// Parameterizes one admitted non-prepared statement. Refused statements
+    /// use the ordinary planner and publish no cache hit.
+    fn parameterize_non_prepared(&mut self, stmt: &Stmt) -> Option<ParameterizedSelect> {
         if !self.non_prepared_plan_cache_enabled() {
             return None;
         }
-        self.parameterize_non_prepared_select_or_refusal(stmt).ok()
+        self.parameterize_non_prepared_or_refusal(stmt).ok()
     }
 
-    /// [`Self::parameterize_non_prepared_select`] with Go
+    /// [`Self::parameterize_non_prepared`] with Go
     /// `NonPreparedPlanCacheableWithCtx`'s refusal reason.
-    fn parameterize_non_prepared_select_or_refusal(
+    fn parameterize_non_prepared_or_refusal(
         &mut self,
         stmt: &Stmt,
     ) -> Result<ParameterizedSelect, Refusal> {
-        // Go's unsupported counter increments only for checker-walk refusals
-        // (cacheable=false after `Accept`); clause-level fast-check refusals
-        // return their reason without touching any counter. The
-        // classification rides on `Refusal::counted`.
-        let enable_param_limit = self
-            .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
         let string_collation = self
             .get_session_vars()
             .system_value("collation_connection")
             .ok()
             .and_then(|name| Collation::from_name(&name))
             .unwrap_or(Collation::Utf8Mb4Bin);
-        let configured_max = self
-            .get_session_vars()
-            .optimizer_fix_control()
-            .get_int_with_default(tidb_fixcontrol::FIX_44823, MAX_NUM_PARAM as i64);
-        let max_num_param = match configured_max {
-            0 => usize::MAX,
-            value if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
-            _ => MAX_NUM_PARAM,
-        };
         let catalog = self
             .plan_cache_catalog()
             .map_err(|_| Refusal::fast("the catalog is unavailable"))?;
         get_param_sql_from_ast(
             stmt,
-            &catalog,
-            &self.get_session_vars().current_db,
-            enable_param_limit,
+            cacheable_context(self, &catalog),
             self.non_prepared_plan_cache_for_dml_enabled(),
             string_collation,
-            max_num_param,
         )
         .inspect_err(|refusal| {
-            // Go `NonPreparedPlanCacheableWithCtx`'s unsupported counter:
-            // only checker-walk refusals count; clause-level fast-check
-            // refusals return their reason without touching the counter.
+            // Go's unsupported counter: only the checker's walk counts; the
+            // refusals before it return without touching the counter.
             if refusal.counted {
                 get_non_prep_plan_cache_unsupported_counter().inc();
             }
@@ -1658,43 +1655,6 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     fn non_prepared_plan_cache_for_dml_enabled(&self) -> bool {
         self.get_session_vars()
             .system_bool("tidb_enable_non_prepared_plan_cache_for_dml", true)
-    }
-
-    /// Parameterizes one non-prepared UPDATE/INSERT/DELETE statement.
-    fn parameterize_non_prepared_dml(&mut self, stmt: &Stmt) -> Option<ParameterizedSelect> {
-        if !self.non_prepared_plan_cache_enabled()
-            || !self.non_prepared_plan_cache_for_dml_enabled()
-        {
-            return None;
-        }
-        let enable_param_limit = self
-            .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
-        let string_collation = self
-            .get_session_vars()
-            .system_value("collation_connection")
-            .ok()
-            .and_then(|name| Collation::from_name(&name))
-            .unwrap_or(Collation::Utf8Mb4Bin);
-        let configured_max = self
-            .get_session_vars()
-            .optimizer_fix_control()
-            .get_int_with_default(tidb_fixcontrol::FIX_44823, MAX_NUM_PARAM as i64);
-        let max_num_param = match configured_max {
-            0 => usize::MAX,
-            value if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
-            _ => MAX_NUM_PARAM,
-        };
-        let catalog = self.plan_cache_catalog().ok()?;
-        parameterize_dml(
-            stmt,
-            &catalog,
-            &self.get_session_vars().current_db,
-            enable_param_limit,
-            string_collation,
-            max_num_param,
-        )
-        .ok()
     }
 
     /// Go `GeneratePlanCacheStmtWithAST`'s `VisitInfos` for a new
@@ -1718,6 +1678,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
         binding_sql: Option<&str>,
+        always_warn: bool,
     ) -> Result<Option<(crate::plan_cache::PlanCacheExecution, NonPreparedPrivileges)>, DriverError>
     {
         if !self.non_prepared_plan_cache_allowed(effective_statement) {
@@ -1776,6 +1737,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 effective_statement,
                 &environment,
                 lookup_start,
+                always_warn,
             )
             .map(|execution| (execution, requests)))
     }
@@ -1788,6 +1750,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         effective_statement: &Stmt,
         environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: tidb_goruntime::time::Instant,
+        always_warn: bool,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
         self.configure_session_plan_cache();
         {
@@ -1815,9 +1778,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         // Go's miss arm re-plans; its miss counter records the replan.
         tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-        let ctx = self
+        let mut ctx = self
             .non_prepared_statement_context()
             .with_non_prepared_plan_cache();
+        if always_warn {
+            ctx = ctx.with_always_warn_skip_plan_cache();
+        }
         let catalog = self.plan_cache_catalog().ok()?;
         let hooks = self.planning_hooks(&catalog);
         plan.bind_for_statement(

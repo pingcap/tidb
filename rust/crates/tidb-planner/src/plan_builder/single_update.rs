@@ -77,7 +77,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         };
         let unknown_column = |assignment: &tidb_ast::Assignment| {
             PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                tidb_hack::go_to_lower(assignment.col.join(".")).into(),
+                assignment.col.last().map_or("", |name| name.as_str()).into(),
                 "field list".into(),
             ]))
         };

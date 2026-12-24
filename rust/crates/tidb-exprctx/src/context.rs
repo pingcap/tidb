@@ -629,6 +629,13 @@ pub trait Columns {
         ("utf8mb4", "utf8mb4_bin")
     }
 
+    /// The charset/collation the statement was parsed with, which its string
+    /// literals and `CAST(... AS CHAR)` keep, where they are not
+    /// [`Self::connection_charset_info`].
+    fn parser_charset_info(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// Whether the statement's SQL mode forces integer subtraction to use a
     /// signed result even when an operand is unsigned.
     fn no_unsigned_subtraction(&self) -> bool {

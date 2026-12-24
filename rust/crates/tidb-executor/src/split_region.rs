@@ -73,6 +73,8 @@ const CHECK_SCATTER_REGION_FINISH_BACKOFF: i64 = 50;
 pub fn split_region(
     stmt: &tidb_ast::SplitRegionStmt,
     table: &TableCommon,
+    catalog: &crate::SessionExtendedInfoSchema,
+    current_db: &str,
     ctx: &StmtContext,
     wait_finish: bool,
     timeout: std::time::Duration,
@@ -94,26 +96,13 @@ pub fn split_region(
                 .gen_with_stack_by_args(&[]),
         ));
     }
-    let columns: Vec<(String, FieldType)> = table
-        .columns()
-        .iter()
-        .map(|column| (column.read().name.original().to_owned(), column.read().field_type.clone()))
-        .collect();
-    let converter = ValueConverter {
-        resolver: crate::driver::TableResolver {
-            table_name,
-            database: None,
-            columns: &columns,
-            constant_context: ctx.clone(),
-            zone: ctx.session_zone(),
-            no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
-            div_precision_increment: ctx.div_precision_increment(),
-            // Go's builder rewrites outside any clause (`unknowClause`).
-            clause_message: "",
-            subquery_constants: &[],
-        },
-        ctx,
+    let database = match &*stmt.table {
+        [database, _] => database.as_str(),
+        _ => current_db,
     };
+    let meta = table.meta();
+    let meta = meta.read();
+    let converter = ValueConverter { catalog, current_db, table: (database, &meta), ctx };
     let keys = match stmt.index.as_deref() {
         Some(index_name) if !index_name.is_empty() => {
             let (index, values) =
@@ -587,14 +576,23 @@ fn datums_text(values: &[Datum]) -> String {
 /// evaluated and converted to its column's type under the SPLIT statement's
 /// strict type flags.
 struct ValueConverter<'a> {
-    resolver: crate::driver::TableResolver<'a>,
+    catalog: &'a crate::SessionExtendedInfoSchema,
+    current_db: &'a str,
+    table: (&'a str, &'a tidb_model::TableInfo),
     ctx: &'a StmtContext,
 }
 
 impl ValueConverter<'_> {
     fn convert(&self, value: &tidb_ast::Expr, column: &tidb_model::ColumnInfo) -> Result<Datum, DriverError> {
-        let built = tidb_expr::column_resolver::rewrite_expr_resolved(value, &self.resolver)
-            .map_err(ExecError::Eval)?;
+        let built = crate::driver::planner_bridge::rewrite_statement_value(
+            &crate::driver::planner_bridge::driver_hooks(self.catalog),
+            value,
+            self.table,
+            self.catalog,
+            self.current_db,
+            self.ctx,
+        )
+        .map_err(crate::driver::planner_error_to_driver)?;
         if !matches!(built, tidb_expr::expression::Expression::Constant(_)) {
             return Err(unknown("Expect constant values".to_owned()));
         }

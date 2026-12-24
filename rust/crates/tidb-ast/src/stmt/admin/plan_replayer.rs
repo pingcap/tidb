@@ -144,7 +144,7 @@ impl PlanReplayerTarget {
                         if index > 0 {
                             out.push(',');
                         }
-                        item.restore_into(out);
+                        item.restore_into_with_context(out, &crate::RestoreContext::default());
                     }
                 }
                 if let Some(limit) = limit {

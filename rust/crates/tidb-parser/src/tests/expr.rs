@@ -165,12 +165,9 @@ fn predicates() {
         r("select 'a' rlike 'x'"),
         "SELECT _UTF8MB4'a' REGEXP _UTF8MB4'x'"
     );
-    // The pattern is a bit_expr (tighter than the predicate itself) —
-    // same precedence LIKE's own pattern uses.
-    assert_eq!(
-        r("select a regexp 'x' | 'y' from t"),
-        "SELECT `a` REGEXP _UTF8MB4'x'|_UTF8MB4'y' FROM `t`"
-    );
+    // Go's `parser.y`: the pattern is a SimpleExpr, and the predicate is no
+    // operand of a binary operator.
+    assert!(parse("select a regexp 'x' | 'y' from t").is_err());
 }
 
 #[test]
@@ -405,7 +402,6 @@ fn keyword_implicit_alias() {
     assert_eq!(r("select 1 sum"), "SELECT 1 AS `sum`");
     assert_eq!(r("select 1 as sum"), "SELECT 1 AS `sum`");
     assert_eq!(r("select 1 json"), "SELECT 1 AS `json`");
-    assert_eq!(r("select 1 binary"), "SELECT 1 AS `binary`");
     assert_eq!(r("select 1 timestamp"), "SELECT 1 AS `timestamp`");
     // Applies to a table-ref alias too, not just a select-field alias.
     assert_eq!(
@@ -423,6 +419,9 @@ fn keyword_implicit_alias() {
     assert!(parse("select 1 rank").is_err());
     assert!(parse("select 1 partition").is_err());
     assert!(parse("select 1 default").is_err());
+    // A reserved word is no identifier.
+    assert!(parse("select 1 binary").is_err());
+    assert!(parse("select 1 as binary").is_err());
 }
 
 /// Exact keyword-map sweep from Go `pkg/parser/parser_test.go`'s

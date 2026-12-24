@@ -406,11 +406,9 @@ impl<'sql> Parser<'sql> {
         // than flattening its SQL so execution still uses the normal typed
         // INSERT ... SELECT path.
         let mut source = None;
-        let mut source_parenthesized = false;
         let mut columns_specified = false;
-        let columns = if self.is_parenthesized_insert_source() {
-            source = Some(self.parse_parenthesized_insert_source()?);
-            source_parenthesized = true;
+        let columns = if self.is_insert_source() {
+            source = Some(tidb_ast::NodeBox::new(self.parse_query()?));
             Vec::new()
         } else if self.is_op("(") {
             self.advance();
@@ -450,21 +448,8 @@ impl<'sql> Parser<'sql> {
             let (set_cols, set_vals) = self.parse_set_assignment_list()?;
             set_columns = set_cols;
             rows.push(set_vals);
-        } else if self.is_kw(kw::WITH) {
-            // Go's InsertStmt has no separate CTE field: `WITH` belongs to
-            // its typed query source (`InsertStmt.Select`). Keep that same
-            // ownership boundary by reusing the shared query parser rather
-            // than making INSERT carry a text-only prefix.
-            source = Some(tidb_ast::NodeBox::new(self.parse_with_select()?));
-        } else if self.is_kw(kw::SELECT) {
-            source = Some(tidb_ast::NodeBox::new(self.parse_select_or_setopr()?));
-        } else if self.is_kw(kw::TABLE) {
-            source = Some(tidb_ast::NodeBox::new(tidb_ast::QueryStmt::Select(
-                Box::new(self.parse_table_statement()?),
-            )));
-        } else if self.is_parenthesized_insert_source() {
-            source = Some(self.parse_parenthesized_insert_source()?);
-            source_parenthesized = true;
+        } else if self.is_insert_source() {
+            source = Some(tidb_ast::NodeBox::new(self.parse_query()?));
         } else {
             // `VALUE` is an accepted synonym for `VALUES` (real MySQL/TiDB
             // grammar; both restore as `VALUES` — confirmed via `godump
@@ -536,7 +521,6 @@ impl<'sql> Parser<'sql> {
             set_columns,
             rows,
             source,
-            source_parenthesized,
             set_syntax,
             on_duplicate,
             row_alias,
@@ -546,32 +530,13 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Go's `parseInsertStmt` accepts a result-set source inside one pair of
-    /// INSERT-owned parentheses both immediately after the target table and
-    /// after an explicit target-column list. Restrict this leaf to the
-    /// already typed SELECT/WITH result-set family.
-    fn is_parenthesized_insert_source(&self) -> bool {
-        self.is_op("(") && (self.is_kw_at(1, kw::SELECT) || self.is_kw_at(1, kw::WITH))
-    }
-
-    fn parse_parenthesized_insert_source(
-        &mut self,
-    ) -> PResult<tidb_ast::NodeBox<tidb_ast::QueryStmt>> {
-        self.expect_op("(")?;
-        let start = self.peek().offset;
-        let source = if self.is_kw(kw::WITH) {
-            self.parse_with_select()?
-        } else {
-            self.parse_select_or_setopr()?
-        };
-        let end = self.peek().offset;
-        let mut source = tidb_ast::NodeBox::new(source);
-        if end > start {
-            let (encoding, text) = self.source_text(&self.source[start..end]);
-            source.set_text(encoding, text);
-        }
-        self.expect_op(")")?;
-        Ok(source)
+    /// Whether an INSERT's query source starts here, rather than a column
+    /// list or `VALUES`.
+    fn is_insert_source(&self) -> bool {
+        self.is_kw(kw::SELECT)
+            || self.is_kw(kw::TABLE)
+            || self.is_kw(kw::WITH)
+            || self.starts_parenthesized_query()
     }
 
     /// Parses `col=val, ...` for `INSERT ... SET`, retaining each LHS as a
@@ -860,7 +825,7 @@ impl<'sql> Parser<'sql> {
     /// `LimitClauseSimple`, unlike SELECT: offsets and `OFFSET` are not part
     /// of this production.
     fn parse_dml_limit(&mut self) -> PResult<tidb_ast::Limit> {
-        let count = self.parse_expr(prec::NONE)?;
+        let count = self.parse_limit_option()?;
         if self.is_op(",") || self.is_kw(kw::OFFSET) {
             return Err(self.err_here("UPDATE/DELETE LIMIT accepts row_count only"));
         }

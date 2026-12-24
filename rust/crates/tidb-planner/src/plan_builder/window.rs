@@ -121,7 +121,9 @@ use tidb_expr::new_function::new_function_base;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
-use super::aggregation::{has_window_flag, is_aggregate_call, visit_exprs, walk_exprs};
+use super::{SubQueryCtx, SubqueryKind};
+use crate::expression_rewriter::ScalarSubqueryOutcome;
+use super::aggregation::{first_window_func, has_window_flag, is_aggregate_call, visit_exprs, walk_exprs};
 use tidb_infoschema::table_source::TableSource;
 use super::marker::{self, MarkerKind, PlanMarker};
 use super::{snapshot_schema_and_names, ClauseCode, PlanBuilder, PlanError, ProjectionField};
@@ -825,6 +827,110 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok((arena, groups))
     }
 
+    /// Go `appendAuxiliaryFieldsForSubqueries`: the columns of `plan` that
+    /// the subqueries written beside a window function read. The window stage
+    /// is built above the select list's projection, so that projection must
+    /// carry them.
+    ///
+    /// Go rewrites each subquery expression against `plan` for this, without
+    /// a window map: a window call that is a quantified form's left operand
+    /// is refused here.
+    ///
+    /// # Errors
+    ///
+    /// 3593 for such an operand, and the subquery's own build errors.
+    pub(super) fn subquery_outer_columns(
+        &mut self,
+        plan: &LogicalPlan,
+        fields: &[ProjectionField],
+        windows: &[(String, WindowDef)],
+        order_by: &[tidb_ast::OrderItem],
+    ) -> Result<Vec<FieldName>, PlanError> {
+        let specs = windows.iter().flat_map(|(_, def)| {
+            def.spec
+                .partition_by
+                .iter()
+                .chain(def.spec.order_by.iter().map(|item| &item.expr))
+        });
+        let holders = fields
+            .iter()
+            .map(|field| &field.expr)
+            .filter(|expr| has_window_flag(expr))
+            .chain(specs)
+            .chain(order_by.iter().map(|item| &item.expr).filter(|expr| has_window_flag(expr)));
+        let mut subqueries = Vec::new();
+        for holder in holders {
+            collect_subqueries(holder, &mut subqueries)?;
+        }
+        let mut columns = Vec::new();
+        for HeldSubquery { query, ctx } in subqueries {
+            self.outer_columns_of(plan, &query, ctx, &mut columns)?;
+        }
+        Ok(columns)
+    }
+
+    /// [`Self::subquery_outer_columns`] for the ORDER BY items that are a
+    /// scalar subquery (Go `resolveHavingAndOrderBy`'s last loop).
+    ///
+    /// # Errors
+    ///
+    /// The subquery's own build errors.
+    pub(super) fn order_by_subquery_columns(
+        &mut self,
+        plan: &LogicalPlan,
+        order_by: &[tidb_ast::OrderItem],
+    ) -> Result<Vec<FieldName>, PlanError> {
+        let mut columns = Vec::new();
+        for item in order_by {
+            if let Expr::Subquery(query) = &item.expr {
+                let saved = self.scalar_subquery_clause.replace(ClauseCode::OrderBy);
+                let found = self.outer_columns_of(plan, query, SubQueryCtx::Scalar, &mut columns);
+                self.scalar_subquery_clause = saved;
+                found?;
+            }
+        }
+        Ok(columns)
+    }
+
+    /// The columns of `plan` that `query`, built inside it, reads. Go rewrites
+    /// the subquery to find them, which evaluates an uncorrelated scalar or
+    /// EXISTS one: a scalar one of several rows is refused here, and EXPLAIN
+    /// shows it.
+    fn outer_columns_of(
+        &mut self,
+        plan: &LogicalPlan,
+        query: &tidb_ast::QueryStmt,
+        ctx: SubQueryCtx,
+        out: &mut Vec<FieldName>,
+    ) -> Result<(), PlanError> {
+        let (inner, hint_flags) = self.build_expression_subquery(plan, query, ctx)?;
+        let correlated =
+            tidb_planner_core_operator_logicalop::cte::extract_correlated_cols_for_plan(&inner);
+        let kind = match ctx {
+            SubQueryCtx::Scalar => Some(SubqueryKind::Scalar),
+            SubQueryCtx::Exists => Some(SubqueryKind::Exists),
+            _ => None,
+        };
+        if let Some(kind) = kind.filter(|_| correlated.is_empty()) {
+            let outer = self.columnless_dual();
+            let mut rewriter = self.expression_rewriter();
+            rewriter.as_scalar = true;
+            let outcome = match kind {
+                SubqueryKind::Scalar => rewriter.handle_scalar_subquery(outer, inner, hint_flags)?,
+                SubqueryKind::Exists => rewriter.handle_exist_subquery(outer, inner, false, hint_flags)?,
+            };
+            if let ScalarSubqueryOutcome::EvaluateSeparately { inner, .. } = outcome {
+                self.evaluate_subquery(&inner, kind, false)?;
+            }
+            return Ok(());
+        }
+        inner.dismantle();
+        out.extend(correlated.iter().filter_map(|column| {
+            find_field_name_by_unique_id(plan, column.column.unique_id).cloned()
+        }));
+        Ok(())
+    }
+
     /// Go `resolveWindowFunction(ctx, sel, p)` (`:3048`), the COLUMN half:
     /// "resolve the columns that don't exist in select fields".
     ///
@@ -849,10 +955,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// same pass. Only the ORDER of the appended hidden fields differs, and
     /// `buildSelect`'s `:4620` trailing projection trims all of them.
     ///
-    /// `// boundary:` `appendAuxiliaryFieldsForSubqueries` (`:3101`), the
-    /// SUBQUERY half of the same Go function. A window argument containing a
-    /// correlated subquery keeps its outer reference here rather than gaining
-    /// an auxiliary field.
+    /// The SUBQUERY half of the same Go function is
+    /// [`Self::subquery_outer_columns`] with [`append_auxiliary_fields`].
     ///
     /// # Errors
     ///
@@ -862,7 +966,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &self,
         windows: &mut [(String, WindowDef)],
         fields: &mut Vec<ProjectionField>,
-        names: &[FieldName],
+        names: SourceNames<'_>,
     ) -> Result<(), PlanError> {
         // Go ranges over the select list as it was: the auxiliary fields this
         // appends are not walked. A window function inside an aggregate is
@@ -910,7 +1014,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &self,
         expr: &mut Expr,
         fields: &mut Vec<ProjectionField>,
-        names: &[FieldName],
+        names: SourceNames<'_>,
         // The clause an unknown column is reported in (`window partition by` /
         // `window order by`), `None` for a window function's own arguments.
         spec_clause: Option<&'static str>,
@@ -980,7 +1084,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let Expr::Column(path) = node else {
                 return false;
             };
-            if let Some(resolved) = super::find_field_name(names, path) {
+            if let Some(resolved) = names.find(path) {
                 // Go master maps an already-projected column in place without
                 // appending a select field. Rebind to the existing field when
                 // one carries this column: appending a duplicate leaked an
@@ -991,7 +1095,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     if let Expr::Column(existing) = &field.expr {
                         // The two may qualify the column differently, so
                         // compare what the names resolve to.
-                        if super::find_field_name(names, existing) == Some(resolved) {
+                        if names.find(existing) == Some(resolved) {
                             marker::substitute(
                                 node,
                                 PlanMarker::new(MarkerKind::Column, existing_index),
@@ -1024,7 +1128,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             error = Some(PlanError::from(
                 tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(path.join(".")).into(),
+                    path.join(".").into(),
                     (spec_clause.unwrap_or("field list")).into(),
                 ]),
             ));
@@ -1335,16 +1439,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .rewrite_ast_expr_with_plan_ctx(value_expr)
             .map_err(|_| not_constant())?;
         let constant = match rewritten {
-            Expression::Constant(_) => rewritten,
+            Expression::Constant(_) if value_expr.is_literal_or_marker() => rewritten,
+            // `RetType: boundClause.Expr.GetType()`: only a literal has its
+            // type before the rewrite, so a computed bound is unspecified and
+            // DATE_ADD reads it as a string.
             other => {
                 let value = other
                     .eval(self.ctx, tidb_chunk::row::Row::empty())
                     .map_err(|_| not_constant())?;
-                let ret_type = other
-                    .static_type()
-                    .cloned()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
-                Expression::Constant(tidb_expr::constant::Constant::new(value, ret_type))
+                Expression::Constant(tidb_expr::constant::Constant::new(
+                    value,
+                    FieldType::new(FieldTypeCode::Unspecified),
+                ))
             }
         };
         // Go evaluates the constant as an INT and rejects a negative, a NULL
@@ -1547,11 +1653,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// the plan each rewrite returns (a subquery inserts an Apply), and makes
     /// sure each resulting column is projected.
     ///
-    /// In an ORDER BY list (`positions`), Go's parser turns an integer literal
-    /// and `itemTransformer` a parameter marker into a position, which names
-    /// the child plan's column at that position (`positionToScalarFunc`); a
-    /// hidden one or one out of range is 1054 naming `build_clause`, the clause
-    /// the window build runs under. A PARTITION BY item is never a position.
+    /// Go's parser turns an integer literal and `itemTransformer` a parameter
+    /// marker into a position, in PARTITION BY too, which names the child
+    /// plan's column at that position (`positionToScalarFunc`); a hidden one or
+    /// one out of range is 1054 naming `build_clause`, the clause the window
+    /// build runs under.
     ///
     /// # Errors
     ///
@@ -1561,7 +1667,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &mut self,
         mut plan: LogicalPlan,
         items: &[OrderItem],
-        positions: Option<ClauseCode>,
+        build_clause: ClauseCode,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
         proj_exprs: &mut Vec<Expression>,
         proj_schema: &mut Schema,
@@ -1569,26 +1675,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         sort_items: &mut Vec<ColumnSortItem>,
     ) -> Result<LogicalPlan, PlanError> {
         for item in items {
-            let position = positions
-                .and_then(|build_clause| Some((build_clause, window_item_position(&item.expr)?)));
-            let built = if let Some((build_clause, (position, text))) = position {
+            let built = if let Some(position) = super::item_position(&item.expr) {
                 let schema = snapshot_schema_and_names(&plan).0;
-                match position
-                    .checked_sub(1)
-                    .and_then(|index| schema.columns.get(index))
-                    .filter(|column| !column.is_hidden)
-                {
-                    Some(column) => Expression::Column(column.clone()),
-                    None => {
-                        return Err(PlanError::from(
-                            tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(text).into(),
-                                    (build_clause.message()).into(),
-                                ]),
-                        ))
-                    }
-                }
+                Expression::Column(super::position_column(&schema, position, build_clause.message())?)
             } else {
                 let (lowered_plan, built) =
                     self.rewrite_window_operand(plan, &item.expr, markers)?;
@@ -1635,7 +1724,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, Expression), PlanError> {
         let mut expr = Self::clause_scratch(operand);
-        let (plan, lowered) = self.lower_scalar_subqueries(plan, &mut expr)?;
+        let (plan, lowered) = self.lower_scalar_subqueries(plan, &mut expr, markers)?;
         let (schema, names) = snapshot_schema_and_names(&plan);
         let built = if lowered {
             let mut markers = markers.clone();
@@ -1685,7 +1774,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let plan = self.build_by_items_for_window(
             plan,
             &partition_by_items(&spec.def.spec),
-            None,
+            build_clause,
             markers,
             &mut proj_exprs,
             &mut proj_schema,
@@ -1697,7 +1786,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut plan = self.build_by_items_for_window(
             plan,
             &spec.def.spec.order_by,
-            Some(build_clause),
+            build_clause,
             markers,
             &mut proj_exprs,
             &mut proj_schema,
@@ -1990,36 +2079,6 @@ fn take_only_child(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
-/// Go's parser turns an integer by-item literal into a `PositionExpr`, and
-/// `itemTransformer` turns a parameter marker into one, which
-/// `positionToScalarFunc` reads as an integer: the 1-based position and the
-/// text an unknown one is reported as. A literal beyond `int64` stays a value.
-fn window_item_position(expr: &Expr) -> Option<(usize, String)> {
-    match expr {
-        Expr::Int(digits) => {
-            let position = digits.parse::<i64>().ok()?;
-            Some((
-                usize::try_from(position).unwrap_or(usize::MAX),
-                digits.to_string(),
-            ))
-        }
-        Expr::ParamMarker { state, .. } => state.read(|state| {
-            match state.value.as_ref().and_then(|value| value.downcast_ref::<tidb_datatype::Datum>()) {
-                Some(tidb_datatype::Datum::Int(value)) => Some((
-                    usize::try_from(*value).unwrap_or(usize::MAX),
-                    "?".to_owned(),
-                )),
-                Some(tidb_datatype::Datum::UInt(value)) => Some((
-                    usize::try_from(*value).unwrap_or(usize::MAX),
-                    "?".to_owned(),
-                )),
-                _ => None,
-            }
-        }),
-        _ => None,
-    }
-}
-
 /// Go `spec.PartitionBy.Items` as [`OrderItem`]s, which is the shape
 /// `buildByItemsForWindow` takes for BOTH lists. Go's `ByItem.Desc` is false
 /// for every `PARTITION BY` entry.
@@ -2072,4 +2131,131 @@ pub(super) fn has_subquery(expr: &Expr) -> bool {
     let mut finder = Finder(false);
     tidb_ast::Visitable::accept_ref(expr, &mut finder);
     finder.0
+}
+
+/// The names a select block's plan resolves, as Go `resolveFromPlan` reads
+/// them: its output, then the `FullNames` a USING/NATURAL join keeps for the
+/// columns it merged away.
+#[derive(Clone, Copy)]
+pub struct SourceNames<'a> {
+    /// The plan's output names.
+    pub output: &'a [FieldName],
+    /// The join's full names.
+    pub full: Option<&'a [FieldName]>,
+}
+
+impl SourceNames<'_> {
+    /// The place of the name `path` reads: whether it is a full name's, and
+    /// its index there.
+    fn find(&self, path: &[tidb_ast::Name]) -> Option<(bool, usize)> {
+        super::find_field_name(self.output, path).map(|index| (false, index)).or_else(|| {
+            super::find_field_name(self.full?, path).map(|index| (true, index))
+        })
+    }
+}
+
+/// A subquery an expression holds, and the form that holds it.
+pub(super) struct HeldSubquery {
+    pub query: tidb_ast::NodeBox<tidb_ast::QueryStmt>,
+    pub ctx: SubQueryCtx,
+}
+
+/// Go `subqueryExprExtractor`: the queries of the subquery expressions in
+/// `expr`, a quantified form's left operand included.
+pub(super) fn collect_subqueries(expr: &Expr, out: &mut Vec<HeldSubquery>) -> Result<(), PlanError> {
+    let mut error = None;
+    walk_exprs(expr, &mut |node| {
+        if error.is_some() {
+            return true;
+        }
+        let (left, query, ctx) = match node {
+            Expr::In { expr, list, .. } => {
+                let [item] = list.as_slice() else {
+                    return false;
+                };
+                let mut item = item;
+                while let Expr::Paren(inner) = item {
+                    item = inner;
+                }
+                if !matches!(item, Expr::Subquery(_)) {
+                    return false;
+                }
+                error = collect_subqueries(expr, out).and_then(|()| collect_subqueries(item, out)).err();
+                return true;
+            }
+            Expr::Subquery(query) => (None, query, SubQueryCtx::Scalar),
+            Expr::Exists { subquery, .. } => (None, subquery, SubQueryCtx::Exists),
+            Expr::InSubquery { expr, subquery, .. } => (Some(expr), subquery, SubQueryCtx::In),
+            Expr::CompareSubquery { left, subquery, .. } => {
+                (Some(left), subquery, SubQueryCtx::Compare)
+            }
+            _ => return false,
+        };
+        if let Some(left) = left {
+            if let Some(name) = first_window_func(left) {
+                error = Some(PlanError::from(
+                    tidb_plannererrors::ERR_WINDOW_INVALID_WINDOW_FUNC_USE
+                        .gen_with_stack_by_args(&[name.into()]),
+                ));
+                return true;
+            }
+            // An aggregate has no column yet where Go rewrites this form.
+            if super::aggregation::aggregate_anywhere(left) {
+                error = Some(PlanError::from(
+                    tidb_plannererrors::ERR_INVALID_GROUP_FUNC_USE.gen_with_stack_by_args(&[]),
+                ));
+                return true;
+            }
+            error = collect_subqueries(left, out).err();
+        }
+        out.push(HeldSubquery { query: query.clone(), ctx });
+        true
+    });
+    error.map_or(Ok(()), Err)
+}
+
+/// Go `findColumnNameByUniqueID`: the name `plan` gives the column, or the
+/// one a USING/NATURAL join below it keeps for a merged column.
+fn find_field_name_by_unique_id(plan: &LogicalPlan, unique_id: i64) -> Option<&FieldName> {
+    let position =
+        |schema: &Schema| schema.columns.iter().position(|column| column.unique_id == unique_id);
+    if let Some(index) = plan.schema().and_then(position) {
+        return plan.output_names().get(index);
+    }
+    if let Some((schema, names)) = super::from::join_full_schema(plan) {
+        if let Some(index) = position(schema) {
+            return names.get(index);
+        }
+    }
+    match plan.children() {
+        [child] => find_field_name_by_unique_id(child, unique_id),
+        _ => None,
+    }
+}
+
+/// Appends a hidden field for each of `columns` that no unaliased field of
+/// the select list is (Go `appendAuxiliaryFieldsForSubqueries`' second half).
+pub(super) fn append_auxiliary_fields(fields: &mut Vec<ProjectionField>, columns: &[FieldName]) {
+    for column in columns {
+        let carried = fields.iter().any(|field| {
+            field.alias.is_none() && super::field_is_column(field, column)
+        });
+        if carried {
+            continue;
+        }
+        let names = &column.names;
+        let path = [&names.database, &names.table, &names.column]
+            .into_iter()
+            .map(|name| name.original.as_str())
+            .filter(|part| !part.is_empty());
+        fields.push(ProjectionField {
+            default_name: None,
+            window_spec_column: false,
+            expr: Expr::Column(tidb_ast::name_path(path)),
+            column_reference: true,
+            alias: None,
+            text: None,
+            hidden: true,
+        });
+    }
 }

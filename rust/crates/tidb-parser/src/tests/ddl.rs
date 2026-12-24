@@ -607,9 +607,9 @@ fn drop_parser_source_boundaries() {
 
 /// Go `parseCreateViewStmt` parses the body with `parseSubquery` and
 /// `maybeParseUnion`, as a statement-level query: a parenthesized body keeps
-/// its braces on the query and folds an outer `ORDER BY`/`LIMIT` into them,
-/// one that already has its own gets a wrapper, and `WITH CHECK OPTION`
-/// needs neither LOCAL nor CASCADED (oracle-captured restores).
+/// its braces on the query and an outer `ORDER BY`/`LIMIT` outside them, and
+/// `WITH CHECK OPTION` needs neither LOCAL nor CASCADED (oracle-captured
+/// restores).
 #[test]
 fn a_view_body_parses_as_a_statement_level_query() {
     let prefix =
@@ -618,9 +618,9 @@ fn a_view_body_parses_as_a_statement_level_query() {
         ("(select a from t)", "(SELECT `a` FROM `t`)"),
         (
             "(select a from t) order by a",
-            "(SELECT `a` FROM `t` ORDER BY `a`)",
+            "(SELECT `a` FROM `t`) ORDER BY `a`",
         ),
-        ("(select a from t) limit 1", "(SELECT `a` FROM `t` LIMIT 1)"),
+        ("(select a from t) limit 1", "(SELECT `a` FROM `t`) LIMIT 1"),
         (
             "(select a from t order by a) order by a limit 1",
             "(SELECT `a` FROM `t` ORDER BY `a`) ORDER BY `a` LIMIT 1",
@@ -629,7 +629,7 @@ fn a_view_body_parses_as_a_statement_level_query() {
         ("(select 1 union select 2)", "(SELECT 1 UNION SELECT 2)"),
         (
             "(select 1 union select 2) order by 1",
-            "(SELECT 1 UNION SELECT 2 ORDER BY 1)",
+            "(SELECT 1 UNION SELECT 2) ORDER BY 1",
         ),
         (
             "(select 1) union (select 2) order by 1",

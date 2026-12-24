@@ -285,8 +285,8 @@ impl SelectStmt {
                 }
                 out.push(')');
             }
-            restore_order_by(out, &self.order_by);
-            restore_limit(out, &self.limit);
+            restore_order_by(out, &self.order_by, context);
+            restore_limit(out, &self.limit, context);
             restore_lock(out, &self.lock, context);
             if let Some(into) = &self.into_outfile {
                 out.push(' ');
@@ -400,12 +400,12 @@ impl SelectStmt {
                 }
                 out.push_str(&back_quote(name));
                 out.push_str(" AS (");
-                restore_window_def(def, out);
+                restore_window_def(def, out, context);
                 out.push(')');
             }
         }
-        restore_order_by(out, &self.order_by);
-        restore_limit(out, &self.limit);
+        restore_order_by(out, &self.order_by, context);
+        restore_limit(out, &self.limit, context);
         // A plain `SELECT`'s own lock prints AFTER `ORDER BY`/`LIMIT`
         // (real SQL clause order — see `SelectStmt::lock`'s own doc for
         // the opposite `SetOprStmt`-level order).
@@ -428,8 +428,8 @@ impl SelectStmt {
             .as_ref()
             .expect("TABLE statements always own one table source")
             .restore_into_with_context(out, context);
-        restore_order_by(out, &self.order_by);
-        restore_limit(out, &self.limit);
+        restore_order_by(out, &self.order_by, context);
+        restore_limit(out, &self.limit, context);
         restore_lock(out, &self.lock, context);
         if let Some(into) = &self.into_outfile {
             out.push(' ');
@@ -585,8 +585,15 @@ impl WithClause {
                 out.push(')');
             }
             out.push_str(" AS (");
-            scoped = scoped.with_cte(&cte.name);
-            cte.query.restore_into_with_context(out, &scoped);
+            // Go `CommonTableExpression.Restore`: only a recursive CTE's own
+            // query sees its name.
+            if self.recursive {
+                scoped = scoped.with_cte(&cte.name);
+                cte.query.restore_into_with_context(out, &scoped);
+            } else {
+                cte.query.restore_into_with_context(out, &scoped);
+                scoped = scoped.with_cte(&cte.name);
+            }
             out.push(')');
         }
         scoped
@@ -627,12 +634,12 @@ impl OrderItem {
     /// public `ast.ByItem.Restore`.
     pub fn restore(&self) -> String {
         let mut out = String::new();
-        self.restore_into(&mut out);
+        self.restore_into_with_context(&mut out, &RestoreContext::default());
         out
     }
 
-    pub(crate) fn restore_into(&self, out: &mut String) {
-        restore_by_item_expr(&self.expr, out);
+    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
+        restore_by_item_expr_with_context(&self.expr, out, context);
         if self.desc {
             out.push_str(" DESC");
         }
@@ -649,10 +656,6 @@ impl OrderItem {
 /// though position `0` is itself a runtime error (see
 /// `tidb_exec::order::positional`). Every other expression restores
 /// normally.
-pub(crate) fn restore_by_item_expr(expr: &Expr, out: &mut String) {
-    restore_by_item_expr_with_context(expr, out, &RestoreContext::default());
-}
-
 pub(crate) fn restore_by_item_expr_with_context(
     expr: &Expr,
     out: &mut String,
@@ -665,7 +668,7 @@ pub(crate) fn restore_by_item_expr_with_context(
 }
 
 /// Restores an `ORDER BY` clause (nothing if empty).
-fn restore_order_by(out: &mut String, items: &[OrderItem]) {
+fn restore_order_by(out: &mut String, items: &[OrderItem], context: &RestoreContext) {
     if items.is_empty() {
         return;
     }
@@ -674,7 +677,7 @@ fn restore_order_by(out: &mut String, items: &[OrderItem]) {
         if i > 0 {
             out.push(',');
         }
-        item.restore_into(out);
+        item.restore_into_with_context(out, context);
     }
 }
 
@@ -716,26 +719,26 @@ impl Limit {
     /// statement separator — matching Go's public `ast.Limit.Restore`.
     pub fn restore(&self) -> String {
         let mut out = String::new();
-        self.restore_into(&mut out);
+        self.restore_into_with_context(&mut out, &RestoreContext::default());
         // Statement rendering embeds one leading space; the Go node API does
         // not, so the boundary facade strips it.
         out.strip_prefix(' ').unwrap_or(&out).to_string()
     }
 
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str(" LIMIT ");
         if let Some(off) = &self.offset {
-            off.restore_into(out);
+            off.restore_into_with_context(out, context);
             out.push(',');
         }
-        self.count.restore_into(out);
+        self.count.restore_into_with_context(out, context);
     }
 }
 
 /// Restores a `LIMIT` clause (nothing if absent).
-fn restore_limit(out: &mut String, limit: &Option<Limit>) {
+fn restore_limit(out: &mut String, limit: &Option<Limit>, context: &RestoreContext) {
     if let Some(l) = limit {
-        l.restore_into(out);
+        l.restore_into_with_context(out, context);
     }
 }
 

@@ -713,7 +713,8 @@ fn eval_cast_value(
             Ok(Datum::UInt(to_u64_unsigned(&v, ctx)))
         }
         CastType::Char { len, charset } => {
-            let (connection_charset, connection_collation) = ctx.connection_charset_info();
+            let (connection_charset, connection_collation) =
+                ctx.parser_charset_info().unwrap_or_else(|| ctx.connection_charset_info());
             let target_charset = charset
                 .as_deref()
                 .unwrap_or(connection_charset)

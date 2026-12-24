@@ -26,7 +26,6 @@ use tidb_executor::mem_table_retrieval::StmtMemTableRetrieval as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_executor::compiler::PrepareExec;
 use tidb_planner::optimize::PlanCacheContext as _;
-use tidb_executor::compiler::PlanCacheableChecker;
 use tidb_ast::{DmlStmt, SessionStmt, Stmt};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_driver_error::DriverError;
@@ -39,8 +38,20 @@ use crate::{
 
 /// The `SELECT <exprs>` whose execution is Go `buildDo`'s Projection over a
 /// one-row TableDual.
+///
+/// # Errors
+///
+/// A window function: `buildDo` rewrites its expressions without a window map.
 #[inline(never)] // seldom run: kept out of its hot caller
-fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
+pub(crate) fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Result<Stmt, DriverError> {
+    if let Some(name) = exprs
+        .iter()
+        .find_map(tidb_planner::plan_builder::aggregation::first_window_func)
+    {
+        return Err(DriverError::from(
+            tidb_plannererrors::ERR_WINDOW_INVALID_WINDOW_FUNC_USE.gen_with_stack_by_args(&[name.into()]),
+        ));
+    }
     let mut fields = tidb_ast::SelectFieldList::default();
     for expr in exprs {
         fields.push(tidb_ast::SelectField::Expr {
@@ -48,7 +59,7 @@ fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
             alias: None,
         });
     }
-    Stmt::Query(tidb_ast::NodeBox::new(tidb_ast::QueryStmt::Select(
+    Ok(Stmt::Query(tidb_ast::NodeBox::new(tidb_ast::QueryStmt::Select(
         Box::new(tidb_ast::SelectStmt {
             kind: Default::default(),
             is_in_braces: false,
@@ -79,7 +90,7 @@ fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
             query_block_offset: tidb_ast::QueryBlockOffset::default(),
             as_view_schema: false,
         }),
-    )))
+    ))))
 }
 
 fn sem_table_option(option: &tidb_ast::TableOption) -> tidb_sem_v2::TableOptionType {
@@ -646,18 +657,25 @@ fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -
     })
 }
 
-/// Go preprocessor's `stmtTp == TypeSelect` when it reaches the statement's
-/// tables, which is when `staleReadProcessor.OnSelectTable` runs: a SELECT,
-/// or an EXPLAIN of one (`ExplainStmt` sets no statement type of its own).
-/// Each table's `AS OF`, in the order Go's preprocessor visits them, taken
-/// off the statement.
+/// Go `staleReadProcessor.OnSelectTable`'s refusal of a statement naming two
+/// different instants.
+fn different_as_of_time() -> DriverError {
+    DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack("can not set different time in the as of"))
+}
+
+/// The `AS OF` of each table Go's `staleReadProcessor.OnSelectTable` sees,
+/// in the order the preprocessor visits them, taken off the statement: the
+/// tables reached once a SELECT was entered (`stmtTp == TypeSelect`). An
+/// UPDATE's or a DELETE's own tables come before any SELECT of theirs; an
+/// INSERT's target comes after the SELECT it inserts from.
 struct StripAsOf {
     taken: Vec<Option<tidb_ast::Expr>>,
+    in_select: bool,
 }
 
 impl StripAsOf {
     fn strip(stmt: &mut Stmt) -> Self {
-        let mut visitor = Self { taken: Vec::new() };
+        let mut visitor = Self { taken: Vec::new(), in_select: false };
         tidb_ast::Visitable::accept(stmt, &mut visitor);
         visitor
     }
@@ -665,12 +683,24 @@ impl StripAsOf {
 
 impl tidb_ast::Visitor for StripAsOf {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-        if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
-            self.taken.push(table_ref.as_of.take().map(|expr| *expr));
+        if node.is::<tidb_ast::SelectStmt>() {
+            self.in_select = true;
+        } else if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
+            let as_of = table_ref.as_of.take().map(|expr| *expr);
+            if self.in_select {
+                self.taken.push(as_of);
+                // The tables an `AS OF` expression reads are the walk's too.
+                if let Some(Some(as_of)) = self.taken.last().cloned().as_mut() {
+                    tidb_ast::Visitable::accept(as_of, self);
+                }
+            }
         }
         false
     }
-    fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+    fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
+        if node.downcast_ref::<tidb_ast::InsertStmt>().is_some_and(|insert| insert.source.is_some()) {
+            self.taken.push(None);
+        }
         true
     }
 }
@@ -683,6 +713,21 @@ fn reads_as_select(stmt: &Stmt) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// Whether a stale read serves the statement when it reads a table under a
+/// SELECT: a query, a write with a plan, an EXPLAIN of either, SET and DO.
+fn may_read_stale(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Query(_) => true,
+        Stmt::Session(session) => matches!(session.as_ref(), tidb_ast::SessionStmt::Set(_)),
+        Stmt::Admin(admin) => match admin.as_ref() {
+            tidb_ast::AdminStmt::Do(_) => true,
+            tidb_ast::AdminStmt::Explain(explain) => explain.statement().is_some_and(may_read_stale),
+            _ => false,
+        },
+        _ => compiles_to_dml_plan(stmt),
     }
 }
 
@@ -961,8 +1006,9 @@ impl Session {
         stmt: Stmt,
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+        uncacheable_reason: Option<&str>,
     ) -> Result<StmtOutput, DriverError> {
-        self.execute_prepared_ast(sql, stmt, privilege_requests)
+        self.execute_prepared_ast(sql, stmt, privilege_requests, uncacheable_reason)
     }
 
     /// `privilege_requests` are the ones PREPARE derived for this statement
@@ -972,8 +1018,9 @@ impl Session {
         sql: &str,
         stmt: Stmt,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+        uncacheable_reason: Option<&str>,
     ) -> Result<StmtOutput, DriverError> {
-        match self.prepare_bound_execution(sql, stmt, privilege_requests) {
+        match self.prepare_bound_execution(sql, stmt, privilege_requests, uncacheable_reason) {
             Ok(pending) => pending.collect(self),
             Err(error) => {
                 // A statement that fails at plan time produced no record set,
@@ -1012,26 +1059,19 @@ impl Session {
     pub(crate) fn prepare_bound_execution(
         &mut self,
         sql: &str,
-        mut stmt: Stmt,
+        stmt: Stmt,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+        uncacheable_reason: Option<&str>,
     ) -> Result<PendingExecution, DriverError> {
         let parameters = tidb_executor::bound_parameter_values(&stmt)?;
         self.begin_prepared_statement_boundary(&stmt, parameters);
         if let Some(reason) = self.pending_plan_cache_refusal.take() {
             self.warn_skip_prepared_plan_cache(reason);
         }
-        // The plan-cache refusal warnings land AFTER the boundary reset so
-        // they survive it: go records the refusals on every EXECUTE (oracle
-        // m21: PREPARE/EXECUTE of a DDL carry the not-a-SELECT skip row and
-        // EXECUTE of `SELECT ? + 1` carries the TableDual skip row).
-        let cacheable = {
-            let catalog = self.lock_catalog()?;
-            self.prepared_statement_cacheable(&mut stmt, &catalog)
-        };
-        if let Err(reason) = cacheable {
-            self.warn_skip_prepared_plan_cache(&reason);
-        } else if tidb_executor::compiler::prepared::plans_over_table_dual(&stmt) {
-            self.warn_skip_prepared_plan_cache("get a TableDual plan");
+        // Go `GetPlanFromPlanCache` warns of the reason PREPARE recorded on
+        // every EXECUTE.
+        if let Some(reason) = uncacheable_reason {
+            self.warn_skip_prepared_plan_cache(reason);
         }
         self.prepare_parsed_statement_with_optional_physical_plan(
             sql,
@@ -1050,7 +1090,7 @@ impl Session {
     ) -> Result<crate::OpenedStatement, DriverError> {
         self.begin_statement_execution(prepared.sql())?;
         let result =
-            self.prepare_bound_execution(prepared.sql(), stmt, prepared.privilege_requests());
+            self.prepare_bound_execution(prepared.sql(), stmt, prepared.privilege_requests(), prepared.uncacheable_reason());
         self.return_opened_record_set(result)
     }
 
@@ -1118,6 +1158,7 @@ impl Session {
         });
 
         let opened = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, column_infos, .. }| {
+            self.hints_from_cached_plan = cache_hit;
             self.apply_set_var_hints(statement)?;
             self.activate_statement_resource_group(statement);
             self.check_table_privilege_requests(prepared.privilege_requests())?;
@@ -1198,6 +1239,7 @@ impl Session {
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
+                self.hints_from_cached_plan = execution.cache_hit();
                 self.prepare_parsed_statement_with_optional_physical_plan(
                     sql,
                     statement.clone(),
@@ -1311,6 +1353,7 @@ impl Session {
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
+                self.hints_from_cached_plan = execution.cache_hit();
                 let staged = self.stage_cached_dml_preprocess(preprocessed, statement, &parameters);
                 // Without SEM the funnel's steps before its walk change
                 // nothing, so it compiles the staged statement itself rather
@@ -1742,11 +1785,7 @@ impl Session {
                 Some(previous) if previous == ts => {}
                 Some(_) => {
                     // Go refuses a statement naming two different instants.
-                    return Err(DriverError::from(
-                        tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[
-                            ("can not set different time in the as of".to_owned()).into(),
-                        ]),
-                    ));
+                    return Err(different_as_of_time());
                 }
             }
         }
@@ -1804,8 +1843,12 @@ impl Session {
         stripped: Stmt,
         is_staleness: bool,
     ) -> Result<PendingExecution, DriverError> {
-        self.open_stale_transaction(ts, is_staleness)?;
-        match self.execute_parsed_statement_inner("", stripped, None, None, None, None) {
+        let lasts = is_staleness && !self.is_autocommit();
+        self.open_stale_transaction(ts, is_staleness, !self.is_autocommit())?;
+        self.running_as_of = true;
+        let outcome = self.execute_parsed_statement_inner("", stripped, None, None, None, None);
+        self.running_as_of = false;
+        match outcome {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = if self.is_autocommit() || self.vars.snapshot_ts() != 0 {
                     QueryTransactionEnd::StaleRead
@@ -1813,6 +1856,12 @@ impl Session {
                     QueryTransactionEnd::None
                 };
                 Ok(PendingExecution::Query(query))
+            }
+            // Go keeps the stale transaction of a statement run with
+            // autocommit off, as any other transaction it opens.
+            Ok(outcome) if lasts && !self.is_autocommit() => {
+                self.cleanup_txn_read_ts();
+                Ok(outcome)
             }
             outcome => {
                 self.discard_stale_statement_transaction();
@@ -2012,8 +2061,7 @@ impl Session {
         };
         drop(region);
         if prepared.is_none() {
-            scan.check_param_marker()
-                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+            self.check_param_marker(&scan)?;
         }
         // Go's walk writes `StmtCtx` as it goes: `IgnoreCalcFoundRows` and
         // the noop warnings, after the reset above.
@@ -2034,7 +2082,6 @@ impl Session {
         }
         self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
         self.validate_statement_read_only_in_staleness(&stmt)?;
-        self.check_explain_target_for_update_ts(&stmt)?;
         if self.vars.snapshot_ts() != 0
             && self.in_transaction()
             && self.historical_read_ts() != Some(self.vars.snapshot_ts())
@@ -2065,14 +2112,21 @@ impl Session {
         // this one funnel so text and prepared spellings share the rules.
         // Go reads every statement under `tidb_snapshot` through the
         // snapshot infoschema (`GetTxnInfoSchema`), SHOW included (its
-        // executor's `e.is`); `tidb_read_staleness` covers SELECT only.
-        let snapshot_show = self.vars.snapshot_ts() != 0
-            && matches!(&stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Show(_)));
-        if !self.in_transaction()
-            && (reads_as_select(&stmt) || snapshot_show)
-            && !scan.has_as_of
-            && (!scan.table_names.is_empty() || prepared.is_some() || self.vars.snapshot_ts() != 0)
-        {
+        // executor's `e.is`). A stale read covers the statement whose walk
+        // reaches a table under a SELECT, a write's included, and every
+        // EXECUTE (`staleReadProcessor.OnSelectTable`,
+        // `OnExecutePreparedStmt`).
+        let historical = if self.vars.snapshot_ts() != 0 {
+            reads_as_select(&stmt)
+                || matches!(&stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Show(_)))
+        } else {
+            may_read_stale(&stmt) && (scan.select_reads_table || prepared.is_some())
+        };
+        // Go `SessionVars.InTxn()`: the pending transaction a statement that
+        // read nothing leaves under `autocommit = 0` is none yet, and a stale
+        // read replaces it.
+        let in_txn = self.server_status_in_trans();
+        if historical && !in_txn && !scan.has_as_of {
             if let Some(ts) = self.configured_historical_read_ts()? {
                 // `tidb_snapshot` comes first and is no staleness read.
                 let is_staleness = self.vars.snapshot_ts() == 0;
@@ -2087,14 +2141,14 @@ impl Session {
                 self.refuse_stale_view_body(create, scan.has_as_of)?;
             }
         }
-        if scan.has_as_of && self.in_transaction() {
+        if scan.has_as_of && in_txn {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[
                     "as of timestamp can't be set in transaction.".into(),
                 ]),
             ));
         }
-        if scan.has_as_of && !self.in_transaction() {
+        if scan.has_as_of {
             if let Some(output) = self.execute_as_of_statement(&stmt)? {
                 return Ok(output);
             }
@@ -2129,7 +2183,7 @@ impl Session {
     ) -> Result<Option<PendingExecution>, DriverError> {
         let non_prepared_dml = prepared
             .is_none()
-            .then(|| self.parameterize_non_prepared_dml(stmt))
+            .then(|| self.parameterize_non_prepared(stmt))
             .flatten();
         let Some(parameterized) = non_prepared_dml.as_ref() else {
             return Ok(None);
@@ -2140,7 +2194,7 @@ impl Session {
             tidb_bindinfo::binding::bind_hints(&mut effective_parameterized, &binding_hints);
         }
         let Some((execution, requests)) =
-            self.bind_non_prepared_dml(parameterized, &effective_parameterized, binding_sql)?
+            self.bind_non_prepared_dml(parameterized, &effective_parameterized, binding_sql, false)?
         else {
             return Ok(None);
         };
@@ -2735,7 +2789,7 @@ impl Session {
         // sees an OK.
         if let Stmt::Admin(admin) = &stmt {
             if let tidb_ast::AdminStmt::Do(exprs) = &**admin {
-                let query = do_projection_query(exprs);
+                let query = do_projection_query(exprs)?;
                 self.vars.stmt_type_is_do = true;
                 let result = self.execute_parsed_statement(sql, query, prepared);
                 self.vars.stmt_type_is_do = false;
@@ -2750,12 +2804,11 @@ impl Session {
         // funnel; privilege, binding, transaction, and context setup below
         // remain shared whether the physical plan hits or misses.
         // Unsupported-statement counting lives inside
-        // `parameterize_non_prepared_select` (Go's
+        // `parameterize_non_prepared` (Go's
         // `GetNonPrepPlanCacheUnsupportedCounter`), which distinguishes
         // counted checker-walk refusals from clause-level fast-check ones.
-        let non_prepared = prepared
-            .is_none()
-            .then(|| self.parameterize_non_prepared_select(&stmt))
+        let non_prepared = (prepared.is_none() && matches!(stmt, Stmt::Query(_)))
+            .then(|| self.parameterize_non_prepared(&stmt))
             .flatten();
         // A query or a write meets only the checks every statement does; any
         // other statement usually ends in its own executor.
@@ -3291,7 +3344,7 @@ impl Session {
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
             return Ok(());
         }
-        if self.staleness_requires_read_only() {
+        if self.staleness_requires_read_only() && !self.running_as_of {
             // Go master: COMPARE reads its snapshots on its own; only its
             // OUTPUT table is a write.
             if let Stmt::Admin(admin) = stmt {
@@ -3329,33 +3382,6 @@ impl Session {
                     "only support read-only statement during read-only staleness transactions",
                 ));
             }
-        }
-        Ok(())
-    }
-
-    /// Go `buildExplain` builds the EXPLAIN's target executor; for an INSERT,
-    /// UPDATE or DELETE that is `updateForUpdateTS`, which a stale
-    /// transaction's provider refuses (`StalenessTxnContextProvider
-    /// .GetStmtForUpdateTS`). A SELECT ... FOR UPDATE is refused before this
-    /// (`validateStatementReadOnlyInStaleness`).
-    fn check_explain_target_for_update_ts(&self, stmt: &Stmt) -> Result<(), DriverError> {
-        if !self.is_staleness_txn() {
-            return Ok(());
-        }
-        let Stmt::Admin(admin) = stmt else {
-            return Ok(());
-        };
-        let tidb_ast::AdminStmt::Explain(explain) = admin.as_ref() else {
-            return Ok(());
-        };
-        if matches!(
-            explain.statement(),
-            Some(Stmt::Dml(dml)) if matches!(
-                dml.as_ref(),
-                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
-            )
-        ) {
-            return Err(DriverError::unsupported("GetForUpdateTS not supported for stalenessTxnProvider"));
         }
         Ok(())
     }
@@ -3594,7 +3620,7 @@ impl Session {
                 None => 0,
             };
             if table_ts != stmt_ts {
-                return Err(as_of_error("can not set different time in the as of"));
+                return Err(different_as_of_time());
             }
         }
         if ts == 0 {
@@ -3618,13 +3644,16 @@ impl Session {
         provider(ts, self.current_resource_group(), false)
     }
 
-    /// Sets the evaluator of the prepared statement an EXECUTE runs (Go
-    /// `GetPreparedStmt` in `resolveExecuteStmt`).
-    pub(crate) fn set_executing_snapshot_ts_evaluator(
+    /// Takes what the statement an EXECUTE runs kept from its PREPARE: the
+    /// evaluator of its read ts (Go `GetPreparedStmt` in
+    /// `resolveExecuteStmt`) and the charset of its literals.
+    pub(crate) fn set_executing_prepared(
         &mut self,
         evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+        charset_info: Option<tidb_variable::vars::CharsetInfo>,
     ) {
         self.executing_snapshot_ts_evaluator = evaluator;
+        self.vars.set_prepared_charset_info(charset_info);
     }
 
     /// Go `staleReadProcessor.OnExecutePreparedStmt` for a prepared statement
@@ -3637,7 +3666,7 @@ impl Session {
         let as_of_error = |cause: &str| {
             DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
         };
-        if self.in_transaction() {
+        if self.server_status_in_trans() {
             return Err(as_of_error("as of timestamp can't be set in transaction."));
         }
         let stmt_ts = match evaluator {
@@ -3684,19 +3713,12 @@ impl Session {
 
     /// Go `CalculateTsWithReadStaleness`.
     fn calculate_ts_with_read_staleness(&mut self, seconds: i64) -> Result<u64, DriverError> {
-        // Go `GetStmtTimestamp`, with no plan: the evaluation never warms the
-        // statement's transaction up.
-        let advisor = self.stmt_txn_plan_advisor.take();
-        let now = self.eval_value(&tidb_ast::Expr::Func {
+        // Go `GetStmtTimestamp`, to the millisecond a timestamp holds.
+        let now_ts = self.as_of_value_to_ts(&tidb_ast::Expr::Func {
             name: "NOW".into(),
-            args: vec![tidb_ast::Expr::Int("6".into())],
+            args: vec![tidb_ast::Expr::Int("3".into())],
             origin_position: 0,
-        });
-        self.stmt_txn_plan_advisor = advisor;
-        let now = now?;
-        let now_ts = self.as_of_value_to_ts(&tidb_ast::Expr::String(
-            now.sql_string().unwrap_or_default(),
-        ))?;
+        })?;
         // Go `CalculateTsWithReadStaleness`: `now + readStaleness`, clamped
         // by `CalAppropriateTime` between it and `now` at the stores' min
         // SafeTS (`GetStmtMinSafeTime`; zero without a store). A read above

@@ -784,7 +784,7 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
             "resolve_concurrency" => new_config.pipelined_resolve_lock_concurrency = concurrency(text)?,
             "write_throttle_ratio" => {
                 new_config.pipelined_write_throttle_ratio =
-                    crate::varsutil::parse_float(text).ok().filter(|ratio| (0.0..1.0).contains(ratio))?;
+                    crate::varsutil::parse_float(text).ok().filter(|ratio| !(*ratio < 0.0 || *ratio >= 1.0))?;
             }
             _ => return None,
         }

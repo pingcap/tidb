@@ -36,10 +36,6 @@
 //!   needs the session's fix-control map. The gate is a PARAMETER of
 //!   [`LogicalApply::can_eliminate_apply`]; this crate's
 //!   [`tidb_fixcontrol`] carries the fix id but not the session map.
-//! * `PruneColumns` also calls
-//!   `coreusage.ExtractCorColumnsBySchema4LogicalPlan(inner, outerSchema)`,
-//!   which walks the whole inner subtree; that walk is the driver's, and the
-//!   local half is [`LogicalApply::prune_columns_local`].
 //! * `DeriveStats`' keyed LATERAL estimate is
 //!   `cardinality.EstimateFullJoinRowCount`, which needs the session and both
 //!   histogram collections. The caller resolves it; see
@@ -151,34 +147,31 @@ impl LogicalApply {
             && matches!(self.join.join_type, LogicalJoinType::LeftOuter)
     }
 
-    /// Go `LogicalApply.PruneColumns(parentUsedCols)`'s LOCAL half
-    /// (`logical_apply.go:103`): split the parent's set across the two
-    /// children, which is the join's `ExtractUsedCols`.
+    /// The part of Go `LogicalApply.PruneColumns` between its two children
+    /// (`logical_apply.go:122`): with the inner side pruned, the outer
+    /// columns it still reads, which the outer side must then produce.
     ///
-    /// The driver then prunes the INNER child with `right_cols`, recomputes
-    /// [`Self::cor_cols`] against the outer schema, appends each correlated
-    /// column to `left_cols`, prunes the OUTER child, and re-merges the schema
-    /// — in that order, because the inner's pruning is what determines which
-    /// outer columns are still correlated.
-    #[must_use]
-    pub fn prune_columns_local(
-        &self,
-        parent_used_cols: &[Column],
-        left_schema: &Schema,
-        right_schema: &Schema,
-    ) -> (Vec<Column>, Vec<Column>) {
-        self.join
-            .extract_used_cols(parent_used_cols, left_schema, right_schema)
+    /// Go reads the outer side's `FullSchema` when it has one: a
+    /// USING/NATURAL join hides the columns it merged away, and an inner side
+    /// may read one.
+    pub fn refresh_cor_cols(
+        &mut self,
+        outer: &LogicalPlan,
+        inner: &mut LogicalPlan,
+        left_cols: &mut Vec<Column>,
+    ) {
+        let outer_schema = find_child_full_schema(outer).or_else(|| outer.schema());
+        self.cor_cols = outer_schema.map_or_else(Vec::new, |schema| {
+            crate::correlated_misc::extract_cor_columns_by_schema_4_logical_plan(inner, schema)
+        });
+        self.widen_outer_used_cols(left_cols);
     }
 
     /// Go's `for _, col := range la.CorCols { leftCols = append(...) }`
     /// (`logical_apply.go:130`): every correlated column is also a column the
     /// OUTER child must still produce.
-    #[must_use]
-    pub fn widen_outer_used_cols(&self, left_cols: &mut Vec<Column>) -> usize {
-        let before = left_cols.len();
+    pub fn widen_outer_used_cols(&self, left_cols: &mut Vec<Column>) {
         left_cols.extend(self.cor_cols.iter().map(|cor| cor.column.clone()));
-        left_cols.len() - before
     }
 
     /// Go `LogicalApply.DeriveStats(childStats, selfSchema, childSchema,

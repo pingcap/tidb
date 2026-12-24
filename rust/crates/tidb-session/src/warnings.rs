@@ -231,6 +231,7 @@ impl Session {
             previous.statement_memory().finish_statement();
         }
         self.in_execute = false;
+        self.vars.set_prepared_charset_info(None);
         self.context_of_stmt_reset = false;
         self.statement_boundary_open = true;
         self.parse_warnings = None;
@@ -392,6 +393,9 @@ impl Session {
             self.reset_text_prepared_params(stmt);
             return;
         }
+        if !self.binary_prepared_execution {
+            self.vars.set_prepared_charset_info(None);
+        }
         self.reset_text_prepared_params(stmt);
         self.reset_plan_cache_tracker();
         let previous = std::mem::take(&mut self.warnings);
@@ -404,7 +408,13 @@ impl Session {
         {
             return;
         }
-        self.prepared_params = None;
+        // An EXECUTE routed by its statement's kind carries its values on
+        // the statement's markers.
+        self.prepared_params = if self.binary_prepared_execution {
+            tidb_executor::bound_parameter_values(stmt).ok().flatten()
+        } else {
+            None
+        };
     }
 
     /// Starts a statement boundary for an AST retained by PREPARE.

@@ -146,6 +146,27 @@ impl PartialEq for TableRef {
     }
 }
 
+/// Go `TableName.restoreName`: the name with its database, the context's
+/// default one when none is written.
+pub(crate) fn restore_table_name(name: &[crate::Name], out: &mut String, context: &RestoreContext) {
+    if let [table] = name {
+        if let Some(database) = context.default_db_for_table(table, false) {
+            crate::util::push_back_quoted(out, database);
+            out.push('.');
+        }
+    }
+    // `RestoreWithoutSchemaNameFlag` skips the WHOLE schema block, an
+    // explicitly written qualifier included -- which is what makes
+    // `RestoreWithoutDB` of `test`.`t` answer `t`, the text the binding no-DB
+    // digest is computed over.
+    let visible = if context.flags().has_without_schema_name() {
+        &name[name.len().saturating_sub(1)..]
+    } else {
+        name
+    };
+    crate::util::push_name_path(out, visible);
+}
+
 impl TableRef {
     /// Restores this table reference, matching Go's public
     /// `ast.TableName.Restore`/`ast.TableSource.Restore` envelope.
@@ -156,27 +177,7 @@ impl TableRef {
     }
 
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        if self.name.len() == 1 {
-            if let Some(database) = context.default_db_for_table(&self.name[0], false) {
-                out.push_str(&back_quote(database));
-                out.push('.');
-            }
-        }
-        // Go `TableName.restoreName`: `RestoreWithoutSchemaNameFlag` skips
-        // the WHOLE schema block, an explicitly written qualifier included --
-        // which is what makes `RestoreWithoutDB` of `test`.`t` answer `t`,
-        // the text the binding no-DB digest is computed over.
-        let visible = if self.name.len() > 1 && context.flags().has_without_schema_name() {
-            &self.name[self.name.len() - 1..]
-        } else {
-            &self.name[..]
-        };
-        for (i, part) in visible.iter().enumerate() {
-            if i > 0 {
-                out.push('.');
-            }
-            out.push_str(&back_quote(part));
-        }
+        restore_table_name(&self.name, out, context);
         restore_partition_clause(out, &self.partitions);
         // See `SelectField::restore_into`'s own comment: an empty-string
         // alias restores identically to no alias, matching real TiDB's
@@ -187,7 +188,7 @@ impl TableRef {
         }
         if let Some(ts) = &self.as_of {
             out.push_str(" AS OF TIMESTAMP ");
-            ts.restore_into(out);
+            ts.restore_into_with_context(out, context);
         }
         for hint in &self.hints {
             out.push(' ');
@@ -213,7 +214,7 @@ impl TableRef {
         }
         if let Some(s) = &self.sample {
             out.push(' ');
-            s.restore_into(out);
+            s.restore_into_with_context(out, context);
         }
     }
 }
@@ -246,7 +247,7 @@ pub struct TableSample {
 }
 
 impl TableSample {
-    fn restore_into(&self, out: &mut String) {
+    fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("TABLESAMPLE ");
         match self.method {
             Some(SampleMethod::Bernoulli) => out.push_str("BERNOULLI "),
@@ -256,7 +257,7 @@ impl TableSample {
         }
         out.push('(');
         if let Some(e) = &self.expr {
-            e.restore_into(out);
+            e.restore_into_with_context(out, context);
         }
         match self.unit {
             Some(SampleUnit::Percent) => out.push_str(" PERCENT"),
@@ -266,7 +267,7 @@ impl TableSample {
         out.push(')');
         if let Some(seed) = &self.repeatable {
             out.push_str(" REPEATABLE(");
-            seed.restore_into(out);
+            seed.restore_into_with_context(out, context);
             out.push(')');
         }
     }

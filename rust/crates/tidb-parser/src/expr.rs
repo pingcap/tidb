@@ -58,14 +58,13 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_expr_inner(&mut self, min_prec: u8) -> PResult<Expr> {
+        // Which production `left` is (`parser.y`'s Expression, BoolPri,
+        // PredicateExpr, BitExpr, SimpleExpr), as the tightest operator that
+        // may take it as its left operand: `1 in (1) + 1` is no sum, a
+        // predicate being no BitExpr. Under HIGH_NOT_PRECEDENCE, NOT is `!`, a
+        // SimpleExpr.
+        let mut level = if self.is_kw(kw::NOT) && !self.high_not_precedence { prec::NOT } else { u8::MAX };
         let mut left = self.parse_prefix(min_prec)?;
-        // Go `parseInfixExpr`'s two latches (`expr_parser.go:39`/`:45`):
-        // `no_more_is` blocks IS after IS [NOT] TRUE/FALSE/UNKNOWN
-        // (expression level), and `no_more_predicate` blocks a predicate
-        // whose LEFT operand is another predicate's result (the yacc
-        // `predicate: bit_expr ...` production).
-        let mut no_more_is = false;
-        let mut no_more_predicate = false;
         loop {
             // Keyword predicates: IN / LIKE / BETWEEN / IS, and NOT-prefixed
             // predicates, all at the predicate/comparison precedence levels.
@@ -77,12 +76,12 @@ impl<'sql> Parser<'sql> {
                     || self.is_kw_at(1, kw::REGEXP)
                     || self.is_kw_at(1, kw::RLIKE))
             {
-                if no_more_predicate || min_prec > prec::PREDICATE {
+                if level <= prec::PREDICATE || min_prec > prec::PREDICATE {
                     break;
                 }
                 self.advance(); // NOT
                 left = self.parse_predicate(left, true)?;
-                no_more_predicate = true;
+                level = prec::PREDICATE;
                 continue;
             }
             if self.is_kw(kw::NOT) && min_prec <= prec::PREDICATE {
@@ -100,22 +99,22 @@ impl<'sql> Parser<'sql> {
                 || self.is_kw(kw::REGEXP)
                 || self.is_kw(kw::RLIKE)
             {
-                if no_more_predicate || min_prec > prec::PREDICATE {
+                if level <= prec::PREDICATE || min_prec > prec::PREDICATE {
                     break;
                 }
                 left = self.parse_predicate(left, false)?;
-                no_more_predicate = true;
+                level = prec::PREDICATE;
                 continue;
             }
             if self.is_kw(kw::IS) {
-                if no_more_is || min_prec > prec::COMPARISON {
+                if level < prec::COMPARISON || min_prec > prec::COMPARISON {
                     break;
                 }
                 let (expr, chainable) = self.parse_is_expr(left)?;
                 left = expr;
-                // `IS [NOT] TRUE/FALSE/UNKNOWN` doesn't chain with IS, but
-                // AND/OR/XOR should still bind.
-                no_more_is = !chainable;
+                // `IS [NOT] NULL` is a BoolPri, `IS [NOT] TRUE/FALSE/UNKNOWN`
+                // an Expression.
+                level = if chainable { prec::COMPARISON } else { prec::NOT };
                 continue;
             }
             // `expr COLLATE name` — chains left-to-right with itself (a
@@ -131,7 +130,7 @@ impl<'sql> Parser<'sql> {
             // 'binary'` restores identically to the bare-identifier
             // form.
             if self.is_kw(kw::COLLATE) {
-                if min_prec > prec::COLLATE {
+                if level < prec::COLLATE || min_prec > prec::COLLATE {
                     break;
                 }
                 self.advance(); // COLLATE
@@ -176,7 +175,7 @@ impl<'sql> Parser<'sql> {
             // not a full sub-expression — confirmed via `godump restore`:
             // `a->(1+1)` is a genuine `ParseError`).
             if (self.is_op("->") || self.is_op("->>")) && matches!(left, Expr::Column(_)) {
-                if no_more_predicate || min_prec > prec::COLLATE {
+                if level < prec::COLLATE || min_prec > prec::COLLATE {
                     break;
                 }
                 let unquote = self.is_op("->>");
@@ -216,7 +215,7 @@ impl<'sql> Parser<'sql> {
             // has no type restriction at all, unlike `->`/`->>` just
             // above.
             if self.is_kw(kw::MEMBER_OF) {
-                if no_more_predicate || min_prec > prec::PREDICATE {
+                if level <= prec::PREDICATE || min_prec > prec::PREDICATE {
                     break;
                 }
                 self.advance();
@@ -227,7 +226,7 @@ impl<'sql> Parser<'sql> {
                     expr: Box::new(left),
                     array: Box::new(array),
                 };
-                no_more_predicate = true;
+                level = prec::PREDICATE;
                 continue;
             }
 
@@ -236,7 +235,7 @@ impl<'sql> Parser<'sql> {
             // CALL rather than a `BinaryExpr` -- at `precConcat`, well above
             // the `precOr` the same spelling carries by default.
             if self.pipes_as_concat && self.is_op("||") {
-                if prec::CONCAT < min_prec {
+                if prec::CONCAT < min_prec || level < prec::CONCAT {
                     break;
                 }
                 self.advance();
@@ -246,6 +245,7 @@ impl<'sql> Parser<'sql> {
                     args: vec![left, right],
                     origin_position: 0,
                 };
+                level = prec::CONCAT;
                 continue;
             }
 
@@ -253,10 +253,11 @@ impl<'sql> Parser<'sql> {
             let Some((op, p)) = self.infix_op() else {
                 break;
             };
-            if p < min_prec {
+            if p < min_prec || p > level {
                 break;
             }
             self.advance(); // operator
+            level = p;
 
             // `expr <cmp> ANY|SOME|ALL (subquery)` at comparison precedence.
             if p == prec::COMPARISON
@@ -974,15 +975,9 @@ impl<'sql> Parser<'sql> {
                     // both source syntaxes restore identically to
                     // `ROW(...)`). The `WITH` alternative here mirrors
                     // `EXISTS`/`ANY`/`SOME`/`ALL`'s own subquery position,
-                    // which needed no lookahead widening at all (they
-                    // dispatch to `parse_query_subquery` unconditionally,
-                    // no disambiguation against a competing shape) — this
-                    // position and `IN`'s own (below) are the only two
-                    // that need this SAME one-token lookahead widened,
-                    // confirmed via a direct probe before this was added:
-                    // `SELECT (WITH q AS (...) SELECT ...)` and `... IN
-                    // (WITH ... SELECT ...)` were genuine `ParseError`s.
-                    if self.is_query_start_at(1) {
+                    // which needs no lookahead (they dispatch to
+                    // `parse_query_subquery` unconditionally).
+                    if self.starts_subquery() {
                         // Scalar subqueries use the complete query envelope,
                         // just like `IN`/`EXISTS`: a top-level UNION body is
                         // valid here in TiDB's source grammar and must not be

@@ -552,14 +552,21 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
                 ));
             };
-            let crate::TableEntry::Kv(table) = entry else {
-                return Err(DriverError::unsupported(
-                    "SHOW TABLE NEXT_ROW_ID needs a storage-backed table",
-                ));
-            };
-            table
-                .next_global_row_ids(Some(&ctx as &dyn tidb_tblctx::MutateContext))
-                .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.0)))
+            // Go gives every table without an integer primary key a row id
+            // allocator; a view's and a sequence's hands out nothing.
+            let unused_row_id = || (tidb_model::column::EXTRA_HANDLE_NAME.to_owned(), 1, "_TIDB_ROWID");
+            match entry {
+                crate::TableEntry::Kv(table) => table
+                    .next_global_row_ids(Some(&ctx as &dyn tidb_tblctx::MutateContext))
+                    .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.0))),
+                crate::TableEntry::View(_) => Ok(vec![unused_row_id()]),
+                crate::TableEntry::Sequence(sequence) => {
+                    let next = sequence.allocator.next_global_auto_id().map_err(|error| {
+                        DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+                    })?;
+                    Ok(vec![unused_row_id(), (String::new(), next, "SEQUENCE")])
+                }
+            }
         })?;
         Ok(ids
             .into_iter()

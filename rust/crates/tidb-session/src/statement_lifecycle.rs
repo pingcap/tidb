@@ -593,7 +593,9 @@ impl StatementLifecycle<'_> {
         if let Some((provider, transactions)) = self.txn.provider_and_transactions() {
             let locking_read = shape == StatementReadShape::LockingRead;
             let mut cx = SessionTxnContext { session: self.session, transactions, in_txn, locking_read };
-            let snapshot = if is_dml || locking_read {
+            // The lock's builder refuses a stale read (`updateForUpdateTS`).
+            let for_update = (is_dml || locking_read) && !cx.session.txn_is_stale_read();
+            let snapshot = if for_update {
                 provider.get_snapshot_with_stmt_for_update_ts(&mut cx)
             } else {
                 provider.get_snapshot_with_stmt_read_ts(&mut cx)
@@ -602,7 +604,7 @@ impl StatementLifecycle<'_> {
             // readers outside its `SelectLock` subtrees read at the read
             // timestamp (`GetSnapshotWithStmtReadTS`); an insert / update /
             // delete reads everything at the for-update one.
-            if locking_read && !is_dml && provider.stmt_read_ts_precedes_for_update_ts() {
+            if for_update && !is_dml && provider.stmt_read_ts_precedes_for_update_ts() {
                 let mut read_cx = SessionTxnContext { session: cx.session, transactions, in_txn, locking_read: false };
                 let read_snapshot = provider.get_snapshot_with_stmt_read_ts(&mut read_cx)?;
                 self.slot

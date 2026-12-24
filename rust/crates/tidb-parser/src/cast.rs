@@ -170,12 +170,13 @@ impl<'sql> Parser<'sql> {
                 // an unknown name refuses the statement.
                 if let Some(name) = &charset {
                     if known_charset_name(name).is_none() {
-                        return Err(
-                            self.err_here(&format!("Get collation error for charset: {name}"))
-                        );
+                        return Err(self.err_coded(
+                            &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
+                            &format!("Unknown character set: '{name}'"),
+                        ));
                     }
                 }
-                charset
+                charset.map(|name| name.to_ascii_uppercase())
             };
             // `len` and `charset` are independent — both may be given
             // together (see `tidb_ast::CastType::Char`'s own doc for why
@@ -313,7 +314,7 @@ impl<'sql> Parser<'sql> {
         } else {
             return Ok(None);
         }
-        Ok(Some(self.parse_charset_name()?.to_ascii_uppercase()))
+        Ok(Some(self.parse_charset_name()?))
     }
 
     /// Parses one non-negative integer inside a type's `(...)` argument

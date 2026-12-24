@@ -29,7 +29,7 @@
 //! | [`PlanBuilder::resolve_correlated_aggregates`] | `resolveCorrelatedAggregates` (:3306) + `correlatedAggregateResolver` (:3137-3305) |
 //! | [`PlanBuilder::resolve_having_and_order_by`] | `resolveHavingAndOrderBy` (:2905) + `havingWindowAndOrderbyExprResolver` (:2661/:2686/:2784) |
 //! | [`resolve_from_select_fields`] | `resolveFromSelectFields` (:2607) |
-//! | [`PlanBuilder::build_sort_with_check`] | `buildSortWithCheck` (:2403) |
+//! | [`DistinctFields::check_order_by`] | `checkOrderByInDistinct` |
 //!
 //! `checkOnlyFullGroupBy` and `checkOrderByInDistinct` are in
 //! [`super::only_full_group_by`]; `buildExpand` and the `ROLLUP` machinery are
@@ -87,22 +87,9 @@
 //!
 //! # 3. Narrowings, by exact blocking Go symbol
 //!
-//! * `aggOrderByResolver` (`:301`), which resolves a `GROUP_CONCAT`'s
-//!   `ORDER BY` positions against the call's OWN argument list. `tidb_ast`
-//!   already parses that clause into [`tidb_ast::Expr::GroupConcat`]'s
-//!   `order_by`, and the positional arm is ported inline in
-//!   [`PlanBuilder::build_aggregation`]; the `*ast.PositionExpr` /
-//!   `ParamMarkerExpr` arms of the resolver are not, because neither node has
-//!   a `tidb_ast` counterpart on this path.
 //! * `findJoinFullSchema(p)` (`:645`) in `resolveGbyExprs` (`:4037`) and in
 //!   `buildAggregation`'s second `firstrow` loop (`:379`). 6b landed it as
 //!   [`super::from::find_join_full_schema`] and both call sites use it.
-//! * `driver.ParamMarkerExpr` and `expression.ConstructPositionExpr`
-//!   (`gbyResolver.Enter`, `:3383`). A parameter marker as a top-level
-//!   GROUP BY item is a POSITION when its value is a small uint, which needs
-//!   the execute-time binding this crate has no access to — the same boundary
-//!   [`super::PlanBuilder::build_limit`] already names. A bare integer
-//!   literal IS handled, since that is the written form.
 //! * `expression.ExtractCorColumns` over a subquery's built plan
 //!   (`extractCorrelatedAggFuncs`, `:3030`) needs the plan-carrying rewrite,
 //!   which is [`super::PlanBuilder::expression_rewriter`]'s seam and not
@@ -203,13 +190,19 @@ pub fn is_aggregate_call(expr: &Expr) -> bool {
 /// Whether `expr` contains a window call anywhere — Go `ast.HasWindowFlag`.
 #[must_use]
 pub fn has_window_flag(expr: &Expr) -> bool {
-    let mut found = false;
+    first_window_func(expr).is_some()
+}
+
+/// The lower-case name of the first window call in `expr`, which a clause
+/// that takes none refuses.
+#[must_use]
+pub fn first_window_func(expr: &Expr) -> Option<String> {
+    let mut found = None;
     walk_exprs(expr, &mut |node| {
-        if matches!(node, Expr::Window { .. }) {
-            found = true;
-            return true;
+        if let (Expr::Window { name, .. }, None) = (node, &found) {
+            found = Some(name.to_ascii_lowercase());
         }
-        false
+        found.is_some()
     });
     found
 }
@@ -411,12 +404,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 text: None,
                 hidden: true,
             });
-            if self.can_expand_ast {
-                // Go keeps the aggregate in the subquery's AST; the marker
-                // that replaced it here is this builder's.
-                self.expanded_correlated_aggs
-                    .insert(self.correlated_agg_columns.len(), agg.clone());
-            }
+            // Go keeps the aggregate in the subquery's AST; the marker that
+            // replaced it here is this builder's.
+            self.replaced_correlated_aggs
+                .insert(self.correlated_agg_columns.len(), agg.clone());
             self.correlated_agg_columns
                 .push(CorrelatedColumn::default());
             appended.push(agg);
@@ -748,18 +739,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut resolved = Vec::with_capacity(group_by.len());
         for item in group_by {
             let mut expr = item.expr.clone();
-            // Go ValueExpr stores booleans as int64, and parser ByItem
-            // converts that value to a position before group resolution.
-            if let Expr::Bool(value) = expr {
-                expr = Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&usize::from(value)));
-            }
             // `gbyResolver.Enter`'s `exprDepth == 1` test: only a TOP-LEVEL
             // integer is a position.
-            if let Expr::Int(digits) = &expr {
-                let position: usize = digits
-                    .parse()
-                    .map_err(|_| PlanError::internal("Unknown column in 'group statement'"))?;
+            if let Some((position, _)) = super::grouping_item_position(&expr) {
                 let field = fields.get(position.wrapping_sub(1)).ok_or_else(|| {
+                    // Go: a plain `errors.Errorf`, so 1105.
                     PlanError::internal(format!("Unknown column '{position}' in 'group statement'"))
                 })?;
                 if aggregate_anywhere(&field.expr) || has_window_flag(&field.expr) {
@@ -885,7 +869,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut rewritten = Vec::with_capacity(items.len());
         for item in items {
             let mut item = Self::clause_scratch(item);
-            let (lowered_plan, lowered) = self.lower_scalar_subqueries(plan, &mut item)?;
+            let (lowered_plan, lowered) = self.lower_scalar_subqueries(plan, &mut item, markers)?;
             plan = lowered_plan;
             let expression = if lowered {
                 let mut markers = markers.clone();
@@ -1212,7 +1196,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             {
                 error = Some(PlanError::from(
                     tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        tidb_hack::go_to_lower(path.join(".")).into(),
+                        path.join(".").into(),
                         "having clause".into(),
                     ]),
                 ));
@@ -1263,7 +1247,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(LogicalPlan, Expression), PlanError> {
         let mut scratch = Self::clause_scratch(operand);
         let plan_len = plan.schema().map_or(0, Schema::len);
-        let (mut plan, lowered) = self.lower_scalar_subqueries(plan, &mut scratch)?;
+        let (mut plan, lowered) = self.lower_scalar_subqueries(plan, &mut scratch, markers)?;
         if !lowered {
             let built = self.rewrite_scalar(operand, schema, names, markers)?;
             return Ok((plan, built));
@@ -1372,26 +1356,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // parameter holding an integer (`canParamMarkerBePositionExpr`),
                 // is a 1-based position into the call's arguments, and one
                 // out of range is 1054 naming the literal or `?`.
-                let position = match &item.expr {
-                    Expr::Int(digits) => Some((
-                        digits.parse::<usize>().unwrap_or(usize::MAX),
-                        digits.to_string(),
-                    )),
-                    Expr::ParamMarker { state, .. } => state.read(|state| {
-                        match state.value.as_ref().and_then(|value| value.downcast_ref::<tidb_datatype::Datum>()) {
-                            Some(tidb_datatype::Datum::Int(value)) if *value >= 0 => Some((
-                                usize::try_from(*value).unwrap_or(usize::MAX),
-                                "?".to_owned(),
-                            )),
-                            Some(tidb_datatype::Datum::UInt(value)) => Some((
-                                usize::try_from(*value).unwrap_or(usize::MAX),
-                                "?".to_owned(),
-                            )),
-                            _ => None,
-                        }
-                    }),
-                    _ => None,
-                };
+                let position = super::grouping_item_position(&item.expr);
                 let resolved = match position {
                     Some((position, text)) => {
                         args.get(position.wrapping_sub(1)).cloned().ok_or_else(|| {
@@ -1585,32 +1550,62 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         aggregation.base.base.set_output_names_shared(Some(names));
         Ok(LogicalPlan::Aggregation(Box::new(aggregation)))
     }
+}
 
-    /// Go `buildSortWithCheck(ctx, p, byItems, aggMapper, windowMapper,
-    /// projExprs, oldLen, hasDistinct)` (`logical_plan_builder.go:2403`).
-    ///
-    /// Go's own body is `buildSort` plus two extra steps per item:
-    /// `b.replaceGroupingFunc(it)` and, under `DISTINCT`,
-    /// `b.checkOrderByInDistinct(...)`. Both are here, the second as
-    /// [`PlanBuilder::check_order_by_in_distinct_ast`], which the caller runs
-    /// over the whole clause before this — see that method for why the check
-    /// is on the AST.
+/// What Go `buildSortWithCheck` holds an ORDER BY item of a `SELECT DISTINCT`
+/// against under ONLY_FULL_GROUP_BY.
+pub struct DistinctFields<'a> {
+    /// The select list's own expressions (Go `projExprs[:oldLen]`).
+    pub exprs: &'a [Expression],
+    /// The items as written.
+    pub written: &'a [OrderItem],
+}
+
+impl DistinctFields<'_> {
+    /// Go `checkOrderByInDistinct`: an item, or each column it reads, is a
+    /// select field, by its expression or by its output column.
     ///
     /// # Errors
     ///
-    /// [`PlanBuilder::build_sort`]'s errors, plus 3065 / 3066 from the
-    /// `DISTINCT` check.
-    pub fn build_sort_with_check(
-        &mut self,
-        plan: LogicalPlan,
-        items: &[OrderItem],
-        markers: &BTreeMap<MarkerKind, Vec<Column>>,
-        select: &SelectStmt,
-        names: &[FieldName],
-    ) -> Result<LogicalPlan, PlanError> {
-        self.check_order_by_in_distinct_ast(select, names)?;
-        let sorted = self.build_sort(plan, items, markers)?;
-        Ok(self.replace_grouping_func_in_sort(sorted))
+    /// 3066 for an aggregate that is not, 3065 for any other item.
+    pub fn check_order_by(
+        &self,
+        offset: usize,
+        item: &Expression,
+        schema: &Schema,
+    ) -> Result<(), PlanError> {
+        let reported = |expr: &Expression| {
+            self.exprs.iter().zip(&schema.columns).any(|(field, output)| {
+                expr.equal(field) || matches!(expr, Expression::Column(column) if column.equals(output))
+            })
+        };
+        if reported(item) {
+            return Ok(());
+        }
+        for column in tidb_expr::simple_expr::extract_columns(item) {
+            let column = Expression::Column(column);
+            if reported(&column) {
+                continue;
+            }
+            if self.written.get(offset).is_some_and(|item| is_aggregate_call(&item.expr)) {
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_AGGREGATE_IN_ORDER_NOT_SELECT
+                        .gen_with_stack_by_args(&[(offset + 1).into(), "DISTINCT".into()]),
+                ));
+            }
+            let name = match &column {
+                Expression::Column(column) => column.orig_name.as_str(),
+                _ => "",
+            };
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_FIELD_IN_ORDER_NOT_SELECT.gen_with_stack_by_args(&[
+                    (offset + 1).into(),
+                    name.into(),
+                    "DISTINCT".into(),
+                ]),
+            ));
+        }
+        Ok(())
     }
 }
 

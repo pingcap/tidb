@@ -1,0 +1,1020 @@
+## a_computed_column_is_coercible
+create table t(i int, b varchar(9) collate utf8mb4_bin, u varchar(9) collate utf8mb4_general_ci, w varchar(9) collate utf8mb4_0900_ai_ci)
+insert into t values(1,'a1','A1','A1')
+select x=u from (select concat('a',row_number() over()) x, u from t) d
+=> RS 1
+select x=w from (select concat('a',row_number() over()) x, w from t) d
+=> RS 1
+select x=u from (select distinct concat('a',row_number() over()) x, u from t) d
+=> RS 1
+select collation(x) from (select concat('a',row_number() over()) x from t union all select u from t) d
+=> RS utf8mb4_general_ci;utf8mb4_general_ci
+select coercibility(x) from (select concat('a',i) x, row_number() over() from t) d
+=> RS 4
+## a_computed_column_keeps_its_repertoire
+create table t(i int, g varchar(9) charset gbk, l varchar(9) charset latin1, s varchar(9) charset ascii)
+insert into t values(1,'x','x','x')
+with c as (select 'q' x, g from t) select x from c where x<g
+=> RS q
+select concat(x,g) from (select hex(i) x, g from t) d
+=> RS 1x
+select concat(x,l) from (select lower(hex(i)) x, l from t) d
+=> RS 1x
+select x>s from (select concat('z',row_number() over()) x, s from t) d
+=> RS 1
+select concat(x,g) from (select '中' x, g from t) d
+=> ERR 1267 Illegal mix of collations (utf8mb4_bin,COERCIBLE) and (gbk_chinese_ci,IMPLICIT) for operation 'concat'
+## in_below_a_quantified_operand_keeps_null
+create table t1(id int primary key, a int, b int)
+create table t2(x int)
+create table t3(y int)
+insert into t1 values(1,1,1),(2,null,2),(3,3,3)
+insert into t2 values(1),(null)
+insert into t3 values(0),(1)
+select id from t1 where (a in (select x from t2)) in (select y from t3)
+=> RS 1
+select id from t1 where (a in (select x from t2)) = any (select y from t3)
+=> RS 1
+select id from t1 where (a in (select x from t2)) >= all (select y from t3)
+=> RS 1
+select id from t1 where (a not in (select x from t2)) in (select y from t3)
+=> RS 1
+select id from t1 group by id, a having (a in (select x from t2)) in (select y from t3)
+=> RS 1
+select id from t1 where a in (select x from t2) or id = 3
+=> RS 1;3
+## partition_by_a_position
+create table t(a int,b int)
+insert into t values (1,5),(1,6),(2,7)
+select a,sum(b) over (partition by 1) from t
+=> RS 1|11;1|11;2|7
+select a,b,sum(b) over (partition by 2) from t
+=> RS 1|5|5;1|6|6;2|7|7
+select a,sum(b) over (partition by 0) from t
+=> ERR 1054 Unknown column '0' in 'field list'
+select a,sum(b) over (partition by 4) from t
+=> ERR 1054 Unknown column '4' in 'field list'
+select a,b,rank() over w from t window w as (partition by 1 order by 2)
+=> RS 1|5|1;1|6|2;2|7|1
+select a,sum(b) over (partition by 1+0) from t
+=> RS 1|18;1|18;2|18
+select a,sum(b) over (partition by '1') from t
+=> RS 1|18;1|18;2|18
+select a+1 x,sum(b) over (partition by 1 order by b) from t
+=> RS 2|11;2|5;3|7
+select a from t order by sum(b) over (partition by 1), a
+=> RS 1;1;2
+## lateral_on_clause_subqueries
+create table t1(a int,b int)
+create table t2(a int,b int)
+insert into t1 values(1,1),(2,2),(3,3)
+insert into t2 values(1,10),(1,11),(2,20)
+select * from t1 join lateral (select b from t2 where t2.a=t1.a) l on l.b > (select 10)
+=> RS 1|1|11;2|2|20
+select * from t1 join lateral (select b from t2 where t2.a=t1.a) l on l.b > (select max(a) from t2)
+=> RS 1|1|10;1|1|11;2|2|20
+select * from t1 join lateral (select b from t2 where t2.a=t1.a) l on exists (select 1)
+=> RS 1|1|10;1|1|11;2|2|20
+select * from t1 left join lateral (select b from t2 where t2.a=t1.a) l on l.b > (select 10)
+=> RS 1|1|11;2|2|20;3|3|NULL
+select * from t1 join lateral (select b from t2 where t2.a=t1.a) l on l.b in (select b from t2)
+=> ERR 3809 Invalid use of LATERAL: ON condition contains subqueries
+select * from t1 join lateral (select b from t2 where t2.a=t1.a) l on l.b > (select max(x.b) from t2 x where x.a=t1.a)
+=> ERR 3809 Invalid use of LATERAL: ON condition contains subqueries
+## do_refuses_window_functions
+do row_number() over ()
+=> ERR 3593 You cannot use the window function 'row_number' in this context.'
+do 1+sum(1) over ()
+=> ERR 3593 You cannot use the window function 'sum' in this context.'
+do 1
+## hidden_columns_of_using_joins
+create table t1(a int,b int,c int)
+create table t2(a int,b int,d int)
+create table t3(a int,b int,e int)
+create table t4(a int,b int,f int)
+insert into t1 values(1,1,1),(2,2,2)
+insert into t2 values(1,1,1),(2,2,2)
+insert into t3 values(1,1,1),(2,2,2)
+insert into t4 values(1,1,1),(2,2,2)
+select t2.a from t1 join t2 using(a) join t3 on t1.b=t3.b join t4 on t3.b=t4.b
+=> ERR 1054 Unknown column 't2.a' in 'field list'
+select t2.a from t1 join t2 using(a) join t3 on t1.b=t3.b
+=> RS 1;2
+select t1.a from t1 join t2 using(a) join t3 on t1.b=t3.b join t4 on t3.b=t4.b where t2.a=1
+=> ERR 1054 Unknown column 't2.a' in 'where clause'
+select t2.a from t4 join (t3 join (t1 join t2 using(a)) on t1.b=t3.b) on t3.b=t4.b
+=> ERR 1054 Unknown column 't2.a' in 'field list'
+select t2.a from t1 join t2 using(a) join t3 on t1.b=t3.b where t2.a=1
+=> RS 1
+select t2.a from t1 left join t2 using(a) left join t3 on t1.b=t3.b left join t4 on t3.b=t4.b
+=> RS 1;2
+select t2.a from t1 join t2 using(a) join t3 using(a) join t4 on t3.b=t4.b
+=> RS 1;2
+## admin_show_slow_columns
+admin show slow recent 1
+=> RS 
+## quantified_operands_with_aggregates
+create table t(a int,b int,d varchar(10))
+create table t2(x int)
+insert into t values(1,1,'p'),(2,2,'p'),(null,3,'q')
+insert into t2 values(1),(2)
+select d, max(a) in (select x from t2) from t group by d
+=> RS p|1;q|NULL
+select d, count(*) = any (select x from t2) from t group by d
+=> RS p|1;q|1
+select d, max(a) > all (select x from t2) from t group by d
+=> RS p|0;q|NULL
+select d, (max(a),1) in (select x,1 from t2) from t group by d
+=> RS p|1;q|NULL
+select d, (max(b),min(b)) not in (select x,x from t2) from t group by d
+=> RS p|1;q|1
+select d, case when max(b) in (select x from t2) then 1 else 2 end from t group by d
+=> RS p|1;q|2
+select b from t order by b in (select x from t2), b
+=> RS 1;2;3
+select a from t order by b not in (select x from t2), b
+=> RS 1;2;NULL
+select a from t order by b > any (select x from t2), b
+=> RS 1;2;NULL
+select a from t order by if(b in (select x from t2),1,0), b
+=> RS 1;2;NULL
+select d from t group by d order by max(b) in (select x from t2)
+=> RS p;q
+select d from t group by d having max(b) in (select x from t2)
+=> RS p
+select a, row_number() over (order by b) in (select x from t2) from t
+=> ERR 3593 You cannot use the window function 'row_number' in this context.'
+select a, (a, row_number() over (order by b)) in (select x,x from t2) from t
+=> ERR 3593 You cannot use the window function 'row_number' in this context.'
+## subqueries_beside_window_functions
+create table t(a int,b int)
+create table t2(x int)
+insert into t values(1,1),(2,2)
+insert into t2 values(1),(5)
+select (select max(x) from t2)+row_number() over (order by a,b) from t
+=> RS 6;7
+select exists(select 1 from t2)+row_number() over (order by a,b) from t
+=> RS 2;3
+select row_number() over (order by a)+(select max(x) from t2 where x<=t.a) from t
+=> RS 2;3
+select (a in (select x from t2))+row_number() over (order by a,b) from t
+=> RS 2;2
+select a,row_number() over (order by a) from t order by (select max(x) from t2)+row_number() over (order by a desc)
+=> RS 1|1;2|2
+## default_of_a_merged_column
+create table t1(a int default 5,b int default 6,c int)
+create table t2(a int default 7,b int default 8,d int)
+insert into t1 values(1,1,1)
+insert into t2 values(1,2,2)
+select default(t2.a) from t1 join t2 using(a)
+=> RS 7
+select default(t1.a) from t1 join t2 using(a)
+=> RS 5
+select default(t1.a) from t1 right join t2 using(a)
+=> RS 5
+select default(a) from t1 join t2 using(a)
+=> RS 5
+select t1.a from t1 join t2 using(a) where default(t2.a)=7
+=> RS 1
+select t1.a from t1 join t2 using(a) order by default(t2.a)
+=> RS 1
+select default(t2.a) from t1 natural join t2
+=> RS 
+## full_group_by_names_the_database
+create database a05x
+create table t(a int primary key,b int)
+create table a05x.t(a int primary key,b int,c int)
+insert into t values(1,1),(2,2),(3,3)
+insert into a05x.t values(1,1,6)
+select a05x.t.c, count(*) from a05x.t join t on a05x.t.b=1 group by a05x.t.a
+=> RS 6|3
+select a05x.t.c, count(*) from a05x.t join t on a05x.t.b=1 group by test.t.a
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'a05x.t.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+drop database a05x
+## partition_clause_on_a_view
+create table t(a int)
+insert into t values(1)
+create view v as select * from t
+create sequence s
+select * from v partition(p0)
+=> ERR 1747 PARTITION () clause on non partitioned table
+select * from t partition(p0)
+=> ERR 1747 PARTITION () clause on non partitioned table
+with c as (select 1 a) select * from c partition(p0)
+=> RS 1
+select * from s partition(p0)
+=> ERR 1747 PARTITION () clause on non partitioned table
+## outer_aggregates_in_inner_order_by_and_having
+create table t(a int,b int,d varchar(10))
+create table t2(x int)
+create table s(a int,b int,c int)
+insert into t values(1,1,'p'),(2,2,'p')
+insert into t2 values(1),(2)
+insert into s values(1,5,1),(2,6,1)
+select (select t.a from t2 order by sum(t.b) limit 1) from t
+=> ERR 3029 Expression #1 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query
+select a,(select b from s where s.a=t.a order by max(t.b) limit 1) from t
+=> ERR 3029 Expression #1 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query
+select d,(select x as z from t2 where x<2 having z=max(t.a)) from t group by d
+=> ERR 8123 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'x'; this is incompatible with sql_mode=only_full_group_by
+select (select x from t2 order by sum(t.b) limit 1) from t
+=> ERR 3029 Expression #1 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query
+select d,(select x from t2 having x=max(t.a)) from t group by d
+=> ERR 8123 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'x'; this is incompatible with sql_mode=only_full_group_by
+select d,(select x from t2 order by max(t.a),x limit 1) from t group by d
+=> ERR 3029 Expression #1 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query
+select d,(select count(*) from t2 having count(*)=max(t.a)) from t group by d
+=> RS p|2
+## aggregates_of_correlated_aggregates
+create table t(a int,b int)
+create table t2(x int)
+insert into t values(1,1),(2,2),(3,3)
+insert into t2 values(1)
+select sum((select max(t.a))) from t
+=> RS 6
+select max((select max(t.a) from t2)) from t
+=> RS 3
+select sum((select t.a from t2)) from t
+=> RS 6
+select sum(a+(select 1)) from t
+=> RS 9
+select sum((select max(x) from t2)) from t
+=> RS 3
+## insert_refusals
+create table t(a int)
+create table ch(a varchar(9),b int,c int,primary key(a) clustered)
+create view v as select * from t
+create sequence s
+insert into t partition(p0) values(1,2)
+=> ERR 1747 PARTITION () clause on non partitioned table
+insert into ch(a,b,c,_tidb_rowid) values('1',1,1,1)
+=> ERR 1105 insert, update and replace statements for _tidb_rowid are not supported
+replace into ch(a,b,c,_tidb_rowid) values('1',1,1,1)
+=> ERR 1105 insert, update and replace statements for _tidb_rowid are not supported
+insert into v values(1)
+=> ERR 1105 insert into view v is not supported now
+replace into v values(1)
+=> ERR 1105 replace into view v is not supported now
+replace into s values(1)
+=> ERR 1105 replace into sequence s is not supported now
+insert into s values(1)
+=> ERR 1105 insert into sequence s is not supported now
+## split_values_with_a_subquery
+create table t(a int primary key, b int)
+split table t by ((select 1))
+=> RS 1|1
+split table t between (0) and ((select 1000000)) regions 2
+=> RS 1|1
+split table t by ((select 1)+1)
+=> RS 1|1
+## admin_statements_on_a_view
+create table t(a int, key x(a))
+insert into t values(1),(2)
+create view v as select * from t
+create sequence s
+admin show v next_row_id
+=> RS test|v|_tidb_rowid|1|_TIDB_ROWID
+admin show s next_row_id
+=> RS test|s|_tidb_rowid|1|_TIDB_ROWID;test|s||1|SEQUENCE
+admin checksum table v
+=> RS test|v|1|1|1
+admin checksum table s
+=> RS test|s|1|1|1
+admin checksum table t,v
+=> RS test|t|0|2|2;test|v|1|1|1
+admin cleanup index v x
+=> ERR 1105 secondary index `x` is not found in table `v`
+admin recover index v x
+=> ERR 1105 secondary index `x` is not found in table `v`
+admin cleanup index s x
+=> ERR 1105 secondary index `x` is not found in table `s`
+admin recover index s x
+=> ERR 1105 secondary index `x` is not found in table `s`
+admin check index v x
+=> ERR 1105 secondary index x does not exist
+admin check index s x
+=> ERR 1105 secondary index x does not exist
+admin check table v
+admin check table s
+admin check table t,v
+=> ERR 1105 admin check only supports one table at a time
+admin check index v x (1,2)
+=> ERR 1105 index x not found
+admin cleanup index nosuch x
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+admin recover index nosuch x
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+admin checksum table nosuch
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+admin show nosuch next_row_id
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+## integers_too_large_for_a_position
+create table t(id int primary key, a int)
+insert into t values(1,3),(2,2),(3,1)
+select id from t order by 9223372036854775808
+=> RS 1;2;3
+select id from t order by 9223372036854775807
+=> ERR 1054 Unknown column '9223372036854775807' in 'order clause'
+select count(*) from t group by 9223372036854775808
+=> RS 3
+select group_concat(a order by 9223372036854775808) from t
+=> RS 3,2,1
+select group_concat(id,a order by 2) from t
+=> RS 31,22,13
+select id, row_number() over (order by 9223372036854775808) from t
+=> RS 1|1;2|2;3|3
+## names_in_errors
+create table t(Zz int, a int)
+create table t2(a int)
+select a from t group by a having NoSuch=1
+=> ERR 1054 Unknown column 'NoSuch' in 'having clause'
+select a from t order by NoSuch+1
+=> ERR 1054 Unknown column 'NoSuch' in 'order clause'
+select a from t order by t.NoSuch
+=> ERR 1054 Unknown column 't.NoSuch' in 'order clause'
+with c as (select 1), c as (select 2) select 1
+=> ERR 1066 Not unique table/alias: '%-.192s'
+select 1 from t join t2 on a=1
+=> ERR 1052 Column 'a' in field list is ambiguous
+select 1 from t join t2 on t.a=1 where a=1
+=> ERR 1052 Column 'a' in field list is ambiguous
+select * from t x join t x2 on x.a=x2.a where x.nosuch=1
+=> ERR 1054 Unknown column 'x.nosuch' in 'where clause'
+insert into t(a) values(1) on duplicate key update NoSuch=1
+=> ERR 1054 Unknown column 'NoSuch' in 'field list'
+update t set NoSuch=1
+=> ERR 1054 Unknown column 'NoSuch' in 'field list'
+select * from (select 1 a, 2 A) t
+=> ERR 1052 Column 'a' in field list is ambiguous
+select nullif(1)
+=> ERR 1582 Incorrect parameter count in the call to native function 'nullif'
+select default(t.nosuch) from t
+=> ERR 1054 Unknown column 't.nosuch' in 'field list'
+select a from t group by a having (select 1 from t2 where t2.nosuch=1)
+=> ERR 1054 Unknown column 't2.nosuch' in 'having clause'
+select a from t group by a having a > (select max(NoSuch) from t2)
+=> ERR 1054 Unknown column 'nosuch' in 'having clause'
+select a from t where a > (select max(a) from t2 having NoSuch>1)
+=> ERR 1054 Unknown column 'NoSuch' in 'having clause'
+create view v as select * from t
+delete from v where nosuch=1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+delete from v
+=> ERR 1105 delete view v is not supported now
+select distinct a from t order by zz in (select a from t2)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+alter table t add stats_extended s1 correlation(zz,a)
+=> ERR 1105 Extended statistics feature has been removed
+select cast('a' as char(10) charset nosuch)
+=> ERR 1115 Unknown character set: 'nosuch'
+## range_frames_with_a_computed_interval
+create table w(a int,b int,d datetime)
+insert into w values(1,10,'2020-01-01'),(1,20,'2020-01-02'),(2,30,'2020-01-05'),(2,40,'2020-01-03')
+select a,b,sum(b) over (order by d range between interval (1+0.5) day preceding and current row) s from w
+=> RS 1|10|10;1|20|30;2|30|30;2|40|60
+select a,b,sum(b) over (order by d range between interval 3/2 day preceding and current row) s from w
+=> RS 1|10|10;1|20|30;2|30|30;2|40|60
+select a,b,sum(b) over (order by d range between interval 1.5*1 day preceding and current row) s from w
+=> RS 1|10|10;1|20|30;2|30|30;2|40|60
+select a,b,sum(b) over (order by d range between interval -1.5 day preceding and current row) s from w
+=> RS 1|10|NULL;1|20|NULL;2|30|NULL;2|40|NULL
+select a,b,sum(b) over (order by d range between interval 1.5 day preceding and current row) s from w
+=> RS 1|10|10;1|20|30;2|30|70;2|40|70
+select a,b,sum(b) over (order by d range between interval '1.5' day preceding and current row) s from w
+=> RS 1|10|10;1|20|30;2|30|30;2|40|60
+select a,b,sum(b) over (order by d range between interval 1+1 day preceding and current row) s from w
+=> RS 1|10|10;1|20|30;2|30|70;2|40|70
+select a,b,sum(b) over (order by d range between interval '1 12' day_hour preceding and current row) s from w
+=> RS 1|10|10;1|20|30;2|30|30;2|40|60
+## a_null_subquery_column
+create table t1(id int primary key,a int,b int,c varchar(10))
+create table t3(a int,d int,e varchar(10))
+insert into t1 values(1,1,1,'a'),(2,2,2,'b'),(3,null,3,null)
+insert into t3 values(1,1,'a'),(2,null,'b')
+select o.id,o.a not in (select null from t3 q where o.b>0) x from t1 o
+=> RS 1|NULL;2|NULL;3|NULL
+explain format='brief' select o.id from t1 o where o.a not in (select null from t3 q where q.d=o.a)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:o|keep order:false, stats:pseudo;HashJoin|8000.00|root||anti semi join, left side:TableReader, equal:[eq(test.t1.a, test.t3.d)], other cond:eq(cast(test.t1.a, double BINARY), NULL);│ └─TableFullScan|10000.00|cop[tikv]|table:q|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+## group_by_an_in_subquery
+create table t1(id int primary key,a int)
+create table t3(a int)
+insert into t1 values(1,1),(2,1),(3,null)
+insert into t3 values(1)
+select a in (select a from t3) x,count(*) from t1 group by a in (select a from t3)
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t1.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select (select max(a) from t3) x,count(*) from t1 group by (select max(a) from t3)
+=> RS 1|3
+select exists(select 1 from t3) x,count(*) from t1 group by exists(select 1 from t3)
+=> RS 1|3
+select a+1,count(*) from t1 group by a+1
+=> RS 2|2;NULL|1
+select a in (select a from t3) x,count(*) from t1 group by x
+=> RS 1|2;NULL|1
+## order_by_a_correlated_subquery
+create table t(id int primary key,a int,b varchar(10))
+insert into t(id,a) values(1,1),(2,2)
+select id from t o order by exists (select 1 from t where t.a=o.b), id
+=> ERR 1054 Unknown column 'o.b' in 'where clause'
+select id from t o order by (select t.a from t where t.id=o.a)+1
+=> ERR 1054 Unknown column 'o.a' in 'where clause'
+select id,b from t o order by exists (select 1 from t where t.a=o.b), id
+=> RS 1|NULL;2|NULL
+select a as a from t order by (select max(a) from t t2 where t2.a=t.a) desc
+=> ERR 1052 Column 'a' in field list is ambiguous
+select a from t order by (select max(a) from t t2 where t2.a=t.a) desc
+=> RS 1;2
+select id as a from t order by (select max(a) from t t2 where t2.a=t.a) desc
+=> ERR 1052 Column 'a' in field list is ambiguous
+## a_rollup_of_one_row
+create table t1(a int primary key, b int)
+create table t2(a int primary key, b int, c int)
+insert into t1 values (1,1),(2,2),(3,3)
+insert into t2 values (1,10,5),(2,20,6),(3,30,7)
+select a, (select x from (select b x from t2 where t2.a = t1.a) y group by x with rollup) s from t1
+=> ERR 1242 Subquery returns more than 1 row
+select a, (select sum(x) from (select b x from t2 where t2.a = t1.a) y group by x with rollup) s from t1
+=> ERR 1242 Subquery returns more than 1 row
+select a, (select x from (select b x from t2 where t2.a = t1.a) y group by x) s from t1
+=> RS 1|10;2|20;3|30
+## a_view_names_its_sequence
+create database zz
+create database zy
+use zz
+create sequence s start with 100
+create sequence zy.s start with 7
+create table t(a int)
+insert into t values(1)
+create view v as select nextval(s) n from t
+use zy
+select * from zz.v
+=> RS 100
+select lastval(s), lastval(zz.s)
+=> RS NULL|100
+show create view zz.v
+=> RS v|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` (`n`) AS SELECT NEXTVAL(`zz`.`s`) AS `n` FROM `zz`.`t`|utf8mb4|utf8mb4_bin
+drop database zz
+drop database zy
+## clauses_of_nested_set_operations
+create table t(a int)
+insert into t values(1),(2),(3)
+((select a from t union select 9) order by a desc limit 2) limit 1
+=> RS 9
+((select a from t union select 9) limit 0) limit 1
+=> RS 
+select count(*) from (((select a from t union select 9) limit 1) order by a) x
+=> RS 1
+(((select a from t union select 9) order by a desc limit 1))
+=> RS 9
+((select a from t) order by a desc limit 2) limit 1
+=> RS 3
+create view v as ((select a from t union select 9) order by a desc limit 2) limit 1
+show create view v
+=> RS v|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` (`a`) AS ((SELECT `a` AS `a` FROM `test`.`t` UNION SELECT 9 AS `9`) ORDER BY `a` DESC LIMIT 2) LIMIT 1|utf8mb4|utf8mb4_bin
+create view v2 as (with c as (select 1 a) select * from c union select 2) order by 1
+show create view v2
+=> RS v2|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v2` (`a`) AS (WITH `c` AS (SELECT 1 AS `a`) SELECT `c`.`a` AS `a` FROM `c` UNION SELECT 2 AS `2`) ORDER BY 1|utf8mb4|utf8mb4_bin
+create view v3 as (table t) order by a limit 1
+show create view v3
+=> RS v3|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v3` (`a`) AS (TABLE `test`.`t`) ORDER BY `a` LIMIT 1|utf8mb4|utf8mb4_bin
+create view v4 as ((select 1) union select 9) order by 1 limit 2
+show create view v4
+=> RS v4|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v4` (`1`) AS ((SELECT 1 AS `1`) UNION SELECT 9 AS `9`) ORDER BY 1 LIMIT 2|utf8mb4|utf8mb4_bin
+create view v5 as (select 1 union select 2) union all (select 3 union select 4 order by 1 limit 1) order by 1
+show create view v5
+=> RS v5|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v5` (`1`) AS (SELECT 1 AS `1` UNION SELECT 2 AS `2`) UNION ALL (SELECT 3 AS `3` UNION SELECT 4 AS `4` ORDER BY 1 LIMIT 1) ORDER BY 1|utf8mb4|utf8mb4_bin
+select 1 union all select 2 limit 1 union all select 3
+=> ERR 1221 Incorrect usage of UNION and LIMIT
+select 1 union all select 2 order by 1 union all select 3
+=> ERR 1221 Incorrect usage of UNION and ORDER BY
+select 1 union all (select 2 limit 1) union all select 3
+=> RS 1;2;3
+select count(*) from (select 1 union all select 2 union all select 3 limit 2) x
+=> RS 2
+select 1 limit 1 union all select 2
+=> ERR 1221 Incorrect usage of UNION and LIMIT
+## parenthesised_queries_and_their_tails
+create table t(a int)
+insert into t values(1),(2),(3)
+insert into t (select a+100 from t) limit 1
+select count(*) from t
+=> RS 4
+insert into t (select a+100 from t where a<3) union all select 700
+insert into t(a) (select a+200 from t where a<3) order by 1 limit 1
+replace into t (select 5 union select 6 order by 1 desc) limit 1
+insert into t ((select a from t union select 9) order by 1 limit 2) limit 1
+select count(*) from t
+=> RS 10
+select a from t where a in (((select a from t union select 9) order by a desc limit 2) limit 5)
+=> RS 201;700
+with c as (select 1 a) (select * from c) order by a
+=> RS 1
+with c as (select 1 a) (select * from c) limit 1
+=> RS 1
+with c as (select 1 a) (select * from c) union all select 2
+=> RS 1;2
+explain format='brief' with c as (select 1 a) (select * from c) limit 1
+=> RS Projection|1.00|root||1->Column#3;└─TableDual|1.00|root||rows:1
+select * from (with c as (select 1 a) (select * from c) order by a) x
+=> RS 1
+create view v as with c as (select 1 a) (select * from c) limit 1
+show create view v
+=> RS v|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` (`a`) AS WITH `c` AS (SELECT 1 AS `a`) (SELECT `c`.`a` AS `a` FROM `c`) LIMIT 1|utf8mb4|utf8mb4_bin
+insert into t (select 1) on duplicate key update a=2
+insert into t (table t) limit 1
+## digests_of_names_that_begin_with_a_digit
+select substr(tidb_encode_sql_digest('select * from db.1t'),1,16)
+=> RS 3317bf07c9adc872
+select substr(tidb_encode_sql_digest('select a from t where a.1b = 1'),1,16)
+=> RS 7c20a2ba0db203a3
+select substr(tidb_encode_sql_digest('select t.1e from t'),1,16)
+=> RS df56df9fec979030
+select substr(tidb_encode_sql_digest('select t.a from t'),1,16)
+=> RS f42d82011e963570
+## generated_char_using
+create table g(a int, b varchar(9) as (char(a using utf8mb4)))
+show create table g
+=> RS g|CREATE TABLE `g` (\n  `a` int DEFAULT NULL,\n  `b` varchar(9) GENERATED ALWAYS AS (char_func(`a`, 'utf8mb4')) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create view gv as select char(a using utf8mb4) x from g
+show create view gv
+=> RS gv|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `gv` (`x`) AS SELECT CHAR_FUNC(`a`, 'utf8mb4') AS `x` FROM `test`.`g`|utf8mb4|utf8mb4_bin
+## parenthesised_in_lists
+create table t(a int)
+create table t2(x int)
+insert into t values(1),(2),(3)
+insert into t2 values(1),(2)
+select a from t where a in ((select x from t2))
+=> RS 1;2
+select a from t where a in (((select x from t2)))
+=> RS 1;2
+select a from t where a in ((select x from t2) union select 3)
+=> RS 1;2;3
+select a from t where a in ((select x from t2) order by x desc limit 1)
+=> RS 2
+select a from t where a in ((select max(x) from t2), 1)
+=> RS 1;2
+select a from t where a in ((select max(x) from t2)+1)
+=> RS 3
+select a from t where a = ((select x from t2) order by x desc limit 1)
+=> RS 2
+select a from t where a = any ((select x from t2))
+=> RS 1;2
+select a from t where exists ((select x from t2) limit 0)
+=> RS 
+select 1 in ((select x from t2) limit 1), ((select 1) union select 1)
+=> RS 1|1
+insert into t with c as (select 8 a) (select * from c) limit 1
+insert into t (with c as (select 9 a) select * from c) union select 10
+insert into t(a) ((select 11))
+insert into t(a) (table t2) limit 1
+select a from t where a>7 order by a
+=> RS 10;11;8;9
+explain format='brief' (select a from t) order by a limit 1
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TopN|1.00|cop[tikv]||test.t.a, offset:0, count:1;TopN|1.00|root||test.t.a, offset:0, count:1;└─TableReader|1.00|root||data:TopN
+explain format='brief' (select a from t) limit 1
+=> RS     └─TableFullScan|1.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─Limit|1.00|cop[tikv]||offset:0, count:1;Limit|1.00|root||offset:0, count:1;└─TableReader|1.00|root||data:Limit
+(select a from t order by a limit 3) order by a desc limit 1
+=> RS 2
+(select a from t limit 0) union all (select 5)
+=> RS 5
+(with c as (select 1 a) (select * from c)) union select 2
+=> RS 1;2
+((with c as (select 1 a) (select * from c)) limit 1)
+=> RS 1
+select * from ((select a from t where a=1) limit 1) x
+=> RS 1
+prepare s from '(select a from t) order by a limit ?'
+set @n=1
+execute s using @n
+=> RS 1
+## columns_that_order_by_reports
+create table t(a int, b int, Zz int)
+create table t2(x int)
+insert into t values(1,2,3)
+insert into t2 values(1)
+select a from t group by a order by Zz
+=> ERR 1055 Expression #1 of ORDER BY is not in GROUP BY clause and contains nonaggregated column '' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a from t group by a order by Zz+1
+=> ERR 1055 Expression #1 of ORDER BY is not in GROUP BY clause and contains nonaggregated column '' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a from t group by a order by Zz in (select x from t2)
+=> ERR 1055 Expression #1 of ORDER BY is not in GROUP BY clause and contains nonaggregated column '' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select distinct a from t order by Zz+1
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.t.zz' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a from t order by a in (select x from t2)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a from t order by a+(a in (select x from t2))
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a in (select x from t2) from t order by a in (select x from t2)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a in (select x from t2) y from t order by y
+=> RS 1
+select distinct a from t order by a = any (select x from t2)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a from t order by a > any (select x from t2)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a from t order by (select max(x) from t2)
+=> RS 1
+select distinct a from t order by exists (select 1 from t2)
+=> RS 1
+select distinct a from t order by (select max(x) from t2 where x=a)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a from t order by (select max(x) from t2 where x=t.b)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+## names_of_correlated_columns
+create table t(id int primary key, a int, b int)
+create table t2(x int, Yy int)
+insert into t values(1,1,1),(2,2,2)
+insert into t2 values(1,1),(2,2)
+select id from t order by (select x from t2 where x=t.b)
+=> RS 1;2
+select id from t order by (select x from t2 where x=b)
+=> RS 1;2
+select id from t order by (select x from t2 where x=id)
+=> RS 1;2
+select id from t order by (select x from t2 where x=t.id)
+=> RS 1;2
+select id from t order by (select t.b from t2 limit 1)
+=> RS 1;2
+select id from t order by (select x from t2 where x=t.b)+1
+=> ERR 1054 Unknown column 't.b' in 'where clause'
+select id from t order by exists (select 1 from t2 where x=t.b)
+=> ERR 1054 Unknown column 't.b' in 'where clause'
+select id from t order by id in (select x from t2 where x=t.b)
+=> ERR 1054 Unknown column 't.b' in 'where clause'
+select id, b from t order by (select x from t2 where x=t.b)
+=> RS 1|1;2|2
+select id, b+1 from t order by (select x from t2 where x=t.b)
+=> RS 1|2;2|3
+select * from t order by (select x from t2 where x=t.b)
+=> RS 1|1|1;2|2|2
+select id k from t order by (select x from t2 where x=k)
+=> ERR 1054 Unknown column 'k' in 'where clause'
+select id k from t order by (select x from t2 where x=t.id)
+=> RS 1;2
+select id k from t order by (select x from t2 where x=id)
+=> RS 1;2
+select id b from t order by (select x from t2 where x=b)
+=> ERR 1052 Column 'b' in field list is ambiguous
+select id b, b from t order by (select x from t2 where x=b)
+=> ERR 1052 Column 'b' in field list is ambiguous
+select id b from t order by (select x from t2 where x=t.b)
+=> ERR 1052 Column 'b' in field list is ambiguous
+select id b, b c from t order by (select x from t2 where x=t.b)
+=> ERR 1052 Column 'b' in field list is ambiguous
+select id+1 b from t order by (select x from t2 where x=t.b)
+=> RS 2;3
+select id from t group by id order by (select x from t2 where x=t.id)
+=> RS 1;2
+select b from t group by b order by (select x from t2 where x=t.b)
+=> RS 1;2
+select b, count(*) c from t group by b order by (select x from t2 where x=c)
+=> ERR 1054 Unknown column 'c' in 'where clause'
+select id, row_number() over (order by b) r from t order by (select x from t2 where x=t.b)
+=> RS 1|1;2|2
+select distinct id from t order by (select x from t2 where x=t.id)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.t2.x' which is not in SELECT list; this is incompatible with DISTINCT
+select id from t union select 5 order by (select x from t2 where x=id)
+=> RS 1;2;5
+select sum(b) from t order by (select x from t2 where x=t.b)
+=> RS 3
+select b from t group by b having (select x from t2 where x=t.b) > 0
+=> RS 1;2
+select b from t group by b having (select x from t2 where x=t.a) > 0
+=> ERR 1054 Unknown column 't.a' in 'having clause'
+select t.id from t join t2 on t.id=t2.x order by (select 1 from t t3 where t3.id=t2.yy)
+=> RS 1;2
+delete from t where id=7 order by (select x from t2 where x=t.b) limit 1
+update t set a=a where id=7 order by (select x from t2 where x=t.b) limit 1
+## quantified_operands_beside_windows
+create table t(a int,b int)
+create table t2(x int, y int)
+insert into t values(1,2),(2,1),(null,3)
+insert into t2 values(1,1),(3,3)
+select a, row_number() over (order by b) = any (select x from t2) from t
+=> ERR 3593 You cannot use the window function 'row_number' in this context.'
+select a, row_number() over (order by b) in ((select x from t2)) from t
+=> ERR 1242 Subquery returns more than 1 row
+select a, (a in (select x from t2)) + row_number() over (order by b) from t
+=> RS 1|3;2|1;NULL|NULL
+select a k, (select max(x) from t2 where y<=t.b) + row_number() over (order by b) from t
+=> RS 1|3;2|2;NULL|6
+select a k, (select max(x) from t2 where y<=b) + row_number() over (order by b) from t
+=> RS 1|3;2|2;NULL|6
+select a b, (select max(x) from t2 where y<=t.b) + row_number() over (order by a) from t
+=> ERR 1052 Column 'b' in field list is ambiguous
+select row_number() over (order by (select max(x) from t2 where y<=t.b), a) from t
+=> RS 1;2;3
+select row_number() over w from t window w as (order by (select max(x) from t2 where y<=t.b), a)
+=> RS 1;2;3
+select sum((select max(x) from t2 where y<=t.b)) over (order by a) from t
+=> RS 3;4;5
+select sum(a) in (select x from t2) + row_number() over () from t
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 37 near "+ row_number() over () from t" 
+select (sum(a) in (select x from t2)) + row_number() over () from t
+=> ERR 1111 Invalid use of group function
+select (max(a) in (select x from t2)) + row_number() over () from t group by b
+=> ERR 1111 Invalid use of group function
+select (select count(t.a)) + row_number() over () from t
+=> RS 3
+select (select max(x) from t2 where y<=max(t.b)) + row_number() over () from t
+=> ERR 1111 Invalid use of group function
+select a from t order by row_number() over (order by (select max(x) from t2 where y<=t.b), a)
+=> RS 1;2;NULL
+select a from t order by (select max(x) from t2 where y<=t.b) + row_number() over (order by a)
+=> RS 1;2;NULL
+select exists(select 1 from t2 where y=t.b) + row_number() over (order by b) from t
+=> RS 2;2;4
+select (a in (select x from t2 where y=t.b)) + row_number() over (order by b) from t
+=> RS 1;2;NULL
+select (select t.a in (select x from t2 where y=t.b)) + row_number() over (order by b) from t
+=> RS 1;2;NULL
+select (select max(x) from t2 where y<=t1.b) + row_number() over (order by t1.a) from t t1 join t t3 using(a)
+=> RS 2;3
+select (select max(x) from t2 where y<=t3.a) + row_number() over (order by t1.a) from t t1 join t t3 using(a)
+=> RS 2;3
+select (select max(x) from t2 where y<=nosuch) + row_number() over () from t
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+select t.a, (select max(x) from t2 where y<=t.b) + row_number() over (order by t.b) from t group by t.a, t.b
+=> RS 1|3;2|2;NULL|6
+do (1 in (select 1)) + row_number() over ()
+=> ERR 3593 You cannot use the window function 'row_number' in this context.'
+do sum(1)
+## operators_after_a_predicate
+select 1 in (1)+1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 16 near "+1" 
+select 1 in (1,2)*2
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 18 near "*2" 
+select 1 in (1) - 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 17 near "- 1" 
+select 1 in (1) | 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 17 near "| 1" 
+select 1 in (1) div 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 19 near "div 1" 
+select 1 in (1) collate utf8mb4_bin
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near "collate utf8mb4_bin" 
+select 1 like 1 + 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 17 near "+ 1" 
+select 1 like '1' escape '+' + 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 30 near "+ 1" 
+select 1 regexp 1 + 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 19 near "+ 1" 
+select 1 member of ('[1]') + 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 28 near "+ 1" 
+select 1 is null + 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 18 near "+ 1" 
+select 1 is true + 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 18 near "+ 1" 
+select not 1 in (1) + 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 21 near "+ 1" 
+select not 1 + 1
+=> RS 0
+select (not 1) + 1
+=> RS 1
+select ! 1 + 1
+=> RS 1
+select 1 in (1) = 1
+=> RS 1
+select 1 in (1) like 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 20 near "like 1" 
+select 1 in (1) in (1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 18 near "in (1)" 
+select 1 in (1) is null
+=> RS 0
+select 1 in (1) is true
+=> RS 1
+select 1 is true is true
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 19 near "is true" 
+select 1 is null is null
+=> RS 0
+select 1 in (1) and 1
+=> RS 1
+select 1 in (1) || 1
+=> RS 1
+select 1 in (1) xor 1
+=> RS 0
+select 1 between 0 and 2 + 1
+=> RS 1
+select 1 between 0 and 2 in (1)
+=> RS 0
+select 1 = 1 + 1
+=> RS 0
+select 1 = 1 in (1)
+=> RS 1
+select 1 = 1 is null
+=> RS 0
+select 1 + 1 in (2)
+=> RS 1
+select (1 in (1)) + 1
+=> RS 2
+## delete_reads_its_source_first
+create table t(a int, b int)
+create view v as select a from t
+create sequence s
+delete from s
+=> ERR 1105 delete sequence s is not supported now
+delete from s where nosuch=1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+delete from s order by nosuch
+=> ERR 1054 Unknown column 'nosuch' in 'order clause'
+delete from v
+=> ERR 1105 delete view v is not supported now
+delete from v where nosuch=1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+delete from v where b=1
+=> ERR 1054 Unknown column 'b' in 'where clause'
+delete from v order by nosuch
+=> ERR 1054 Unknown column 'nosuch' in 'order clause'
+delete from v where a in (select nosuch from t)
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+delete from v partition(p0) where a=1
+=> ERR 1747 PARTITION () clause on non partitioned table
+delete from v use index(i) where a=1
+=> ERR 1176 Key 'i' doesn't exist in table 'v'
+with v as (select 1 a) delete from v
+=> ERR 1288 The target table v of the DELETE is not updatable
+with v as (select 1 a) delete from v where nosuch=1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+with q as (select nosuch from t) delete from v
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+delete v from v
+=> ERR 1105 delete view v is not supported now
+delete v from v where nosuch=1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+delete nosuch from t where nosuch=1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+delete nosuch from t
+=> ERR 1109 Unknown table 'nosuch' in MULTI DELETE
+## merged_columns_beside_windows
+create table t1(a int, b int)
+create table t2(x int, y int)
+insert into t1 values(1,10),(2,20)
+insert into t2 values(2,1),(3,2)
+select t3.a + row_number() over (order by p.a) from t1 p join t1 t3 using(a)
+=> RS 2;4
+select t3.a, row_number() over (order by t3.a) from t1 p join t1 t3 using(a)
+=> RS 1|1;2|2
+select (select max(x) from t2 where y<=t3.a), row_number() over (order by p.a) from t1 p join t1 t3 using(a)
+=> RS 2|1;3|2
+select (select max(x) from t2 where y<=t3.a) from t1 p join t1 t3 using(a)
+=> RS 2;3
+select (select max(x) from t2 where y<=p.a) + row_number() over (order by p.a) from t1 p join t1 t3 using(a)
+=> RS 3;5
+select (select max(x) from t2 where y<=t3.a) + row_number() over (order by p.a) from t1 p join t1 t3 using(a)
+=> RS 3;5
+select (select max(x) from t2 where y<=t3.a) + row_number() over (order by p.a) from t1 p left join t1 t3 using(a)
+=> RS 3;5
+select (select max(x) from t2 where y<=p.a) + row_number() over (order by t3.a) from t1 p right join t1 t3 using(a)
+=> RS 3;5
+## text_of_bindings
+create table t(a int, b int, c varchar(10), key(a), key(b))
+create table t2(a int)
+create global binding for select * from t order by (select max(a) from t2) using select /*+ use_index(t,a) */ * from t order by (select max(a) from t2)
+create global binding for select group_concat(a order by b='x') from t using select /*+ use_index(t,a) */ group_concat(a order by b='x') from t
+create global binding for select group_concat(a order by (b)) from t using select /*+ use_index(t,b) */ group_concat(a order by (b)) from t
+create global binding for select sum(a) over (partition by (a) order by ((b))) from t using select /*+ use_index(t,b) */ sum(a) over (partition by (a) order by ((b))) from t
+create global binding for with t as (select * from t) select * from t using with t as (select /*+ use_index(t,b) */ * from t) select * from t
+create global binding for select a from t where a = any (select a from t2) using select /*+ use_index(t,a) */ a from t where a = any (select a from t2)
+select original_sql, bind_sql from mysql.bind_info where source='manual' order by original_sql
+=> RS select * from `test` . `t` order by ( select max ( `a` ) from `test` . `t2` )|SELECT /*+ use_index(`t` `a`)*/ * FROM `test`.`t` ORDER BY (SELECT max(`a`) FROM `test`.`t2`);select `a` from `test` . `t` where `a` = any ( select `a` from `test` . `t2` )|SELECT /*+ use_index(`t` `a`)*/ `a` FROM `test`.`t` WHERE `a` = ANY (SELECT `a` FROM `test`.`t2`);select group_concat ( `a` order by `b` = ? separator ? ) from `test` . `t`|SELECT /*+ use_index(`t` `a`)*/ group_concat(`a` ORDER BY `b` = 'x' SEPARATOR ',') FROM `test`.`t`;select group_concat ( `a` order by `b` separator ? ) from `test` . `t`|SELECT /*+ use_index(`t` `b`)*/ group_concat(`a` ORDER BY `b` SEPARATOR ',') FROM `test`.`t`;select sum ( `a` ) `over` ( partition by `a` order by `b` ) from `test` . `t`|SELECT /*+ use_index(`t` `b`)*/ sum(`a`) OVER (PARTITION BY `a` ORDER BY `b`) FROM `test`.`t`;with `t` as ( select * from `test` . `t` ) select * from `t`|WITH `t` AS (SELECT /*+ use_index(`t` `b`)*/ * FROM `test`.`t`) SELECT * FROM `t`
+select * from t order by (select max(a) from t2)
+=> RS 
+select @@last_plan_from_binding
+=> RS 1
+create database other
+use other
+select * from test.t order by (select max(a) from test.t2)
+=> RS 
+select @@last_plan_from_binding
+=> RS 1
+with t as (select * from test.t) select * from t
+=> RS 
+select @@last_plan_from_binding
+=> RS 1
+## text_of_views
+create table t(a int, c varchar(10))
+create view v1 as (with c as (select 1 a) select * from c union select 2) order by 1
+show create view v1
+=> RS v1|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v1` (`a`) AS (WITH `c` AS (SELECT 1 AS `a`) SELECT `c`.`a` AS `a` FROM `c` UNION SELECT 2 AS `2`) ORDER BY 1|utf8mb4|utf8mb4_bin
+create view v2 as ((select a from t) union select 9) order by 1 limit 2
+show create view v2
+=> RS v2|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v2` (`a`) AS ((SELECT `a` AS `a` FROM `test`.`t`) UNION SELECT 9 AS `9`) ORDER BY 1 LIMIT 2|utf8mb4|utf8mb4_bin
+create view v3 as (table t) order by a limit 1
+show create view v3
+=> RS v3|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v3` (`a`, `c`) AS (TABLE `test`.`t`) ORDER BY `a` LIMIT 1|utf8mb4|utf8mb4_bin
+set names latin1
+create view v4 as select a from t order by c='A'
+show create view v4
+=> RS v4|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v4` (`a`) AS SELECT `a` AS `a` FROM `test`.`t` ORDER BY `c`=_LATIN1'A'|latin1|latin1_bin
+create view v5 as select group_concat(a order by c='A') x, sum(a) over (order by c='A') y from t
+show create view v5
+=> RS v5|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v5` (`x`, `y`) AS SELECT GROUP_CONCAT(`a` ORDER BY `c`=_LATIN1'A' SEPARATOR ',') AS `x`,SUM(`a`) OVER (ORDER BY `c`=_LATIN1'A') AS `y` FROM `test`.`t`|latin1|latin1_bin
+## errors_of_names_and_operators
+create table t(a int, u bigint unsigned, c varchar(10) collate utf8mb4_general_ci)
+create table w(a int, c varchar(10) collate utf8mb4_unicode_ci)
+insert into t values(1,18446744073709551615,'a')
+insert into w values(1,'a')
+select c <> all (select c from w) from t
+=> ERR 1267 Illegal mix of collations (utf8mb4_general_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '!='
+select t.c <> w.c from t join w
+=> ERR 1267 Illegal mix of collations (utf8mb4_general_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '!='
+select (select u+1 from t t1) from w
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.u + 1)'
+select u+1 from t
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.u + 1)'
+select * from t join (w join t) on 1=1
+=> ERR 1052 Column 'a' in field list is ambiguous
+drop view `v `
+=> ERR 1103 Incorrect table name 'v '
+create table t(a varchar(70000))
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+explain format='dot' update t set a=1
+=> RS 
+explain format='dot' insert into t values(1,1,'a')
+=> RS 
+## merged_columns_in_subqueries
+create table t1(a int, b int)
+create table t2(x int, y int)
+insert into t1 values(1,10),(2,20)
+insert into t2 values(2,1),(3,2)
+select (select max(x) from t2 where y<=t3.a) from t1 p join t1 t3 using(a)
+=> RS 2;3
+select (select max(x) from t2 where y<=t3.a) from t1 p left join t1 t3 using(a)
+=> RS 2;3
+select (select max(x) from t2 where y<=t3.b) from t1 p join t1 t3 using(a)
+=> RS 3;3
+select a,(select max(x) from t2 where y<=t3.a) from t1 p left join t1 t3 using(a,b)
+=> RS 1|2;2|3
+select 1 from t1 p join t1 t3 using(a) where exists(select 1 from t2 where y=t3.a)
+=> RS 1;1
+select a in (select y from t2 where y<=t3.a) from t1 p join t1 t3 using(a)
+=> RS 1;1
+select t3.a,(select t3.a) from t1 p left join t2 q on p.a=q.x left join t1 t3 using(a)
+=> RS 1|1;2|2
+select (select max(x) from t2 where y<=t3.a),(select min(x) from t2 where y>=t3.a) from t1 p join t1 t3 using(a)
+=> ERR 1054 Unknown column 't3.a' in 'where clause'
+select /*+ no_decorrelate() */ (select max(x) from t2 where y<=t3.a),(select min(x) from t2 where y>=t3.a) from t1 p left join t1 t3 using(a)
+=> ERR 1054 Unknown column 't3.a' in 'where clause'
+select * from t1 p join t1 t3 using(a) join lateral (select x from t2 where y<=t3.a) l
+=> RS 1|10|10|2;2|20|20|2;2|20|20|3
+select * from t1 p join t1 t3 using(a) left join lateral (select max(x) m from t2 where y<=t3.a) l on true
+=> RS 1|10|10|2;2|20|20|3
+select p.b,(select count(*) from t2 where x>t3.a) c from t1 p join t1 t3 using(a) where (select max(y) from t2 where x>=t3.a)>0 order by t3.a desc
+=> ERR 1054 Unknown column 't3.a' in 'where clause'
+select (select (select max(x) from t2 where y<=t3.a)) from t1 p join t1 t3 using(a)
+=> RS 2;3
+## a_varchar_longer_than_its_charset_allows
+create table z(a int, v varchar(10))
+create table t9(a varchar(16384))
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+create table t9(a varchar(16383))
+create table t9b(a varchar(70000)) charset=latin1
+=> ERR 1074 Column length too big for column 'a' (max = 65535); use BLOB or TEXT instead
+create table t9c(a varchar(65535)) charset=latin1
+create table t9d(a varchar(65536) character set latin1)
+=> ERR 1074 Column length too big for column 'a' (max = 65535); use BLOB or TEXT instead
+create table t9e(a varbinary(65536))
+=> ERR 1074 Column length too big for column 'a' (max = 65535); use BLOB or TEXT instead
+create table t9f(a varchar(70000) default 'x')
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+create table t9g(a varchar(70000) primary key)
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+create table t9g(a varchar(70000) not null default null)
+=> ERR 1067 Invalid default value for 'a'
+create table t9g(a int, b varchar(20000), key(b))
+=> ERR 1074 Column length too big for column 'b' (max = 16383); use BLOB or TEXT instead
+create table t9g(b varchar(70000), a int default 'x')
+=> ERR 1074 Column length too big for column 'b' (max = 16383); use BLOB or TEXT instead
+create table t9g(a nvarchar(20000))
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+create table t9g(a char(300))
+=> ERR 1074 Column length too big for column 'a' (max = 255); use BLOB or TEXT instead
+create temporary table t9t(a varchar(70000))
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+alter table z add column b varchar(70000)
+=> ERR 1074 Column length too big for column 'b' (max = 16383); use BLOB or TEXT instead
+alter table z modify v varchar(70000)
+=> ERR 1074 Column length too big for column 'v' (max = 16383); use BLOB or TEXT instead
+alter table z change v w varchar(70000)
+=> ERR 1074 Column length too big for column 'w' (max = 16383); use BLOB or TEXT instead
+alter table z modify v varchar(70000) default 'x'
+=> ERR 1074 Column length too big for column 'v' (max = 16383); use BLOB or TEXT instead
+create table z2(a varchar(20000)) charset=latin1
+alter table z2 convert to charset utf8mb4
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+set sql_mode=''
+create table y(a varchar(70000), b varchar(20000) charset utf8mb4, c varbinary(70000))
+show create table y
+=> RS y|CREATE TABLE `y` (\n  `a` mediumtext DEFAULT NULL,\n  `b` mediumtext DEFAULT NULL,\n  `c` mediumblob DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table z modify v varchar(70000)
+show warnings
+=> RS Warning|1246|Converting column 'v' from VARCHAR to TEXT
+## order_by_subquery_of_a_dropped_sort
+create table t(a int, b int, key(a))
+explain format='plan_tree' select * from (select * from t order by (select 2)) t order by a, b
+=> RS     └─TableDual|root||rows:1;  └─Projection|root||2->Column;  └─TableFullScan|cop[tikv]|table:t|keep order:false, stats:pseudo;ScalarSubQuery|root||Output: ScalarQueryCol#6;Sort|root||test.t.a, test.t.b;└─MaxOneRow|root||;└─TableReader|root||data:TableFullScan
+explain format='plan_tree' select * from t order by (select 2)
+=> RS     └─TableDual|root||rows:1;    └─TableDual|root||rows:1;  └─Projection|root||2->Column;  └─Projection|root||2->Column;ScalarSubQuery|root||Output: ScalarQueryCol#6;ScalarSubQuery|root||Output: ScalarQueryCol#8;TableReader|root||data:TableFullScan;└─MaxOneRow|root||;└─MaxOneRow|root||;└─TableFullScan|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='plan_tree' select * from (select a+1 as x, b from t order by (select 1 from t limit 1)) t order by b
+=> RS           └─IndexFullScan|cop[tikv]|table:t, index:a(a)|keep order:false, stats:pseudo;        └─Limit|cop[tikv]||offset:0, count:1;      └─IndexReader|root||index:Limit;    └─Limit|root||offset:0, count:1;    └─TableFullScan|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─Projection|root||1->Column;  └─TableReader|root||data:TableFullScan;ScalarSubQuery|root||Output: ScalarQueryCol#12;Sort|root||test.t.b;└─MaxOneRow|root||;└─Projection|root||plus(test.t.a, 1)->Column, test.t.b
+insert into t values (1,1),(2,2)
+select * from (select * from t order by (select a from t)) t
+=> ERR 1242 Subquery returns more than 1 row

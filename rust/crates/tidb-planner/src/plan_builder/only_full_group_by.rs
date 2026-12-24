@@ -27,7 +27,6 @@
 //! | [`build_join_func_depend`] | `buildJoinFuncDepend` (:3538) |
 //! | [`extract_single_value_col_names_from_where`] | `extractSingeValueColNamesFromWhere` (:3748) |
 //! | [`inner_from_parentheses_and_unary_plus`] | `getInnerFromParenthesesAndUnaryPlus` |
-//! | [`PlanBuilder::check_order_by_in_distinct_ast`] | `checkOrderByInDistinct`'s AST half (:2445) |
 //!
 //! # Harvest
 //!
@@ -73,7 +72,7 @@
 use std::collections::{HashMap, HashSet};
 
 use tidb_ast::{
-    expression_deep_equal, BinaryOp, Expr, Join, JoinNode, JoinType, SelectField, SelectStmt,
+    expression_deep_equal, BinaryOp, Expr, Join, JoinNode, JoinType, SelectStmt,
     UnaryOp,
 };
 use tidb_datatype::{FieldName, FieldTypeFlags};
@@ -139,25 +138,6 @@ fn err_aggregate_order_non_agg_query(position: usize) -> PlanError {
     PlanError::from(
         tidb_plannererrors::ERR_AGGREGATE_ORDER_NON_AGG_QUERY
             .gen_with_stack_by_args(&[position.into()]),
-    )
-}
-
-/// Go `plannererrors.ErrFieldInOrderNotSelect` (3065).
-fn err_field_in_order_not_select(position: usize, column: &str) -> PlanError {
-    PlanError::from(
-        tidb_plannererrors::ERR_FIELD_IN_ORDER_NOT_SELECT.gen_with_stack_by_args(&[
-            position.into(),
-            column.into(),
-            "DISTINCT".into(),
-        ]),
-    )
-}
-
-/// Go `plannererrors.ErrAggregateInOrderNotSelect` (3066).
-fn err_aggregate_in_order_not_select(position: usize) -> PlanError {
-    PlanError::from(
-        tidb_plannererrors::ERR_AGGREGATE_IN_ORDER_NOT_SELECT
-            .gen_with_stack_by_args(&[position.into(), "DISTINCT".into()]),
     )
 }
 
@@ -312,11 +292,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .gen_with_stack_by_args(&[offender.position.to_string().into()]),
                 ));
             }
-            return Err(err_field_not_in_group_by(
-                offender.position,
-                offender.clause,
-                &qualified_name(offset, names),
-            ));
+            // Go names an ORDER BY offender by its `Expr.Text()`, which no
+            // ORDER BY item has.
+            let column = match offender.clause {
+                Clause::Select => qualified_name(offset, names),
+                Clause::OrderBy => String::new(),
+            };
+            return Err(err_field_not_in_group_by(offender.position, offender.clause, &column));
         }
         Ok(())
     }
@@ -523,10 +505,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // The column must be justified through a key OF ITS OWN TABLE, which
         // is what the qualifier on each probe below enforces.
         let determined = |column_name: &str| {
-            let path = tidb_ast::name_path([
-                name.names.table.original.as_str(),
-                column_name.to_ascii_lowercase().as_str(),
-            ]);
+            let column_name = column_name.to_ascii_lowercase();
+            let path = tidb_ast::name_path(
+                [
+                    name.names.database.original.as_str(),
+                    name.names.table.original.as_str(),
+                    column_name.as_str(),
+                ]
+                .into_iter()
+                .filter(|part| !part.is_empty()),
+            );
             let Some(index) = find_field_name(names, &path) else {
                 return false;
             };
@@ -567,110 +555,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
         has_primary_field && primary_determined
-    }
-
-    /// Go `checkOrderByInDistinct(byItem, idx, expr, p, originalExprs, length)`
-    /// (`logical_plan_builder.go:2445`), on the AST rather than on the built
-    /// expressions.
-    ///
-    /// Go compares the BUILT `expression.Expression` against `projExprs` and
-    /// against the projection's schema columns. Doing so here would need the
-    /// ORDER BY item built against the post-projection plan, which is exactly
-    /// what [`PlanBuilder::build_sort`] does one step later — so this runs on
-    /// the written AST instead, which is `tidb-executor`'s
-    /// `driver/only_full_group_by.rs:403` `check_order_by_in_distinct` and
-    /// which that file's header records as agreeing with every captured case.
-    /// The one thing lost is an ORDER BY item that is a DIFFERENT expression
-    /// with the same built form; that is the permissive side.
-    ///
-    /// # Errors
-    ///
-    /// 3065 for a column the select list does not report, 3066 for an
-    /// aggregate it does not report.
-    pub fn check_order_by_in_distinct_ast(
-        &self,
-        select: &SelectStmt,
-        names: &[FieldName],
-    ) -> Result<(), PlanError> {
-        if !self.only_full_group_by || !select.distinct || select.order_by.is_empty() {
-            return Ok(());
-        }
-        let fields = select.fields.fields();
-        // A wildcard's expansion is not written in the select list, so a field
-        // list containing one cannot be compared item by item.
-        if fields
-            .iter()
-            .any(|field| matches!(field, SelectField::Wildcard(_)))
-        {
-            return Ok(());
-        }
-
-        let mut reported_offsets: HashSet<usize> = HashSet::new();
-        let mut reported_exprs: Vec<&Expr> = Vec::new();
-        let mut reported_names: Vec<&str> = Vec::new();
-        for field in fields {
-            let SelectField::Expr { expr, alias } = field else {
-                continue;
-            };
-            reported_offsets.extend(column_offset(expr, names));
-            reported_exprs.push(inner_from_parentheses_and_unary_plus(expr));
-            match alias {
-                Some(alias) => reported_names.push(alias),
-                None => {
-                    if let Expr::Column(path) = inner_from_parentheses_and_unary_plus(expr) {
-                        reported_names.extend(path.last().map(|part| part.as_str()));
-                    }
-                }
-            }
-        }
-        // A select-list alias is visible in ORDER BY only as the WHOLE item:
-        // `ORDER BY v` resolves to the field aliased `v`, while `ORDER BY v+1`
-        // resolves `v` against the TABLE.
-        let names_a_reported_field = |path: &[tidb_ast::Name]| {
-            matches!(path, [name]
-                if reported_names.iter().any(|reported| super::lower_name_matches(reported, name)))
-        };
-
-        for (index, item) in select.order_by.iter().enumerate() {
-            let expr = inner_from_parentheses_and_unary_plus(&item.expr);
-            // `ORDER BY <n>` names a select field by ordinal.
-            if matches!(expr, Expr::Int(_)) {
-                continue;
-            }
-            let whole_item_is_reported = match expr {
-                Expr::Column(path) => {
-                    column_offset(expr, names)
-                        .is_some_and(|offset| reported_offsets.contains(&offset))
-                        || names_a_reported_field(path)
-                }
-                other => reported_exprs
-                    .iter()
-                    .any(|reported| expression_deep_equal(reported, other)),
-            };
-            if whole_item_is_reported {
-                continue;
-            }
-            for path in bare_columns(expr) {
-                // A name this scope cannot resolve is the column resolver's to
-                // report, with its own error.
-                let Some(offset) = find_field_name(names, &path) else {
-                    continue;
-                };
-                if reported_offsets.contains(&offset) {
-                    continue;
-                }
-                return Err(err_field_in_order_not_select(
-                    index + 1,
-                    &qualified_name(offset, names),
-                ));
-            }
-            // An aggregate reads no bare column of its own, so it reaches here
-            // with nothing collected.
-            if is_exempt(expr) {
-                return Err(err_aggregate_in_order_not_select(index + 1));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1046,12 +930,19 @@ pub fn is_exempt(expr: &Expr) -> bool {
     }
 }
 
+/// Go's `*ast.AggregateFuncExpr`, one an enclosing block evaluates included:
+/// Go leaves it in this block's tree, and this checker asks no owner.
+fn is_aggregate_function(expr: &Expr) -> bool {
+    matches!(expr, Expr::Aggregate { .. } | Expr::GroupConcat { .. })
+        || super::PlanMarker::index_of_kind(expr, super::MarkerKind::CorrelatedAgg).is_some()
+}
+
 /// Whether `expr` contains an aggregate function call (Go's
 /// `*ast.AggregateFuncExpr`), which `any_value` is not.
 fn contains_aggregate_function(expr: &Expr) -> bool {
     let mut found = false;
     super::aggregation::walk_exprs(expr, &mut |node| {
-        if matches!(node, Expr::Aggregate { .. } | Expr::GroupConcat { .. }) {
+        if is_aggregate_function(node) {
             found = true;
             return true;
         }
@@ -1066,7 +957,7 @@ fn contains_aggregate_function(expr: &Expr) -> bool {
 pub fn aggregates_anywhere(expr: &Expr) -> bool {
     let mut found = false;
     super::aggregation::walk_exprs(expr, &mut |node| {
-        if matches!(node, Expr::Aggregate { .. } | Expr::GroupConcat { .. })
+        if is_aggregate_function(node)
             || matches!(node, Expr::Func { name, .. } if name.eq_ignore_ascii_case("any_value"))
         {
             found = true;
@@ -1088,6 +979,8 @@ pub fn bare_columns(expr: &Expr) -> Vec<tidb_ast::NamePath> {
 
 fn collect_bare_columns(expr: &Expr, out: &mut Vec<tidb_ast::NamePath>) {
     super::aggregation::walk_exprs(expr, &mut |node| match node {
+        // An outer block's aggregate, which reads no column of this one.
+        Expr::Column(_) if is_aggregate_function(node) => true,
         Expr::Column(path) => {
             out.push(path.clone());
             true

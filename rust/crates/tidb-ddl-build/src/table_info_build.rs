@@ -2601,7 +2601,8 @@ pub fn process_modify_column_options_of(
     if let Some(staged_default) = staged_default {
         persist_column_default(&name, info, staged_default, context)?;
     }
-    Ok(())
+    crate::column_field_type::check_column_field_length(&info.field_type, &name)
+        .map_err(|error| DdlAdmissionError::from_terror(&error))
 }
 
 /// Go `ProcessModifyColumnOptions`' restore flags for a generated
@@ -3367,6 +3368,8 @@ fn build_column(
     if let Some(staged_default) = staged_default {
         persist_column_default(name, &mut info, staged_default, context)?;
     }
+    crate::column_field_type::check_column_field_length(&info.field_type, name)
+        .map_err(|error| DdlAdmissionError::from_terror(&error))?;
     Ok((info, constraints))
 }
 

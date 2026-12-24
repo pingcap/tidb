@@ -122,7 +122,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 1);
         dual.base.base.set_schema(Some(tidb_expr::schema::Schema::default()));
         let (possible_plan, lowered) =
-            self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut value)?;
+            self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut value, &std::collections::BTreeMap::new())?;
         // A lowered subquery's result is a column marker of the plan it left.
         let mut markers = std::collections::BTreeMap::new();
         if lowered {

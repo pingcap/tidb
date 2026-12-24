@@ -565,9 +565,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if schema.is_empty() {
             return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
         }
+        // Go `buildAnalyzeTable`'s refusals: the planner's catalog answers a
+        // view and a sequence apart from the tables.
+        let (schema_l, name_l) = (tidb_hack::go_to_lower(&schema), tidb_hack::go_to_lower(&name));
+        if self.source.try_find_view(&schema_l, &name_l)?.is_some() {
+            return Err(errorf(format!("analyze view {name} is not supported now")));
+        }
+        if self.source.find_sequence(&schema_l, &name_l).is_some() {
+            return Err(errorf(format!("analyze sequence {name} is not supported now")));
+        }
         let table = self
             .source
-            .try_find_table(&tidb_hack::go_to_lower(&schema), &tidb_hack::go_to_lower(&name))
+            .try_find_table(&schema_l, &name_l)
             .map_err(PlanError::from)?
             .and_then(|table| table.table_info.clone());
         let Some(table_info) = table else {
@@ -592,16 +601,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let use_persisted_options = vars.persist_analyze_options;
         // Construct tasks for each table.
         for tbl in tables {
-            let (is_view, is_sequence) = {
-                let info = tbl.table_info.read();
-                (info.is_view(), info.is_sequence())
-            };
-            if is_view {
-                return Err(errorf(format!("analyze view {} is not supported now", tbl.name)));
-            }
-            if is_sequence {
-                return Err(errorf(format!("analyze sequence {} is not supported now", tbl.name)));
-            }
             // Go master `CheckMViewReadable`.
             crate::util::check_mview_readable(
                 &crate::util::MViewSessionVars::of(self.ctx),

@@ -1,0 +1,65 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Subqueries, set operations, window functions, names and restored text,
+//! against Go's answers (`testdata/query_answers_go.txt`, each section run on
+//! Go master).
+
+use super::sql_kit::*;
+
+go_answers! { "query_answers_go.txt":
+    a_computed_column_is_coercible,
+    a_computed_column_keeps_its_repertoire,
+    a_null_subquery_column,
+    a_rollup_of_one_row,
+    a_view_names_its_sequence,
+    admin_show_slow_columns,
+    admin_statements_on_a_view,
+    aggregates_of_correlated_aggregates,
+    clauses_of_nested_set_operations,
+    default_of_a_merged_column,
+    digests_of_names_that_begin_with_a_digit,
+    do_refuses_window_functions,
+    full_group_by_names_the_database,
+    generated_char_using,
+    group_by_an_in_subquery,
+    hidden_columns_of_using_joins,
+    in_below_a_quantified_operand_keeps_null,
+    insert_refusals,
+    integers_too_large_for_a_position,
+    lateral_on_clause_subqueries,
+    names_in_errors,
+    order_by_a_correlated_subquery,
+    outer_aggregates_in_inner_order_by_and_having,
+    parenthesised_in_lists,
+    parenthesised_queries_and_their_tails,
+    partition_by_a_position,
+    partition_clause_on_a_view,
+    quantified_operands_with_aggregates,
+    range_frames_with_a_computed_interval,
+    split_values_with_a_subquery,
+    subqueries_beside_window_functions,
+    columns_that_order_by_reports,
+    names_of_correlated_columns,
+    quantified_operands_beside_windows,
+    operators_after_a_predicate,
+    delete_reads_its_source_first,
+    merged_columns_beside_windows,
+    text_of_bindings,
+    text_of_views,
+    errors_of_names_and_operators,
+    merged_columns_in_subqueries,
+    a_varchar_longer_than_its_charset_allows,
+    order_by_subquery_of_a_dropped_sort,
+}

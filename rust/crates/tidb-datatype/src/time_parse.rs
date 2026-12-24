@@ -739,7 +739,7 @@ pub fn parse_time_error_text<TZ: TimeZone>(
     let Ok(fields) = parse_datetime_fields(input, fsp, is_float, flags, timezone) else {
         // Go `parseDatetime`: only a digit string of an unknown length is a
         // wrong "time".
-        let (parts, ..) = split_datetime(input);
+        let (parts, ..) = datetime_parts(input, is_float);
         let unknown_length = !is_float && parts.len() == 1 && !matches!(parts[0].len(), 5..=12 | 14);
         return wrong_value_text(if unknown_length { "time" } else { "datetime" }, input);
     };
@@ -847,27 +847,7 @@ fn parse_datetime_fields<'a, TZ: TimeZone>(
     flags: crate::ConversionFlags,
     timezone: &TZ,
 ) -> Result<DatetimeFields<'a>, TimeError> {
-    let (mut parts, mut fraction, mut timezone_suffix, mut truncated) = split_datetime(input);
-    let no_absorb =
-        |parts: &[Cow<'_, str>]| parts.len() > 5 || (parts.len() == 1 && parts[0].len() > 4);
-
-    if !fraction.is_empty() && !is_float && !no_absorb(&parts) {
-        parts.push(Cow::Borrowed(std::mem::take(&mut fraction)));
-    }
-    if let Some(suffix) = &timezone_suffix {
-        if suffix.sign.is_some()
-            && !no_absorb(&parts)
-            && !(suffix.minute.is_some() && !suffix.has_colon)
-        {
-            if let Some(hour) = suffix.hour {
-                parts.push(Cow::Borrowed(hour));
-            }
-            if let Some(minute) = suffix.minute {
-                parts.push(Cow::Borrowed(minute));
-            }
-            timezone_suffix = None;
-        }
-    }
+    let (parts, fraction, timezone_suffix, mut truncated) = datetime_parts(input, is_float);
 
     let mut fields = [0_i32; 6];
     let hhmmss;
@@ -1013,6 +993,36 @@ fn scan_time_arg(part: &str) -> Result<i32, TimeError> {
 }
 
 type DateParts<'a> = SmallVec<[Cow<'a, str>; 7]>;
+
+/// Go `parseDatetime`'s parts: a fraction or a timezone the date and time are
+/// too short for is one more part of them.
+fn datetime_parts(
+    input: &str,
+    is_float: bool,
+) -> (DateParts<'_>, &str, Option<TimezoneParts<'_>>, bool) {
+    let (mut parts, mut fraction, mut timezone_suffix, truncated) = split_datetime(input);
+    let no_absorb =
+        |parts: &[Cow<'_, str>]| parts.len() > 5 || (parts.len() == 1 && parts[0].len() > 4);
+
+    if !fraction.is_empty() && !is_float && !no_absorb(&parts) {
+        parts.push(Cow::Borrowed(std::mem::take(&mut fraction)));
+    }
+    if let Some(suffix) = &timezone_suffix {
+        if suffix.sign.is_some()
+            && !no_absorb(&parts)
+            && !(suffix.minute.is_some() && !suffix.has_colon)
+        {
+            if let Some(hour) = suffix.hour {
+                parts.push(Cow::Borrowed(hour));
+            }
+            if let Some(minute) = suffix.minute {
+                parts.push(Cow::Borrowed(minute));
+            }
+            timezone_suffix = None;
+        }
+    }
+    (parts, fraction, timezone_suffix, truncated)
+}
 
 fn split_datetime(input: &str) -> (DateParts<'_>, &str, Option<TimezoneParts<'_>>, bool) {
     let mut value = input;

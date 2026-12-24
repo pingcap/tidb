@@ -38,6 +38,33 @@ impl<'sql> Parser<'sql> {
         offset > 0 && self.is_query_start_at(offset)
     }
 
+    /// Whether the parentheses that open here hold a query rather than an
+    /// expression: from the innermost pair out, each one must be followed by
+    /// the next `)`, or by the tail or set operator of the query around it.
+    /// `((SELECT 1) UNION SELECT 2)` does, `((SELECT 1) + 1)` does not.
+    pub(crate) fn starts_subquery(&self) -> bool {
+        let depth = self.open_parens_len();
+        if depth == 0 || !self.is_query_start_at(depth) {
+            return false;
+        }
+        (1..depth).rev().all(|level| {
+            self.matching_paren_offset(level).is_some_and(|close| {
+                self.is_op_at(close + 1, ")")
+                    || [
+                        kw::ORDER,
+                        kw::LIMIT,
+                        kw::OFFSET,
+                        kw::FETCH,
+                        kw::UNION,
+                        kw::EXCEPT,
+                        kw::INTERSECT,
+                    ]
+                    .into_iter()
+                    .any(|keyword| self.is_kw_at(close + 1, keyword))
+            })
+        })
+    }
+
     pub(crate) fn parse_statement(&mut self) -> PResult<Stmt> {
         self.skip_semicolons();
         if self.is_kw(kw::SLOW) {

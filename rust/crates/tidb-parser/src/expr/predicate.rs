@@ -23,34 +23,16 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_predicate(&mut self, left: Expr, not: bool) -> PResult<Expr> {
         if self.is_kw(kw::IN) {
             self.advance();
-            // `IN (SELECT ...)` / `IN (WITH ... SELECT ...)` is a
-            // subquery; otherwise a value list — see the `"(" =>` prefix
-            // arm's own doc (this crate's other widened lookahead) for
-            // why only this position and that one need the extra `WITH`
-            // check. Unlike scalar and `ANY`/`ALL` positions, this one
-            // parses via `parse_select_or_setopr` directly instead —
-            // confirmed via `godump restore` that `x IN (SELECT ...
-            // UNION SELECT ...)` is real, additive grammar. `EXISTS` has
-            // its own `parse_query_subquery` path for the same set-operation
-            // shape; scalar and `ANY`/`ALL` remain `SelectStmt`-only here.
-            if self.is_op("(") && self.is_query_start_at(1) {
-                self.advance(); // (
-                let start = self.peek().offset;
-                let subquery = if self.is_kw(kw::WITH) {
-                    self.parse_with_select()?
-                } else {
-                    self.parse_select_or_setopr()?
-                };
-                let end = self.peek().offset;
-                let mut subquery = tidb_ast::NodeBox::new(subquery);
-                if end > start {
-                    let (encoding, text) = self.source_text(&self.source[start..end]);
-                    subquery.set_text(encoding, text);
-                }
-                self.expect_op(")")?;
+            // `IN ((SELECT ...))` is a list of one subquery, as in Go, whose
+            // rewriter reads it as `IN (SELECT ...)`.
+            let one_wrapped = self.open_parens_len() > 1
+                && self
+                    .matching_paren_offset(1)
+                    .is_some_and(|close| self.is_op_at(close + 1, ")"));
+            if self.starts_subquery() && !one_wrapped {
                 return Ok(Expr::InSubquery {
                     expr: Box::new(left),
-                    subquery,
+                    subquery: self.parse_query_subquery()?,
                     not,
                 });
             }
@@ -74,9 +56,8 @@ impl<'sql> Parser<'sql> {
             // LikeEscapeOpt`, and `pkg/parser/expr_parser.go`'s
             // `parseLikeExpr` renders that as `parseExpression(precUnary)`
             // with the note "precUnary excludes all binary arithmetic/
-            // bitwise operators". So a binary operator after the pattern
-            // applies to the WHOLE predicate: `'a' LIKE 'a' + 0` is
-            // `('a' LIKE 'a') + 0`, not `'a' LIKE ('a' + 0)`.
+            // bitwise operators". A binary operator after the pattern has no
+            // place in the grammar: `'a' LIKE 'a' + 0` is a syntax error.
             let pattern = self.parse_expr(prec::UNARY)?;
             let escape = self.parse_opt_escape_clause()?;
             Ok(Expr::Like {

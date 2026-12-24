@@ -418,13 +418,15 @@ impl Session {
         Ok(self.statement_resource_group(&stmt).into_owned())
     }
 
-    /// Go `Compile` and `runStmt` for one `SET` statement: `buildSet` (its
-    /// values rewritten, subqueries evaluated), `CheckPrivilege` over the
-    /// visit infos -- SYSTEM_VARIABLES_ADMIN for GLOBAL/INSTANCE,
-    /// RESTRICTED_VARIABLES_ADMIN under SEM -- so a denied assignment leaves
-    /// the earlier ones unapplied, then `SetExecutor`.
-    #[inline(never)] // seldom run: kept out of its hot caller
-    fn run_set_stmt(&mut self, set: &tidb_ast::SetStmt) -> Result<(), DriverError> {
+    /// Go `Compile` of one `SET` statement: `buildSet` (its values rewritten,
+    /// subqueries evaluated) and `CheckPrivilege` over the visit infos --
+    /// SYSTEM_VARIABLES_ADMIN for GLOBAL/INSTANCE, RESTRICTED_VARIABLES_ADMIN
+    /// under SEM -- so a denied assignment leaves the earlier ones unapplied.
+    pub(crate) fn plan_set(
+        &mut self,
+        set: &tidb_ast::SetStmt,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<tidb_planner::common_plans::Set, DriverError> {
         // Go's `rewriteSystemVariable` reads a system variable while the
         // value is built: `SET @@x = 7, @y = @@x` stores the OLD `@@x`.
         let mut set = set.clone();
@@ -436,15 +438,23 @@ impl Session {
                 variable.value = self.bind_variables_in(&variable.value)?;
             }
         }
+        let database = self.current_database().to_owned();
+        let (plan, visits) = self.with_catalog_retrieving(ctx, |catalog| {
+            tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx)
+        })?;
+        self.check_visit_infos(&visits)?;
+        Ok(plan)
+    }
+
+    /// Go `Compile` and `runStmt` for one `SET` statement: [`Self::plan_set`],
+    /// then `SetExecutor`.
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn run_set_stmt(&mut self, set: &tidb_ast::SetStmt) -> Result<(), DriverError> {
         // Go `ResetContextOfStmt`'s `default` branch (SET is none of its
         // cases): `WithIgnoreTruncateErr(true)`, so a truncation in a value
         // is neither an error nor a warning.
         let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
-        let database = self.current_database().to_owned();
-        let (plan, visits) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::driver::plan_set_stmt(&set, catalog, &database, &ctx)
-        })?;
-        self.check_visit_infos(&visits)?;
+        let plan = self.plan_set(set, &ctx)?;
         // Go `ResetContextOfStmt`'s `sc.StmtType = "Set"` for this statement.
         self.vars.stmt_type_is_set = true;
         let result = tidb_executor::set::execute_set(self, &ctx, &plan);
@@ -791,7 +801,7 @@ impl Session {
 
     /// Substitutes variables in a standalone expression, such as a `SET`
     /// value, through the same complete visitor a query uses.
-    fn bind_variables_in(&mut self, expr: &tidb_ast::Expr) -> Result<tidb_ast::Expr, DriverError> {
+    pub(crate) fn bind_variables_in(&mut self, expr: &tidb_ast::Expr) -> Result<tidb_ast::Expr, DriverError> {
         let mut bound = expr.clone();
         let mut binder = VariableBinder {
             session: self,
@@ -818,18 +828,24 @@ impl Session {
     /// including after an execution error.
     ///
     pub(crate) fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
+        let from_cached_plan = std::mem::take(&mut self.hints_from_cached_plan);
         let Some(hints) = statement_hints(stmt) else {
             return Ok(());
         };
         if hints.is_empty() {
             return Ok(());
         }
-        self.apply_hints(stmt, hints)
+        self.apply_hints(stmt, hints, from_cached_plan)
     }
 
     /// [`Self::apply_set_var_hints`] of a statement that carries hints.
     #[inline(never)] // seldom run: kept out of its hot caller
-    fn apply_hints(&mut self, stmt: &Stmt, hints: &tidb_ast::HintList) -> Result<(), DriverError> {
+    fn apply_hints(
+        &mut self,
+        stmt: &Stmt,
+        hints: &tidb_ast::HintList,
+        from_cached_plan: bool,
+    ) -> Result<(), DriverError> {
         let current_database = self.vars.current_db.clone();
         let (mut stmt_hints, _, warnings) = {
             let catalog = self.lock_catalog()?;
@@ -855,13 +871,17 @@ impl Session {
                 REPLICA_READ_FOLLOWER,
             )
         };
-        for warning in warnings {
-            self.append_sql_warning(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                warning.code,
-                warning.message,
-                warning.identity,
-            ));
+        // Go takes a cached plan's hints from the entry (`StmtHints`), whose
+        // parse warned when the plan was built.
+        if !from_cached_plan {
+            for warning in warnings {
+                self.append_sql_warning(tidb_context::SqlWarn::from_error(
+                    tidb_context::WarningLevel::Warning,
+                    warning.code,
+                    warning.message,
+                    warning.identity,
+                ));
+            }
         }
         let set_vars = std::mem::take(&mut stmt_hints.set_vars);
         self.stmt_hints = stmt_hints;
@@ -996,11 +1016,24 @@ impl Session {
     /// statement that DOES write a LIMIT is left alone, even one asking for
     /// more rows than the cap, and `SELECT ... INTO OUTFILE` is excluded.
     pub(crate) fn try_add_extra_limit(&self, stmt: &mut Stmt) {
-        let cap = self.vars.select_limit();
-        if cap == u64::MAX || self.vars.restricted_sql {
-            return;
+        if let Some(cap) = self.extra_limit() {
+            add_extra_limit(stmt, cap);
         }
-        add_extra_limit(stmt, cap);
+    }
+
+    /// [`Self::try_add_extra_limit`] of a retained statement.
+    pub(crate) fn with_extra_limit<'a>(&self, stmt: &'a Stmt) -> std::borrow::Cow<'a, Stmt> {
+        let mut stmt = std::borrow::Cow::Borrowed(stmt);
+        if let Some(cap) = self.extra_limit() {
+            add_extra_limit(stmt.to_mut(), cap);
+        }
+        stmt
+    }
+
+    /// The `LIMIT` that `sql_select_limit` adds to a statement without one.
+    fn extra_limit(&self) -> Option<u64> {
+        let cap = self.vars.select_limit();
+        (cap != u64::MAX && !self.vars.restricted_sql).then_some(cap)
     }
 }
 

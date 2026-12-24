@@ -676,7 +676,9 @@ fn apply_zero_date(
         converted,
         was_invalid,
         ctx.date_modes(),
-        ctx.strict(),
+        // Go `mode.HasStrictMode() && !ignoreErr`, over the session's mode
+        // and not the statement's error levels.
+        ctx.strict_sql_mode() && !ctx.ignore_err(),
     );
     let wrong_value_for = |value: &Datum| {
         tidb_datatype::types_errors::ERR_WRONG_VALUE

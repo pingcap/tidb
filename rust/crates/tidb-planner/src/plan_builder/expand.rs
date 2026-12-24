@@ -308,19 +308,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         replace_grouping_expr(expr, block)
     }
 
-    /// [`Self::replace_grouping_func`] over every `ByItems` of an already-built
-    /// sort, which is where `buildSortWithCheck` (`:2424`) applies it.
-    #[must_use]
-    pub fn replace_grouping_func_in_sort(&self, plan: LogicalPlan) -> LogicalPlan {
-        let LogicalPlan::Sort(mut sort) = plan else {
-            return plan;
-        };
-        for item in &mut sort.by_items {
-            item.expr = self.replace_grouping_func(item.expr.clone());
-        }
-        LogicalPlan::Sort(sort)
-    }
-
     /// Go `implicitProjectGroupingSetCols(projSchema, projNames, projExprs)`
     /// (`logical_plan_builder.go:1734`): a grouping column the select list did
     /// not project is projected ANYWAY, then `gid` and `gpos`.

@@ -91,8 +91,12 @@ fn parse_size(size: &str, binary: bool) -> Result<i64, String> {
     } else {
         (&size[..=separator], &size[separator + 1..])
     };
-    let mut value = parse_go_float(number).map_err(|_| format!("invalid size: '{size}'"))?;
-    if !value.is_finite() || value < 0.0 {
+    let mut value =
+        parse_go_float(number).map_err(|()| format!("strconv.ParseFloat: parsing {number:?}: invalid syntax"))?;
+    if value.is_infinite() {
+        return Err(format!("strconv.ParseFloat: parsing {number:?}: value out of range"));
+    }
+    if value.is_nan() || value < 0.0 {
         return Err(format!("invalid size: '{size}'"));
     }
     if suffix.is_empty() {

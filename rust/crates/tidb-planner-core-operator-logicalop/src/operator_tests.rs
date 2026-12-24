@@ -840,11 +840,17 @@ fn join_keys_come_from_the_equal_conditions() {
 /// join the parent's request, and each column is routed to its side.
 #[test]
 fn join_extract_used_cols_routes_by_child_schema() {
-    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let side = |id, ids: &[i64]| {
+        let mut base = BaseLogicalPlan::with_id(id, "TableDual", 0);
+        base.base.set_schema(Some(schema(ids)));
+        LogicalPlan::TableDual(Box::new(super::LogicalTableDual { base, row_count: 1 }))
+    };
+    let mut base = BaseLogicalPlan::default();
+    base.set_children(vec![side(1, &[1, 2, 3]), side(2, &[11, 12])]);
+    let mut join = LogicalJoin::new(base, LogicalJoinType::Inner);
     join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     join.other_conditions = vec![eq(col_expr(2), col_expr(12))];
-    let (left, right) =
-        join.extract_used_cols(&[column(3)], &schema(&[1, 2, 3]), &schema(&[11, 12]));
+    let (left, right) = join.extract_used_cols(&[column(3)]);
     assert_eq!(
         left.iter().map(|c| c.unique_id).collect::<Vec<_>>(),
         vec![3, 1, 2]
@@ -2280,7 +2286,7 @@ fn apply_widens_the_outer_used_set_by_its_correlated_cols() {
     let mut la = apply(LogicalJoinType::Inner);
     la.cor_cols = vec![cor(11), cor(12)];
     let mut left_cols = vec![column(1)];
-    assert_eq!(la.widen_outer_used_cols(&mut left_cols), 2);
+    la.widen_outer_used_cols(&mut left_cols);
     assert_eq!(
         left_cols.iter().map(|c| c.unique_id).collect::<Vec<_>>(),
         vec![1, 11, 12]

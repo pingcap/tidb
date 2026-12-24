@@ -180,6 +180,16 @@ impl SessionVars {
         let Some(definition) = crate::sysvar::get_sys_var(name) else {
             return Ok(());
         };
+        // Go `Validate` checks the scope first and runs nothing after a
+        // refusal, which the store that follows reports.
+        let in_scope = match scope {
+            crate::sysvar::SCOPE_SESSION => definition.has_session_scope(),
+            crate::sysvar::SCOPE_GLOBAL => definition.has_global_scope() || definition.has_instance_scope(),
+            _ => definition.has_instance_scope(),
+        };
+        if !in_scope || definition.is_read_only() {
+            return Ok(());
+        }
         let cx = SetVarsContext {
             vars: self,
             scope,
@@ -194,18 +204,9 @@ impl SessionVars {
             }
         }
         // A closure's own refusal (Go `Validation` returning an error) is the
-        // statement's, once Go's `validateScope` would have admitted the
-        // scope; a scope or type refusal is reported by the store that
-        // follows, which checks them in Go's order.
+        // statement's; a type refusal is reported by the store that follows.
         if let Err(error @ (crate::sysvar::ValidationError::SqlError(_) | crate::sysvar::ValidationError::Refused(_))) = &validated {
-            let in_scope = match scope {
-                crate::sysvar::SCOPE_SESSION => definition.has_session_scope(),
-                crate::sysvar::SCOPE_GLOBAL => definition.has_global_scope(),
-                _ => definition.has_instance_scope(),
-            };
-            if in_scope && !definition.read_only {
-                return Err(validation_var_error(name, value, error.clone()));
-            }
+            return Err(validation_var_error(name, value, error.clone()));
         }
         // Go `SetGlobalFromHook`, which `SetGlobalSysVar` and
         // `SetInstanceSysVar` both run on the validated value before it is

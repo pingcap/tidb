@@ -211,6 +211,10 @@ pub struct PreprocessorReturn {
     pub table_names: TableNames,
     /// Whether a table reference reads `AS OF TIMESTAMP`.
     pub has_as_of: bool,
+    /// Whether the walk reached a table inside or after a SELECT, wherever
+    /// the SELECT stands (Go `handleTableName` under `stmtTp == TypeSelect`,
+    /// which asks the stale-read processor for the statement's timestamp).
+    pub select_reads_table: bool,
     /// Go `preprocessor.varsReadonly`: the user variables a SELECT reads and
     /// the statement never assigns, lowercased as the session stores them.
     pub readonly_user_vars: std::collections::HashSet<String>,
@@ -276,7 +280,68 @@ pub fn preprocess_in_prepare(
     handle_table_name(stmt, ctx.current_db())
         .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
     pin_prepared_multi_delete_targets(stmt, ctx.current_db());
+    // A query or a write resolves its tables while its plan is built, and a
+    // stale read in the schema of its timestamp.
+    let builds_its_tables = match stmt {
+        Stmt::Query(_) => true,
+        Stmt::Dml(dml) => matches!(
+            **dml,
+            tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+        ),
+        _ => false,
+    };
+    if !builds_its_tables && !result.has_as_of {
+        prepared_tables_by_name(stmt, ctx)?;
+    }
     Ok(result)
+}
+
+/// Go `handleTableName`'s `tableByName` over a statement being prepared: each
+/// table it names has to exist, whichever plan the statement gets. ALTER TABLE
+/// and CREATE INDEX set `inCreateOrDropTable` at PREPARE, and the statements
+/// Go's `Enter` does not descend into resolve nothing.
+fn prepared_tables_by_name(stmt: &Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
+    use tidb_ast::{AdminStmt, DdlStmt, DmlStmt};
+    let mut inner = stmt;
+    while let Stmt::Admin(admin) = inner {
+        inner = match &**admin {
+            AdminStmt::Explain(explain) => match explain.statement() {
+                Some(target) => target,
+                None => return Ok(()),
+            },
+            AdminStmt::Trace(trace) => &trace.statement,
+            AdminStmt::CreateBinding(_) | AdminStmt::DropBinding(_) => return Ok(()),
+            _ => break,
+        };
+    }
+    if matches!(inner, Stmt::Ddl(ddl) if matches!(**ddl, DdlStmt::AlterTable(_) | DdlStmt::CreateIndex(_))) {
+        return Ok(());
+    }
+    // Go `stmtType()`, for the account that holds no privilege on the table.
+    let verb = match inner {
+        Stmt::Dml(dml) => match &**dml {
+            DmlStmt::Insert(_) => "INSERT",
+            DmlStmt::Update(_) => "UPDATE",
+            DmlStmt::Delete(_) => "DELETE",
+            DmlStmt::ImportInto(_) => "IMPORT INTO",
+            _ => "SELECT",
+        },
+        Stmt::Admin(admin) => match &**admin {
+            AdminStmt::Show(_) => "SHOW",
+            AdminStmt::PurgeMaterializedViewLog(_) => "ALTER",
+            _ => "SELECT",
+        },
+        Stmt::Ddl(ddl) => match &**ddl {
+            DdlStmt::CreateMaterializedViewLog(_) => "CREATE",
+            DdlStmt::AlterMaterializedViewLog(_) => "ALTER",
+            DdlStmt::DropMaterializedViewLog(_) => "DROP",
+            _ => "SELECT",
+        },
+        _ => "SELECT",
+    };
+    resolve_ctx_table_names(inner)
+        .iter()
+        .try_for_each(|path| ctx.table_by_name(path, verb))
 }
 
 /// Go `generateNewPlan`'s `preparedMultiDeleteDBKey` and
@@ -469,6 +534,7 @@ impl Preprocessor<'_> {
             [schema, table] => (schema.as_str(), table.as_str()),
             _ => return,
         };
+        self.result.select_reads_table |= matches!(self.stmt_tp, StmtType::Select);
         self.result
             .table_names
             .push((go_to_lower(schema), go_to_lower(table)));
@@ -619,6 +685,8 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
             }
         } else if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
             self.stmt_tp = StmtType::Insert;
+            // Go's walk reaches the target after the SELECT.
+            self.result.select_reads_table |= insert.source.is_some();
             // Go `node.Columns`: the column list, or a SET form's targets.
             let columns: Vec<&str> = insert
                 .columns
@@ -1377,30 +1445,10 @@ pub fn handle_table_name<N: Visitable>(node: &mut N, current_db: &str) -> Result
                 if !self.scope.contains(&table_ref.name) {
                     self.pin(&mut table_ref.name);
                 }
-            } else if let Some(insert) = node.downcast_mut::<tidb_ast::InsertStmt>() {
-                self.pin(&mut insert.table);
-            } else if let Some(import) = node.downcast_mut::<tidb_ast::ImportIntoStmt>() {
-                self.pin(&mut import.table);
-            } else if let Some(distribute) = node.downcast_mut::<tidb_ast::DistributeTableStmt>() {
-                self.pin(&mut distribute.table);
-            } else if let Some(create) = node.downcast_mut::<tidb_ast::CreateTableStmt>() {
-                self.pin(&mut create.name);
-            } else if let Some(create) = node.downcast_mut::<tidb_ast::CreateViewStmt>() {
-                self.pin(&mut create.name);
-            } else if let Some(create) = node.downcast_mut::<tidb_ast::CreateSequenceStmt>() {
-                self.pin(&mut create.name);
-            } else if let Some(drop) = node.downcast_mut::<tidb_ast::DropTableStmt>() {
-                for name in &mut drop.names {
-                    self.pin(name);
-                }
-            } else if let Some(alter) = node.downcast_mut::<tidb_ast::AlterTableStmt>() {
-                self.pin(&mut alter.name);
-            } else if let Some(create) = node.downcast_mut::<tidb_ast::CreateIndexStmt>() {
-                self.pin(&mut create.table);
-            } else if let Some(drop) = node.downcast_mut::<tidb_ast::DropIndexStmt>() {
-                self.pin(&mut drop.table);
-            } else if let Some(split) = node.downcast_mut::<tidb_ast::SplitRegionStmt>() {
-                self.pin(&mut split.table);
+            } else if let Some(tidb_ast::Expr::TableName(sequence)) = node.downcast_mut::<tidb_ast::Expr>() {
+                self.pin(sequence);
+            } else {
+                statement_table_names(node, &mut |path| self.pin(path));
             }
             false
         }
@@ -1424,41 +1472,120 @@ pub fn handle_table_name<N: Visitable>(node: &mut N, current_db: &str) -> Result
     Ok(())
 }
 
-/// The table names Go's preprocessor leaves in a statement's
-/// `resolve.Context` (`GetTableNames`), as written: `handleTableName`
-/// (`pkg/planner/core/preprocess.go:1757`) records every `*ast.TableName` it
-/// leaves except a CTE's, and records none while `inCreateOrDropTable` or
-/// `inRepairTable` is set -- CREATE TABLE / VIEW / SEQUENCE, DROP TABLE /
-/// VIEW / SEQUENCE, RENAME TABLE, an ALTER TABLE that renames the table or
-/// adds a foreign key (`resolveAlterTableStmt`), a BRIE statement and ADMIN
-/// REPAIR TABLE. FLASHBACK TABLE, RECOVER TABLE and OPTIMIZE TABLE hold
-/// names Go's `Accept` never visits.
-#[must_use]
-pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
-    use tidb_ast::{AdminCheckStmt, AdminStmt, AlterTableAction, DdlStmt, DmlStmt};
-    struct Names {
-        scope: CteScope,
-        names: Vec<tidb_ast::NamePath>,
-    }
-    impl Visitor for Names {
-        fn enter(&mut self, node: &mut dyn Any) -> bool {
-            self.scope.enter(node);
-            if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
-                if !self.scope.contains(&table_ref.name) {
-                    self.names.push(table_ref.name.clone());
+/// Every `*ast.TableName` a statement node holds by itself, in Go's `Accept`
+/// order: what `handleTableName` meets besides the FROM clause's tables,
+/// which are [`tidb_ast::TableRef`] nodes of their own. Nothing for any
+/// other node. Go never visits the names of FLASHBACK TABLE, RECOVER TABLE
+/// and OPTIMIZE TABLE; a multi-table DELETE's targets are matched against
+/// its FROM.
+fn statement_table_names(node: &mut dyn Any, visit: &mut dyn FnMut(&mut tidb_ast::NamePath)) {
+    use tidb_ast::{
+        AdminCheckStmt, AdminStmt, AlterPartitionAction, AlterTableAction, DdlStmt, DmlStmt,
+    };
+    if let Some(insert) = node.downcast_mut::<tidb_ast::InsertStmt>() {
+        visit(&mut insert.table);
+    } else if let Some(create) = node.downcast_mut::<tidb_ast::CreateTableStmt>() {
+        visit(&mut create.name);
+        if let Some(like) = &mut create.like_table {
+            visit(like);
+        }
+    } else if let Some(create) = node.downcast_mut::<tidb_ast::CreateViewStmt>() {
+        visit(&mut create.name);
+    } else if let Some(ddl) = node.downcast_mut::<DdlStmt>() {
+        match ddl {
+            DdlStmt::AlterView(alter) => visit(&mut alter.name),
+            DdlStmt::DropTable(drop) => drop.names.iter_mut().for_each(visit),
+            DdlStmt::DropView { names, .. } => names.iter_mut().for_each(visit),
+            DdlStmt::RenameTable(rename) => {
+                for (old, new) in &mut rename.pairs {
+                    visit(old);
+                    visit(new);
                 }
-            } else if let Some(insert) = node.downcast_mut::<tidb_ast::InsertStmt>() {
-                self.names.push(insert.table.clone());
             }
-            false
+            DdlStmt::AlterTable(alter) => {
+                visit(&mut alter.name);
+                for action in &mut alter.actions {
+                    match action {
+                        AlterTableAction::RenameTable { new_name } => visit(new_name),
+                        AlterTableAction::Partition(AlterPartitionAction::Exchange { table, .. }) => {
+                            visit(table);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            DdlStmt::CreateIndex(create) => visit(&mut create.table),
+            DdlStmt::DropIndex(drop) => visit(&mut drop.table),
+            DdlStmt::TruncateTable(table) => visit(table),
+            DdlStmt::LockTables(locks) => locks.iter_mut().for_each(|lock| visit(&mut lock.table)),
+            DdlStmt::CleanupTableLock(cleanup) => cleanup.tables.iter_mut().for_each(visit),
+            DdlStmt::RepairTable(repair) => visit(&mut repair.table),
+            DdlStmt::FlashbackToTimestamp(flashback) => flashback.tables.iter_mut().for_each(visit),
+            DdlStmt::CreateSequence(create) => visit(&mut create.name),
+            DdlStmt::AlterSequence(alter) => visit(&mut alter.name),
+            DdlStmt::DropSequence(drop) => drop.names.iter_mut().for_each(visit),
+            DdlStmt::CreateMaskingPolicy(create) => visit(&mut create.table),
+            DdlStmt::CreateMaterializedView(create) => visit(&mut create.view_name),
+            DdlStmt::AlterMaterializedView(alter) => visit(&mut alter.view_name),
+            DdlStmt::DropMaterializedView(drop) => visit(&mut drop.view_name),
+            DdlStmt::CreateMaterializedViewLog(create) => visit(&mut create.table),
+            DdlStmt::AlterMaterializedViewLog(alter) => visit(&mut alter.table),
+            DdlStmt::DropMaterializedViewLog(drop) => visit(&mut drop.table),
+            _ => {}
         }
-
-        fn leave(&mut self, node: &mut dyn Any) -> bool {
-            self.scope.leave(node);
-            true
+    } else if let Some(admin) = node.downcast_mut::<AdminStmt>() {
+        match admin {
+            AdminStmt::Brie(brie) => brie.tables.iter_mut().for_each(visit),
+            AdminStmt::Flush(flush) => {
+                if let tidb_ast::FlushStmtType::Tables { tables, .. } = &mut flush.target {
+                    tables.iter_mut().for_each(visit);
+                }
+            }
+            AdminStmt::CompareMaterializedView(compare) => {
+                visit(&mut compare.view_name);
+                if let Some(output) = &mut compare.output_table {
+                    visit(output);
+                }
+            }
+            AdminStmt::RefreshMaterializedView(refresh) => visit(&mut refresh.view_name),
+            AdminStmt::PurgeMaterializedViewLog(purge) => visit(&mut purge.table),
+            AdminStmt::AnalyzeTable(analyze) => analyze.tables.iter_mut().for_each(visit),
+            AdminStmt::AnalyzeIncremental(analyze) => analyze.tables.iter_mut().for_each(visit),
+            AdminStmt::AdminCheck(check) => match &mut **check {
+                AdminCheckStmt::Table { tables } => tables.iter_mut().for_each(visit),
+                AdminCheckStmt::Index { table, .. } => visit(table),
+            },
+            AdminStmt::AdminChecksum(checksum) => checksum.tables.iter_mut().for_each(visit),
+            AdminStmt::AdminRecoverIndex(index) | AdminStmt::AdminCleanupIndex(index) => {
+                visit(&mut index.table);
+            }
+            AdminStmt::ShowNextRowId(show) => visit(&mut show.table),
+            AdminStmt::CreateStatistics(create) => visit(&mut create.table),
+            AdminStmt::DropStats(drop) => drop.tables.iter_mut().for_each(visit),
+            AdminStmt::LockStats(lock) | AdminStmt::UnlockStats(lock) => {
+                lock.tables.iter_mut().for_each(|table| visit(&mut table.name));
+            }
+            AdminStmt::CompactTable(compact) => visit(&mut compact.table),
+            AdminStmt::SplitRegion(split) => visit(&mut split.table),
+            AdminStmt::Show(show) => show.table.iter_mut().for_each(visit),
+            _ => {}
+        }
+    } else if let Some(dml) = node.downcast_mut::<DmlStmt>() {
+        match dml {
+            DmlStmt::ImportInto(import) => visit(&mut import.table),
+            DmlStmt::LoadData(load) => visit(&mut load.table),
+            DmlStmt::DistributeTable(distribute) => visit(&mut distribute.table),
+            _ => {}
         }
     }
-    let mut names = Vec::new();
+}
+
+/// Go's `inCreateOrDropTable` and `inRepairTable` flags: the statements whose
+/// tables may not exist, which `handleTableName` does not look up. An ALTER
+/// TABLE is one when it renames the table or adds a foreign key
+/// (`resolveAlterTableStmt`).
+fn in_create_or_drop_table(stmt: &Stmt) -> bool {
+    use tidb_ast::{AdminStmt, AlterTableAction, DdlStmt};
     match stmt {
         Stmt::Ddl(ddl) => match &**ddl {
             DdlStmt::CreateTable(_)
@@ -1470,77 +1597,66 @@ pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
             | DdlStmt::CreateSequence(_)
             | DdlStmt::DropSequence(_)
             | DdlStmt::RepairTable(_)
-            // Go master: `inCreateOrDropTable` for these materialized view
-            // statements.
+            // Go master: these materialized view statements too.
             | DdlStmt::CreateMaterializedView(_)
             | DdlStmt::DropMaterializedView(_)
-            | DdlStmt::AlterMaterializedView(_) => return names,
-            DdlStmt::AlterTable(alter) => {
-                if alter.actions.iter().any(|action| {
-                    matches!(
-                        action,
-                        AlterTableAction::RenameTable { .. } | AlterTableAction::AddForeignKey(_)
-                    )
-                }) {
-                    return names;
-                }
-                names.push(alter.name.clone());
-            }
-            DdlStmt::CreateIndex(create) => names.push(create.table.clone()),
-            DdlStmt::DropIndex(drop) => names.push(drop.table.clone()),
-            DdlStmt::TruncateTable(table) => names.push((**table).clone()),
-            DdlStmt::LockTables(locks) => names.extend(locks.iter().map(|lock| lock.table.clone())),
-            DdlStmt::AlterSequence(alter) => names.push(alter.name.clone()),
-            DdlStmt::CleanupTableLock(cleanup) => names.extend(cleanup.tables.iter().cloned()),
-            DdlStmt::CreateMaterializedViewLog(create) => names.push(create.table.clone()),
-            DdlStmt::DropMaterializedViewLog(drop) => names.push(drop.table.clone()),
-            DdlStmt::AlterMaterializedViewLog(alter) => names.push(alter.table.clone()),
-            _ => {}
+            | DdlStmt::AlterMaterializedView(_) => true,
+            DdlStmt::AlterTable(alter) => alter.actions.iter().any(|action| {
+                matches!(
+                    action,
+                    AlterTableAction::RenameTable { .. } | AlterTableAction::AddForeignKey(_)
+                )
+            }),
+            _ => false,
         },
         Stmt::Admin(admin) => match &**admin {
-            AdminStmt::Brie(_) | AdminStmt::CompareMaterializedView(_) => return names,
-            AdminStmt::RefreshMaterializedView(refresh)
-                if refresh.mode == tidb_ast::RefreshMaterializedViewMode::CompleteOutOfPlace =>
-            {
-                return names;
+            AdminStmt::Brie(brie) => brie.kind == tidb_ast::BrieKind::Restore,
+            AdminStmt::CompareMaterializedView(_) => true,
+            AdminStmt::RefreshMaterializedView(refresh) => {
+                refresh.mode == tidb_ast::RefreshMaterializedViewMode::CompleteOutOfPlace
             }
-            AdminStmt::RefreshMaterializedView(refresh) => names.push(refresh.view_name.clone()),
-            AdminStmt::PurgeMaterializedViewLog(purge) => names.push(purge.table.clone()),
-            AdminStmt::AnalyzeTable(analyze) => names.extend(analyze.tables.iter().cloned()),
-            AdminStmt::AdminCheck(check) => match &**check {
-                AdminCheckStmt::Table { tables } => names.extend(tables.iter().cloned()),
-                AdminCheckStmt::Index { table, .. } => names.push(table.clone()),
-            },
-            AdminStmt::AdminChecksum(checksum) => names.extend(checksum.tables.iter().cloned()),
-            AdminStmt::AdminRecoverIndex(index) | AdminStmt::AdminCleanupIndex(index) => {
-                names.push(index.table.clone());
-            }
-            AdminStmt::ShowNextRowId(show) => names.push(show.table.clone()),
-            AdminStmt::DropStats(drop) => names.extend(drop.tables.iter().cloned()),
-            AdminStmt::LockStats(lock) | AdminStmt::UnlockStats(lock) => {
-                names.extend(lock.tables.iter().map(|table| table.name.clone()));
-            }
-            AdminStmt::CompactTable(compact) => names.push(compact.table.clone()),
-            AdminStmt::SplitRegion(split) => names.push(split.table.clone()),
-            AdminStmt::Show(show) => names.extend(show.table.clone()),
-            _ => {}
+            _ => false,
         },
-        Stmt::Dml(dml) => match &**dml {
-            DmlStmt::ImportInto(import) => names.push(import.table.clone()),
-            DmlStmt::LoadData(load) => names.push(load.table.clone()),
-            DmlStmt::DistributeTable(distribute) => names.push(distribute.table.clone()),
-            _ => {}
-        },
-        Stmt::Query(_) | Stmt::Session(_) => {}
+        _ => false,
     }
-    let mut collector = Names {
-        scope: CteScope::default(),
-        names,
-    };
-    stmt.clone().accept(&mut collector);
-    collector.names
 }
 
+/// The table names Go's preprocessor leaves in a statement's
+/// `resolve.Context` (`GetTableNames`), as written: `handleTableName`
+/// (`pkg/planner/core/preprocess.go:2240`) records every `*ast.TableName` it
+/// meets except a CTE's, and records none in a statement whose tables may
+/// not exist ([`in_create_or_drop_table`]).
+#[must_use]
+pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
+    #[derive(Default)]
+    struct Names {
+        scope: CteScope,
+        names: Vec<tidb_ast::NamePath>,
+    }
+    impl Visitor for Names {
+        fn enter(&mut self, node: &mut dyn Any) -> bool {
+            self.scope.enter(node);
+            if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
+                if !self.scope.contains(&table_ref.name) {
+                    self.names.push(table_ref.name.clone());
+                }
+            } else {
+                statement_table_names(node, &mut |path| self.names.push(path.clone()));
+            }
+            false
+        }
+
+        fn leave(&mut self, node: &mut dyn Any) -> bool {
+            self.scope.leave(node);
+            true
+        }
+    }
+    let mut collector = Names::default();
+    if !in_create_or_drop_table(stmt) {
+        stmt.clone().accept(&mut collector);
+    }
+    collector.names
+}
 
 /// Go `preprocessor.resolveShowStmt` (`pkg/planner/core/preprocess.go:2028`)
 /// and the `handleTableName` the preprocessor then runs on `Table`: a SHOW
@@ -1676,6 +1792,12 @@ pub fn check_ddl_grammar(stmt: &Stmt, strict: bool) -> Result<(), MysqlError> {
         }
         DdlStmt::DropSequence(drop) => {
             for path in &drop.names {
+                check_table_name(path_name(path))?;
+            }
+            Ok(())
+        }
+        DdlStmt::DropView { names, .. } => {
+            for path in names {
                 check_table_name(path_name(path))?;
             }
             Ok(())

@@ -214,7 +214,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ast::{Expr, JoinNode, Limit, SelectField, SelectStmt, TableRef};
 use tidb_datatype::{
-    Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, FieldTypeFlags,
+    FieldName, FieldNameMetadata, FieldType, FieldTypeCode, FieldTypeFlags,
     IdentifierMetadata, SessionTimeZone,
 };
 use tidb_expression_aggregation::ByItems;
@@ -939,9 +939,9 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// What Go's `buildSelect` writes back into each `*ast.SelectStmt` under
     /// `canExpandAST`, keyed by the statement's `QueryBlockOffset`.
     pub(crate) expanded_selects: BTreeMap<i32, create_view::ExpandedSelect>,
-    /// Under `canExpandAST`, the aggregate each `MarkerKind::CorrelatedAgg`
-    /// slot replaced in a subquery's AST, by slot.
-    pub(crate) expanded_correlated_aggs: BTreeMap<usize, Expr>,
+    /// The aggregate each `MarkerKind::CorrelatedAgg` slot replaced in a
+    /// subquery's AST, by slot.
+    pub(crate) replaced_correlated_aggs: BTreeMap<usize, Expr>,
     /// Go `SessionVars.StmtCtx.InExplainStmt`: an EXPLAIN builds the
     /// statement, so each expanded view needs SHOW VIEW
     /// (`BuildDataSourceFromView`).
@@ -986,6 +986,78 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
 /// columns from which `buildProjection` indexes the input names. Below it,
 /// scanning the names for each field is cheaper than building the index.
 const PROJ_NAME_INDEX_THRESHOLD: usize = 32;
+
+/// Go `ColumnName.Match`: whether `field` is a column written as a name of
+/// `source`, whose parts it may leave out.
+fn field_is_column(field: &ProjectionField, source: &FieldName) -> bool {
+    let Expr::Column(path) = &field.expr else {
+        return false;
+    };
+    let (database, table, column) = match path.as_slice() {
+        [column] => (None, None, column),
+        [table, column] => (None, Some(table), column),
+        [database, table, column] => (Some(database), Some(table), column),
+        _ => return false,
+    };
+    lower_name_matches(&source.names.column.lower, column)
+        && table.is_none_or(|table| lower_name_matches(&source.names.table.lower, table))
+        && database
+            .is_none_or(|database| lower_name_matches(&source.names.database.lower, database))
+}
+
+/// Go `ast.PositionExpr` of a by-item: the 1-based position it names and the
+/// text an unknown one is reported as.
+///
+/// Go's `parseByItems` makes one of every literal it holds as an int64
+/// (`TRUE` and `FALSE` are 1 and 0; a larger integer is a value), and
+/// `itemTransformer` of a parameter marker that is the whole item. The
+/// marker's value is read by `GetIntFromConstant`, through its string form:
+/// one that is no integer there, NULL included, is a value.
+pub(crate) fn item_position(expr: &Expr) -> Option<(usize, String)> {
+    let position = |value: i64| usize::try_from(value).unwrap_or(usize::MAX);
+    match expr {
+        Expr::Int(digits) => digits.parse().ok().map(|value| (position(value), digits.to_string())),
+        Expr::Bool(value) => Some((usize::from(*value), i32::from(*value).to_string())),
+        Expr::ParamMarker { state, .. } => state.read(|state| {
+            let value = state.value.as_ref()?.downcast_ref::<tidb_datatype::Datum>()?;
+            // `GetStringFromConstant`: NULL is no position.
+            let text = value.sql_string().ok()?;
+            Some((position(text.parse().ok()?), "?".to_owned()))
+        }),
+        _ => None,
+    }
+}
+
+/// [`item_position`] of a GROUP BY item, or of one in GROUP_CONCAT's ORDER BY,
+/// where only a non-negative integer parameter is one
+/// (`canParamMarkerBePositionExpr`).
+pub(crate) fn grouping_item_position(expr: &Expr) -> Option<(usize, String)> {
+    if matches!(expr, Expr::ParamMarker { .. }) {
+        crate::point_get_plan::get_uint_from_node(expr)?;
+    }
+    item_position(expr)
+}
+
+/// Go `positionToScalarFunc`: the column of `schema` a position names. A
+/// hidden one -- an expression index's, which `expandGenerateColumn` may have
+/// projected -- is unknown.
+pub(crate) fn position_column(
+    schema: &Schema,
+    (position, text): (usize, String),
+    clause: &str,
+) -> Result<Column, PlanError> {
+    position
+        .checked_sub(1)
+        .and_then(|index| schema.columns.get(index))
+        .filter(|column| !column.is_hidden)
+        .cloned()
+        .ok_or_else(|| {
+            PlanError::from(
+                tidb_plannererrors::ERR_UNKNOWN_COLUMN
+                    .gen_with_stack_by_args(&[text.into(), clause.to_owned().into()]),
+            )
+        })
+}
 
 /// Go `rewriterNames`: the names an expression rewriter over `plan` resolves
 /// column references against first. Go reads a join's `FullNames` when the
@@ -1154,7 +1226,7 @@ pub struct PlanScopeResolver<'a> {
     /// Go `FindFieldName`'s errNonUniq side-channel: the Option-only resolve
     /// contract cannot raise, so an ambiguous path records its written name
     /// here and the rewrite caller swaps the 1054 fall-through for 1052.
-    ambiguous_column: std::cell::RefCell<Option<String>>,
+    ambiguous_column: std::cell::RefCell<Option<Vec<tidb_ast::Name>>>,
     /// Go `preserveMaskingDependencies` with `b.maskingSources`.
     masking_sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>,
     /// The builder's [`PlanBuilder::pending_state_writes`], which
@@ -1383,8 +1455,8 @@ impl<'a> PlanScopeResolver<'a> {
         if self.ambiguous_column.borrow().is_some() {
             return;
         }
-        if let Some(display) = field_name_ambiguity(names, path) {
-            *self.ambiguous_column.borrow_mut() = Some(display);
+        if field_name_ambiguity(names, path).is_some() {
+            *self.ambiguous_column.borrow_mut() = Some(path.to_vec());
         }
     }
 
@@ -2048,7 +2120,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             is_create_view: false,
             renaming_view_name: None,
             expanded_selects: BTreeMap::new(),
-            expanded_correlated_aggs: BTreeMap::new(),
+            replaced_correlated_aggs: BTreeMap::new(),
             in_explain_stmt: false,
             in_explain_analyze_stmt: false,
             explain_non_evaled_sub_query: false,
@@ -2203,7 +2275,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                     Some(index) => &names[index],
                     None => {
                         return Err(EvalError::UnknownColumnInClause(
-                            path.last().map(ToString::to_string).unwrap_or_default(),
+                            path.join("."),
                             "field list",
                         ))
                     }
@@ -2517,6 +2589,18 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         plan: &LogicalPlan,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<Expression, PlanError> {
+        let rewritten = self.rewrite_operand_with_plan(expr, plan, markers)?;
+        check_not_multi_column_row(&rewritten)?;
+        Ok(rewritten)
+    }
+
+    /// [`Self::rewrite_scalar_with_plan`] for an operand, which may be a row.
+    fn rewrite_operand_with_plan(
+        &self,
+        expr: &Expr,
+        plan: &LogicalPlan,
+        markers: &BTreeMap<MarkerKind, Vec<Column>>,
+    ) -> Result<Expression, PlanError> {
         // The plan's own names, not a copy: the projection name index covers
         // only the slice it was built over.
         let empty;
@@ -2544,9 +2628,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             markers,
         );
         self.rewriting_over_union_all.set(over_union_all);
-        let rewritten = rewritten?;
-        check_not_multi_column_row(&rewritten)?;
-        Ok(rewritten)
+        rewritten
     }
 
     /// Go `ftsNativeViable` for one matched column: its table has an
@@ -2673,11 +2755,15 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         match rewrite_expr_resolved(expr, &resolver) {
             Ok(rewritten) => Ok(rewritten),
             Err(EvalError::UnknownColumnInClause(column, _))
-                if resolver.ambiguous_column.borrow().as_deref() == Some(column.as_str()) =>
+                if resolver.ambiguous_column.borrow().as_ref().is_some_and(|path| path.join(".") == column) =>
             {
+                // Go `ErrAmbiguous.GenWithStackByArgs(v.Name, ...)`: the name
+                // without its qualifier.
+                let path = resolver.ambiguous_column.take().unwrap_or_default();
+                let name = path.last().map_or("", |name| name.as_str());
                 Err(PlanError::from(
                     tidb_plannererrors::ERR_AMBIGUOUS
-                        .gen_with_stack_by_args(&[column.into(), "field list".into()]),
+                        .gen_with_stack_by_args(&[name.into(), "field list".into()]),
                 ))
             }
             Err(error) => Err(PlanError::from(error)),
@@ -2885,11 +2971,26 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// `handleScalarSubquery`, integrated into the SELECT builder. Each
     /// scalar subquery is planned with the current plan as its enclosing
     /// scope, replaced by the Apply output column, and the resulting logical
-    /// Apply becomes the next expression sibling's input.
+    /// Apply becomes the next expression sibling's input. `markers` bind what
+    /// the caller already took out of `expr` (aggregates, hidden ORDER BY
+    /// columns, window results).
     fn lower_scalar_subqueries(
         &mut self,
         plan: LogicalPlan,
         expr: &mut Cow<'_, Expr>,
+        markers: &BTreeMap<MarkerKind, Vec<Column>>,
+    ) -> Result<(LogicalPlan, bool), PlanError> {
+        self.lower_scalar_subqueries_below(plan, expr, markers, false)
+    }
+
+    /// [`Self::lower_scalar_subqueries`]; `below_expression` says that `expr`
+    /// is an operand, so no `IN` in it decides a filter by itself.
+    fn lower_scalar_subqueries_below(
+        &mut self,
+        plan: LogicalPlan,
+        expr: &mut Cow<'_, Expr>,
+        caller_markers: &BTreeMap<MarkerKind, Vec<Column>>,
+        below_expression: bool,
     ) -> Result<(LogicalPlan, bool), PlanError> {
         // An expression without a subquery has nothing to lower.
         if !window::has_subquery(expr) {
@@ -2905,6 +3006,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             /// whether it keeps its argument in observable state (`.1`, Go
             /// `enterMaskingStateWrite`).
             connectives: Vec<(bool, bool)>,
+            markers: &'builder BTreeMap<MarkerKind, Vec<Column>>,
         }
 
         impl<S: TableSource, C: Columns> tidb_ast::Visitor for Lowerer<'_, '_, S, C> {
@@ -3000,22 +3102,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 // (`(select c1 from t2 limit 1) = any (select c1 from t1)`).
                 let rewritten_left = match &form {
                     Form::Compare { left, .. } | Form::In { left, .. } => {
-                        let mut left = Cow::Borrowed(&**left);
-                        match self.builder.lower_scalar_subqueries(outer, &mut left) {
-                            Ok((lowered, _)) => outer = lowered,
-                            Err(error) => {
-                                self.error = Some(error);
-                                return true;
+                        match self.builder.rewrite_quantified_left(outer, left, self.markers) {
+                            Ok((lowered, left)) => {
+                                outer = lowered;
+                                Some(left)
                             }
-                        }
-                        let (schema, names) = snapshot_schema_and_names(&outer);
-                        let mut markers = BTreeMap::new();
-                        markers.insert(MarkerKind::Column, schema.columns.clone());
-                        match self
-                            .builder
-                            .rewrite_scalar(&left, &schema, &names, &markers)
-                        {
-                            Ok(left) => Some(left),
                             Err(error) => {
                                 self.error = Some(error);
                                 return true;
@@ -3234,12 +3325,17 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             }
         }
 
+        let mut connectives = Vec::with_capacity(16);
+        if below_expression {
+            connectives.push((false, false));
+        }
         let mut lowerer = Lowerer {
             builder: self,
             plan: Some(plan),
             error: None,
             changed: false,
-            connectives: Vec::with_capacity(16),
+            connectives,
+            markers: caller_markers,
         };
         let value_ctx = lowerer.builder.mask_scalar_subquery_value;
         use tidb_ast::Visitable as _;
@@ -3282,7 +3378,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         let saved_clause = self.cur_clause;
         self.cur_clause = ClauseCode::FieldList;
         let mut scratch = Self::clause_scratch(expr);
-        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch);
+        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch, &BTreeMap::new());
         if let Cow::Owned(rewritten) = scratch {
             *expr = rewritten;
         }
@@ -3296,15 +3392,27 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// `LogicalTableDual`, so an uncorrelated subquery in it is planned and
     /// evaluated (`handleScalarSubquery`) rather than refused.
     pub fn rewrite_ast_expr_with_plan_ctx(&mut self, expr: &Expr) -> Result<Expression, PlanError> {
-        let dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
-        let saved_clause = self.cur_clause;
-        self.cur_clause = ClauseCode::Expression;
-        let mut expr = Self::clause_scratch(expr);
-        let rewritten = self
-            .lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut expr)
-            .and_then(|(plan, _)| self.rewrite_scalar_with_plan(&expr, &plan, &BTreeMap::new()));
+        let saved_clause = std::mem::replace(&mut self.cur_clause, ClauseCode::Expression);
+        let mock_table_plan = self.columnless_dual();
+        let rewritten = self.rewrite_over_mock_table_plan(expr, mock_table_plan);
         self.cur_clause = saved_clause;
         rewritten
+    }
+
+    /// Go `b.rewrite(ctx, expr, mockTablePlan, nil, true)`: a statement's own
+    /// value, such as SPLIT's or SET CONFIG's, under the clause being built.
+    pub fn rewrite_over_mock_table_plan(&mut self, expr: &Expr, mock_table_plan: LogicalPlan) -> Result<Expression, PlanError> {
+        let mut expr = Self::clause_scratch(expr);
+        let (plan, _) = self.lower_scalar_subqueries(mock_table_plan, &mut expr, &BTreeMap::new())?;
+        self.rewrite_scalar_with_plan(&expr, &plan, &BTreeMap::new())
+    }
+
+    /// Go `logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())`.
+    pub(super) fn columnless_dual(&self) -> LogicalPlan {
+        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
+        // Go `LogicalSchemaProducer.Schema()` is an empty schema until one is set.
+        dual.base.base.set_schema(Some(Schema::default()));
+        LogicalPlan::TableDual(Box::new(dual))
     }
 
     /// Go `buildSelection`'s "If there is condition which is always false,
@@ -3333,7 +3441,16 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         query: &tidb_ast::QueryStmt,
         subquery_ctx: SubQueryCtx,
     ) -> Result<(LogicalPlan, u64), PlanError> {
-        let (outer_schema, outer_names) = snapshot_schema_and_names(outer);
+        // Go `rewriterSchemaAndNames`: a USING/NATURAL join's subqueries read
+        // the columns it merged away too.
+        let full = match outer {
+            LogicalPlan::Join(_) => from::join_full_schema(outer),
+            _ => None,
+        };
+        let (outer_schema, outer_names) = match full {
+            Some((schema, names)) => (std::sync::Arc::new(schema.clone()), std::sync::Arc::new(names.to_vec())),
+            None => snapshot_schema_and_names(outer),
+        };
         self.outer_schemas.push(outer_schema);
         self.outer_names.push(outer_names);
         // Go `buildSubquery`: "set it to nil, otherwise, inner qb will use
@@ -3416,7 +3533,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         Ok((inner, hint_flags))
     }
 
-    /// The left operand of a filter-context quantified comparison or IN, as
+    /// The left operand of a quantified comparison or IN, as
     /// Go's rewriter visits it before the subquery: a subquery inside it is
     /// lowered against `outer` first, and the operand is rewritten over the
     /// plan that lowering leaves.
@@ -3427,15 +3544,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, Expression), PlanError> {
         let mut left = Self::clause_scratch(left);
-        let (outer, lowered) = self.lower_scalar_subqueries(outer, &mut left)?;
-        let (schema, names) = snapshot_schema_and_names(&outer);
-        let rewritten = if lowered {
-            let mut markers = markers.clone();
-            markers.insert(MarkerKind::Column, schema.columns.clone());
-            self.rewrite_scalar(&left, &schema, &names, &markers)?
-        } else {
-            self.rewrite_scalar(&left, &schema, &names, markers)?
-        };
+        let (outer, _) = self.lower_scalar_subqueries_below(outer, &mut left, markers, true)?;
+        // A column marker is a position in the plan the operand reads.
+        let mut markers = markers.clone();
+        markers.insert(
+            MarkerKind::Column,
+            outer.schema().map(|schema| schema.columns.clone()).unwrap_or_default(),
+        );
+        let rewritten = self.rewrite_operand_with_plan(&left, &outer, &markers)?;
         Ok((outer, rewritten))
     }
 
@@ -3844,6 +3960,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.append_select_visit(&db_name, &view.view_name);
             // Go's preprocessor puts every table name in the resolve context.
             self.resolve_table_name(table_ref, &view.db_info, &view.table_info);
+            if !table_ref.partitions.is_empty() {
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
+                        .gen_with_stack_by_args(&[]),
+                ));
+            }
             // Go `getPossibleAccessPaths` runs before the view branch, and a
             // view has no index: an SQL index hint naming one is an error.
             if let Some(index) = table_ref.hints.iter().flat_map(|hint| &hint.indexes).next() {
@@ -4787,7 +4909,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // then `SplitCNFItems` splits the built expression; the second
             // subsumes the first once every conjunct is built.
             let mut scratch = Self::clause_scratch(conjunct);
-            let (next, lowered_scalar) = self.lower_scalar_subqueries(plan, &mut scratch)?;
+            let (next, lowered_scalar) = self.lower_scalar_subqueries(plan, &mut scratch, markers)?;
             plan = next;
             hide_rewrite_columns(&mut plan, len_before);
             // Rule 3: both snapshots are taken before `plan` moves anywhere.
@@ -4918,97 +5040,34 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `buildProjectionField(ctx, p, field, expr)`
-    /// (`logical_plan_builder.go:1535`): the output NAME one select field
-    /// produces.
-    fn projection_field_name(
-        field: &ProjectionField,
-        names: &[FieldName],
-        resolved_index: Option<usize>,
-        correlated: bool,
-    ) -> FieldName {
-        if field.column_reference && correlated {
-            if let Expr::Column(path) = &field.expr {
-                let mut name =
-                    FieldName::new(FieldNameMetadata {
-                        column: IdentifierMetadata::new(field.alias.as_deref().unwrap_or_else(
-                            || path.last().map(|part| part.as_str()).unwrap_or_default(),
-                        )),
-                        ..FieldNameMetadata::default()
-                    });
-                name.hidden = field.hidden;
-                return name;
-            }
-        }
-        // `:1537` "Field is a column reference": the origin names survive, and
-        // only `ColName` takes the alias. Go tests the field's AST node
-        // (`innerNode.(*ast.ColumnNameExpr)`), not the rewritten expression:
-        // an aggregate field's rewritten `expr` is an `Expr::Column` marker
-        // too, but Go names it from the field text.
-        if let (true, Some(index)) = (field.column_reference, resolved_index) {
-            if let Expr::Column(path) = &field.expr {
-                let matches_path = |name: &FieldName| {
-                    let column = lower_name_matches(
-                        &name.names.column.lower,
-                        path.last().map(|part| part.as_str()).unwrap_or_default(),
-                    );
-                    let table = path.len() < 2
-                        || lower_name_matches(&name.names.table.lower, &path[path.len() - 2]);
-                    let database = path.len() < 3
-                        || lower_name_matches(&name.names.database.lower, &path[path.len() - 3]);
-                    column && table && database
-                };
-                if let Some(origin) = names.iter().find(|name| matches_path(name)) {
-                    let mut name = origin.clone();
-                    // Go `buildProjectionFieldNameFromColumns`: `ColName` is
-                    // the alias, else the column AS WRITTEN
-                    // (`colNameField.Name.Name`), not the declared spelling.
-                    name.names.column = IdentifierMetadata::new(
-                        field
-                            .alias
-                            .as_deref()
-                            .or_else(|| path.last().map(|part| part.as_str()))
-                            .unwrap_or_default(),
-                    );
-                    name.redundant = false;
-                    name.hidden = field.hidden;
-                    return name;
-                }
-                if path.len() >= 2 {
-                    let table = &path[path.len() - 2];
-                    let column = path.last().expect("column path is non-empty");
-                    let mut metadata = FieldNameMetadata {
-                        column: IdentifierMetadata::new(column.as_str()),
-                        table: IdentifierMetadata::new(table.as_str()),
-                        original_table: IdentifierMetadata::new(table.as_str()),
-                        original_column: IdentifierMetadata::new(column.as_str()),
-                        ..FieldNameMetadata::default()
-                    };
-                    if path.len() >= 3 {
-                        metadata.database = IdentifierMetadata::new(path[path.len() - 3].as_str());
+    /// (`logical_plan_builder.go:1689`): the output NAME one select field
+    /// produces, `built` being its expression over `plan`.
+    fn projection_field_name(field: &ProjectionField, plan: &LogicalPlan, built: &Expression) -> FieldName {
+        // Go tests the field's AST node (`innerNode.(*ast.ColumnNameExpr)`):
+        // an aggregate field's expression is an `Expr::Column` marker here,
+        // which Go names from the field's text.
+        if let (true, Expr::Column(path)) =
+            (field.column_reference, inner_from_parentheses_and_unary_plus(&field.expr))
+        {
+            let origin = match built {
+                Expression::Column(column) => Some(
+                    // "The column maybe the one from join's redundant part."
+                    match plan.schema().and_then(|schema| usize::try_from(schema.column_index(column)).ok()) {
+                        Some(index) => plan.output_names().get(index),
+                        None => from::find_col_from_natural_using_join(plan, column),
                     }
-                    let mut name = FieldName {
-                        names: metadata,
-                        ..FieldName::default()
-                    };
-                    if let Some(alias) = &field.alias {
-                        name.names.column = IdentifierMetadata::new(alias);
-                    }
-                    name.hidden = field.hidden;
-                    return name;
-                }
-            }
-            if let Some(origin) = names.get(index) {
-                let mut name = origin.clone();
-                if let Some(alias) = &field.alias {
-                    name.names.column = IdentifierMetadata::new(alias);
-                } else if let Expr::Column(path) = &field.expr {
-                    if let Some(written) = path.last() {
-                        name.names.column = IdentifierMetadata::new(written.as_str());
-                    }
-                }
-                name.redundant = false;
-                name.hidden = field.hidden;
-                return name;
+                    .map(|name| name.names.clone())
+                    .unwrap_or_default(),
+                ),
+                Expression::CorrelatedColumn(_) => Some(FieldNameMetadata::default()),
+                _ => None,
+            };
+            if let Some(origin) = origin {
+                let written = path.last().map_or("", |name| name.as_str());
+                return FieldName::new(FieldNameMetadata {
+                    column: IdentifierMetadata::new(field.alias.as_deref().unwrap_or(written)),
+                    ..origin
+                });
             }
         }
         // `:1560` otherwise the name is the alias, else the field's own SOURCE
@@ -5020,12 +5079,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .or_else(|| field.default_name.clone())
             .or_else(|| field.text.clone())
             .unwrap_or_else(|| field.expr.restore());
-        let mut name = FieldName::new(FieldNameMetadata {
+        FieldName::new(FieldNameMetadata {
             column: IdentifierMetadata::new(&column_name),
             ..FieldNameMetadata::default()
-        });
-        name.hidden = field.hidden;
-        name
+        })
     }
 
     /// Go `buildProjection`'s wildcard pass (`:1790`), plus the per-field
@@ -5078,18 +5135,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         plan: &LogicalPlan,
     ) -> Result<Vec<ProjectionField>, PlanError> {
         let (schema, names) = snapshot_schema_and_names(plan);
-        let full = match plan {
-            LogicalPlan::Join(join) => join
-                .full_schema
-                .as_ref()
-                .map(|schema| (schema, join.full_names.as_slice())),
-            LogicalPlan::Apply(apply) => apply
-                .join
-                .full_schema
-                .as_ref()
-                .map(|schema| (schema, apply.join.full_names.as_slice())),
-            _ => None,
-        };
+        let full = from::join_full_schema(plan);
         let mut expanded = Vec::with_capacity(fields.fields().len());
         for (index, field) in fields.fields().iter().enumerate() {
             match field {
@@ -5158,14 +5204,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         fields: &mut Vec<ProjectionField>,
         source_names: &[FieldName],
         source_full_names: Option<&[FieldName]>,
+        outer_names: &[std::sync::Arc<Vec<FieldName>>],
     ) -> Result<Vec<Expr>, PlanError> {
         let old_len = fields.len();
+        let mut unknown = None;
         let mut resolved = Vec::with_capacity(items.len());
         for item in items {
             let mut expr = item.expr.clone();
-            // A bare integer is a POSITION, handled by `build_sort` against
+            // A position is handled by `build_sort` against
             // the projection's own schema; leave it alone here.
-            if Self::order_by_position(&expr).is_some() {
+            if item_position(&expr).is_some() {
                 resolved.push(expr);
                 continue;
             }
@@ -5210,6 +5258,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             find_field_name(full, path).map(|index| &full[index])
                         })
                     else {
+                        // Neither the source's, nor a select field's, nor an
+                        // enclosing block's: Go names the column as written.
+                        let known = matches!(path.as_slice(), [name] if PlanMarker::decode(name).is_some())
+                            || !matches!(
+                                aggregation::resolve_from_select_fields(path, &fields[..old_len], false),
+                                Ok(None)
+                            )
+                            || field_name_ambiguity(source_names, path).is_some()
+                            || outer_names.iter().any(|names| {
+                                find_field_name(names, path).is_some()
+                                    || field_name_ambiguity(names, path).is_some()
+                            });
+                        if !known {
+                            unknown.get_or_insert_with(|| path.join("."));
+                        }
                         return true;
                     };
                     // Go `resolveFromPlan`: reuse a select field only when its
@@ -5235,10 +5298,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     marker::substitute(node, PlanMarker::new(MarkerKind::OrderBy, index));
                     return true;
                 }
+                // A subquery stays in the item: `buildSort` builds it over the
+                // projection, whose hidden fields carry what it reads.
                 if !aggregation::is_aggregate_call(node)
                     && !matches!(
                         node,
-                        Expr::Window { .. } | Expr::Subquery(_) | Expr::Exists { .. }
+                        Expr::Window { .. }
                     )
                 {
                     // GO's buildSort keeps a plain-function order-by term as an
@@ -5286,6 +5351,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 marker::substitute(node, PlanMarker::new(MarkerKind::OrderBy, index));
                 true
             });
+            if let Some(name) = unknown {
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_UNKNOWN_COLUMN
+                        .gen_with_stack_by_args(&[name.into(), "order clause".into()]),
+                ));
+            }
             resolved.push(expr);
         }
         Ok(resolved)
@@ -5298,22 +5369,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// order by i_brand_id`, q19/q71) and is still reused rather than
     /// duplicated by an auxiliary column.
     fn find_column_field(source: &FieldName, fields: &[ProjectionField]) -> Option<usize> {
-        fields.iter().position(|field| {
-            let Expr::Column(path) = &field.expr else {
-                return false;
-            };
-            let (database, table, column) = match path.as_slice() {
-                [column] => (None, None, column),
-                [table, column] => (None, Some(table), column),
-                [database, table, column] => (Some(database), Some(table), column),
-                _ => return false,
-            };
-            lower_name_matches(&source.names.column.lower, column)
-                && table.is_none_or(|table| lower_name_matches(&source.names.table.lower, table))
-                && database.is_none_or(|database| {
-                    lower_name_matches(&source.names.database.lower, database)
-                })
-        })
+        fields.iter().position(|field| field_is_column(field, source))
     }
 
     /// Go `buildProjection(ctx, p, fields, mapper, windowMapper, ...)`
@@ -5378,10 +5434,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
         let mut plan = plan;
-        let (_, initial_names) = snapshot_schema_and_names(&plan);
-        // Go `b.allNames = append(b.allNames, p.OutputNames())` (`:1782`),
-        // which `evalDefaultExpr` later searches.
-        self.all_names.push(initial_names);
 
         // Go `buildProjection` creates `proj := LogicalProjection{...}.Init(...)`
         // BEFORE it rewrites the select fields, so the projection's plan id
@@ -5410,7 +5462,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // Apply into the projection's child. Each later field is
                 // rewritten against that updated child.
                 let plan_len = plan.schema().map_or(0, Schema::len);
-                let (mut next_plan, _) = self.lower_scalar_subqueries(plan, &mut scratch)?;
+                let (mut next_plan, _) = self.lower_scalar_subqueries(plan, &mut scratch, markers)?;
                 hide_rewrite_columns(&mut next_plan, plan_len);
                 plan = next_plan;
                 // Only a field carrying a column marker (an ORDER BY / HAVING
@@ -5449,17 +5501,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 rewritten?
             };
             let built = self.replace_grouping_func(built);
-            let (_, names) = snapshot_schema_and_names(&plan);
-            let resolved_index = match &built {
-                Expression::Column(column) => usize::try_from(column.index).ok(),
-                _ => None,
-            };
-            let name = Self::projection_field_name(
-                field,
-                &names,
-                resolved_index,
-                matches!(&built, Expression::CorrelatedColumn(_)),
-            );
+            let name = Self::projection_field_name(field, &plan, &built);
             // Go `buildProjectionField`: a rewritten Column is the projection
             // output column itself. Only a computed expression allocates a
             // fresh UniqueID. Preserving this identity is also what lets an
@@ -5467,27 +5509,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // and still match the underlying data-source key.
             let mut output = match &built {
                 Expression::Column(column) => column.clone(),
-                _ => {
-                    let ret_type = built
-                        .static_type()
-                        .cloned()
-                        .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
-                    let mut column = Column::new(self.column_ids.alloc(), ret_type);
-                    // Go `buildProjectionField`:
-                    // `newCol.SetCoercibility(expr.Coercibility())`, so a
-                    // `COLLATE`d field stays EXPLICIT for a UNION above.
-                    column
-                        .collation
-                        .set_coercibility(tidb_expr::collation_derive::coercibility_of(&built));
-                    // Go `buildProjectionField`'s `CorrelatedColUniqueID`: a
-                    // projected outer column remembers which one it is, so the
-                    // Apply above can equate the two for functional
-                    // dependencies (`select (select t1.a from t2) from t1`).
-                    if let Expression::CorrelatedColumn(correlated) = &built {
-                        column.correlated_col_unique_id = correlated.column.unique_id;
-                    }
-                    column
-                }
+                _ => self.fresh_projection_column(&built),
             };
             output.index = projection_columns.len() as i64;
             // Go `buildProjectionField`: a column reference is returned
@@ -5495,7 +5517,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // expression's fresh `Column` is built with NO `OrigName`. The
             // alias lives on the `FieldName`, never on the column, which is
             // why EXPLAIN prints `expr->Column#N` rather than the alias.
-            output.is_hidden = field.hidden;
             projection_columns.push(output);
             projection_names.push(name);
             exprs.push(built);
@@ -5551,6 +5572,35 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
 
+    /// Go `buildProjectionField`'s new column for a computed expression. It
+    /// has no `OrigName`: the alias lives on the `FieldName` only.
+    fn fresh_projection_column(&self, built: &Expression) -> Column {
+        let ret_type = built
+            .static_type()
+            .cloned()
+            .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+        let is_string = ret_type.eval_type() == tidb_datatype::EvalType::String;
+        let mut column = Column::new(self.column_ids.alloc(), ret_type);
+        // `newCol.SetCoercibility(expr.Coercibility())`, so a `COLLATE`d field
+        // stays EXPLICIT for a UNION above.
+        column
+            .collation
+            .set_coercibility(tidb_expr::collation_derive::coercibility_of(built));
+        // "Only string results refine the column's type-derived repertoire."
+        if is_string {
+            column
+                .collation
+                .set_repertoire(tidb_expr::collation_derive::repertoire_of(built));
+        }
+        // `CorrelatedColUniqueID`: a projected outer column remembers which one
+        // it is, so the Apply above can equate the two for functional
+        // dependencies (`select (select t1.a from t2) from t1`).
+        if let Expression::CorrelatedColumn(correlated) = built {
+            column.correlated_col_unique_id = correlated.column.unique_id;
+        }
+        column
+    }
+
     /// Go `buildProjection(..., considerWindow = true)`
     /// (`logical_plan_builder.go:1767`, the `:1791` arm): the projection
     /// `buildSelect` builds a SECOND time, once the window operators exist.
@@ -5571,10 +5621,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         plan: LogicalPlan,
         fields: &[ProjectionField],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
-    ) -> Result<LogicalPlan, PlanError> {
+    ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
         self.cur_clause = ClauseCode::FieldList;
         let (schema, names) = snapshot_schema_and_names(&plan);
+        let projection_base = self.base(LogicalProjection::TYPE);
+        let mut plan = plan;
 
         let mut exprs = Vec::with_capacity(fields.len());
         let mut projection_columns = Vec::with_capacity(fields.len());
@@ -5603,6 +5655,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 projection_names.push(names.get(index).cloned().unwrap_or_default());
                 continue;
             }
+            let mut scratch = Self::clause_scratch(&field.expr);
+            let plan_len = plan.schema().map_or(0, Schema::len);
+            let (mut next_plan, lowered) = self.lower_scalar_subqueries(plan, &mut scratch, markers)?;
+            hide_rewrite_columns(&mut next_plan, plan_len);
+            plan = next_plan;
+            let lowered_markers;
+            let markers = if lowered {
+                let mut with_columns = markers.clone();
+                with_columns.insert(
+                    MarkerKind::Column,
+                    plan.schema().map(|schema| schema.columns.clone()).unwrap_or_default(),
+                );
+                lowered_markers = with_columns;
+                &lowered_markers
+            } else {
+                markers
+            };
             // Go `rewriteWithPreprocess`'s `preserveMaskingDependencies`.
             let preserve = self.masking_enabled(&[&plan])?;
             if preserve && self.masking_sources.is_none() {
@@ -5610,43 +5679,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             let skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
             let saved_preserve = self.preserve_masking_dependencies.replace(preserve);
-            let built = self.rewrite_scalar_with_plan(&field.expr, &plan, markers);
+            let built = self.rewrite_scalar_with_plan(&scratch, &plan, markers);
             self.preserve_masking_dependencies.set(saved_preserve);
             drop(skip_not_null);
             let built = built?;
             let built = self.replace_grouping_func(built);
-            let resolved_index = match &built {
-                Expression::Column(column) => usize::try_from(column.index).ok(),
-                _ => None,
-            };
-            let name = Self::projection_field_name(
-                field,
-                &names,
-                resolved_index,
-                matches!(&built, Expression::CorrelatedColumn(_)),
-            );
+            let name = Self::projection_field_name(field, &plan, &built);
             // Go `buildProjectionField` (`logical_plan_builder.go:1591`): a
             // rewritten Column -- here the window operator's own output --
             // is the projection column itself and draws no id.
             let mut output = if let Expression::Column(column) = &built {
                 column.clone()
             } else {
-                let ret_type = built
-                    .static_type()
-                    .cloned()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
-                // Go `buildProjectionField` (`logical_plan_builder.go:1601`): a
-                // computed expression's fresh column carries NO `OrigName` — the
-                // alias lives on the `FieldName` only, so `EXPLAIN` renders
-                // `expr->Column#N` instead of the user alias.
-                let mut column = Column::new(self.column_ids.alloc(), ret_type);
-                if let Expression::CorrelatedColumn(correlated) = &built {
-                    column.correlated_col_unique_id = correlated.column.unique_id;
-                }
-                column
+                self.fresh_projection_column(&built)
             };
             output.index = projection_columns.len() as i64;
-            output.is_hidden = field.hidden;
             projection_columns.push(output);
             projection_names.push(name);
             exprs.push(built);
@@ -5657,7 +5704,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             &mut projection_names,
             &mut exprs,
         );
-        let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
+        let mut projection = LogicalProjection::new(projection_base, exprs.clone());
         projection.fd_expression_ids_registered = self.new_only_full_group_by_check;
         projection.base.set_children(vec![plan]);
         projection
@@ -5668,7 +5715,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
             projection_group_check::check(self.ctx, &mut projection, fields, None)?;
         }
-        Ok(LogicalPlan::Projection(Box::new(projection)))
+        Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
 
     /// Go `buildSelect`'s trailing projection (`logical_plan_builder.go:4640`):
@@ -5713,7 +5760,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// (`logical_plan_builder.go:2399`).
     ///
     /// `itemTransformer` (`:2380`) turns a bare integer into a select-list
-    /// POSITION; that is ported here as [`Self::order_by_position`], since a
+    /// POSITION; that is ported here as [`item_position`], since a
     /// positional ORDER BY is otherwise silently a constant.
     ///
     /// # Errors
@@ -5724,6 +5771,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         mut plan: LogicalPlan,
         items: &[tidb_ast::OrderItem],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
+        distinct: Option<&aggregation::DistinctFields<'_>>,
     ) -> Result<LogicalPlan, PlanError> {
         // Go `buildSortWithCheck`: a sort over a UNION ALL resolves its items
         // in the global ORDER clause.
@@ -5735,40 +5783,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (schema, _) = snapshot_schema_and_names(&plan);
 
         let mut by_items = Vec::with_capacity(items.len());
-        for item in items {
+        for (offset, item) in items.iter().enumerate() {
             let scratch = Self::clause_scratch(&item.expr);
-            let mut built = match Self::order_by_position(&scratch) {
+            let mut built = match item_position(&scratch) {
                 Some(position) => {
-                    // Go `positionToScalarFunc`: a position naming a hidden
-                    // column -- an expression index's, which
-                    // `expandGenerateColumn` may have projected -- is unknown.
-                    // (This tier also marks auxiliary fields hidden; Go does
-                    // not, and they stay addressable.)
-                    let column = position
-                        .checked_sub(1)
-                        .and_then(|index| schema.columns.get(index))
-                        .filter(|column| !(column.is_hidden && column.virtual_expr.is_some()))
-                        .ok_or_else(|| {
-                            PlanError::from(
-                                tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                    .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(position.to_string()).into(),
-                                        "order clause".into(),
-                                    ]),
-                            )
-                        })?;
-                    let mut column = column.clone();
-                    column.index = position as i64 - 1;
+                    let index = position.0;
+                    let mut column = position_column(&schema, position, "order clause")?;
+                    column.index = index as i64 - 1;
                     Expression::Column(column)
                 }
                 None => {
                     // Go `buildSort`: `newExpr, np, err := b.rewrite(ctx,
                     // item.Expr, p, aggMapper, true); p = np` -- a subquery
-                    // in the by-item becomes an Apply below the sort (the
-                    // set operation's ORDER BY; a SELECT's ORDER BY already
-                    // moved its subqueries into auxiliary fields).
+                    // in the by-item becomes an Apply below the sort.
                     let mut scratch = scratch;
-                    let (next, lowered) = self.lower_scalar_subqueries(plan, &mut scratch)?;
+                    let (next, lowered) = self.lower_scalar_subqueries(plan, &mut scratch, markers)?;
                     plan = next;
                     if lowered {
                         let mut lowered_markers = markers.clone();
@@ -5858,25 +5887,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     }
                 }
             }
+            let built = self.replace_grouping_func(built);
+            if let Some(distinct) = distinct {
+                distinct.check_order_by(offset, &built, &schema)?;
+            }
             by_items.push(ByItems::new(built, item.desc));
         }
 
         let mut sort = LogicalSort::new(self.base(LogicalSort::TYPE), by_items);
         sort.base.set_children(vec![plan]);
         Ok(LogicalPlan::Sort(Box::new(sort)))
-    }
-
-    /// Go `itemTransformer.Leave` (`logical_plan_builder.go:2380`): a bare
-    /// integer literal in ORDER BY is a 1-based select-list position. The
-    /// parser's `parseByItems` makes a position of every `ValueExpr` whose
-    /// value is an int64, which `TRUE`/`FALSE` are (1/0).
-    #[must_use]
-    pub fn order_by_position(expr: &Expr) -> Option<usize> {
-        match expr {
-            Expr::Int(digits) => digits.parse().ok(),
-            Expr::Bool(value) => Some(usize::from(*value)),
-            _ => None,
-        }
     }
 
     /// Go's `if b.buildingCTE { b.outerCTEs[len(b.outerCTEs)-1]
@@ -5968,23 +5988,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     fn limit_value(expr: &Expr) -> Result<u64, PlanError> {
-        match expr {
-            Expr::Int(digits) => digits
-                .parse()
-                .map_err(|_| PlanError::internal("Incorrect arguments to LIMIT")),
-            Expr::ParamMarker { state, .. } => state.read(|state| {
-                // Go `getUintFromNode`'s `if !v.InExecute { return 0, false, true }`.
-                if !state.in_execute {
-                    return Ok(0);
-                }
-                match state.value.as_ref().and_then(|value| value.downcast_ref::<Datum>()) {
-                    Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
-                    Some(Datum::UInt(value)) => Ok(*value),
-                    _ => Err(PlanError::internal("Incorrect arguments to LIMIT")),
-                }
-            }),
-            _ => Err(PlanError::internal("Incorrect arguments to LIMIT")),
-        }
+        crate::point_get_plan::get_uint_from_node(expr).ok_or_else(Self::wrong_limit_arguments)
+    }
+
+    /// Go `extractLimitCountOffset`'s refusal.
+    fn wrong_limit_arguments() -> PlanError {
+        PlanError::from(tidb_plannererrors::ERR_WRONG_ARGUMENTS.gen_with_stack_by_args(&["LIMIT".into()]))
     }
 
     /// Builds the logical child consumed by a single-table `UPDATE` or
@@ -6103,7 +6112,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !select.order_by.is_empty() {
             // Go `buildSelect`: "flag it if cte contain order by".
             self.mark_cte_recursive_forbidden_operator();
-            plan = self.build_sort(plan, &select.order_by, &markers)?;
+            plan = self.build_sort(plan, &select.order_by, &markers, None)?;
         }
         if let Some(limit) = &select.limit {
             plan = self.build_limit(plan, limit)?;
@@ -6232,7 +6241,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     // Go `buildUpdateLists`' `enterMaskedValueContext`: an
                     // assignment stores its value.
                     builder.mask_scalar_subquery_value += 1;
-                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch);
+                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new());
                     builder.mask_scalar_subquery_value -= 1;
                     let (next_plan, _) = lowered?;
                     plan = next_plan;
@@ -6476,6 +6485,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             None => Vec::new(),
         };
         let mut order_items: Vec<tidb_ast::OrderItem> = select.order_by.clone();
+        // Go `resolveHavingAndOrderBy`: "fetch correlated column from sub-query
+        // item in order-by clause". An item that only contains a subquery gets
+        // none, so what that one reads must be in the select list.
+        let order_by_columns = self.order_by_subquery_columns(&plan, &order_items)?;
+        // Go `resolveWindowFunction`'s `appendAuxiliaryFieldsForSubqueries`,
+        // whose fields are appended with that pass's others below.
+        let subquery_columns = if has_window_func_field || !select.windows.is_empty() {
+            self.subquery_outer_columns(&plan, &fields, &select.windows, &order_items)?
+        } else {
+            Vec::new()
+        };
         // Go `correlatedAggMap`: each lifted aggregate's auxiliary field, by
         // its `correlatedAggMapper` slot.
         let correlated_agg_base = self.correlated_agg_columns.len();
@@ -6498,15 +6518,22 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             &mut fields,
             &source_names,
             source_full_names.as_deref(),
+            &self.outer_names,
         )?;
         let order_by_to = fields.len();
+        window::append_auxiliary_fields(&mut fields, &order_by_columns);
         // `:4397` `resolveWindowFunction`'s column half, which appends one
         // auxiliary field per column a window specification names; see
         // [`window::PlanBuilder::resolve_window_function`] for why it runs
         // here and not at Go's exact position.
         let mut windows = select.windows.clone();
         if has_window_func_field || !windows.is_empty() {
-            self.resolve_window_function(&mut windows, &mut fields, &source_names)?;
+            let names = window::SourceNames {
+                output: &source_names,
+                full: source_full_names.as_deref(),
+            };
+            self.resolve_window_function(&mut windows, &mut fields, names)?;
+            window::append_auxiliary_fields(&mut fields, &subquery_columns);
         }
         // Go's `oldLen`, the third result of `buildProjection` (`:1767`): the
         // select list WITHOUT the auxiliary fields every resolver above
@@ -6515,7 +6542,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let old_len = fields.iter().filter(|field| !field.hidden).count();
 
         // `:4434` WHERE.
-        self.all_names.push(source_names.clone());
+        // Go `namesForDefault`: a USING/NATURAL join's own output hides the
+        // names of its merged columns, so `DEFAULT(t2.a)` needs its full ones.
+        self.all_names.push(match source_full_names {
+            Some(full) => std::sync::Arc::new(full),
+            None => source_names.clone(),
+        });
         if let Some(where_clause) = &select.where_clause {
             plan = self.build_selection(plan, where_clause, &markers)?;
         }
@@ -6630,6 +6662,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let having_offset = select_aggs.len();
             let agg_funcs: Vec<Expr> = {
                 select_aggs.extend(having_aggs.iter().cloned());
+                // Go builds an aggregate's arguments before
+                // `correlatedAggMapper` holds this block's: a subquery there
+                // evaluates its aggregates itself.
+                for agg in &mut select_aggs {
+                    if agg.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0 {
+                        self.restore_correlated_aggs(agg, correlated_agg_base);
+                    }
+                }
                 select_aggs
             };
             // Go `havingWindowAndOrderbyExprResolver.Leave` (`:2788`) appends
@@ -6719,7 +6759,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
 
         // `:4523` the projection.
-        let (projected, _) = self.build_projection_with_order_by(
+        let (projected, mut projection_exprs) = self.build_projection_with_order_by(
             plan,
             &fields,
             &markers,
@@ -6777,7 +6817,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // `p` is not changed, so we don't have to build another
             // projection."
             if has_window_func_field {
-                plan = self.build_projection_consider_window(plan, &fields, &markers)?;
+                (plan, projection_exprs) =
+                    self.build_projection_consider_window(plan, &fields, &markers)?;
                 let projection_columns = plan
                     .schema()
                     .map(|schema| schema.columns.clone())
@@ -6811,11 +6852,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         desc: original.desc,
                     })
                     .collect();
-                plan = if self.only_full_group_by {
-                    self.build_sort_with_check(plan, &items, &markers, select, &source_names)?
-                } else {
-                    self.build_sort(plan, &items, &markers)?
-                };
+                let distinct = (select.distinct && self.only_full_group_by).then_some(
+                    aggregation::DistinctFields {
+                        exprs: projection_exprs.get(..old_len).unwrap_or(&projection_exprs),
+                        written: &order_items,
+                    },
+                );
+                plan = self.build_sort(plan, &items, &markers, distinct.as_ref())?;
             }
         }
         if let Some(limit) = &select.limit {

@@ -574,6 +574,9 @@ pub struct Session {
     pub(crate) statement_detached: bool,
     /// Go `StmtCtx.IsStaleness`, cleared by FinishExecuteStmt.
     statement_is_staleness: bool,
+    /// The statement runs in the stale transaction opened for it alone; its
+    /// read-only checks came before that transaction, as Go's do.
+    running_as_of: bool,
     /// Go `sessiontxn.AssertLockErr` failpoint assertion data.
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
     /// Go `sctx.Value(sessiontxn.AssertRecordsKey)`.
@@ -680,6 +683,9 @@ pub struct Session {
     /// without `use_plan_cache()`, or an `ignore_plan_cache()` hint),
     /// reported after the uncached statement's boundary.
     pending_plan_cache_refusal: Option<&'static str>,
+    /// The statement's plan is a cached one, whose hints were parsed when it
+    /// was built (Go `PlanCacheValue.StmtHints`).
+    hints_from_cached_plan: bool,
     /// Go `StatementContext.InShowWarning`: set for exactly the statements
     /// that inherit the buffer, and the reason `WarningCount()` reports 0 for
     /// them. See [`Session::wire_warning_count`].
@@ -1220,6 +1226,7 @@ impl Session {
             statement_observation: None,
             statement_detached: false,
             statement_is_staleness: false,
+            running_as_of: false,
             assert_lock_errors: None,
             assert_records: None,
             assert_txn_info_schema: None,
@@ -1256,6 +1263,7 @@ impl Session {
             warnings: Vec::new(),
             deferred_multi_statement_warning: false,
             pending_plan_cache_refusal: None,
+            hints_from_cached_plan: false,
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
             locked_tables: tidb_sessionctx::SessionTableLocks::default(),
@@ -1524,6 +1532,7 @@ mod compiler_session;
 mod stmt_ctx_session;
 mod tiflash_cluster;
 mod execute_prepared;
+mod prepare_build;
 pub use binding_arm::GlobalBindingWriter;
 use tidb_executor::blacklist;
 /// Go `pkg/testkit` for this crate's tests and its integration suites.
@@ -2681,46 +2690,6 @@ impl Session {
         .map(|(output, _)| output)
     }
 
-    /// [`Self::exec_statement_parsed`] over the text of a statement whose
-    /// markers take `params`.
-    #[inline(never)] // seldom run: kept out of its hot caller
-    pub(crate) fn exec_statement_with_params(
-        &mut self,
-        sql: &str,
-        params: &[Datum],
-    ) -> Result<StmtOutput, DriverError> {
-        // The count is checked even when no values were sent, so a statement
-        // with an unbound marker is Go's ErrWrongParamCount.
-        if params.is_empty() && self.parameter_count(sql)? == 0 {
-            return self
-                .run_with_columns_using(sql, false, |session| session.execute_statement(sql))
-                .map(|(output, _)| output);
-        }
-        let bound = tidb_executor::bind_statement(self.parse(sql)?, params)?;
-        self.exec_statement_parsed(bound, sql)
-    }
-
-    /// Runs one statement with its prepared-statement parameters bound.
-    ///
-    /// Go installs the execute-time values on the parsed statement's own
-    /// markers, so this door parses the text once -- in the client's
-    /// encodings, as the prepare did -- binds the values onto that tree and
-    /// runs it, with no restored text to lex again.
-    pub fn run_with_params(
-        &mut self,
-        sql: &str,
-        params: &[Datum],
-    ) -> Result<StmtOutput, DriverError> {
-        // The count is checked even when no values were sent, so a statement
-        // with an unbound marker is Go's ErrWrongParamCount rather than a
-        // parse-time surprise deeper in.
-        if params.is_empty() && self.parameter_count(sql)? == 0 {
-            return self.run_with_columns(sql);
-        }
-        let bound = tidb_executor::bind_statement(self.parse(sql)?, params)?;
-        self.run_with_columns_parsed(bound, sql)
-    }
-
     /// Plans a bound prepared query for its result metadata without opening
     /// or draining a storage reader. Go's `PrepareExec` builds the
     /// `PlanCacheStmt` and takes its schema from the plan; it does not execute
@@ -2751,7 +2720,7 @@ impl Session {
         // Go `PrepareExec`: `e.Fields = colNames2ResultFields(p.Schema(),
         // p.OutputNames(), vars.CurrentDB)`.
         let (columns, names) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::plan_query_result_columns(&query, catalog, &current_db, &ctx)
+            tidb_executor::prepared_query_columns(&query, catalog, &current_db, &ctx)
         })?;
         Ok(crate::domain::pipeline_session::result_set_fields(
             &columns,
@@ -2771,6 +2740,7 @@ impl Session {
             bound,
             prepared.sql(),
             prepared.privilege_requests(),
+            prepared.uncacheable_reason(),
         )
     }
 
@@ -2781,9 +2751,10 @@ impl Session {
         bound: tidb_ast::Stmt,
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+        uncacheable_reason: Option<&str>,
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
-            session.execute_statement_parsed(bound, sql, privilege_requests)
+            session.execute_statement_parsed(bound, sql, privilege_requests, uncacheable_reason)
         })
         .map(|(output, _)| output)
     }
@@ -3466,6 +3437,7 @@ impl Session {
             previous.statement_memory().finish_statement();
         }
         self.stmt_hints = tidb_hint::StmtHints::default();
+        self.hints_from_cached_plan = false;
         self.statement_kind = StatementKind::Other;
         self.vars.in_set_session_states_stmt = false;
         self.statement_message.clear();

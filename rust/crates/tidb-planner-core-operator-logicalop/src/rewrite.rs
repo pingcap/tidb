@@ -1111,7 +1111,6 @@ impl PruneColumns<'_, '_> {
         let child_is_table_dual =
             matches!(node.children().first(), Some(LogicalPlan::TableDual(_)));
         let schemas = child_schemas(node);
-        let empty = Schema::default();
         // Go `LogicalApply.PruneColumns` (`logical_apply.go:112`) drops a
         // scalar subquery's left outer apply whose inner columns nothing
         // uses, and prunes the outer child in its place with the parent's
@@ -1120,13 +1119,7 @@ impl PruneColumns<'_, '_> {
             &*node,
             LogicalPlan::Apply(op) if op.can_eliminate_apply(
                 self.ctx.allow_eliminate_apply,
-                op.prune_columns_local(
-                    &parent_used_cols,
-                    schemas.first().map(|schema| &**schema).unwrap_or(&empty),
-                    schemas.get(1).map(|schema| &**schema).unwrap_or(&empty),
-                )
-                .1
-                .is_empty(),
+                op.join.extract_used_cols(&parent_used_cols).1.is_empty(),
             )
         );
         if eliminate_apply {
@@ -1178,32 +1171,17 @@ impl PruneColumns<'_, '_> {
             }
             // Go `LogicalJoin.PruneColumns` (`logical_join.go:339`).
             LogicalPlan::Join(op) => {
-                let used_schemas = op
-                    .base
-                    .children()
-                    .iter()
-                    .map(used_column_schema)
-                    .collect::<Vec<_>>();
-                let (left, right) = op.extract_used_cols(
-                    &parent_used_cols,
-                    used_schemas.first().copied().flatten().unwrap_or(&empty),
-                    used_schemas.get(1).copied().flatten().unwrap_or(&empty),
-                );
+                let (left, right) = op.extract_used_cols(&parent_used_cols);
                 self.stash
                     .push(PendingColumns::MergeSchema(parent_used_cols));
                 Descend::Children(crate::fold::Downs::from_iter([left, right]))
             }
             // Go `LogicalApply.PruneColumns` (`logical_apply.go:118`).
             LogicalPlan::Apply(op) => {
-                let (mut left, right) = op.prune_columns_local(
-                    &parent_used_cols,
-                    schemas.first().map(|schema| &**schema).unwrap_or(&empty),
-                    schemas.get(1).map(|schema| &**schema).unwrap_or(&empty),
-                );
-                let _outer_count = op.widen_outer_used_cols(&mut left);
+                let (outer, inner) = op.join.extract_used_cols(&parent_used_cols);
                 self.stash
                     .push(PendingColumns::MergeSchema(parent_used_cols));
-                Descend::Children(crate::fold::Downs::from_iter([left, right]))
+                Descend::InnerFirst { outer, inner }
             }
             // Go `LogicalAggregation.PruneColumns` (`logical_aggregation.go:113`).
             LogicalPlan::Aggregation(op) => {
@@ -1406,6 +1384,18 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             node.base_mut().base.set_schema_shared(Some(own_schema));
         }
         descend
+    }
+
+    fn inner_rewritten(
+        &mut self,
+        node: &mut LogicalPlan,
+        outer: &LogicalPlan,
+        inner: &mut LogicalPlan,
+        outer_down: &mut Self::Down,
+    ) {
+        if let LogicalPlan::Apply(op) = node {
+            op.refresh_cor_cols(outer, inner, outer_down);
+        }
     }
 
     fn ascend(

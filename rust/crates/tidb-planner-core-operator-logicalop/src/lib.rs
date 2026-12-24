@@ -358,6 +358,7 @@ macro_rules! base_arms {
 
 pub mod aggregation;
 pub mod apply;
+pub mod correlated_misc;
 pub mod cte;
 pub mod data_source;
 pub mod expand;

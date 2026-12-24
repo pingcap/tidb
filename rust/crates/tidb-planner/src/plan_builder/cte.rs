@@ -363,7 +363,9 @@ fn err_not_supported_yet(what: &str) -> PlanError {
 
 /// Go `plannererrors.ErrNonUniqTable` (MySQL 1066).
 fn err_non_uniq_table() -> PlanError {
-    PlanError::internal("Not unique table/alias")
+    // Go returns the class error itself, its format unfilled.
+    let message = tidb_plannererrors::ERR_NON_UNIQ_TABLE.message().to_owned();
+    PlanError::from(tidb_plannererrors::ERR_NON_UNIQ_TABLE.gen_with_stack(message))
 }
 
 /// Go `dbterror.ErrViewWrongList` (MySQL 1353).
@@ -655,7 +657,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     if term_index == 0 {
                         return Err(err_recursive_requires_non_recursive_first(&name));
                     }
-                    if !stmt.order_by.is_empty() || !stmt.outer_order_by.is_empty() {
+                    if !stmt.order_by.is_empty() {
                         return Err(err_not_supported_yet(
                             "ORDER BY over UNION in recursive Common Table Expression",
                         ));
@@ -663,7 +665,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     // "Limit clause is for the whole CTE instead of only for
                     // the seed part."
                     let ori_limit = stmt.limit.take();
-                    let ori_outer_limit = stmt.outer_limit.take();
 
                     // "Check union type."
                     if let Some(op) = after_opr {
@@ -685,7 +686,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         with: None,
                         terms: stmt.terms[..term_index].to_vec(),
                         limit: None,
-                        outer_limit: None,
                         ..stmt.clone()
                     };
                     self.next_qb_offset = terms_qb_offset;
@@ -701,7 +701,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     // SAME term, now with the seed in place.
                     self.building_recursive_part_for_cte = true;
                     stmt.limit = ori_limit;
-                    stmt.outer_limit = ori_outer_limit;
                     continue;
                 }
                 if let Some(error) = error {
@@ -768,8 +767,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `LogicalLimit` over the seed and then DETACHES its child, keeping
         // the node only for its `Offset`/`Count`; see this module's
         // `limitLP` narrowing.
-        let limit = stmt.limit.as_ref().or(stmt.outer_limit.as_ref());
-        if let Some(limit) = limit {
+        if let Some(limit) = &stmt.limit {
             let offset = match &limit.offset {
                 Some(expr) => Self::limit_value(expr)?,
                 None => 0,

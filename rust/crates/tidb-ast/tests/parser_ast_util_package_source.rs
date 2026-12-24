@@ -90,7 +90,6 @@ fn insert_stmt() -> Stmt {
         set_columns: Vec::new(),
         rows: Vec::new(),
         source: None,
-        source_parenthesized: false,
         on_duplicate: Vec::new(),
         row_alias: None,
         column_aliases: Vec::new(),
@@ -195,8 +194,6 @@ fn union(terms: Vec<SetOprTerm>) -> Stmt {
         terms,
         order_by: Vec::new(),
         limit: None,
-        outer_order_by: Vec::new(),
-        outer_limit: None,
     }))))
 }
 

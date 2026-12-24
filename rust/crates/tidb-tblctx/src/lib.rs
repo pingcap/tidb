@@ -189,4 +189,10 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     fn session_zone(&self) -> tidb_datatype::SessionTimeZone {
         self.time_zone()
     }
+
+    /// Go `SessionVars.Location()`: the zone a query's row decoders read
+    /// stored `TIMESTAMP` values in.
+    fn location(&self) -> tidb_datatype::SessionTimeZone {
+        self.session_zone()
+    }
 }

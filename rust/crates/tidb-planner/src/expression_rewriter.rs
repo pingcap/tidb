@@ -390,21 +390,9 @@ impl std::error::Error for RewriteError {}
 
 // ***** coreusage/correlated_misc.go *****
 
-/// Go `coreusage.ExtractCorrelatedCols4LogicalPlan(p)`
-/// (`correlated_misc.go:38`): every node's own correlated columns, whole
-/// subtree.
-///
-/// Go recurses; this walks an explicit stack, per the tree's depth-safety rule.
-#[must_use]
-pub fn extract_correlated_cols_4_logical_plan(plan: &LogicalPlan) -> Vec<CorrelatedColumn> {
-    let mut result = Vec::new();
-    let mut stack = vec![plan];
-    while let Some(node) = stack.pop() {
-        result.extend(node.extract_correlated_cols());
-        stack.extend(node.children().iter());
-    }
-    result
-}
+pub use tidb_planner_core_operator_logicalop::correlated_misc::{
+    extract_cor_columns_by_schema_4_logical_plan, extract_correlated_cols_4_logical_plan,
+};
 
 pub(crate) fn matching_cor_columns_by_schema(
     cor_cols: &[CorrelatedColumn],
@@ -426,135 +414,6 @@ pub(crate) fn matching_cor_columns_by_schema(
             });
         }
     }
-    slots.into_iter().flatten().collect()
-}
-
-fn visit_expression_correlated_columns_mut(
-    expression: &mut Expression,
-    visitor: &mut impl FnMut(&mut CorrelatedColumn),
-) {
-    match expression {
-        Expression::CorrelatedColumn(column) => visitor(column),
-        Expression::ScalarFunction(function) => {
-            for argument in &mut function.args {
-                visit_expression_correlated_columns_mut(argument, visitor);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn visit_logical_correlated_columns_mut(
-    plan: &mut LogicalPlan,
-    visitor: &mut impl FnMut(&mut CorrelatedColumn),
-) {
-    fn expressions(values: &mut [Expression], visitor: &mut impl FnMut(&mut CorrelatedColumn)) {
-        for expression in values {
-            visit_expression_correlated_columns_mut(expression, visitor);
-        }
-    }
-
-    fn join(
-        join: &mut tidb_planner_core_operator_logicalop::join::LogicalJoin,
-        visitor: &mut impl FnMut(&mut CorrelatedColumn),
-    ) {
-        for function in &mut join.equal_conditions {
-            for argument in &mut function.args {
-                visit_expression_correlated_columns_mut(argument, visitor);
-            }
-        }
-        expressions(&mut join.left_conditions, visitor);
-        expressions(&mut join.right_conditions, visitor);
-        expressions(&mut join.other_conditions, visitor);
-    }
-
-    match plan {
-        LogicalPlan::Selection(op) => expressions(&mut op.conditions, visitor),
-        LogicalPlan::Projection(op) => expressions(&mut op.exprs, visitor),
-        LogicalPlan::Join(op) => join(op, visitor),
-        LogicalPlan::Apply(op) => join(&mut op.join, visitor),
-        LogicalPlan::Aggregation(op) => {
-            expressions(&mut op.group_by_items, visitor);
-            for function in &mut op.agg_funcs {
-                expressions(&mut function.base.args, visitor);
-                for item in &mut function.order_by_items {
-                    visit_expression_correlated_columns_mut(&mut item.expr, visitor);
-                }
-            }
-        }
-        LogicalPlan::DataSource(op) => expressions(&mut op.pushed_down_conds, visitor),
-        LogicalPlan::Sort(op) => {
-            for item in &mut op.by_items {
-                visit_expression_correlated_columns_mut(&mut item.expr, visitor);
-            }
-        }
-        LogicalPlan::TopN(op) => {
-            for item in &mut op.by_items {
-                visit_expression_correlated_columns_mut(&mut item.expr, visitor);
-            }
-        }
-        LogicalPlan::Window(op) => {
-            for function in &mut op.window_func_descs {
-                expressions(&mut function.base.args, visitor);
-            }
-            if let Some(frame) = &mut op.frame {
-                for bound in [frame.start.as_mut(), frame.end.as_mut()]
-                    .into_iter()
-                    .flatten()
-                {
-                    expressions(&mut bound.calc_funcs, visitor);
-                }
-            }
-        }
-        LogicalPlan::CTE(op) => {
-            if let Some(cte) = &op.cte {
-                let mut cte = cte.write().unwrap();
-                if let Some(seed) = &mut cte.seed_part_logical_plan {
-                    visit_logical_correlated_columns_mut(seed, visitor);
-                }
-                if let Some(recursive) = &mut cte.recursive_part_logical_plan {
-                    visit_logical_correlated_columns_mut(recursive, visitor);
-                }
-            }
-        }
-        LogicalPlan::Expand(op) => {
-            if let Some(levels) = &mut op.level_exprs {
-                for level in levels {
-                    expressions(level, visitor);
-                }
-            }
-        }
-        _ => {}
-    }
-    for child in plan.base_mut().children_mut() {
-        visit_logical_correlated_columns_mut(child, visitor);
-    }
-}
-
-/// Go `ExtractCorColumnsBySchema4LogicalPlan(np, outerSchema)`
-/// (`correlated_misc.go:57`): which of the inner plan's correlated columns the
-/// IMMEDIATE outer plan supplies. A non-empty result is what makes a subquery
-/// correlated at this level.
-#[must_use]
-pub fn extract_cor_columns_by_schema_4_logical_plan(
-    plan: &mut LogicalPlan,
-    outer_schema: &Schema,
-) -> Vec<CorrelatedColumn> {
-    let mut slots: Vec<Option<CorrelatedColumn>> = vec![None; outer_schema.len()];
-    visit_logical_correlated_columns_mut(plan, &mut |correlated| {
-        let index = outer_schema.column_index(&correlated.column);
-        if index < 0 {
-            return;
-        }
-        let index = usize::try_from(index).expect("column_index is non-negative here");
-        if slots[index].is_none() {
-            slots[index] = Some(CorrelatedColumn {
-                column: outer_schema.columns[index].clone(),
-                data: Some(CorrelatedColumn::binding()),
-            });
-        }
-        correlated.data = slots[index].as_ref().and_then(|column| column.data.clone());
-    });
     slots.into_iter().flatten().collect()
 }
 

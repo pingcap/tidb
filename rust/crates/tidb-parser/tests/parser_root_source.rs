@@ -165,6 +165,10 @@ fn test_ast_depth_limit_for_recursive_expression_forms() {
         ),
     ] {
         let error = parse(&sql).expect_err("an over-depth recursive expression must be rejected");
+        assert_eq!(
+            error.compatibility_message(&sql),
+            "[parser:1064]AST nesting depth exceeds maximum 10064"
+        );
         assert!(
             error
                 .message
@@ -275,7 +279,7 @@ fn test_cte_bindings() {
         ("select * from t where 1 > (with cte as (select * from t) select * from cte)", true, "SELECT * FROM `test`.`t` WHERE 1 > (WITH `cte` AS (SELECT * FROM `test`.`t`) SELECT * FROM `cte`)"),
         ("( with cte(n) as ( select * from t )  select n+1 from cte  union select n+2 from cte) union select 1", true, "(WITH `cte` (`n`) AS (SELECT * FROM `test`.`t`) SELECT `n` + 1 FROM `cte` UNION SELECT `n` + 2 FROM `cte`) UNION SELECT 1"),
         ("( with cte(n) as ( select * from t )  select n+1 from cte) union select * from t", true, "(WITH `cte` (`n`) AS (SELECT * FROM `test`.`t`) SELECT `n` + 1 FROM `cte`) UNION SELECT * FROM `test`.`t`"),
-        ("with cte as (select * from t union select * from cte) select * from cte", true, "WITH `cte` AS (SELECT * FROM `test`.`t` UNION SELECT * FROM `cte`) SELECT * FROM `cte`"),
+        ("with cte as (select * from t union select * from cte) select * from cte", true, "WITH `cte` AS (SELECT * FROM `test`.`t` UNION SELECT * FROM `test`.`cte`) SELECT * FROM `cte`"),
     ] {
         let parsed = parse(source);
         if !valid {

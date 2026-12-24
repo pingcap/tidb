@@ -588,6 +588,11 @@ fn resolve_insert_target(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<InsertTargetLayout, DriverError> {
+    // Go `getAffectCols` (`buildInsert`): the columns the statement writes,
+    // `_tidb_rowid` among them for a heap table that names it. A view
+    // or a sequence is refused there.
+    let planned = super::planner_bridge::insert_target(insert, catalog, current_db, ctx)
+        .map_err(super::planner_error_to_driver)?;
     let (database, table_name) = split_table_path(&insert.table, current_db)?;
     let (database, table_name) = (database.to_owned(), table_name.to_owned());
     let table = catalog.get_in(&database, &table_name).ok_or_else(|| {
@@ -596,16 +601,6 @@ fn resolve_insert_target(
                 .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
         )
     })?;
-    if table.is_view() {
-        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-            format!("insert into view {} is not supported now", table_name),
-        )));
-    }
-    if table.is_sequence() {
-        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-            format!("insert into sequence {} is not supported now", table_name),
-        )));
-    }
     let TableEntry::Kv(kv) = table else {
         return Err(DriverError::Mysql(MysqlError::from_terror(
             &tidb_table::table_errors::ERR_UNSUPPORTED_OP.gen_with_stack_by_args(&[]),
@@ -613,10 +608,6 @@ fn resolve_insert_target(
     };
     #[cfg(any(test, feature = "test-util"))]
     INSERT_TARGET_LAYOUT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Go `getAffectCols` (`buildInsert`): the columns the statement writes,
-    // `_tidb_rowid` among them for a heap table that names it.
-    let planned = super::planner_bridge::insert_target(insert, catalog, current_db, ctx)
-        .map_err(super::planner_error_to_driver)?;
     let tidb_planner::plan_builder::insert_values::InsertTarget {
         columns: column_list,
         generated: generated_targets,
@@ -3588,6 +3579,41 @@ pub fn run_delete_stmt(
     run_delete_stmt_with_physical(delete, catalog, current_db, ctx, None, None)
 }
 
+/// Go `buildDelete`'s refusals of a single-table DELETE's target. The outer
+/// error is a name without a database, which Go's preprocessor raises.
+fn check_delete_target(
+    delete: &tidb_ast::DeleteStmt,
+    table_ref: &tidb_ast::TableRef,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<Result<(), tidb_planner_core_base::PlanError>, DriverError> {
+    use tidb_planner_core_base::PlanError;
+    // `isCTE(tblW)` comes first: a CTE shadows any table of its name.
+    if super::planner_bridge::is_cte(delete.with.as_ref(), table_ref) {
+        return Ok(Err(PlanError::from(
+            tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
+                .gen_with_stack_by_args(&[(table_ref.name.join(".")).into(), "DELETE".into()]),
+        )));
+    }
+    let (database, name) = single_table_name(table_ref, current_db)?;
+    Ok(match catalog.get_in(&database, &name) {
+        Some(TableEntry::View(_)) => {
+            Err(PlanError::internal(format!("delete view {name} is not supported now")))
+        }
+        Some(TableEntry::Sequence(_)) => {
+            Err(PlanError::internal(format!("delete sequence {name} is not supported now")))
+        }
+        Some(TableEntry::Kv(kv)) => tidb_planner::util::check_mview_updatable(
+            &tidb_planner::util::MViewSessionVars::of(ctx),
+            &kv.read_meta(),
+            &name,
+            "DELETE",
+        ),
+        _ => Ok(()),
+    })
+}
+
 /// The ordinary DELETE executor, optionally consuming the cached
 /// `Delete.SelectPlan` selected by the shared physical planner.
 /// Go `Compiler.Compile` for a DELETE: `buildDelete`'s refusals,
@@ -3603,43 +3629,19 @@ pub fn compile_delete_plan(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    // Go's `PlanBuilder.buildDelete` resolves the target and refuses a view or
-    // sequence before it builds the read child.  A sequence is not a row
-    // source, so letting the physical planner inspect it first would turn the
-    // intended plain 1105 refusal into a misleading 1146 unknown-table error.
-    // Keep this preflight limited to known read-only objects; ordinary table
-    // and missing-table ordering remains owned by the existing planner path.
-    if let tidb_ast::DeleteKind::Single(table_ref) = &delete.kind {
-        // `isCTE(tblW)` comes first: a CTE shadows any table of its name.
-        if super::planner_bridge::is_cte(delete.with.as_ref(), table_ref) {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NON_UPDATABLE_TABLE.gen_with_stack_by_args(&[
-                    (table_ref.name.join(".")).into(),
-                    "DELETE".into(),
-                ]),
-            ));
-        }
-        let (database, name) = single_table_name(table_ref, current_db)?;
-        match catalog.get_in(&database, &name) {
-            Some(TableEntry::View(_)) => {
-                return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-                    format!("delete view {} is not supported now", name),
-                )));
-            }
-            Some(TableEntry::Sequence(_)) => {
-                return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-                    format!("delete sequence {} is not supported now", name),
-                )));
-            }
-            // Go master `buildDelete`: after the view and sequence refusals.
-            Some(TableEntry::Kv(kv)) => {
-                tidb_planner::util::check_mview_updatable(&tidb_planner::util::MViewSessionVars::of(ctx), &kv.read_meta(), &name, "DELETE")
-                    .map_err(super::planner_error_to_driver)?;
-            }
-            _ => {}
+    let source = delete_source_query(delete);
+    if let (tidb_ast::DeleteKind::Single(table_ref), Some(source)) = (&delete.kind, &source) {
+        if let Err(refusal) = check_delete_target(delete, table_ref, catalog, current_db, ctx)? {
+            return Err(super::planner_error_to_driver(super::planner_bridge::refusal_after_source(
+                &super::planner_bridge::driver_hooks(catalog),
+                source,
+                refusal,
+                catalog,
+                current_db,
+                ctx,
+            )));
         }
     }
-    let source = delete_source_query(delete);
     // Go `planner.Optimize`.
     let optimize = super::start_optimize_region();
     let physical = match &delete.kind {

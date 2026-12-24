@@ -77,7 +77,7 @@ pub(crate) fn construct_dag_req(
     plans: &[&PhysicalPlan],
     store_type: tidb_kv::store_type::StoreType,
 ) -> Result<tipb::DagRequest, tidb_planner_core_base::PlanError> {
-    let (time_zone_name, time_zone_offset) = statement.time_zone.dag_zone();
+    let (time_zone_name, time_zone_offset) = statement.location.dag_zone();
     let mut dag_req = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),

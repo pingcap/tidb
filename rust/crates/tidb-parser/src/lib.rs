@@ -931,15 +931,10 @@ fn parentheses_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
         if token.kind == TokenKind::Op && token.text == "(" {
             depth += 1;
             if depth > MAX_PARENTHESES_DEPTH {
-                return Some(ParseError {
-                    message: format!(
-                        "parentheses nesting depth exceeds maximum {MAX_PARENTHESES_DEPTH}"
-                    ),
-                    offset: token.end_offset,
-                    near_offset: token.offset,
-                    terror: None,
-                    message_follows_near: false,
-                });
+                return Some(depth_limit_error(
+                    format!("parentheses nesting depth exceeds maximum {MAX_PARENTHESES_DEPTH}"),
+                    token,
+                ));
             }
         } else if token.kind == TokenKind::Op && token.text == ")" && depth > 0 {
             depth -= 1;
@@ -962,13 +957,10 @@ fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
         if is_unary {
             unary_depth += 1;
             if unary_depth > MAX_AST_DEPTH {
-                return Some(ParseError {
-                    message: format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
-                    offset: token.end_offset,
-                    near_offset: token.offset,
-                    terror: None,
-                    message_follows_near: false,
-                });
+                return Some(depth_limit_error(
+                    format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
+                    token,
+                ));
             }
         } else {
             unary_depth = 0;
@@ -977,13 +969,10 @@ fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
         if token.kind == TokenKind::Keyword && token.text.eq_ignore_ascii_case("CASE") {
             case_depth += 1;
             if case_depth > MAX_AST_DEPTH {
-                return Some(ParseError {
-                    message: format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
-                    offset: token.end_offset,
-                    near_offset: token.offset,
-                    terror: None,
-                    message_follows_near: false,
-                });
+                return Some(depth_limit_error(
+                    format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
+                    token,
+                ));
             }
         } else if token.kind == TokenKind::Keyword
             && token.text.eq_ignore_ascii_case("END")
@@ -1043,11 +1032,17 @@ fn ast_depth_exceeded(stmt: Stmt, large_stack: bool) -> (Option<Stmt>, bool) {
 }
 
 fn ast_depth_error(p: &Parser) -> ParseError {
+    depth_limit_error(format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"), p.peek())
+}
+
+/// Go `ErrParse.GenWithStackByArgs(message, maxDepth)`: the client reads the
+/// limit itself, not the text near `token`.
+fn depth_limit_error(message: String, token: &BorrowedToken<'_>) -> ParseError {
     ParseError {
-        message: format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
-        offset: p.peek().end_offset,
-        near_offset: p.peek().offset,
-        terror: None,
+        message,
+        offset: token.end_offset,
+        near_offset: token.offset,
+        terror: Some(&crate::parser_errors::ERR_PARSE),
         message_follows_near: false,
     }
 }

@@ -20,7 +20,6 @@
 
 #[allow(unused_imports)]
 use super::*;
-use crate::compiler::PlanCacheableChecker;
 use std::sync::Arc;
 
 use tidb_ast::Stmt;
@@ -48,8 +47,12 @@ pub struct PreparedAst {
     /// Go `PlanCacheStmt.StmtCacheable`: whether PREPARE found the statement
     /// cacheable; the cached plans above exist only while it holds.
     stmt_cacheable: bool,
+    /// Go `PlanCacheStmt.UncacheableReason`.
+    uncacheable_reason: Option<Arc<str>>,
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
     snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    /// The charset the statement was parsed with, which its literals keep.
+    charset_info: tidb_variable::vars::CharsetInfo,
     /// Go `PlanCacheStmt.dbName` / `tblName`.
     table_names: PreparedTableNames,
     /// The statement's parameter markers in binding order, once asked
@@ -97,8 +100,9 @@ impl PreparedAst {
         privilege_requests: Vec<crate::table_privilege::TablePrivilegeRequest>,
         dml_plan: Option<PlanCacheStmt>,
         select_plan: Option<PlanCacheStmt>,
-        stmt_cacheable: bool,
+        cacheable: Result<(), String>,
         snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+        charset_info: tidb_variable::vars::CharsetInfo,
     ) -> Self {
         Self {
             schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
@@ -109,8 +113,10 @@ impl PreparedAst {
             privilege_requests: privilege_requests.into(),
             dml_plan: dml_plan.map(Arc::new),
             select_plan: select_plan.map(Arc::new),
-            stmt_cacheable,
+            stmt_cacheable: cacheable.is_ok(),
+            uncacheable_reason: cacheable.err().map(Arc::from),
             snapshot_ts_evaluator,
+            charset_info,
             table_names: PreparedTableNames::default(),
             marker_orders: Arc::default(),
         }
@@ -145,10 +151,22 @@ impl PreparedAst {
         self.snapshot_ts_evaluator
     }
 
+    /// The charset the statement was parsed with.
+    #[must_use]
+    pub fn charset_info(&self) -> &tidb_variable::vars::CharsetInfo {
+        &self.charset_info
+    }
+
     /// Go `PlanCacheStmt.StmtCacheable`.
     #[must_use]
     pub fn stmt_cacheable(&self) -> bool {
         self.stmt_cacheable
+    }
+
+    /// Go `PlanCacheStmt.UncacheableReason`, which every EXECUTE warns of.
+    #[must_use]
+    pub fn uncacheable_reason(&self) -> Option<&str> {
+        self.uncacheable_reason.as_deref()
     }
 
     /// Go `PlanCacheStmt.StmtCacheable = cacheable`: an uncacheable statement
@@ -249,7 +267,7 @@ impl PreparedAst {
     /// parameter markers, matching Go's immutable prepared definition plus
     /// per-execution marker state.
     pub fn bind(&self, values: &[Datum]) -> Result<Stmt, DriverError> {
-        crate::bind_prepared_statement(&self.statement, values)
+        crate::bind_statement(Stmt::clone(&self.statement), values)
     }
 }
 
@@ -277,23 +295,6 @@ pub trait PreparedAstCompile: super::CompilerSession {
         binding_sql: Option<&str>,
     ) -> Option<Arc<crate::PreparedPlanCacheEnvironment>> {
         tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
-    }
-
-    /// Go `GeneratePlanCacheStmtWithAST`'s refusal note for a protocol-level
-    /// prepare: a statement the plan cache will not hold is answered with
-    /// `skip prepared plan-cache: <reason>`, as `PREPARE ... FROM` is.
-    fn note_prepared_plan_cache_refusal(&mut self, statement: &Stmt) -> Result<(), DriverError> {
-        let refusal = {
-            let catalog = self.lock_catalog()?;
-            let mut candidate = statement.clone();
-            self.prepared_statement_cacheable(&mut candidate, &catalog).err()
-        };
-        if let Some(reason) = refusal {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
-                format!("skip prepared plan-cache: {reason}")),
-            );
-        }
-        Ok(())
     }
 
     /// Parses and retains the statement under this session's current SQL mode.
@@ -332,6 +333,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
         // not plan is refused now, against the schema it resolves in. The
         // entry keys on the tables the build resolved
         // (`StmtCtx.RelatedTableIDs`), a view's base tables included.
+        let cacheable;
         let related_tables: Vec<tidb_infoschema::CatalogTableKey> = {
             use super::prepared::PrepareExec as _;
             let validated_query = self.prepare_validated_query(&statement)?;
@@ -339,7 +341,8 @@ pub trait PreparedAstCompile: super::CompilerSession {
                 Some(catalog) => catalog.clone(),
                 None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
             };
-            self.check_prepare_plan(validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
+            cacheable = self.plan_cache_stmt_cacheable(&mut statement.clone(), &catalog);
+            self.check_prepare_plan(&statement, validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
             self.statement_related_table_ids()
                 .into_iter()
                 .filter_map(|id| {
@@ -349,7 +352,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
                 })
                 .collect()
         };
-        let (dml_plan, select_plan, cacheable) = {
+        let (dml_plan, select_plan) = {
             let guard;
             let catalog = match &stale_info_schema {
                 Some(catalog) => catalog,
@@ -358,13 +361,8 @@ pub trait PreparedAstCompile: super::CompilerSession {
                     &*guard
                 }
             };
-            let cacheable = {
-                let mut candidate = statement.clone();
-                self.prepared_statement_cacheable(&mut candidate, &catalog)
-                    .is_ok()
-            };
             (
-                if cacheable {
+                if cacheable.is_ok() {
                     crate::build_prepared_dml_plan(
                         &statement,
                         parameter_count,
@@ -376,6 +374,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
                     None
                 },
                 cacheable
+                    .is_ok()
                     .then(|| {
                         crate::build_prepared_select_plan(
                             &statement,
@@ -387,7 +386,6 @@ pub trait PreparedAstCompile: super::CompilerSession {
                         .map(|plan| plan.with_related_tables(related_tables.iter().cloned()).with_sql(sql))
                     })
                     .flatten(),
-                cacheable,
             )
         };
         // Go `GeneratePlanCacheStmtWithAST` ends with `checkPreparedPriv`:
@@ -407,6 +405,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
             select_plan,
             cacheable,
             snapshot_ts_evaluator,
+            self.session_vars().charset_info(),
         ))
     }
 

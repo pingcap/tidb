@@ -51,7 +51,7 @@ impl RowDecodeContext {
     pub fn for_query(ctx: &dyn tidb_tblctx::MutateContext) -> Self {
         Self {
             type_flags: ctx.query_default_conversion_flags(),
-            zone: ctx.session_zone(),
+            zone: ctx.location(),
             expression: ctx.to_shared(),
         }
     }

@@ -22,7 +22,6 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
-use tidb_hack::go_to_lower;
 
 use tidb_infoschema::table_source::TableSource;
 use super::marker::MarkerKind;
@@ -64,9 +63,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go `getAffectCols` over `buildInsert`'s target: the columns a
     /// statement writes, by the names it lists or all visible ones.
     ///
-    /// `_tidb_rowid` among the named columns is the extra handle, which a
-    /// heap table alone has: a table with a real handle has no such column,
-    /// so the name falls through to the ordinary `ErrUnknownColumn`.
+    /// `_tidb_rowid` among the named columns is the extra handle, except in a
+    /// table whose primary key is the integer handle (Go `FindColumns`'
+    /// `pkIsHandle`), where it is an unknown column.
     pub fn resolve_insert_target(&self, insert: &InsertStmt) -> Result<InsertTarget, PlanError> {
         resolve_insert_target(self.source, self.ctx, insert)
     }
@@ -285,7 +284,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             PlanError::from(
                                 tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                     .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(&written).into(),
+                                        path.join(".").into(),
                                         "field list".into(),
                                     ]),
                             )
@@ -361,7 +360,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .ok_or_else(|| PlanError::internal("an INSERT value is rewritten over the target's mock plan"))?
         };
         let mut scratch = Self::clause_scratch(value);
-        let (plan, _) = self.lower_scalar_subqueries(plan, &mut scratch)?;
+        let (plan, _) = self.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new())?;
         if !matches!(plan, LogicalPlan::TableDual(_)) {
             return Err(PlanError::internal(
                 "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
@@ -404,16 +403,32 @@ pub fn resolve_insert_target(
         [database, name] => (database.as_str(), name.as_str()),
         _ => return Err(PlanError::internal("an INSERT target has no name")),
     };
-    let table = source.try_find_table(database, name)?.ok_or_else(|| {
-        PlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .fast_gen_by_args(&[database.into(), name.into()]),
-        )
-    })?;
+    let table = match source.try_find_table(database, name)? {
+        Some(table) => table,
+        None => {
+            let verb = if insert.replace { "replace" } else { "insert" };
+            let refused = |kind: &str| Err(PlanError::internal(format!("{verb} into {kind} {name} is not supported now")));
+            if source.try_find_view(database, name)?.is_some() {
+                return refused("view");
+            }
+            if source.find_sequence(database, name).is_some() {
+                return refused("sequence");
+            }
+            return Err(PlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .fast_gen_by_args(&[database.into(), name.into()]),
+            ));
+        }
+    };
     // Go master `buildInsert`: after the view and sequence refusals.
     if let Some(info) = &table.table_info {
         let op = if insert.replace { "REPLACE" } else { "INSERT" };
         crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(sv), &info.read(), name, op)?;
+    }
+    if !insert.partitions.is_empty() && !table.is_partitioned() {
+        return Err(PlanError::from(
+            tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
+        ));
     }
     let mut columns: Vec<(String, FieldType)> = Vec::with_capacity(table.columns.len());
     let mut generated = Vec::with_capacity(table.columns.len());
@@ -427,9 +442,8 @@ pub fn resolve_insert_target(
     let written = if insert.set_syntax { &insert.set_columns } else { &insert.columns };
     let named = || written.iter().map(|path| path.last().map_or("", |name| name.as_ref()));
     let names_a_column = insert.set_syntax || insert.columns_specified;
-    let heap = !table.pk_is_handle() && !table.is_common_handle();
     let extra_handle_offset = (names_a_column
-        && heap
+        && !table.pk_is_handle()
         && !table.is_memory_table
         && named()
             .any(|name| tidb_mysql::lowercase_equal(name, &tidb_model::column::EXTRA_HANDLE_NAME)))
@@ -451,7 +465,7 @@ pub fn resolve_insert_target(
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                 .gen_with_stack_by_args(&[
-                                    go_to_lower(name).into(),
+                                    name.into(),
                                     "field list".into(),
                                 ]),
                         )

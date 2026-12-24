@@ -140,11 +140,7 @@ impl<'sql> Parser<'sql> {
             // existing QueryStmt/WithClause representation already owns
             // that nested query losslessly; only this parser seam was
             // narrower than the source grammar.
-            let query = if self.is_kw(kw::WITH) {
-                self.parse_with_select()?
-            } else {
-                self.parse_select_or_setopr()?
-            };
+            let query = self.parse_query()?;
             let query_end = self.peek().offset;
             let mut query = tidb_ast::NodeBox::new(query);
             if query_end > query_start {
@@ -167,41 +163,29 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn attach_with_to_query(&mut self, with: WithClause) -> PResult<QueryStmt> {
-        // A parenthesized outer query after WITH keeps its own braces on the
-        // query node. Derived-table parsing owns its wrapper separately, so
-        // this must not be folded into the generic parenthesized-term path.
-        if self.starts_parenthesized_query() {
-            self.advance();
-            let query = if self.is_kw(kw::WITH) {
-                self.parse_with_select()?
-            } else {
-                self.parse_select_or_setopr()?
-            };
-            self.expect_op(")")?;
-            return Ok(match query {
-                QueryStmt::Select(mut select) => {
-                    select.with = Some(with);
-                    select.is_in_braces = true;
-                    select.with_before_braces = true;
-                    QueryStmt::Select(select)
-                }
-                QueryStmt::SetOpr(mut setopr) => {
-                    setopr.with = Some(with);
-                    setopr.is_in_braces = true;
-                    setopr.with_before_braces = true;
-                    QueryStmt::SetOpr(setopr)
-                }
-            });
-        }
-        match self.parse_select_or_setopr()? {
-            QueryStmt::Select(mut sel) => {
-                sel.with = Some(with);
-                Ok(QueryStmt::Select(sel))
+        // A query wholly in parentheses keeps them on its own node, with the
+        // WITH before them. One with a tail or a set operator after them is a
+        // set operation, which owns the WITH.
+        Ok(match self.parse_select_or_setopr()? {
+            QueryStmt::Select(mut select) => {
+                select.with = Some(with);
+                select.with_before_braces = select.is_in_braces;
+                QueryStmt::Select(select)
             }
             QueryStmt::SetOpr(mut setopr) => {
                 setopr.with = Some(with);
-                Ok(QueryStmt::SetOpr(setopr))
+                setopr.with_before_braces = setopr.is_in_braces;
+                QueryStmt::SetOpr(setopr)
             }
+        })
+    }
+
+    /// Go `parseSubquery`: a query wherever one is expected, `WITH` included.
+    pub(crate) fn parse_query(&mut self) -> PResult<QueryStmt> {
+        if self.is_kw(kw::WITH) {
+            self.parse_with_select()
+        } else {
+            self.parse_select_or_setopr()
         }
     }
 
@@ -242,57 +226,39 @@ impl<'sql> Parser<'sql> {
                 self.parse_setopr_rest(first_braces, first)?,
             )));
         }
-        match first {
+        if first_braces {
+            // `SubSelect OrderBy SelectStmtLimit`: a tail after the
+            // parentheses belongs to a set operation of that one term.
+            let (order_by, limit) = self.parse_order_limit()?;
+            if !order_by.is_empty() || limit.is_some() {
+                return Ok(QueryStmt::SetOpr(Box::new(SetOprStmt {
+                    with: None,
+                    is_in_braces: false,
+                    with_before_braces: false,
+                    terms: vec![SetOprTerm {
+                        op: None,
+                        in_braces: true,
+                        body: first,
+                    }],
+                    order_by,
+                    limit,
+                })));
+            }
+        }
+        Ok(match first {
             SetOprTermBody::Select(mut sel) => {
                 if first_braces {
-                    let (order_by, limit) = self.parse_order_limit()?;
-                    // Go `maybeParseUnion`: a braced SELECT that already has
-                    // its own ORDER BY or LIMIT keeps them, and the outer ones
-                    // go to a one-term set operation wrapped around it.
-                    if (!order_by.is_empty() || limit.is_some())
-                        && (!sel.order_by.is_empty() || sel.limit.is_some())
-                    {
-                        return Ok(QueryStmt::SetOpr(Box::new(SetOprStmt {
-                            with: None,
-                            is_in_braces: false,
-                            with_before_braces: false,
-                            terms: vec![SetOprTerm {
-                                op: None,
-                                in_braces: true,
-                                body: SetOprTermBody::Select(sel),
-                            }],
-                            order_by,
-                            limit,
-                            outer_order_by: Vec::new(),
-                            outer_limit: None,
-                        })));
-                    }
-                    if !order_by.is_empty() {
-                        sel.order_by = order_by;
-                    }
-                    if limit.is_some() {
-                        sel.limit = limit;
-                    }
                     sel.is_in_braces = true;
                 } else {
                     sel.into_outfile = self.parse_opt_into_outfile()?;
                 }
-                Ok(QueryStmt::Select(sel))
+                QueryStmt::Select(sel)
             }
-            // A sole parenthesized set operation is a statement-level shape,
-            // not a nested term. TiDB stores the source parentheses on the
-            // `SetOprStmt` itself; trailing ORDER BY/LIMIT is folded back
-            // into that statement before restore, so `(SELECT 1 UNION
-            // SELECT 2) ORDER BY 1` becomes `(SELECT 1 UNION SELECT 2
-            // ORDER BY 1)`.
             SetOprTermBody::Nested(mut setopr) => {
-                let (order_by, limit) = self.parse_order_limit()?;
-                setopr.outer_order_by = order_by;
-                setopr.outer_limit = limit;
                 setopr.is_in_braces = true;
-                Ok(QueryStmt::SetOpr(setopr))
+                QueryStmt::SetOpr(setopr)
             }
-        }
+        })
     }
 
     /// Parses one term of a (possible) set operation: a parenthesized
@@ -309,23 +275,20 @@ impl<'sql> Parser<'sql> {
             // `(WITH cte AS (...) (SELECT ...)) UNION ...`. In that shape
             // the parentheses after WITH belong to the SelectStmt, while the
             // parentheses consumed here belong to the set-operation term.
-            // Keep both owners. Ordinary nested parentheses around SELECT
-            // are collapsed by Go, so their inner SelectStmt bit is cleared.
+            // Keep both owners. Ordinary nested parentheses are collapsed by
+            // Go, so the inner query's own bit is cleared.
             let inner_starts_with = self.is_kw(kw::WITH);
-            let inner = if inner_starts_with {
-                self.parse_with_select()?
-            } else {
-                self.parse_select_or_setopr()?
-            };
+            let inner = self.parse_query()?;
             self.expect_op(")")?;
             let body = match inner {
                 QueryStmt::Select(mut sel) => {
-                    if !inner_starts_with {
-                        sel.is_in_braces = false;
-                    }
+                    sel.is_in_braces &= inner_starts_with;
                     SetOprTermBody::Select(sel)
                 }
-                QueryStmt::SetOpr(so) => SetOprTermBody::Nested(so),
+                QueryStmt::SetOpr(mut so) => {
+                    so.is_in_braces &= inner_starts_with;
+                    SetOprTermBody::Nested(so)
+                }
             };
             Ok((true, body))
         } else if self.is_kw(kw::SELECT) {
@@ -748,7 +711,7 @@ impl<'sql> Parser<'sql> {
                 let count = if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
                     Expr::Int("1".into())
                 } else {
-                    self.parse_expr(prec::NONE)?
+                    self.parse_limit_option()?
                 };
                 if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
                     self.advance();
@@ -911,9 +874,7 @@ impl<'sql> Parser<'sql> {
             in_braces: first_braces,
             body: first,
         }];
-        // Statement-level ORDER BY / LIMIT apply to the whole set
-        // operation -- populated below from whichever term writes them
-        // (Go's parseSetOprRest moves them off the right-hand SELECT).
+        // The statement's own, written after its last term.
         let mut order_by = Vec::new();
         let mut limit = None;
         while self.peek_set_op().is_some() {
@@ -939,29 +900,25 @@ impl<'sql> Parser<'sql> {
             {
                 return Err(self.err_here("set operation cannot follow ORDER BY or LIMIT"));
             }
-            // A real, confirmed asymmetry (via `godump restore`, not
-            // assumed uniform): `ORDER BY`/`LIMIT` after a NON-FIRST
-            // term NEVER attach to that specific term, even when a
-            // following set operator would otherwise disambiguate it the
-            // same way it does for the FIRST term (see
-            // `parse_select_or_setopr`'s own eager tail-parse) — they
-            // ALWAYS become the whole statement's own (confirmed:
-            // `t1 UNION t2 ORDER BY x UNION t3` restores with `ORDER BY
-            // x` moved all the way to the very end, after `t3`, not kept
-            // next to `t2`). A later occurrence overwrites an earlier
-            // one, same "last one wins" rule as a single repeated
-            // `LIMIT`/`ORDER BY`. The LOCKING clause does NOT share this
-            // restriction: it stays on the bare SELECT it follows, the
-            // last one included (Go keeps `LockInfo` on that SelectStmt).
-            if !term_order_by.is_empty() {
-                order_by = term_order_by;
-            }
-            if term_limit.is_some() {
-                limit = term_limit;
-            }
-            if let SetOprTermBody::Select(sel) = &mut body {
-                if !in_braces {
+            // Only the last term's ORDER BY/LIMIT are the statement's (Go
+            // `SetOprStmtWoutLimitOrderBy`). A bare term before it keeps its
+            // own, which the preprocessor refuses with 1221. The locking
+            // clause stays on the bare SELECT it follows.
+            let is_last = self.peek_set_op().is_none();
+            match &mut body {
+                SetOprTermBody::Select(sel) if !in_braces => {
                     sel.lock = term_lock;
+                    if is_last {
+                        order_by = term_order_by;
+                        limit = term_limit;
+                    } else {
+                        sel.order_by = term_order_by;
+                        sel.limit = term_limit;
+                    }
+                }
+                _ => {
+                    order_by = term_order_by;
+                    limit = term_limit;
                 }
             }
             terms.push(SetOprTerm {
@@ -977,8 +934,6 @@ impl<'sql> Parser<'sql> {
             terms,
             order_by,
             limit,
-            outer_order_by: Vec::new(),
-            outer_limit: None,
         })
     }
 
@@ -1070,51 +1025,13 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// Parses one LIMIT/OFFSET operand and enforces TiDB's unsigned 64-bit
-    /// literal boundary. Go's `parseLimitOption` routes integer literals
-    /// through `toUint64Value`, so `2^64 - 1` is the largest accepted literal
-    /// and `2^64` (or larger) is a parse error. Keep the existing expression
-    /// grammar for non-literal operands; this check only closes the source
-    /// owned integer-overflow boundary without inventing a narrower AST.
-    fn parse_limit_option(&mut self) -> PResult<Expr> {
-        let start = self.peek().offset;
-        let end = self.peek().end_offset;
-        let expr = self.parse_expr(prec::NONE)?;
-        // Go parseLimitOption reports the invalid token itself, even
-        // when a comma or OFFSET follows the out-of-range literal.
-        let overflow = || crate::ParseError {
-            near_offset: start,
-            offset: end,
-            ..self.err_here("LIMIT value out of range")
-        };
-        match &expr {
-            Expr::Int(digits) => {
-                digits.parse::<u64>().map_err(|_| overflow())?;
-            }
-            // The lexer classifies an integer that overflows u64 as a
-            // decimal literal, mirroring Go's scanner's `toDecimal` fallback.
-            // LIMIT accepts only an unsigned integer literal at this grammar
-            // boundary, so reject that overflow token before it can restore.
-            Expr::Decimal(_) => return Err(overflow()),
-            // `LIMIT -1`: go's grammar takes a positive integer here, so the
-            // minus is a syntax error at this boundary, not a later planner
-            // refusal. Go's `near` excerpt points AT the `-1` token, so the
-            // error anchors where the operand began.
-            Expr::Unary { .. } => {
-                return Err(crate::ParseError {
-                    message: "LIMIT value out of range".to_string(),
-                    // go's column points immediately after the offending
-                    // minus token — the same "after the unexpected token"
-                    // boundary every other arm reports.
-                    offset: start.saturating_add(1).min(self.source.len()),
-                    near_offset: start,
-                    terror: None,
-                    message_follows_near: false,
-                });
-            }
-            _ => {}
+    /// Go `LimitOption`: an unsigned integer literal or a parameter marker.
+    pub(crate) fn parse_limit_option(&mut self) -> PResult<Expr> {
+        let token = self.peek();
+        if token.kind == TokenKind::IntLit || (token.kind == TokenKind::Op && token.text == "?") {
+            return self.parse_prefix(prec::NONE);
         }
-        Ok(expr)
+        Err(self.err_here("expected an unsigned integer or a parameter in LIMIT"))
     }
 
     pub(crate) fn parse_select_list(&mut self) -> PResult<tidb_ast::SelectFieldList> {
@@ -1360,7 +1277,7 @@ fn is_string_value_literal(expr: &Expr) -> bool {
 /// perfectly valid bare alias (confirmed via `godump restore`:
 /// `SELECT 1 sum`/`SELECT 1 json`/`SELECT 1 binary` all parse fine).
 fn is_alias_excluded_keyword(name: &str) -> bool {
-    matches!(
+    tidb_lexer::is_reserved(name) || matches!(
         crate::ascii_upper(&name).as_bytes(),
         b"SELECT"
             | b"FROM"

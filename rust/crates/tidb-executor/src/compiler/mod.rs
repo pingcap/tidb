@@ -29,7 +29,7 @@ pub mod prepared_ast;
 pub mod non_prepared_plan_cache;
 
 // traits
-pub use explain::ExplainCompile;
+pub use explain::{explain_format, ExplainCompile};
 pub use prepared::PrepareExec;
 pub use prepared_ast::{GenerateNewPlanError, PreparedAstCompile};
 pub mod plan_cacheable_checker;
@@ -103,6 +103,15 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     /// User-variable AST nodes remain intact so the rewriter can observe inline
     /// assignments' declared types in source order.
     fn bind_variables(&mut self, stmt: &mut tidb_ast::Stmt) -> Result<(), DriverError>;
+    /// Go `GeneratePlanCacheStmtWithAST`'s `destBuilder.Build` for a
+    /// statement whose plan neither PREPARE's query build nor the build its
+    /// privileges are collected from covers: SET, SHOW, DO, EXPLAIN, TRACE
+    /// and CREATE BINDING. The plan is discarded.
+    ///
+    /// # Errors
+    ///
+    /// The build's refusal, or a privilege the statement needs.
+    fn build_prepared_statement(&mut self, stmt: &tidb_ast::Stmt, ctx: &crate::StmtContext) -> Result<(), DriverError>;
     /// Allocates in the namespace shared by SQL PREPARE and COM_STMT_PREPARE.
     fn allocate_prepared_statement_id(&mut self) -> u32;
 /// Go `SessionVars.PreparedStmts`, read.

@@ -1708,10 +1708,9 @@ fn a_create_view_body_skips_engine_and_group_by_checks() {
         .unwrap();
 }
 
-/// Go parses a view body as a statement-level query (`parseSubquery` then
-/// `maybeParseUnion`): a parenthesized body keeps its braces, an outer
-/// `ORDER BY` folds into them, one with its own tail is wrapped, and a
-/// parenthesized `WITH` stays inside the braces (oracle-captured).
+/// Go parses a view body as a statement-level query: a parenthesized body
+/// keeps its braces, an outer `ORDER BY` stays outside them, and a
+/// parenthesized `WITH` stays inside (Go master's answers).
 #[test]
 fn a_parenthesized_view_body_keeps_its_braces() {
     let mut session = Session::new();
@@ -1721,7 +1720,7 @@ fn a_parenthesized_view_body_keeps_its_braces() {
         (
             "v1",
             "(select a from t) order by a",
-            "(SELECT `a` AS `a` FROM `test`.`t` ORDER BY `a`)",
+            "(SELECT `a` AS `a` FROM `test`.`t`) ORDER BY `a`",
             vec![vec!["1"], vec!["2"]],
         ),
         (

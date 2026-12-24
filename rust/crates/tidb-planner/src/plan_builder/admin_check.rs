@@ -20,12 +20,13 @@
 
 use std::collections::BTreeMap;
 
-use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_infoschema::table_source::SourceTable;
 use tidb_model::{GoShared, IndexInfo, SchemaState, TableInfo};
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 use tidb_planner_core_operator_physicalop::task::{CopTask, Task};
 use tidb_planner_core_operator_physicalop::{PhysicalIndexScan, PhysicalPlan, PhysicalTableScan};
 
@@ -359,15 +360,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(plan)
     }
 
-    /// Go `expression.TableInfo2SchemaAndNames(ctx, dbName, tblInfo)`'s
-    /// schema: a column per public table column, each virtual generated
-    /// column with its expression.
-    fn admin_check_table_schema(
-        &self,
-        db_name: &str,
-        table: &SourceTable,
-        tbl_info: &TableInfo,
-    ) -> Result<Schema, PlanError> {
+    /// Go `ColumnInfos2ColumnsAndNames`: a column and its name per public
+    /// table column.
+    fn table_columns_and_names(&self, db_name: &str, tbl_info: &TableInfo) -> (Schema, Vec<FieldName>) {
         let table_name = tbl_info.name.original().to_owned();
         let mut schema_columns = Vec::new();
         let mut names = Vec::new();
@@ -382,7 +377,29 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             schema_columns.push(column);
             names.push(name);
         }
-        let mut schema = Schema::new(schema_columns);
+        (Schema::new(schema_columns), names)
+    }
+
+    /// Go `buildSplitRegion`'s `mockTablePlan`: a table dual with the
+    /// table's columns.
+    pub(crate) fn mock_table_plan_of(&self, db_name: &str, tbl_info: &TableInfo) -> LogicalPlan {
+        let (schema, names) = self.table_columns_and_names(db_name, tbl_info);
+        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
+        dual.base.base.set_schema(Some(schema));
+        dual.base.base.set_output_names(names);
+        LogicalPlan::TableDual(Box::new(dual))
+    }
+
+    /// Go `expression.TableInfo2SchemaAndNames(ctx, dbName, tblInfo)`'s
+    /// schema: a column per public table column, each virtual generated
+    /// column with its expression.
+    fn admin_check_table_schema(
+        &self,
+        db_name: &str,
+        table: &SourceTable,
+        tbl_info: &TableInfo,
+    ) -> Result<Schema, PlanError> {
+        let (mut schema, names) = self.table_columns_and_names(db_name, tbl_info);
         let no_markers = BTreeMap::new();
         for (offset, source_column) in table.columns.iter().enumerate() {
             if !source_column.read().is_virtual_generated() {

@@ -407,6 +407,43 @@ pub fn process_column_flags(field_type: &mut FieldType) {
     }
 }
 
+/// Go `types.IsVarcharTooBigFieldLength` (`field_type.go:1470`): the declared
+/// length is in CHARACTERS, so a wider charset lowers the ceiling.
+///
+/// # Errors
+///
+/// `ErrTooBigFieldLength` (1074) naming the column and its charset's ceiling.
+pub fn is_varchar_too_big_field_length(
+    flen: i64,
+    name: &str,
+    charset: &str,
+) -> Result<(), tidb_terror::TerrorError> {
+    const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
+    let Ok(maxlen) = get_charset_maxlen(charset) else {
+        return Ok(());
+    };
+    let maximum = MAX_FIELD_VARCHAR_LENGTH / i64::try_from(maxlen).unwrap_or(1);
+    if flen == UNSPECIFIED_LENGTH || flen <= maximum {
+        return Ok(());
+    }
+    Err(tidb_datatype::types_errors::ERR_TOO_BIG_FIELD_LENGTH.gen_with_stack(format!(
+        "Column length too big for column '{name}' (max = {maximum}); use BLOB or TEXT instead"
+    )))
+}
+
+/// Go `checkColumnFieldLength` (`add_column.go:1323`), the last check of
+/// `processAndCheckDefaultValueAndColumn`.
+///
+/// # Errors
+///
+/// As [`is_varchar_too_big_field_length`].
+pub fn check_column_field_length(field_type: &FieldType, name: &str) -> Result<(), tidb_terror::TerrorError> {
+    if field_type.code() == FieldTypeCode::Varchar {
+        is_varchar_too_big_field_length(field_type.flen(), name, field_type.charset_name())?;
+    }
+    Ok(())
+}
+
 /// Go `checkTooBigFieldLengthAndTryAutoConvert` (issue #30328): outside
 /// strict mode a VARCHAR longer than its charset allows becomes the BLOB or
 /// TEXT that holds it. Returns the 1246 warning naming the conversion.
@@ -415,22 +452,13 @@ pub fn check_too_big_field_length_and_try_auto_convert(
     name: &str,
     strict: bool,
 ) -> Result<Option<String>, ColumnTypeError> {
-    const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
-    if strict || field_type.code() != FieldTypeCode::Varchar {
-        return Ok(None);
-    }
-    let charset = field_type.charset_name();
     // Go attempts conversion only when IsVarcharTooBigFieldLength returns
     // ErrTooBigFieldLength. Charset lookup errors do not trigger conversion.
-    let Ok(maxlen) = get_charset_maxlen(charset) else {
-        return Ok(None);
-    };
-    let maximum = MAX_FIELD_VARCHAR_LENGTH / i64::try_from(maxlen).unwrap_or(1);
-    let flen = field_type.flen();
-    if flen == UNSPECIFIED_LENGTH || flen <= maximum {
+    if strict || check_column_field_length(field_type, name).is_ok() {
         return Ok(None);
     }
-    let charset = charset.to_owned();
+    let flen = field_type.flen();
+    let charset = field_type.charset_name().to_owned();
     field_type.set_code(FieldTypeCode::Blob);
     adjust_blob_flen(field_type, FieldTypeCode::Blob, flen, &charset)?;
     let (from, to) = if charset == BINARY_CHARSET {

@@ -91,6 +91,21 @@ pub struct ChecksumTableExec {
 }
 
 impl ChecksumContext {
+    /// Go `newChecksumContext` of a view or a sequence: a table id with no
+    /// index and no partition, under which no row is stored.
+    #[must_use]
+    pub fn without_rows(db_name: &str, table_name: &str, table_id: i64) -> Self {
+        Self {
+            db_name: db_name.to_owned(),
+            table_name: table_name.to_owned(),
+            table_id,
+            partition_ids: Vec::new(),
+            public_index_ids: Vec::new(),
+            is_common_handle: false,
+            response: tipb::ChecksumResponse::default(),
+        }
+    }
+
     /// Go `newChecksumContext`, from the table's metadata.
     #[must_use]
     pub fn new(db_name: &str, table: &tidb_table::tables::TableCommon) -> Self {

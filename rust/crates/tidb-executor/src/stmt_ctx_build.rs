@@ -1877,11 +1877,17 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .string_type_flags
             .with_skip_utf8mb4_check(!check_mb4);
         // Go's `ResetContextOfStmt` sets the statement's error levels, type
-        // flags and time zone before `SET_VAR` hints apply. A write converts
-        // under them; what reads the variable itself follows the hint.
-        let (sql_mode, zone) = match self.session_vars().before_set_var_hint().filter(|_| is_dml) {
-            Some((sql_mode, zone)) => (*sql_mode, zone.clone()),
-            None => (snapshot.sql_mode, snapshot.time_zone.clone()),
+        // flags and time zone before `SET_VAR` hints apply. What reads the
+        // variable itself follows the hint: a query's reading of stored rows
+        // does (`SessionVars.Location()`). A write's does not here, unlike in
+        // Go, where the rows it writes back are shifted by the difference and
+        // no longer match their index.
+        let (sql_mode, zone, location) = match self.session_vars().before_set_var_hint() {
+            Some(before) => {
+                let hinted = (!is_dml && before.time_zone != snapshot.time_zone).then(|| snapshot.time_zone.clone());
+                (before.sql_mode, before.time_zone.clone(), hinted)
+            }
+            None => (snapshot.sql_mode, snapshot.time_zone.clone(), None),
         };
         let allow_in_subq_to_join_and_agg =
             if self.stmt_hints_ref().has_allow_in_subq_to_join_and_agg_hint {
@@ -1989,9 +1995,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 connection_charset: Arc::clone(&snapshot.connection_charset),
                 connection_collation: Arc::clone(&snapshot.connection_collation),
                 default_collation_for_utf8mb4: Arc::clone(&snapshot.default_collation_for_utf8mb4),
+                parser_charset_info: None,
             })
         };
-        let scope = match fallback_isolation_read_engines {
+        let mut scope = match fallback_isolation_read_engines {
             Some(engines) => fresh_scope(engines),
             None => {
                 let shared = snapshot
@@ -2004,6 +2011,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 }
             }
         };
+        if let Some(info) = self
+            .session_vars()
+            .parser_charset_info()
+            .filter(|info| info.0 != *snapshot.connection_charset || info.1 != *snapshot.connection_collation)
+        {
+            Arc::make_mut(&mut scope).parser_charset_info = Some(Arc::clone(info));
+        }
         let session_state = crate::StmtContextSessionState {
             shared: Arc::clone(self.stmt_ctx_shared()),
             mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
@@ -2057,7 +2071,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         let vars = self.session_vars();
         let from_client = vars.connection_id.is_some_and(|id| id > 0);
-        let in_transaction = self.in_transaction();
+        // Go `SessionVars.InTxn`: the transaction a stale read opens for one
+        // statement leaves it clear.
+        let in_transaction = if self.txn_is_stale_read() {
+            self.session_vars().in_txn()
+        } else {
+            self.in_transaction()
+        };
         let in_multi_statement_txn = !self.is_autocommit() || in_transaction;
         let txn_mode_is_pessimistic = self.statement_txn_mode().is_pessimistic();
         let context = base
@@ -2067,6 +2087,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     // takes this same context and Go's DDL checks DO read
                     // `SQLMode.HasStrictMode()`. See `StmtContext::with_strict`.
                     let _ = ctx.with_strict(sql_mode.has_strict_mode());
+                }
+                if sql_mode != snapshot.sql_mode {
+                    let _ = ctx.with_type_flags_before_hint(sql_mode, snapshot.sql_mode);
                 }
                 let _ = ctx
                     .with_stmt_vars(&snapshot.stmt_vars)
@@ -2098,6 +2121,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         vars.client_capability & tidb_mysql::consts::ClientFoundRows != 0,
                     )
                     .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone)
+                    .with_location(location)
                     // The transaction.
                     .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
                     .with_pessimistic_transaction(self.statement_is_pessimistic())

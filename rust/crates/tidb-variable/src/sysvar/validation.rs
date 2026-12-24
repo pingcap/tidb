@@ -444,7 +444,7 @@ pub(super) fn tidb_server_memory_limit_sess_min_size(
 }
 
 /// Go's `tidb_server_memory_limit_gc_trigger` accepts either a
-/// decimal fraction or an integer percentage below 100, stores a
+/// `ParseFloat` fraction or an integer percentage below 100, stores a
 /// canonical fraction, and admits only the [0.51, 1] range. It also
 /// refuses values below the current GOGC tuner threshold + 0.05. The
 /// sibling lookup supplies the pending GLOBAL value during a table
@@ -456,23 +456,14 @@ pub(super) fn tidb_server_memory_limit_gc_trigger(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let text = validated.value.trim();
-    let fraction = if let Some(percent) = text.strip_suffix('%') {
-        let percent = percent.parse::<u64>().map_err(|_| {
-            ValidationError::Refused(format!(
-                "strconv.ParseFloat: parsing {text:?}: invalid syntax"
-            ))
-        })?;
-        if percent == 0 || percent >= 100 {
-            return Err(ValidationError::Refused(format!(
-                "strconv.ParseFloat: parsing {text:?}: invalid syntax"
-            )));
-        }
-        percent as f64 / 100.0
-    } else {
-        crate::varsutil::parse_float(text).map_err(ValidationError::Refused)?
-    };
-    if !fraction.is_finite() || fraction < 0.51 || fraction > 1.0 {
+    let text = &validated.value;
+    let fraction = crate::varsutil::parse_float(text).or_else(|error| {
+        crate::varsutil::parse_percentage(text)
+            .map(|(percentage, _)| percentage as f64 / 100.0)
+            .ok_or(ValidationError::Refused(error))
+    })?;
+    // As in Go, NaN is in range.
+    if fraction < 0.51 || fraction > 1.0 {
         return Err(ValidationError::WrongValue);
     }
     let threshold = lookup
@@ -1121,8 +1112,7 @@ pub(super) fn tidb_mem_arbitrator_wait_averse(
         return Ok(validated);
     }
     Err(ValidationError::Refused(
-        "invalid tidb_mem_arbitrator_wait_averse value; only 0, 1 and nolimit are accepted"
-            .to_owned(),
+        "tidb_mem_arbitrator_wait_averse: 0 (disable); 1 (enable); nolimit;".to_owned(),
     ))
 }
 
@@ -1144,7 +1134,7 @@ pub(super) fn tidb_mem_arbitrator_query_reserved(
         }
     }
     Err(ValidationError::Refused(
-        "invalid tidb_mem_arbitrator_query_reserved value".to_owned(),
+        "tidb_mem_arbitrator_query_reserved: 0 (default); (1, server-limit] integer bytes;".to_owned(),
     ))
 }
 
@@ -1155,38 +1145,30 @@ pub(super) fn tidb_mem_arbitrator_soft_limit(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if !validated.value.is_empty() {
-        if validated.value == "0" {
-            return Ok(validated);
-        }
-        if validated.value.eq_ignore_ascii_case("auto") {
-            return Ok(Validated {
-                value: "auto".to_owned(),
-                truncated: validated.truncated,
-            });
-        }
-        if let Ok(integer) = validated.value.parse::<i64>() {
-            if integer > 1 {
-                return Ok(validated);
-            }
-            if integer <= 0 {
-                return Err(ValidationError::Refused(
-                    "tidb_mem_arbitrator_soft_limit: 0 (default); (0, 1.0] float-rate * server-limit; (1, server-limit] integer bytes; auto;"
-                        .to_owned(),
-                ));
-            }
-        }
-        if let Some(ratio) = parse_float(&validated.value) {
-            if ratio > 0.0 && ratio <= 1.0 {
-                return Ok(validated);
-            }
-        }
-        return Err(ValidationError::Refused(
-            "tidb_mem_arbitrator_soft_limit: 0 (default); (0, 1.0] float-rate * server-limit; (1, server-limit] integer bytes; auto;"
-                .to_owned(),
-        ));
+    if validated.value == "0" {
+        return Ok(validated);
     }
-    Ok(validated)
+    if validated.value.eq_ignore_ascii_case("auto") {
+        return Ok(Validated {
+            value: "auto".to_owned(),
+            truncated: validated.truncated,
+        });
+    }
+    // Every integer is a float too; 1 is a rate.
+    let in_range = match validated.value.parse::<i64>() {
+        Ok(integer) => integer >= 1,
+        Err(_) => {
+            let rate = crate::varsutil::parse_float(&validated.value).map_err(ValidationError::Refused)?;
+            rate > 0.0 && rate <= 1.0
+        }
+    };
+    if in_range {
+        return Ok(validated);
+    }
+    Err(ValidationError::Refused(
+        "tidb_mem_arbitrator_soft_limit: 0 (default); (0, 1.0] float-rate * server-limit; (1, server-limit] integer bytes; auto;"
+            .to_owned(),
+    ))
 }
 
 /// Go's tidb_opt_index_join_build_v2 (`sysvar.go:2874`): the
@@ -1654,7 +1636,7 @@ pub(super) fn tidb_mview_maintain_import_disk_quota(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if !validated.value.is_empty() && !crate::varsutil::ram_in_bytes(&validated.value).is_some_and(|bytes| bytes > 0) {
+    if !validated.value.is_empty() && !tidb_config_configtypes::ram_in_bytes(&validated.value).is_ok_and(|bytes| bytes > 0) {
         return Err(ValidationError::WrongValue);
     }
     Ok(validated)

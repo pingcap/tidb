@@ -42,11 +42,18 @@ pub(crate) fn advise_optimize_with_plan(
 /// Go `executorBuilder.updateForUpdateTS` (`buildInsert`, `buildUpdate`,
 /// `buildDelete`): `GetStmtForUpdateTS`, which activates the statement's
 /// transaction -- after `AdviseOptimizeWithPlanAndThenWarmUp`, so a kept
-/// for-update timestamp is not fetched again.
+/// for-update timestamp is not fetched again. `buildSelectLock` calls it
+/// too.
 pub(crate) fn update_for_update_ts(
     ctx: &crate::StmtContext,
     is: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), crate::DriverError> {
+    // Go `StalenessTxnContextProvider.GetStmtForUpdateTS`.
+    if ctx.is_staleness() {
+        return Err(crate::DriverError::unsupported(
+            "GetForUpdateTS not supported for stalenessTxnProvider",
+        ));
+    }
     // Go `ActivateTxn` -> `prepareTxn` -> `sctx.PrepareTSFuture`: a
     // transaction the warm-up left unprepared prepares now, pipelined as
     // the session's `usePipelinedDmlOrWarn` answers.

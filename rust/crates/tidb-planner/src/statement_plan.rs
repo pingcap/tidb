@@ -252,6 +252,37 @@ pub fn physical_query_plan_with_scalar_subqueries(
     .map(|(_, physical, registered)| (physical, registered))
 }
 
+/// The plan Go's PREPARE builds of a query (`GeneratePlanCacheStmtWithAST`'s
+/// `destBuilder.Build`). It is not optimized: only the uncorrelated
+/// subqueries its build evaluates are.
+///
+/// # Errors
+///
+/// The build's failure.
+pub fn prepared_query_plan(
+    hooks: &dyn crate::optimize::PlanningHooks,
+    query: &tidb_ast::QueryStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_database: &str,
+    ctx: &StmtContext,
+) -> Result<LogicalPlan, tidb_planner_core_base::PlanError> {
+    let (plan_ids, column_ids) = (PlanIdAllocator::new(), ColumnIdAllocator::new());
+    let registry = ScalarSubqueryRegistry::default();
+    let parts = BuilderParts {
+        hooks,
+        on_delete_root: None,
+        catalog,
+        current_database,
+        ctx,
+        use_plan_cache: false,
+        plan_ids: &plan_ids,
+        column_ids: &column_ids,
+        registry: &registry,
+        session_ctx: None,
+    };
+    crate::optimize::build_logical_plan(&parts, query, None).map(|(plan, ..)| plan)
+}
+
 /// Go `planner.Optimize` for a query statement
 /// ([`crate::optimize::optimize_query_stmt`]), handing back
 /// the uncorrelated subqueries the build evaluated: plain EXPLAIN appends
@@ -403,6 +434,33 @@ pub fn set_plan(
         };
         Ok((plan, builder.visit_info.clone()))
     })
+}
+
+/// Go `rewriteAstExprWithPlanCtx(sctx, expr, nil, nil, false)`: an
+/// expression that belongs to no statement's plan (`AS OF TIMESTAMP`).
+pub fn rewrite_ast_expr_with_plan_ctx(
+    hooks: &dyn crate::optimize::PlanningHooks,
+    expr: &tidb_ast::Expr,
+    catalog: &SessionExtendedInfoSchema,
+    current_database: &str,
+    ctx: &StmtContext,
+) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
+    let plan_ids = PlanIdAllocator::new();
+    let column_ids = ColumnIdAllocator::new();
+    let registry = ScalarSubqueryRegistry::default();
+    let parts = BuilderParts {
+        hooks,
+        on_delete_root: None,
+        catalog,
+        current_database,
+        ctx,
+        use_plan_cache: false,
+        plan_ids: &plan_ids,
+        column_ids: &column_ids,
+        registry: &registry,
+        session_ctx: None,
+    };
+    parts.build(None, None, |builder| builder.rewrite_ast_expr_with_plan_ctx(expr))
 }
 
 /// Go `PlanBuilder.Build` for a statement that is not a query or DML: the
@@ -644,6 +702,76 @@ pub fn try_fill_view_column_type(
             })
             .collect())
     })
+}
+
+/// Go `b.rewrite(ctx, valueItem, mockTablePlan, nil, true)` for a value of a
+/// statement on the table `table` of `database`, such as SPLIT's.
+///
+/// # Errors
+///
+/// The rewrite's, a subquery's evaluation included.
+pub fn rewrite_statement_value(
+    hooks: &dyn crate::optimize::PlanningHooks,
+    value: &tidb_ast::Expr,
+    (database, table): (&str, &tidb_model::TableInfo),
+    catalog: &SessionExtendedInfoSchema,
+    current_database: &str,
+    ctx: &StmtContext,
+) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
+    BuilderParts {
+        hooks,
+        on_delete_root: None,
+        catalog,
+        current_database,
+        ctx,
+        use_plan_cache: false,
+        plan_ids: &PlanIdAllocator::new(),
+        column_ids: &ColumnIdAllocator::new(),
+        registry: &ScalarSubqueryRegistry::default(),
+        session_ctx: None,
+    }
+    .build(None, None, |builder| {
+        let mock_table_plan = builder.mock_table_plan_of(database, table);
+        builder.rewrite_over_mock_table_plan(value, mock_table_plan)
+    })
+}
+
+/// The error a refused DML answers with: Go builds the statement's source
+/// before it looks at its target, so the source's own build error comes
+/// first.
+pub fn refusal_after_source(
+    hooks: &dyn crate::optimize::PlanningHooks,
+    source: &tidb_ast::QueryStmt,
+    refusal: tidb_planner_core_base::PlanError,
+    catalog: &SessionExtendedInfoSchema,
+    current_database: &str,
+    ctx: &StmtContext,
+) -> tidb_planner_core_base::PlanError {
+    let parts = BuilderParts {
+        hooks,
+        on_delete_root: None,
+        catalog,
+        current_database,
+        ctx,
+        use_plan_cache: false,
+        plan_ids: &PlanIdAllocator::new(),
+        column_ids: &ColumnIdAllocator::new(),
+        registry: &ScalarSubqueryRegistry::default(),
+        session_ctx: None,
+    };
+    // Go builds the read without a select list; a sequence has no column for
+    // `*` to list.
+    let mut source = source.clone();
+    if let tidb_ast::QueryStmt::Select(select) = &mut source {
+        select.fields = vec![tidb_ast::SelectField::Expr { expr: tidb_ast::Expr::Int("1".into()), alias: None }].into();
+    }
+    match crate::optimize::build_logical_plan(&parts, &source, None) {
+        Ok((plan, ..)) => {
+            plan.dismantle();
+            refusal
+        }
+        Err(error) => error,
+    }
 }
 
 /// The static type of each output column of a built logical plan.

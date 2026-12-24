@@ -330,7 +330,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         target_names: &[FieldName],
     ) -> Result<Option<usize>, PlanError> {
         let offset = super::find_field_name(target_names, &assignment.col).ok_or_else(|| {
-            PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[tidb_hack::go_to_lower(assignment.col.join(".")).into(), "field list".into()]))
+            PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[assignment.col.join(".").into(), "field list".into()]))
         })?;
         if target.generated[offset] {
             let same = match &assignment.value {
@@ -432,7 +432,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         collect_references(value, &mut references);
         for path in &references.values {
             if super::find_field_name(&names[..target_len], path).is_none() {
-                return Err(PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[tidb_hack::go_to_lower(path.join(".")).into(), "field list".into()])));
+                return Err(PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[path.join(".").into(), "field list".into()])));
             }
         }
         let saved_clause = self.cur_clause;
@@ -443,7 +443,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             dual.base.base.set_output_names(names.to_vec());
             let mut scratch = Self::clause_scratch(value);
             let (plan, _) =
-                self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch)?;
+                self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch, &BTreeMap::new())?;
             if !matches!(plan, LogicalPlan::TableDual(_)) {
                 return Err(PlanError::internal(
                     "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",

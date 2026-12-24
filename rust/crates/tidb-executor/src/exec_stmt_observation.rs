@@ -816,6 +816,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                     .join(",")
             )
         };
+        let remote_read = tidb_execdetails::exec_details::get_ia_remote_read_segment_stats(
+            items.exec_detail.cop_exec_details.scan_detail.as_ref(),
+        );
         tidb_domain::topn_slow_query::log_slow_query(tidb_domain::topn_slow_query::SlowQueryInfo {
             sql: items.sql,
             start: Some(observation.start_time.into()),
@@ -831,6 +834,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             index_names: items.index_names,
             digest: items.digest,
             internal: self.session_vars().restricted_sql,
+            ia_remote_read_segment_count: remote_read.count,
+            ia_remote_read_segment_size: remote_read.bytes,
+            ia_remote_read_segment_wait_time: remote_read.wait_time,
         });
     }
 

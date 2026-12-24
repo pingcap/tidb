@@ -505,3 +505,16 @@ pub(crate) fn process_switch_tests() -> tidb_goruntime::sync::MutexGuard<'static
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+impl Session {
+    /// Prepares `sql` and executes it once with `values`, as a client's
+    /// `COM_STMT_PREPARE` and `COM_STMT_EXECUTE` do.
+    pub(crate) fn run_with_params(
+        &mut self,
+        sql: &str,
+        values: &[tidb_param::PreparedValue],
+    ) -> Result<StmtOutput, DriverError> {
+        let prepared = self.prepare_stmt(sql)?;
+        self.execute_prepared_stmt(&prepared, values)
+    }
+}

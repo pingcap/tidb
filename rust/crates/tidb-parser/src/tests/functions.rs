@@ -466,9 +466,8 @@ fn test_restore_with_error() {
 }
 
 /// Go parser.y's `CHAR OptFieldLen OptBinary` rule resolves an explicit
-/// charset with `charset.GetDefaultCollation` and turns an unknown name into
-/// a parse error (`Get collation error for charset: %s`). The `CAST`/`CONVERT`
-/// CHAR family shares the rule.
+/// charset by name, and `CharsetName` refuses an unknown one with 1115. The
+/// `CAST`/`CONVERT` CHAR family shares the rule.
 #[test]
 fn cast_char_charset_clause_resolves_and_refuses_like_go() {
     for sql in [
@@ -481,8 +480,5 @@ fn cast_char_charset_clause_resolves_and_refuses_like_go() {
     let error = parse(r#"SELECT CAST('hi' AS CHAR(5) CHARSET unknowncs)"#)
         .unwrap_err()
         .message;
-    assert!(
-        error.contains("Get collation error for charset"),
-        "Go's parse diagnostic, got: {error}"
-    );
+    assert_eq!(error, "Unknown character set: 'unknowncs'");
 }

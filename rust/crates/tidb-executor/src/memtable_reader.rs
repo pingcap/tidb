@@ -439,7 +439,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 .persistent_operator_tracker(i64::from(read.plan_id));
             let (rows, warnings, stats) = self.viewer.slow_query_rows(
                 &extractors,
-                &ctx.session_zone(),
+                &ctx.location(),
                 Some(&mem_tracker),
                 usize::try_from(ctx.dist_sql_scan_concurrency()).unwrap_or(usize::MAX),
             )?;
@@ -479,7 +479,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 self.viewer.analyze_status.as_deref(),
                 &self.viewer.resource_group,
                 &self.viewer.visibility,
-                &ctx.session_zone(),
+                &ctx.location(),
                 ctx.stats_handle(),
                 catalog,
             );

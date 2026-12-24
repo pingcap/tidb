@@ -68,7 +68,7 @@ pub(super) fn path_column(path: &[tidb_ast::Name]) -> Result<QualifiedColumnName
         [database, table, column] => Ok(QualifiedColumnName::new(database.as_str(), table.as_str(), column.as_str())),
         _ => Err(PlanError::from(
             tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                tidb_hack::go_to_lower(path.join(".")).into(),
+                path.join(".").into(),
                 "field list".into(),
             ]),
         )),
@@ -208,7 +208,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                 .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(&column.column.original).into(),
+                                    column.column.original.as_str().into(),
                                     "field list".into(),
                                 ]),
                         )

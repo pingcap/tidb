@@ -303,6 +303,8 @@ pub struct CursorMaterializationAuthority {
 enum PreparedDefinition {
     Text,
     TransactionControl(Arc<Stmt>),
+    /// A statement EXECUTE routes by its text and compiles afresh.
+    Routed(crate::PreparedAst),
     Planned(crate::PreparedAst),
 }
 
@@ -360,6 +362,22 @@ impl PreparedGeneral {
             parameter_count: prepared_ast.parameter_count(),
             result_fields,
             definition: PreparedDefinition::Planned(prepared_ast),
+        }
+    }
+
+    /// Retains the definition of a statement that has no plan to keep.
+    pub(super) fn with_routed_ast(prepared_ast: crate::PreparedAst) -> Self {
+        Self {
+            definition: PreparedDefinition::Routed(prepared_ast.clone()),
+            ..Self::with_prepared_ast(prepared_ast, Vec::new())
+        }
+    }
+
+    /// The definition [`Self::with_routed_ast`] retained.
+    pub(super) fn routed_ast(&self) -> Option<&crate::PreparedAst> {
+        match &self.definition {
+            PreparedDefinition::Routed(prepared) => Some(prepared),
+            _ => None,
         }
     }
 

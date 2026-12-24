@@ -1849,12 +1849,10 @@ pub fn try_point_get(
         return Ok(None);
     }
     if let Some(limit) = select.limit {
-        let count = eval_limit_bound(&limit.count)?;
-        let offset = match &limit.offset {
-            Some(expr) => eval_limit_bound(expr)?,
-            None => 0,
-        };
-        if count == 0 || offset > 0 {
+        // A bound that is no such integer is refused by the ordinary plan.
+        let count = get_uint_from_node(&limit.count);
+        let offset = limit.offset.as_ref().map_or(Some(0), get_uint_from_node);
+        if count.is_none_or(|count| count == 0) || offset != Some(0) {
             return Ok(None);
         }
     }
@@ -2099,27 +2097,24 @@ pub fn try_point_get(
     Ok(None)
 }
 
-/// Evaluates a `LIMIT` bound, which must be a non-negative integer literal or
-/// an execute-time integer parameter. Go keeps a `ParamMarkerExpr` in the
-/// prepared AST and resolves its value during execution; the Rust prepared
-/// path installs that same datum on [`tidb_ast::Expr::ParamMarker`].
-pub fn eval_limit_bound(expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
+/// Go `getUintFromNode`: the value of a `LIMIT` bound, a non-negative integer
+/// literal or parameter. `None` is Go's `isExpectedType == false`.
+#[must_use]
+pub fn get_uint_from_node(expr: &tidb_ast::Expr) -> Option<u64> {
     match expr {
-        tidb_ast::Expr::Int(text) => text
-            .parse::<u64>()
-            .map_err(|_| DriverError::unsupported("LIMIT bound must be a non-negative integer")),
+        tidb_ast::Expr::Int(digits) => digits.parse().ok(),
         tidb_ast::Expr::ParamMarker { state, .. } => state.read(|state| {
+            // Go: `if !v.InExecute { return 0, false, true }`.
+            if !state.in_execute {
+                return Some(0);
+            }
             match state.value.as_ref().and_then(|value| value.downcast_ref::<Datum>()) {
-                Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
-                Some(Datum::UInt(value)) => Ok(*value),
-                _ => Err(DriverError::unsupported(
-                    "LIMIT bound must be an integer literal",
-                )),
+                Some(Datum::Int(value)) => u64::try_from(*value).ok(),
+                Some(Datum::UInt(value)) => Some(*value),
+                _ => None,
             }
         }),
-        _ => Err(DriverError::unsupported(
-            "LIMIT bound must be an integer literal",
-        )),
+        _ => None,
     }
 }
 
@@ -2434,4 +2429,40 @@ pub fn partitioned_batch_point_get_allowed(
     table.partition.is_none()
         || ranges <= 1
         || (!dynamic_prune && get_hash_or_key_partition_column_name(table).is_some())
+}
+
+#[cfg(test)]
+mod limit_bound_tests {
+    use super::get_uint_from_node;
+    use tidb_ast::Expr;
+    use tidb_datatype::Datum;
+
+    #[test]
+    fn accepts_execute_time_integer_parameter() {
+        let marker = Expr::ParamMarker {
+            offset: 0,
+            order: 0,
+            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(7))),
+            projection_offset: 0,
+        };
+        assert_eq!(get_uint_from_node(&marker), Some(7));
+    }
+
+    #[test]
+    fn refuses_a_null_or_negative_parameter() {
+        let null = Expr::ParamMarker {
+            offset: 0,
+            order: 0,
+            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Null)),
+            projection_offset: 0,
+        };
+        assert_eq!(get_uint_from_node(&null), None);
+        let negative = Expr::ParamMarker {
+            offset: 0,
+            order: 0,
+            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(-1))),
+            projection_offset: 0,
+        };
+        assert_eq!(get_uint_from_node(&negative), None);
+    }
 }

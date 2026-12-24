@@ -145,6 +145,10 @@ impl tidb_executor::compiler::CompilerSession for Session {
         tidb_planner::optimize::bind_sql_binding(self, stmt, |_| false)
     }
 
+    fn build_prepared_statement(&mut self, stmt: &Stmt, ctx: &tidb_sessionctx::StmtContext) -> Result<(), DriverError> {
+        Session::build_prepared_statement(self, stmt, ctx)
+    }
+
     fn collect_prepared_privileges(
         &mut self,
         stmt: &Stmt,
@@ -272,6 +276,16 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
             Some(extended) => PlanCacheCatalog::Extended(Box::new(extended)),
             None => PlanCacheCatalog::Session(catalog),
         })
+    }
+
+    fn apply_hints_of_new_plan(&mut self, statement: &tidb_ast::Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError> {
+        let kept = self.warnings.len();
+        Session::apply_set_var_hints(self, statement)?;
+        Ok(self.warnings.split_off(kept))
+    }
+
+    fn with_extra_limit<'a>(&self, statement: &'a tidb_ast::Stmt) -> std::borrow::Cow<'a, tidb_ast::Stmt> {
+        Session::with_extra_limit(self, statement)
     }
 
     fn non_prepared_statement_context(&self) -> tidb_sessionctx::StmtContext {

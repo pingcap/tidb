@@ -247,8 +247,6 @@ fn import_into_restore() {
         ],
         order_by: Vec::new(),
         limit: None,
-        outer_order_by: Vec::new(),
-        outer_limit: None,
     };
     // The CTE-scoped variant references `c` twice, per the Go row.
     let union_cc = SetOprStmt {
@@ -269,8 +267,6 @@ fn import_into_restore() {
         ],
         order_by: Vec::new(),
         limit: None,
-        outer_order_by: Vec::new(),
-        outer_limit: None,
     };
 
     let cases: [(Stmt, String); 14] = [
@@ -406,8 +402,6 @@ fn import_into_restore() {
                         }],
                         order_by: Vec::new(),
                         limit: None,
-                        outer_order_by: Vec::new(),
-                        outer_limit: None,
                     }))),
                     parenthesized: false,
                 },

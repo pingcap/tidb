@@ -539,11 +539,7 @@ impl<'sql> Parser<'sql> {
     /// `(SELECT ...)` may instead be the first parenthesized term of a set
     /// operation, whose braces Go preserves.
     fn parse_derived_query_payload(&mut self) -> PResult<QueryStmt> {
-        let mut query = if self.is_kw(kw::WITH) {
-            self.parse_with_select()?
-        } else {
-            self.parse_select_or_setopr()?
-        };
+        let mut query = self.parse_query()?;
         clear_derived_query_outer_braces(&mut query);
         Ok(query)
     }
@@ -705,11 +701,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_query_subquery(&mut self) -> PResult<tidb_ast::NodeBox<QueryStmt>> {
         self.expect_op("(")?;
         let start = self.peek().offset;
-        let mut query = if self.is_kw(kw::WITH) {
-            self.parse_with_select()?
-        } else {
-            self.parse_select_or_setopr()?
-        };
+        let mut query = self.parse_query()?;
         clear_derived_query_outer_braces(&mut query);
         let end = self.peek().offset;
         let mut query = tidb_ast::NodeBox::new(query);

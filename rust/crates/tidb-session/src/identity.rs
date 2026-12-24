@@ -721,8 +721,8 @@ impl Session {
         // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();
         let scan = tidb_planner::preprocess::preprocess(&mut walked, &*self)
-            .and_then(|scan| scan.check_param_marker().map(|()| scan))
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        self.check_param_marker(&scan)?;
         // What the build notes is filed by the executor's own compile, which
         // builds the plan again; a DDL job's lowering notes its own.
         let Some((plan, visits, build_ctx)) = self.build_statement_plan(stmt)? else {
@@ -926,14 +926,24 @@ impl Session {
             .map_err(tidb_executor::driver::planner_error_to_driver)
     }
 
+    /// Refuses a parameter marker outside PREPARE and EXECUTE, where it has
+    /// no value.
+    pub(crate) fn check_param_marker(
+        &self,
+        scan: &tidb_planner::preprocess::PreprocessorReturn,
+    ) -> Result<(), DriverError> {
+        if tidb_planner::preprocess::PreprocessContext::in_prepare(self) {
+            return Ok(());
+        }
+        scan.check_param_marker()
+            .map_err(tidb_executor::driver::planner_error_to_driver)
+    }
+
     /// Go `Preprocess`, whose errors precede both grant checking and
     /// implicit commits.
     pub fn validate_ddl_preprocess(&mut self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
         let mut scan = self.ddl_preprocess(stmt)?;
-        if !tidb_planner::preprocess::PreprocessContext::in_prepare(self) {
-            scan.check_param_marker()
-                .map_err(tidb_executor::driver::planner_error_to_driver)?;
-        }
+        self.check_param_marker(&scan)?;
         self.record_preprocess_effects(&mut scan);
         Ok(())
     }

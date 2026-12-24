@@ -142,6 +142,9 @@ pub struct Lexer<'a> {
     /// True when a `.` immediately follows the identifier just scanned; used to
     /// keep qualified names (`t.count`) from being read as keywords.
     identifier_dot: bool,
+    /// Go's digester calls `scan`, not `Lex`, which alone notes a name before
+    /// a dot: `db.1t` reads as `db`, a number and `t`.
+    scan_only: bool,
     /// True inside a `/*! ... */` executable comment, so the closing `*/` is
     /// consumed rather than lexed as two operators.
     in_bang_comment: bool,
@@ -213,6 +216,7 @@ impl<'a> Lexer<'a> {
             keep_hint: false,
             support_window_func: true,
             identifier_dot: false,
+            scan_only: false,
             in_bang_comment: false,
             kw_hist: [KeywordId::NONE; 3],
             warnings: Vec::new(),
@@ -247,6 +251,12 @@ impl<'a> Lexer<'a> {
     /// Preserves `/*+ ... */` comments regardless of their statement position.
     pub fn with_keep_hint(mut self) -> Self {
         self.keep_hint = true;
+        self
+    }
+
+    /// Reads tokens as Go's `Scanner.scan` does for the digester.
+    pub fn with_scan_only(mut self) -> Self {
+        self.scan_only = true;
         self
     }
 
@@ -451,7 +461,7 @@ impl<'a> Lexer<'a> {
         }
 
         if kind == TokenKind::Ident || kind == TokenKind::Keyword {
-            self.identifier_dot = self.r.peek() == b'.';
+            self.identifier_dot = !self.scan_only && self.r.peek() == b'.';
         }
 
         // The token's semantic text. Charset introducers use the canonical

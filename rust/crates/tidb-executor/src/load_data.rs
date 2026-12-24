@@ -659,7 +659,6 @@ pub fn run_load_data(
         set_columns: Vec::new(),
         rows: Vec::new(),
         source: None,
-        source_parenthesized: false,
         on_duplicate: Vec::new(),
         row_alias: None,
         column_aliases: Vec::new(),

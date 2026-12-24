@@ -76,6 +76,7 @@ pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatement
         cop_lite_worker: ctx.cop_lite_worker(),
         enabled_rate_limit_action: ctx.enabled_rate_limit_action(),
         time_zone: ctx.session_zone(),
+        location: ctx.location(),
         push_down_flags: ctx.push_down_flags(),
         div_precision_increment: ctx.div_precision_increment(),
         keys_read: ctx.keys_read().clone(),

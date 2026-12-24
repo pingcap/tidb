@@ -95,7 +95,7 @@ impl WindowOver {
             Self::Def(def) => {
                 let mut out = String::new();
                 out.push('(');
-                restore_window_def(def, &mut out);
+                restore_window_def(def, &mut out, &RestoreContext::default());
                 out.push(')');
                 out
             }
@@ -109,7 +109,7 @@ impl WindowDef {
     /// parenthesized OVER payload both write.
     pub fn restore_body(&self) -> String {
         let mut out = String::new();
-        restore_window_def(self, &mut out);
+        restore_window_def(self, &mut out, &RestoreContext::default());
         out
     }
 }
@@ -119,7 +119,7 @@ impl WindowDef {
 /// entry and a parenthesized `OVER (...)` reference alike): an optional
 /// leading base-window name, then the spec's own `PARTITION BY`/
 /// `ORDER BY`/frame clauses.
-pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String) {
+pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String, context: &RestoreContext) {
     let mut sep = "";
     if let Some(base) = &def.base {
         out.push_str(&back_quote(base));
@@ -137,7 +137,7 @@ pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String) {
             if i > 0 {
                 out.push_str(", ");
             }
-            e.restore_into(out);
+            e.restore_into_with_context(out, context);
         }
         sep = " ";
     }
@@ -148,13 +148,13 @@ pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String) {
             if i > 0 {
                 out.push(',');
             }
-            item.restore_into(out);
+            item.restore_into_with_context(out, context);
         }
         sep = " ";
     }
     if let Some(frame) = &def.spec.frame {
         out.push_str(sep);
-        frame.restore_into(out);
+        frame.restore_into_with_context(out, context);
     }
 }
 
@@ -188,19 +188,19 @@ impl WindowFrame {
     /// matching Go's public `ast.FrameClause.Restore` payload.
     pub fn restore(&self) -> String {
         let mut out = String::new();
-        self.restore_into(&mut out);
+        self.restore_into_with_context(&mut out, &RestoreContext::default());
         out
     }
 
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str(match self.kind {
             FrameKind::Rows => "ROWS BETWEEN ",
             FrameKind::Range => "RANGE BETWEEN ",
             FrameKind::Groups => "GROUPS BETWEEN ",
         });
-        self.start.restore_into(out);
+        self.start.restore_into_with_context(out, context);
         out.push_str(" AND ");
-        self.end.restore_into(out);
+        self.end.restore_into_with_context(out, context);
     }
 }
 
@@ -259,20 +259,20 @@ impl FrameBound {
     /// `ast.FrameBound.Restore`.
     pub fn restore(&self) -> String {
         let mut out = String::new();
-        self.restore_into(&mut out);
+        self.restore_into_with_context(&mut out, &RestoreContext::default());
         out
     }
 
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self {
             FrameBound::UnboundedPreceding => out.push_str("UNBOUNDED PRECEDING"),
             FrameBound::Preceding(n) => {
-                n.restore_into(out);
+                n.restore_into_with_context(out, context);
                 out.push_str(" PRECEDING");
             }
             FrameBound::CurrentRow => out.push_str("CURRENT ROW"),
             FrameBound::Following(n) => {
-                n.restore_into(out);
+                n.restore_into_with_context(out, context);
                 out.push_str(" FOLLOWING");
             }
             FrameBound::UnboundedFollowing => out.push_str("UNBOUNDED FOLLOWING"),

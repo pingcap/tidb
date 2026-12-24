@@ -5835,10 +5835,13 @@ pub(crate) fn build_for_explain(
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
     let target = match plan {
-        PhysicalPlan::Dml(root) => match root.select_plan.as_deref() {
-            Some(select) => select,
-            None => return Ok(()),
-        },
+        PhysicalPlan::Dml(root) => {
+            crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+            match root.select_plan.as_deref() {
+                Some(select) => select,
+                None => return Ok(()),
+            }
+        }
         _ => plan,
     };
     let mut state = BuildState {
@@ -6805,6 +6808,7 @@ fn build_with_state(
             // snapshot (`getSnapshotTS`).
             let lock_ctx = ctx.for_update_view();
             let ctx = lock_ctx.as_ref().unwrap_or(ctx);
+            crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
             let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
             select_lock_executor(lock, child, catalog, ctx)
         }
@@ -7233,7 +7237,7 @@ fn build_mem_table_reader(
         } else {
             return Err(crate::ExecError::internal("unexpected union scan children"));
         };
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.session_zone());
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.location());
         let kv_ranges = kv_ranges
             .iter()
             .map(|range| (range.start_key.clone(), range.end_key.clone()))
@@ -7409,13 +7413,13 @@ fn build_mem_index_merge_reader(
                     partition_id_map.clone(),
                     Vec::new(),
                     ctx.clone(),
-                    ctx.session_zone(),
+                    ctx.location(),
                     *desc,
                     false,
                     false,
                 ))),
                 None => crate::mem_reader::MemReader::Table(Box::new(crate::mem_reader::MemTableReader::new(
-                    crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.session_zone()),
+                    crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.location()),
                     Vec::new(),
                     conditions.clone(),
                     ctx.clone(),
@@ -7456,7 +7460,7 @@ fn build_mem_index_merge_reader(
             tidb_distsql::table_handles_to_kv_ranges(if partition_mode { 0 } else { physical_table_id }, &handles);
         // Go's memTableReader here keeps no order; the merge sorts.
         let mut mem_tbl_reader = crate::mem_reader::MemTableReader::new(
-            crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.session_zone()),
+            crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.location()),
             tbl_kv_ranges.into_iter().map(|range| (range.start_key, range.end_key)).collect(),
             conditions.clone(),
             ctx.clone(),
@@ -7509,7 +7513,7 @@ fn build_mem_index_reader(
             reader.partition_id_map().clone(),
             conditions.clone(),
             ctx.clone(),
-            ctx.session_zone(),
+            ctx.location(),
             compare.desc,
             keep_order,
             compare.need_extra_sorting,
@@ -7563,7 +7567,7 @@ fn build_mem_index_lookup_reader(
             partition_id_map,
             Vec::new(),
             ctx.clone(),
-            ctx.session_zone(),
+            ctx.location(),
             false,
             false,
             false,
@@ -7602,7 +7606,7 @@ fn build_mem_index_lookup_reader(
         }
         // Go reverses the ranges for a descending read; `MemTableReader::new`
         // does that.
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.session_zone());
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.location());
         let mut mem_reader = crate::mem_reader::MemTableReader::new(
             decoder,
             tbl_kv_ranges,
@@ -8251,8 +8255,7 @@ fn forwarded_output_names_shared(plan: &PhysicalPlan) -> tidb_datatype::OutputNa
     }
 }
 
-fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> super::record_set::ResultColumns {
-    let names = forwarded_output_names(plan);
+fn physical_result_columns(names: &[tidb_datatype::FieldName], schema: &Schema) -> super::record_set::ResultColumns {
     schema
         .columns
         .iter()
@@ -8281,27 +8284,21 @@ fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> super::recor
         .collect()
 }
 
-/// Derives the client result metadata from the selected physical root without
-/// constructing or draining an executor. Go keeps this metadata on the same
-/// `ExecStmt.Plan` used by `buildExecutor`; planning-only consumers must not
-/// enter a second AST execution pipeline to rediscover it.
+/// The client result metadata of a query from its built plan's schema and
+/// output names. PREPARE uses the same names and types as execution, without
+/// asking the catalog layer to materialize virtual rows.
 pub(super) fn planned_result_columns(
     query: &tidb_ast::QueryStmt,
-    physical: &PhysicalPlan,
-) -> Result<super::PlannedResultColumns, DriverError> {
-    let schema = plan_schema(physical)?;
+    schema: &Schema,
+    output_names: &[tidb_datatype::FieldName],
+) -> super::PlannedResultColumns {
     let columns = match query {
-        tidb_ast::QueryStmt::Select(select) => {
-            result_columns(select, &schema, physical.base().base.output_names())
-        }
-        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical, &schema),
+        tidb_ast::QueryStmt::Select(select) => result_columns(select, schema, output_names),
+        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(output_names, schema),
     };
     // The names `open_query` hands its record set (`recordSet.Fields()`).
-    let names = forwarded_output_names(physical)
-        .iter()
-        .map(|name| name.names.clone())
-        .collect();
-    Ok((columns.to_vec(), names))
+    let names = output_names.iter().map(|name| name.names.clone()).collect();
+    (columns.to_vec(), names)
 }
 
 /// Go's common query execution seam: both SELECT and set-operation logical
@@ -8344,7 +8341,7 @@ pub(super) fn open_query(
         tidb_ast::QueryStmt::Select(select) => {
             result_columns(select, root.schema(), physical.base().base.output_names())
         }
-        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical, root.schema()),
+        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(forwarded_output_names(physical), root.schema()),
     };
     // A kept point get's plan answers with the same columns every time.
     let columns = match &keep {
@@ -8527,7 +8524,7 @@ pub(super) fn open_show(
     super::begin_run_stmt_region();
     prepare_execution_plan(physical, catalog, ctx)?;
     let root = build(physical, catalog, ctx)?;
-    let columns = physical_result_columns(physical, root.schema());
+    let columns = physical_result_columns(forwarded_output_names(physical), root.schema());
     let output_names = forwarded_output_names_shared(physical);
     let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;

@@ -59,8 +59,9 @@ struct DagKey {
     vars: Arc<tidb_sessionctx::StmtVars>,
     expr_pushdown_blacklist: Arc<std::collections::HashMap<String, u32>>,
     time_zone: tidb_datatype::SessionTimeZone,
+    location: tidb_datatype::SessionTimeZone,
     /// Go `timeutil.Zone`'s offset is the one now in force.
-    time_zone_offset: i64,
+    location_offset: i64,
     push_down_flags: u64,
     div_precision_increment: u32,
     collect_execution_summaries: bool,
@@ -82,8 +83,9 @@ impl PartialEq for DagKey {
             && self.enable_chunk_rpc == other.enable_chunk_rpc
             && self.tiflash_fast_scan == other.tiflash_fast_scan
             && self.in_explain_stmt == other.in_explain_stmt
-            && self.time_zone_offset == other.time_zone_offset
+            && self.location_offset == other.location_offset
             && self.time_zone == other.time_zone
+            && self.location == other.location
     }
 }
 
@@ -120,7 +122,8 @@ impl DagMemo {
             vars: Arc::clone(ctx.stmt_vars()),
             expr_pushdown_blacklist: Arc::clone(ctx.shared_expr_pushdown_blacklist()),
             time_zone: statement.time_zone.clone(),
-            time_zone_offset: statement.time_zone.offset_now(),
+            location: statement.location.clone(),
+            location_offset: statement.location.offset_now(),
             push_down_flags: statement.push_down_flags,
             div_precision_increment: statement.div_precision_increment,
             collect_execution_summaries: ctx.cop_response_sink().is_some(),

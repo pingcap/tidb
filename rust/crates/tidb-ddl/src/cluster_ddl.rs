@@ -1506,7 +1506,12 @@ fn apply_table_charset_and_collate(
             let column = column.read();
             let name = column.name.original().to_owned();
             if column.field_type.code() == tidb_datatype::FieldTypeCode::Varchar {
-                check_varchar_field_length(column.field_type.flen(), &name, &to_charset)?;
+                tidb_ddl_build::column_field_type::is_varchar_too_big_field_length(
+                    column.field_type.flen(),
+                    &name,
+                    &to_charset,
+                )
+                .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_terror(&error)))?;
             }
             let column_charset = column.field_type.charset_name().to_owned();
             if column_charset == "binary" || column_charset.is_empty() {
@@ -6236,34 +6241,6 @@ fn check_modify_charset_and_collation(
             )
         }))
     })
-}
-
-fn unsupported_charset_change(proto: &'static TerrorError, reason: String) -> DdlPlanError {
-    DdlPlanError::Admission(
-        tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
-            &proto.gen_with_stack(reason),
-        ),
-    )
-}
-
-/// Go `types.IsVarcharTooBigFieldLength`: the declared length is in
-/// CHARACTERS, so a wider charset lowers the ceiling.
-fn check_varchar_field_length(flen: i64, name: &str, to_charset: &str) -> Result<(), DdlPlanError> {
-    const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
-    let Ok(info) = tidb_charset::get_charset_info(to_charset) else {
-        return Ok(());
-    };
-    let max = MAX_FIELD_VARCHAR_LENGTH / info.maxlen as i64;
-    if flen != tidb_datatype::UNSPECIFIED_LENGTH && flen > max {
-        return Err(unsupported_charset_change(
-            &tidb_datatype::types_errors::ERR_TOO_BIG_FIELD_LENGTH,
-            format!(
-                "Column length too big for column '{name}' (max = {max}); \
-                 use BLOB or TEXT instead"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// Go `isColumnWithIndex`: whether any index names this column, which is what

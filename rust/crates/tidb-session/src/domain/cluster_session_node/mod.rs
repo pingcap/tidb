@@ -1994,9 +1994,9 @@ impl<'s> ClusterServerSession<'s> {
             });
             return Ok(Executed::Done(WriteOutcome::default()));
         }
-        // A text `EXECUTE` of a prepared DDL runs that DDL (Go `ExecuteExec`
-        // builds the prepared plan as its body).
-        if let Some((body_sql, body)) = self.session.prepared_ddl_body(stmt) {
+        // A text `EXECUTE` of a statement this node runs runs that statement
+        // (Go `ExecuteExec` builds the prepared plan as its body).
+        if let Some((body_sql, body)) = self.session.prepared_node_body(stmt) {
             let previous = std::mem::replace(&mut self.session.in_prepare, true);
             let result = self.run_statement(&body_sql, &body, record_failure);
             self.session.in_prepare = previous;
@@ -2170,9 +2170,6 @@ impl<'s> ClusterServerSession<'s> {
                     .prepare_ast_parsed(sql, parsed.clone())
                     .map_err(map_error)
             })?;
-        self.session
-            .note_prepared_plan_cache_refusal(prepared_ast.statement())
-            .map_err(map_error)?;
         let parameter_count = prepared_ast.parameter_count();
         let kind = self.session.statement_kind_parsed(prepared_ast.statement());
         if kind == StmtKind::Write {
@@ -2200,11 +2197,7 @@ impl<'s> ClusterServerSession<'s> {
             // dedicated SQL route at EXECUTE and must not be run through the
             // ordinary statement driver.
             if !matches!(prepared_ast.statement(), tidb_ast::Stmt::Dml(_)) {
-                return Ok(PreparedGeneral::new(
-                    sql.to_owned(),
-                    parameter_count,
-                    Vec::new(),
-                ));
+                return Ok(PreparedGeneral::with_routed_ast(prepared_ast));
             }
             return Ok(PreparedGeneral::with_prepared_ast(prepared_ast, Vec::new()));
         }
@@ -2274,17 +2267,23 @@ impl<'s> ClusterServerSession<'s> {
         // timestamp and a racing writer never detected. Routed here the state
         // cannot diverge, whoever calls this.
         if statement.template().is_none() {
-            // Go executes the prepared control node, including its original
-            // savepoint identifier. Text-only handles still use the session parser.
-            let text_node;
+            // Go executes the prepared node, its values on its markers. Values
+            // that do not convert are reported by the lifecycle below.
+            let bound;
             let parsed = match statement.transaction_control() {
-                Some(retained) => retained,
+                Some(retained) => Some(retained),
                 None => {
-                    text_node = (*self.session).parse_statement(statement.sql()).map_err(map_error)?;
-                    &text_node
+                    let template = statement.routed_ast().map(crate::PreparedAst::statement);
+                    bound = self
+                        .session
+                        .exec_binary_param(template, values)
+                        .ok()
+                        .zip(template)
+                        .and_then(|(params, template)| tidb_executor::bind_statement(template.clone(), &params).ok());
+                    bound.as_ref()
                 }
             };
-            if classify_transaction_control_stmt(parsed).is_some() {
+            if let Some(parsed) = parsed.filter(|parsed| classify_transaction_control_stmt(parsed).is_some()) {
                 self.session.count_stmt_node(parsed);
                 self.session.set_binary_prepared_execution(true);
                 let result = self.control_transaction_parsed(statement.sql(), parsed);
@@ -2297,12 +2296,14 @@ impl<'s> ClusterServerSession<'s> {
                     last_insert_id: 0,
                 }));
             }
-            self.session.set_binary_prepared_execution(true);
-            let result = self.execute_write_parsed(statement.sql(), parsed);
-            self.session.set_binary_prepared_execution(false);
-            if let Some(outcome) = result? {
-                self.node.ok_packet = outcome;
-                return Ok(GeneralExecuteOutcome::Write(outcome));
+            if let Some(parsed) = parsed {
+                self.session.set_binary_prepared_execution(true);
+                let result = self.execute_write_parsed(statement.sql(), parsed);
+                self.session.set_binary_prepared_execution(false);
+                if let Some(outcome) = result? {
+                    self.node.ok_packet = outcome;
+                    return Ok(GeneralExecuteOutcome::Write(outcome));
+                }
             }
         }
         // Bind and classify against the catalog and transaction that this
@@ -2310,7 +2311,8 @@ impl<'s> ClusterServerSession<'s> {
         let sql = statement.sql();
         let prepared_ast = statement.prepared_ast();
         let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
-        self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
+        let charset_info = prepared_ast.map(|prepared| prepared.charset_info().clone());
+        self.session.set_executing_prepared(snapshot_ts_evaluator, charset_info);
         let retained = statement.template();
         let (effective_template, binding) = retained.map_or((None, None), |template| {
             let (effective, binding) = self.session.prepared_statement_with_binding(template, |session| {
@@ -2593,13 +2595,15 @@ impl<'s> ClusterServerSession<'s> {
         }
         let attempt = self.with_prelocked_statement(shape, &resource_group, is_write, |session| {
             if let Some(failure) = &generate_new_plan_error {
+                let prepared = prepared_ast
+                    .or(statement.routed_ast())
+                    .expect("a prepared statement retains its definition");
                 return session
                     .run_failed_generate_new_plan_for(
-                        effective.expect("a cached plan retains its statement"),
+                        effective.unwrap_or(prepared.statement()),
                         &params,
                         failure.clone(),
-                        prepared_ast
-                            .expect("a cached plan retains its definition"),
+                        prepared,
                     )
                     .map_err(map_error);
             }
@@ -2634,9 +2638,12 @@ impl<'s> ClusterServerSession<'s> {
                     )
                     .map_err(map_error)
             } else {
-                session
-                    .exec_statement_with_params(&sql, &params)
-                    .map_err(map_error)
+                let prepared = statement
+                    .routed_ast()
+                    .expect("a statement without a template is a routed one");
+                let bound = tidb_executor::bind_statement(prepared.statement().clone(), &params)
+                    .map_err(|error| map_error(error.into()))?;
+                session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error)
             }
         });
         let attempt = attempt.map_err(|error| match prepared_ast {

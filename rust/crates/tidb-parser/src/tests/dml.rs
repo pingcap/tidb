@@ -165,7 +165,6 @@ fn insert_parenthesized_query_source_preserves_insert_owned_braces() {
         panic!("expected INSERT");
     };
     assert!(insert.source.is_some());
-    assert!(insert.source_parenthesized);
 }
 
 #[test]

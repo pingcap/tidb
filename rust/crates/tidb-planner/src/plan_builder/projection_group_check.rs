@@ -88,15 +88,7 @@ pub(super) fn check(
                     .position(|c| c.unique_id == column.unique_id)
             })
             .and_then(|index| plan.output_names().get(index))
-            // Auxiliary ORDER BY fields are hidden from the result, but
-            // Go uses their qualified names (including table aliases) here.
-            .map(|name| {
-                if in_order_by && name.hidden {
-                    tidb_datatype::FieldName::new(name.names.clone()).display_name()
-                } else {
-                    name.display_name()
-                }
-            })
+            .map(|name| name.display_name())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| column.orig_name.clone());
         return Err(if ungrouped {

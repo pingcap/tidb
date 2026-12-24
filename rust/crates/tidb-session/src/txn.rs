@@ -30,6 +30,7 @@ use tidb_datatype::Datum;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
 use tidb_infoschema::SessionExtendedInfoSchema;
 
 use crate::txn_mode_for_begin;
@@ -685,11 +686,10 @@ impl Session {
     /// Go `CalculateAsOfTsExpr` (`pkg/sessiontxn/staleread/util.go:41-86`),
     /// over this session's own expression engine.
     ///
-    /// Order is Go's exactly: NULL refuses; a DATETIME interpretation is
-    /// tried first (through `UNIX_TIMESTAMP`, whose session-zone semantics
-    /// are the ported `time.Date`), and only then a raw TSO -- a positive
-    /// integer or a string of digits. A raw TSO whose physical half is
-    /// before 2013-01-01 refuses with Go's own message.
+    /// Order is Go's exactly: NULL refuses; the value as a TIMESTAMP(3) is
+    /// tried first, and only then a raw TSO -- a positive integer or a string
+    /// of digits. A raw TSO whose physical half is before 2013-01-01 refuses
+    /// with Go's own message.
     pub(crate) fn calculate_as_of_ts_expr(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         // Go `SetStaleTSOProviderIfNotExist`: the statement's `NOW()` reads
         // the store's stale timestamp (`mockStaleReadTSO` in tests).
@@ -713,116 +713,82 @@ impl Session {
     }
 
     /// The rest of Go `CalculateAsOfTsExpr`: the expression's value as a
-    /// datetime, else as a raw TSO. `CalculateTsWithReadStaleness` reaches
-    /// only this part (it installs no stale-TSO provider).
+    /// datetime, else as a raw TSO.
     pub(crate) fn as_of_value_to_ts(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
-        // Go evaluates the expression itself (`EvalAstExpr`), with no plan:
-        // the evaluation never warms the statement's transaction up, which
-        // the SELECT that evaluates it here would (`AdviseTxnWarmup`).
-        let advisor = self.stmt_txn_plan_advisor.take();
-        let ts = self.as_of_value_to_ts_evaluated(expr);
-        self.stmt_txn_plan_advisor = advisor;
-        ts
-    }
-
-    fn as_of_value_to_ts_evaluated(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         // 2013-01-01 00:00:00 UTC in milliseconds, Go's `minTSO` bound.
-        const MIN_PHYSICAL_MS: u64 = 1_356_998_400_000;
-        // Go rewrites the expression over no schema (`rewriteAstExprWithPlanCtx`).
-        let mut refused = None;
-        tidb_planner::plan_builder::aggregation::walk_exprs(expr, &mut |node| {
-            if refused.is_none() {
-                refused = match node {
-                    tidb_ast::Expr::Column(path) => {
-                        Some(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                            path.iter().map(tidb_ast::Name::as_str).collect::<Vec<_>>().join(".").into(),
-                            "expression".into(),
-                        ]))
-                    }
-                    node if tidb_planner::plan_builder::aggregation::is_aggregate_call(node) => {
-                        Some(tidb_plannererrors::ERR_INVALID_GROUP_FUNC_USE.gen_with_stack_by_args(&[]))
-                    }
-                    _ => None,
-                };
-            }
-            refused.is_some()
-        });
-        if let Some(error) = refused {
-            return Err(DriverError::from(error));
-        }
-        let value = self.eval_value(expr)?;
+        const MIN_PHYSICAL_MS: i64 = 1_356_998_400_000;
         let as_of_error = |cause: &str| {
-            DriverError::from(
-                tidb_plannererrors::ERR_AS_OF
-                    .gen_with_stack_by_args(&[(cause.to_owned()).into()]),
-            )
+            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
         };
+        let ctx = self.statement_context(false);
+        let value = self.eval_ast_expr_with_plan_ctx(expr, &ctx);
+        let converted = value.map(|value| {
+            let datetime = as_datetime_ts(&value, &ctx);
+            (value, datetime)
+        });
+        self.drain_eval_warnings(&ctx);
+        let (value, datetime) = converted?;
         if matches!(value, Datum::Null) {
             return Err(as_of_error("as of timestamp cannot be NULL"));
         }
-        let mut text = value.sql_string().unwrap_or_default();
-        if matches!(value, Datum::Duration(_)) {
-            // Go `Duration.ConvertToTime`: the wall clock's date in the
-            // session zone (`time.Now().In(loc)`), not the stale clock,
-            // plus the duration.
-            let stale = self.stale_tso_now.take();
-            let today = self.eval_value(&tidb_ast::Expr::Func {
-                name: "CURDATE".into(),
-                args: Vec::new(),
-                origin_position: 0,
-            });
-            self.stale_tso_now = stale;
-            let today = today?.sql_string().unwrap_or_default();
-            let timestamp = self.eval_value(&tidb_ast::Expr::Func {
-                name: "TIMESTAMP".into(),
-                args: vec![tidb_ast::Expr::String(today), tidb_ast::Expr::String(text)],
-                origin_position: 0,
-            })?;
-            text = timestamp.sql_string().unwrap_or_default();
+        if let Some(ts) = datetime {
+            return Ok(ts);
         }
-        let unix_call = |text: &str| tidb_ast::Expr::Func {
-            name: "UNIX_TIMESTAMP".into(),
-            args: vec![tidb_ast::Expr::String(text.to_owned())],
-            origin_position: 0,
+        // Go `tsoFromDatum`, whose `strconv.ParseUint` takes no sign.
+        let digits = |text: &[u8]| {
+            std::str::from_utf8(text)
+                .ok()
+                .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|text| text.parse::<u64>().ok())
         };
-        // Go tries the datetime reading FIRST (util.go:60-67), deliberately
-        // differing from `tidb_snapshot` on compact forms. UNIX_TIMESTAMP
-        // answers NULL (or 0) for a string that is no datetime, which is the
-        // fall-through to the raw-TSO reading.
-        let seconds = match self.eval_value(&unix_call(&text))? {
-            Datum::Int(v) if v > 0 => Some(v as f64),
-            Datum::UInt(v) if v > 0 => Some(v as f64),
-            Datum::Real(v) if v > 0.0 => Some(v),
-            Datum::Decimal(decimal) => {
-                let parsed = decimal.to_string().parse::<f64>().unwrap_or(0.0);
-                (parsed > 0.0).then_some(parsed)
-            }
-            _ => None,
-        };
-        if let Some(seconds) = seconds {
-            // Go `oracle.GoTimeToTS`.
-            return Ok(tikv_client::oracle::compose_ts((seconds * 1000.0) as i64, 0));
-        }
-        // Go `tsoFromDatum`.
         let tso = match &value {
-            Datum::String(_) | Datum::Bytes(_) => text.parse::<u64>().ok(),
+            Datum::String(text) => digits(text.bytes()),
+            Datum::Bytes(text) => digits(text),
             Datum::Int(tso) => u64::try_from(*tso).ok().filter(|tso| *tso > 0),
             Datum::UInt(tso) => Some(*tso).filter(|tso| *tso > 0),
             _ => None,
         };
         let Some(tso) = tso else {
-            return Err(as_of_error(
-                "cannot parse AS OF TIMESTAMP expression as datetime or TSO",
-            ));
+            return Err(as_of_error("cannot parse AS OF TIMESTAMP expression as datetime or TSO"));
         };
         // Only a raw TSO is bounded (util.go:77-80); a datetime before 2013
         // is a valid read timestamp that the GC safe point then refuses.
-        if tikv_client::oracle::extract_physical(tso) <= MIN_PHYSICAL_MS as i64 {
-            return Err(as_of_error(
-                "invalid TSO timestamp: TSO is before 2013-01-01",
-            ));
+        if tikv_client::oracle::extract_physical(tso) <= MIN_PHYSICAL_MS {
+            return Err(as_of_error("invalid TSO timestamp: TSO is before 2013-01-01"));
+        }
+        // client-go `pdOracle.ValidateReadTS`; the snapshot's opening refuses
+        // the other future timestamps.
+        if tso == u64::MAX {
+            return Err(DriverError::unsupported(tikv_client::oracle::LatestStaleReadError.to_string()));
+        }
+        if tso >= i64::MAX as u64 {
+            return Err(DriverError::unsupported(format!("MaxInt64 <= readTS < MaxUint64, readTS={tso}")));
         }
         Ok(tso)
+    }
+
+    /// Go `plannerutil.EvalAstExprWithPlanCtx` for a session expression.
+    fn eval_ast_expr_with_plan_ctx(
+        &mut self,
+        expr: &tidb_ast::Expr,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<Datum, DriverError> {
+        // The rewriter has no window map here.
+        if let Some(name) = tidb_planner::plan_builder::aggregation::first_window_func(expr) {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_WINDOW_INVALID_WINDOW_FUNC_USE.gen_with_stack_by_args(&[name.into()]),
+            ));
+        }
+        let expr = self.bind_variables_in(expr)?;
+        let database = self.current_database().to_owned();
+        // No plan is optimized for the expression itself, so it never warms
+        // the statement's transaction up (`AdviseTxnWarmup`).
+        let advisor = self.stmt_txn_plan_advisor.take();
+        let value = self.with_catalog_retrieving(ctx, |catalog| {
+            tidb_executor::driver::eval_ast_expr_with_plan_ctx(&expr, catalog, &database, ctx)
+        });
+        self.stmt_txn_plan_advisor = advisor;
+        value
     }
 
     /// Installs the existing store/Domain authority for historical schema and rows.
@@ -899,10 +865,12 @@ impl Session {
     /// `START TRANSACTION READ ONLY AS OF TIMESTAMP <resolved ts>`: the Go
     /// stale transaction (`StalenessTxnContextProvider`), whose `StartTS` IS
     /// the as-of timestamp and whose reads all see the store as of it.
+    /// `in_txn` is Go `SetInTxn`: whether it lasts beyond this statement.
     pub(crate) fn open_stale_transaction(
         &mut self,
         ts: u64,
         is_staleness: bool,
+        in_txn: bool,
     ) -> Result<(), DriverError> {
         let provider = self.historical_read_provider.as_ref().ok_or_else(|| {
             DriverError::unsupported(
@@ -921,7 +889,7 @@ impl Session {
         self.stmt_txn_plan_advisor = None;
         // A historical read also has an empty transaction membuffer.
         self.staged_writes = std::sync::Arc::default();
-        self.vars.set_in_txn(true);
+        self.vars.set_in_txn(in_txn);
         self.txn_ctx = Some(TxnCtx {
             lock_expire: Default::default(),
             mode: SessionTxnMode::Optimistic,
@@ -1411,7 +1379,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
             },
         };
         match stale_ts {
-            Some(ts) => self.open_stale_transaction(ts, true)?,
+            Some(ts) => self.open_stale_transaction(ts, true, true)?,
             None => {
                 let mode = self.resolve_begin_txn_mode(begin.mode);
                 self.open_txn_ctx(mode, Some(begin.causal_consistency_only));
@@ -1534,4 +1502,26 @@ fn empty_unshared<T: Default>(
         Some(Ok(inner)) => clear(inner),
         _ => *map = std::sync::Arc::default(),
     }
+}
+
+/// Go `parseTsExprAsDatetime`: `value` as a TIMESTAMP(3) in the session
+/// zone, as a timestamp; `None` when it is no such datetime.
+fn as_datetime_ts(value: &Datum, ctx: &tidb_sessionctx::StmtContext) -> Option<u64> {
+    use tidb_exprctx::Columns as _;
+    let mut target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Timestamp);
+    // At least the millisecond.
+    target.set_decimal(3);
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
+    let zone = ctx.time_zone();
+    let conversion = tidb_datatype::ConversionContext::new(
+        ctx.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(&zone),
+        &warnings,
+    );
+    let converted = value.convert_to_in_context(&target, &conversion, &zone).ok()?;
+    let (Datum::Time(time), None) = (converted.value, converted.error) else {
+        return None;
+    };
+    let instant = time.core_time().to_datetime(&zone).ok()?;
+    Some(tikv_client::oracle::compose_ts(instant.timestamp_millis(), 0))
 }

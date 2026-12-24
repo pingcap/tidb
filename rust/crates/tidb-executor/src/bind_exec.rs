@@ -116,6 +116,18 @@ pub trait SqlBindExec:
         Ok(StmtOutput::Affected(0))
     }
 
+    /// Go `preprocessor.checkBindGrammar`: no temporary table, and erasing the
+    /// hints must leave two identical statements. Answers the normalized
+    /// origin and its digest.
+    fn check_bind_grammar(&mut self, origin: &Stmt, hinted: &Stmt) -> Result<(String, String), DriverError> {
+        let current_db = self.session_vars().current_db.clone();
+        self.refuse_binding_on_temporary_table(origin)?;
+        let normalized = binding::normalize_stmt_for_binding(origin, &current_db);
+        let (hinted_normalized, _) = binding::normalize_stmt_for_binding(hinted, &current_db);
+        binding::check_origin_matches_hinted(&normalized.0, &hinted_normalized)?;
+        Ok(normalized)
+    }
+
     /// Go `SQLBindExec`'s create half, for `CREATE [SESSION] BINDING FOR
     /// <origin> USING <hinted>`.
     fn create_binding_stmt(
@@ -149,12 +161,7 @@ pub trait SqlBindExec:
         } else {
             binding::get_default_db(origin, &current_db)
         };
-        self.refuse_binding_on_temporary_table(origin)?;
-        let (original_sql, sql_digest) = binding::normalize_stmt_for_binding(origin, &current_db);
-        let (hinted_normalized, _) = binding::normalize_stmt_for_binding(hinted, &current_db);
-        // Go's preprocessor check: erasing the hints must leave two identical
-        // statements.
-        binding::check_origin_matches_hinted(&original_sql, &hinted_normalized)?;
+        let (original_sql, sql_digest) = self.check_bind_grammar(origin, hinted)?;
         // Go `checkBindingValidation` runs `EXPLAIN FORMAT='hint'` over the
         // hinted SQL, so a binding naming a table or index that does not
         // exist fails at CREATE time with that statement's own error (1146 /

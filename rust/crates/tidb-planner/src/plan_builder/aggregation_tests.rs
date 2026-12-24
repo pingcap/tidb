@@ -1141,6 +1141,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
         &mut fields,
         &names,
         None,
+        &[],
     )
     .expect("ORDER BY resolves");
     assert_eq!(
@@ -1732,7 +1733,7 @@ fn single_table_update_assignments_resolve_to_table_columns() {
     ));
     assert!(resolve(&harness, "UPDATE t AS x SET x.b = 1").is_ok());
     let error = resolve(&harness, "UPDATE t AS x SET t.b = 1").err().unwrap();
-    assert_eq!(error.message(), "Unknown column 't.b' in 'field list'");
+    assert_eq!(error.message(), "Unknown column 'b' in 'field list'");
     let error = resolve(&harness, "UPDATE t SET nope = 1").err().unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 

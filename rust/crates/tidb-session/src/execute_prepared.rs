@@ -80,7 +80,7 @@ impl Session {
             .ok_or(DriverError::from(
                 tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[]),
             ))?;
-        self.set_executing_snapshot_ts_evaluator(prepared.snapshot_ts_evaluator);
+        self.set_executing_prepared(prepared.snapshot_ts_evaluator, Some(prepared.charset_info.clone()));
         // Go `planCachePreprocess` step 1, before any value is evaluated.
         if using.len() != prepared.param_count {
             return Err(DriverError::from(
@@ -99,21 +99,6 @@ impl Session {
                 _ => unreachable!("the parser admits only @variables in USING"),
             })
             .collect::<Result<_, _>>()?;
-        // Go checks a `LIMIT` parameter's KIND, not just its value, so a
-        // string that happens to read as a number is refused as firmly as a
-        // negative integer is.
-        for &order in &prepared.limit_markers {
-            match values.get(order) {
-                Some(Datum::Int(value)) if *value >= 0 => {}
-                Some(Datum::UInt(_)) => {}
-                _ => {
-                    return Err(DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_ARGUMENTS
-                            .gen_with_stack_by_args(&["LIMIT".into()]),
-                    ))
-                }
-            }
-        }
         // Go's process plan for a text EXECUTE is the `Execute` plan
         // (`runStmt`'s `currentPlan = stmt.Plan`), not the prepared one.
         self.in_execute = true;
@@ -210,7 +195,12 @@ impl Session {
         // commit, which is why `EXECUTE` of a prepared `CREATE TABLE` works
         // (captured).
         let result =
-            self.prepare_bound_execution(&prepared.sql, bound, &prepared.privilege_requests);
+            self.prepare_bound_execution(
+                &prepared.sql,
+                bound,
+                &prepared.privilege_requests,
+                prepared.cacheable.as_ref().err().map(String::as_str),
+            );
         if let Some(binding) = &binding {
             self.note_prepared_binding(binding);
         }

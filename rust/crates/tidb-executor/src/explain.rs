@@ -689,12 +689,18 @@ fn render_physical_plan(
 /// walks its operators breadth-first writing one `"parent" -> "child"` edge
 /// per child; reader/cop splits (go's `copTasks`/`pipelines` queues) do not
 /// arise at this tier, where a reader is an ordinary node of the same tree.
+///
+/// Go's `Update`, `Delete` and `Insert` are no `base.PhysicalPlan`, so their
+/// graph has no row.
 fn explain_dot_rows(physical: &PhysicalPlan) -> SelectMeta {
+    let field_type = FieldType::new(FieldTypeCode::VarString);
+    if matches!(physical, PhysicalPlan::Dml(_)) {
+        return (vec![("dot contents".to_owned(), field_type)], Vec::new());
+    }
     let mut buffer = String::new();
     buffer.push_str(&format!("\ndigraph {} {{\n", physical.explain_id(false)));
     prepare_task_dot(physical, "root", &mut buffer);
     buffer.push_str("}\n");
-    let field_type = FieldType::new(FieldTypeCode::VarString);
     (
         vec![("dot contents".to_owned(), field_type)],
         vec![vec![text(&buffer)]],
@@ -794,7 +800,7 @@ pub fn explain_mview_complete_delta_apply(
         .clone()
         .ok_or_else(|| DriverError::from(tidb_terror::MysqlError::unknown("MViewCompleteDeltaApply: the plan is not optimized")))?;
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
-    render_built_plan(ctx, &physical, catalog, format, &[])
+    render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
 
 /// Go master `Explain.RenderResult` over `MViewDeltaMerge`, FAST refresh's
@@ -808,7 +814,7 @@ pub fn explain_mview_delta_merge(
 ) -> Result<SelectMeta, DriverError> {
     let mut physical = crate::driver::mview_delta_merge::planned(plan)?.root.clone();
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
-    render_built_plan(ctx, &physical, catalog, format, &[])
+    render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
 
 /// Reports a plan the statement already has -- EXPLAIN FORMAT =
@@ -1169,14 +1175,22 @@ pub fn explain_analyze_insert_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
+    planned: Option<std::sync::Arc<PhysicalPlan>>,
     batch: Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (physical, planned) =
-        crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
-    let mut physical = std::sync::Arc::new(physical);
-    let scalar_subqueries = planned.scalar_subqueries.clone();
+    let (mut physical, planned) = match planned {
+        // A plan the plan cache has: its expressions are the statement's.
+        Some(physical) => (physical, None),
+        None => {
+            let (physical, planned) =
+                crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
+            (std::sync::Arc::new(physical), Some(planned))
+        }
+    };
+    let scalar_subqueries =
+        planned.as_ref().map(|planned| planned.scalar_subqueries.clone()).unwrap_or_default();
     // The executor consumes the expressions this builder already planned.
     run_insert_stmt_with_physical_and_visits(
         insert,
@@ -1184,7 +1198,7 @@ pub fn explain_analyze_insert_stmt(
         current_db,
         ctx,
         Some(&mut physical),
-        Some(planned),
+        planned,
         batch,
     )?;
     // The write ran and closed (Go `handleNoDelayExecutor`).
@@ -1276,30 +1290,37 @@ pub fn explain_analyze_update_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
+    planned: Option<std::sync::Arc<PhysicalPlan>>,
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
-        catalog,
-        current_db,
-        ctx,
-    )? {
-        Some(planned) => planned,
+    let (mut physical, scalar_subqueries) = match planned {
+        // A plan the plan cache has: its expressions are the statement's.
+        Some(physical) => (physical, Vec::new()),
         None => {
-            let source = crate::driver::update_source_query(update).ok_or_else(|| {
-                DriverError::unsupported("UPDATE has no single-table source")
-            })?;
-            crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
-                Some(&source),
-                crate::driver::MultiDmlRef::Update(update),
+            let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
                 catalog,
                 current_db,
                 ctx,
-                &crate::driver::build_tbl_2_update_columns(update, current_db)?,
-            )?
+            )? {
+                Some(planned) => planned,
+                None => {
+                    let source = crate::driver::update_source_query(update).ok_or_else(|| {
+                        DriverError::unsupported("UPDATE has no single-table source")
+                    })?;
+                    crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
+                        Some(&source),
+                        crate::driver::MultiDmlRef::Update(update),
+                        catalog,
+                        current_db,
+                        ctx,
+                        &crate::driver::build_tbl_2_update_columns(update, current_db)?,
+                    )?
+                }
+            };
+            (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
-    let mut physical = std::sync::Arc::new(physical);
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
     run_update_stmt_with_physical(
         update,
@@ -1326,31 +1347,38 @@ pub fn explain_analyze_delete_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
+    planned: Option<std::sync::Arc<PhysicalPlan>>,
     batch: Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
-        catalog,
-        current_db,
-        ctx,
-    )? {
-        Some(planned) => planned,
+    let (mut physical, scalar_subqueries) = match planned {
+        // A plan the plan cache has: its expressions are the statement's.
+        Some(physical) => (physical, Vec::new()),
         None => {
-            let source = crate::driver::delete_source_query(delete).ok_or_else(|| {
-                DriverError::unsupported("DELETE has no single-table source")
-            })?;
-            crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
-                Some(&source),
-                crate::driver::MultiDmlRef::Delete(delete),
+            let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
                 catalog,
                 current_db,
                 ctx,
-                &crate::driver::fk_spec_for_delete(delete, current_db)?,
-            )?
+            )? {
+                Some(planned) => planned,
+                None => {
+                    let source = crate::driver::delete_source_query(delete).ok_or_else(|| {
+                        DriverError::unsupported("DELETE has no single-table source")
+                    })?;
+                    crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
+                        Some(&source),
+                        crate::driver::MultiDmlRef::Delete(delete),
+                        catalog,
+                        current_db,
+                        ctx,
+                        &crate::driver::fk_spec_for_delete(delete, current_db)?,
+                    )?
+                }
+            };
+            (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
-    let mut physical = std::sync::Arc::new(physical);
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
     run_delete_stmt_with_physical(
         delete,

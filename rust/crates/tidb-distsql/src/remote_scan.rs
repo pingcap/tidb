@@ -63,9 +63,12 @@ pub struct PushdownStatementContext {
     pub cop_lite_worker: Arc<std::sync::atomic::AtomicBool>,
     /// Go `DistSQLContext.EnabledRateLimitAction`.
     pub enabled_rate_limit_action: bool,
-    /// Go `DistSQLContext.Location`, the zone the region evaluates the
-    /// request's conditions in (`ConstructDAGReq`'s `timeutil.Zone`).
+    /// Go `DistSQLContext.Location` (`StmtCtx.TimeZone()`): key ranges and
+    /// default-encoded responses are in it.
     pub time_zone: SessionTimeZone,
+    /// Go `SessionVars.Location()`, the zone the region evaluates the request
+    /// in (`ConstructDAGReq`'s `timeutil.Zone`).
+    pub location: SessionTimeZone,
     /// Go `StatementContext.PushDownFlags()`.
     pub push_down_flags: u64,
     /// Go `SessionVars.DivPrecisionIncrement`, copied to every DAG request's

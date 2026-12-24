@@ -898,6 +898,12 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
             alter_table_no_job(catalog, &schema, &table, None)
         }
+        // Go `AddExtendedStatistics` / `DropExtendedStatistics`.
+        tidb_ast::AlterTableAction::AddStatistics { .. }
+        | tidb_ast::AlterTableAction::DropStatistics { .. } => Err(DdlAdmissionError::from_mysql_error(
+            tidb_terror::MysqlError::unknown("Extended statistics feature has been removed"),
+        )
+        .into()),
         // Go `AlterTable`'s default arm: the specifications it has no job for
         // (`AlterTableStatsOptions` has no case there either).
         tidb_ast::AlterTableAction::SetStatsOptions(_)

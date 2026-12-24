@@ -379,7 +379,7 @@ impl Expr {
         match self {
             Expr::Column(path) => restore_path_with_context(path, out, context),
             // Go `TableNameExpr.Restore` -> `TableName.Restore`.
-            Expr::TableName(path) => push_name_path(out, path),
+            Expr::TableName(path) => crate::select::restore_table_name(path, out, context),
             Expr::ParamMarker { .. } => out.push('?'),
             // Integer literals restore as their decimal value, so leading
             // zeros are dropped (`0000` -> `0`, `01` -> `1`).
@@ -492,13 +492,7 @@ impl Expr {
                     parent,
                     RestoreParentSide::Left,
                 );
-                if context.flags().has_spaces_around_binary_operation() {
-                    out.push(' ');
-                    restore_keyword(out, op.restore().trim(), context);
-                    out.push(' ');
-                } else {
-                    restore_keyword(out, op.restore(), context);
-                }
+                restore_binary_op(out, *op, context);
                 restore_binary_operand(
                     out,
                     r,
@@ -640,7 +634,7 @@ impl Expr {
                         if i > 0 {
                             out.push(',');
                         }
-                        item.restore_into(out);
+                        item.restore_into_with_context(out, context);
                     }
                 }
                 restore_keyword(out, " SEPARATOR '", context);
@@ -683,7 +677,7 @@ impl Expr {
                     WindowOver::Name(name) => out.push_str(&back_quote(name)),
                     WindowOver::Def(def) => {
                         out.push('(');
-                        restore_window_def(def, out);
+                        restore_window_def(def, out, context);
                         out.push(')');
                     }
                 }
@@ -901,7 +895,7 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Binary(*op), RestoreParentSide::Left),
                 );
-                restore_keyword(out, op.restore(), context);
+                restore_binary_op(out, *op, context);
                 restore_keyword(out, if *all { "ALL (" } else { "ANY (" }, context);
                 subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
                 out.push(')');
@@ -1028,6 +1022,17 @@ pub(crate) fn write_key_word(context: &RestoreContext, text: &str) -> String {
         text.to_ascii_lowercase()
     } else {
         text.to_owned()
+    }
+}
+
+/// Go `restoreBinaryOpWithSpacesAround`.
+fn restore_binary_op(out: &mut String, op: crate::BinaryOp, context: &RestoreContext) {
+    if context.flags().has_spaces_around_binary_operation() {
+        out.push(' ');
+        restore_keyword(out, op.restore().trim(), context);
+        out.push(' ');
+    } else {
+        restore_keyword(out, op.restore(), context);
     }
 }
 

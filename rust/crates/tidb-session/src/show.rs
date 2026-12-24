@@ -513,18 +513,7 @@ impl tidb_executor::admin::AdminExec for Session {
         show: &tidb_ast::ShowStmt,
     ) -> Result<StmtOutput, DriverError> {
         let ctx = self.statement_context(false);
-        let current_db = self.vars.current_db.clone();
-        let (plan, visits) = self.with_catalog_mut(|catalog| {
-            tidb_executor::driver::plan_show_stmt(
-                show,
-                catalog,
-                &current_db,
-                &ctx,
-            )
-        })?;
-        // Go `CheckPrivilege` over `buildShow`'s visit infos.
-        self.check_visit_infos(&visits)?;
-        let mut physical = match plan {
+        let mut physical = match self.plan_show(show, &ctx)? {
             tidb_planner::common_plans::Plan::Physical(physical) => physical,
             tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
                 return tidb_executor::builder::show_next_row_id_exec(self, &plan);

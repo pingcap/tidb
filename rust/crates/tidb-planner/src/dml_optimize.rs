@@ -1000,9 +1000,12 @@ pub fn multi_dml_physical_plan(
                 None,
             );
             crate::preprocess::validate_query_usage(&select, ctx)?;
-            for target in delete_targets(delete, catalog, current_db, ctx)
-                .map_err(crate::optimize::planner_error_to_driver)?
-            {
+            let targets = delete_targets(delete, catalog, current_db, ctx).map_err(|refusal| {
+                crate::optimize::planner_error_to_driver(crate::statement_plan::refusal_after_source(
+                    hooks, &select, refusal, catalog, current_db, ctx,
+                ))
+            })?;
+            for target in targets {
                 add_target(target.database, target.table, None);
             }
             delete_multi = Some(delete_multi_input(delete, catalog, current_db, ctx)?);

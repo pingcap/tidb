@@ -109,9 +109,10 @@ fn unchanged_session_reuses_the_prepared_plan_cache_environment() {
 
     session
         .run("SET sql_select_limit = 100")
-        .expect("set a plan-cache-incompatible limit");
-    assert!(session.prepared_plan_cache_environment().is_none());
-    assert!(session.prepared_plan_cache_environment().is_none());
+        .expect("set a select limit");
+    // Go `NewPlanCacheKey` keys on `vars.SelectLimit`.
+    let limited = session.prepared_plan_cache_environment().unwrap();
+    assert!(*transaction != *limited);
 }
 
 #[test]

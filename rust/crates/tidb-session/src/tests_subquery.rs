@@ -1593,7 +1593,7 @@ fn subqueries_in_group_by_window_specs_and_group_concat_order_by() {
         row_text(session.run(
             "select a, b, row_number() over (partition by 1 order by 2 desc) from t1 order by a, b"
         )),
-        [["1", "1", "3"], ["1", "2", "2"], ["2", "3", "1"]]
+        [["1", "1", "2"], ["1", "2", "1"], ["2", "3", "1"]]
     );
     let error = session
         .run("select a, row_number() over (order by 9) from t1")

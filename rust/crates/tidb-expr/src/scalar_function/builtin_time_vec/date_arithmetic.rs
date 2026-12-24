@@ -406,8 +406,20 @@ fn operation(
             tidb_datatype::MySqlDuration::from_raw_parts(value.nanoseconds(), field.decimal()),
         ));
     }
-    if matches!(date, Datum::Duration(_)) {
-        date = crate::cast::cast_arg_as_datetime(&date, function.args[0].static_type(), ctx)?;
+    if let Datum::Duration(duration) = date {
+        // Go `Duration.ConvertToTime`: today by the clock, whatever
+        // `@@timestamp` says.
+        let today = chrono::Utc::now().with_timezone(&ctx.time_zone());
+        let flags = ctx.type_flags();
+        date = duration
+            .convert_to_time(
+                today,
+                TimeType::DateTime,
+                flags.ignore_zero_in_date_err(),
+                flags.ignore_invalid_date_err(),
+            )
+            .map(Datum::Time)
+            .map_err(|error| EvalError::Raw(error.to_string()))?;
     }
     let Datum::Time(time) = date else {
         return Ok(Datum::Null);

@@ -17,7 +17,7 @@
 //! (`ShowExec`) consume it.
 
 use crate::util::{back_quote, push_name_path};
-use crate::{Expr, Limit, UserSpec};
+use crate::{Expr, Limit, RestoreContext, UserSpec};
 
 
 /// Go `ast.ShowStmtType`, in Go's order. Each variant is Go's `ShowXxx`
@@ -391,7 +391,7 @@ impl ShowStmt {
                     out.push_str(&query_id.to_string());
                 }
                 if let Some(limit) = &self.show_profile_limit {
-                    limit.restore_into(out);
+                    limit.restore_into_with_context(out, &RestoreContext::default());
                 }
             }
             T::Privileges => out.push_str("PRIVILEGES"),

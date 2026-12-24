@@ -140,7 +140,7 @@ pub(crate) fn as_int(option: &LoadDataOption) -> Result<i64, DriverError> {
 }
 
 /// Go `units.RAMInBytes`.
-pub(crate) use tidb_variable::varsutil::ram_in_bytes;
+pub(crate) use tidb_config_configtypes::ram_in_bytes;
 
 /// `objstore.ParseBackend` + `isSupportedCloudStorageBackend`: only the S3,
 /// GCS and Azure families are cloud storage backends.
@@ -273,7 +273,7 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
     let split_file = find("split_file").is_some();
     if let Some(option) = find("disk_quota") {
         match ram_in_bytes(&as_string(option)?) {
-            Some(bytes) if bytes > 0 => {}
+            Ok(bytes) if bytes > 0 => {}
             _ => return Err(invalid(&option.name)),
         }
     }
@@ -284,7 +284,7 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
     }
     if let Some(option) = find("max_write_speed") {
         match ram_in_bytes(&as_string(option)?) {
-            Some(bytes) if bytes >= 0 => {}
+            Ok(bytes) if bytes >= 0 => {}
             _ => return Err(invalid(&option.name)),
         }
     }
@@ -327,7 +327,7 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
     }
     if let Some(option) = find("__max_engine_size") {
         match ram_in_bytes(&as_string(option)?) {
-            Some(bytes) if bytes >= 0 => {}
+            Ok(bytes) if bytes >= 0 => {}
             _ => return Err(invalid(&option.name)),
         }
     }

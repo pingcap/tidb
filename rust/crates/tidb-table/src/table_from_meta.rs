@@ -679,18 +679,17 @@ fn table_from_meta_impl(
             let (names, types) = generated_schema
                 .as_ref()
                 .expect("generated schema collected");
-            Some(
-                crate::generated_column::build_generated_expr(
-                    &expression,
-                    column.generated_stored,
-                    names,
-                    types,
-                    tidb_datatype::SessionTimeZone::utc_ref(),
-                )
-                .map_err(|error| {
-                    format!("its generated column {name} cannot be built: {error:?}")
-                })?,
+            let mut generated = crate::generated_column::build_generated_expr(
+                &expression,
+                column.generated_stored,
+                names,
+                types,
+                tidb_datatype::SessionTimeZone::utc_ref(),
             )
+            .map_err(|error| format!("its generated column {name} cannot be built: {error:?}"))?;
+            // SHOW and information_schema print `GeneratedExprString` itself.
+            generated.expr_text.clone_from(&column.generated_expr_string);
+            Some(generated)
         } else {
             None
         };

@@ -271,6 +271,14 @@ pub trait ColumnResolver {
         crate::collation_derive::connection_charset_info()
     }
 
+    /// The charset/collation Go's parser stamps on string literals and
+    /// `CAST(... AS CHAR)`: those of the session when it parsed the statement.
+    fn parser_charset_info(&self) -> (&str, &str) {
+        self.comparison_context()
+            .and_then(tidb_exprctx::Columns::parser_charset_info)
+            .unwrap_or_else(|| self.connection_charset_info())
+    }
+
     /// Go `GetDefaultCollationForUTF8MB4`: the collation a `_utf8mb4'...'`
     /// literal takes (`adjustUTF8MB4Collation`). A resolver bound to a live
     /// statement reads the session variable through it.

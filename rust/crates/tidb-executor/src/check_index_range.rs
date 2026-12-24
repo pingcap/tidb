@@ -72,7 +72,7 @@ impl CheckIndexRangeExec {
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
     ) -> Result<PreparedTableReadDag, ExecError> {
-        let (time_zone_name, time_zone_offset) = statement.time_zone.dag_zone();
+        let (time_zone_name, time_zone_offset) = statement.location.dag_zone();
         let output_offsets = (0..self.meta.schema().columns.len())
             .map(|i| u32::try_from(i).expect("an output offset fits u32"))
             .collect();

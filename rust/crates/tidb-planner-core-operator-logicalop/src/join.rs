@@ -55,7 +55,7 @@ use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use crate::schema_producer;
 use crate::selection::SELECTION_FACTOR;
-use crate::BaseLogicalPlan;
+use crate::{BaseLogicalPlan, LogicalPlan};
 use tidb_planner_core_base::PossiblePropertiesInfo;
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -209,6 +209,40 @@ pub struct OnConditionSplit {
     pub right: Vec<Expression>,
     /// Go `otherCond`.
     pub other: Vec<Expression>,
+}
+
+/// Go `planCanResolveUsedCol` (`logical_join.go:1232`): whether `plan` can
+/// produce `column`, seeing through unary wrappers and into the `FullSchema`
+/// of a USING/NATURAL join, whose merged columns the visible schema hides.
+///
+/// Go's `LogicalUnionScan` and `LogicalLock` have no schema of their own, so
+/// their child answers for them.
+fn plan_can_resolve_used_col(plan: &LogicalPlan, column: &Column) -> bool {
+    let mut current = plan;
+    loop {
+        if current.schema().is_some_and(|schema| schema.contains(column)) {
+            return true;
+        }
+        match current {
+            LogicalPlan::Selection(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::TopN(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::MaxOneRow(_)
+            | LogicalPlan::UnionScan(_)
+            | LogicalPlan::Lock(_) => match current.children().first() {
+                Some(child) => current = child,
+                None => return false,
+            },
+            LogicalPlan::Apply(_) => {
+                return current.children().iter().any(|child| plan_can_resolve_used_col(child, column));
+            }
+            LogicalPlan::Join(join) => {
+                return join.full_schema.as_ref().is_some_and(|schema| schema.contains(column));
+            }
+            _ => return false,
+        }
+    }
 }
 
 impl LogicalJoin {
@@ -1058,8 +1092,6 @@ impl LogicalJoin {
     pub fn extract_used_cols(
         &self,
         parent_used_cols: &[Column],
-        left_schema: &Schema,
-        right_schema: &Schema,
     ) -> (Vec<Column>, Vec<Column>) {
         let mut used = parent_used_cols.to_vec();
         for function in self.equal_conditions.iter().chain(&self.na_eq_conditions) {
@@ -1078,10 +1110,13 @@ impl LogicalJoin {
         }
         let mut left_cols = Vec::new();
         let mut right_cols = Vec::new();
+        let [left, right] = self.base.children() else {
+            return (left_cols, right_cols);
+        };
         for column in used {
-            if left_schema.contains(&column) {
+            if plan_can_resolve_used_col(left, &column) {
                 left_cols.push(column);
-            } else if right_schema.contains(&column) {
+            } else if plan_can_resolve_used_col(right, &column) {
                 right_cols.push(column);
             }
         }

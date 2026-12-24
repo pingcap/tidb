@@ -56,7 +56,6 @@
 
 #[allow(unused_imports)]
 use super::*;
-use crate::compiler::PlanCacheableChecker;
 use std::collections::HashMap;
 use tidb_variable::user_vars::UserVarsReader;
 
@@ -102,20 +101,14 @@ pub struct PreparedStatement {
     /// INSERT/UPDATE/DELETE syntax and cache-key metadata. The ordinary DML
     /// executor consumes the physical root from the same session cache.
     pub dml_plan: Option<std::sync::Arc<crate::PlanCacheStmt>>,
-    /// The marker orders that stand in a `LIMIT`, whose bound values Go admits
-    /// only as a non-negative `int64` or a `uint64`
-    /// (`CheckParamTypeInt64orUint64` / `getUintFromNode`). Captured: with
-    /// `PREPARE l1 FROM 'select a from t order by a limit ?'`,
-    /// `EXECUTE l1 USING @ls` for `@ls = '2'` and `USING @neg` for
-    /// `@neg = -1` are both `[planner:1210]Incorrect arguments to LIMIT`,
-    /// while `@l = 2` runs.
-    pub limit_markers: Vec<usize>,
     /// Go `PlanCacheStmt.SchemaVersion`: the schema version the statement was
     /// last preprocessed against. An EXECUTE under another version
     /// re-preprocesses, and a failure there is `ErrSchemaChanged`.
     pub schema_version: u64,
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
     pub snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    /// The charset the statement was parsed with, which its literals keep.
+    pub charset_info: tidb_variable::vars::CharsetInfo,
     /// Go `PlanCacheStmt.dbName` / `tblName`.
     pub table_names: crate::compiler::prepared_ast::PreparedTableNames,
 }
@@ -155,45 +148,6 @@ fn is_unpreparable(stmt: &Stmt) -> bool {
         ),
         _ => false,
     }
-}
-
-/// go's plan for a FROM-less `SELECT` roots at a `TableDual`, which the
-/// prepared plan cache refuses (oracle m21: `EXECUTE st USING @p` over
-/// `SELECT ? + 1` carries `skip prepared plan-cache: get a TableDual plan`).
-pub fn plans_over_table_dual(stmt: &Stmt) -> bool {
-    let Stmt::Query(query) = stmt else {
-        return false;
-    };
-    let tidb_ast::QueryStmt::Select(select) = query.as_ref() else {
-        return false;
-    };
-    select.from.is_none()
-}
-
-/// The marker orders standing in the statement's top-level `LIMIT`, count and
-/// offset alike.
-///
-/// A `LIMIT` in a subquery or a set-operation term is not collected: those
-/// reach Go's check through a different builder call and the suite writes none,
-/// so collecting them would be a guess rather than a port.
-fn limit_marker_orders(stmt: &Stmt) -> Vec<usize> {
-    let Stmt::Query(query) = stmt else {
-        return Vec::new();
-    };
-    let limit = match &**query {
-        QueryStmt::Select(select) => select.limit.as_ref(),
-        QueryStmt::SetOpr(set_opr) => set_opr.limit.as_ref(),
-    };
-    let Some(limit) = limit else {
-        return Vec::new();
-    };
-    let mut orders = Vec::new();
-    for expr in std::iter::once(&limit.count).chain(limit.offset.as_ref()) {
-        if let Expr::ParamMarker { order, .. } = expr {
-            orders.push(*order);
-        }
-    }
-    orders
 }
 
 /// Pins the column name of every unaliased top-level select field to the text
@@ -285,11 +239,32 @@ pub trait PrepareExec: super::CompilerSession {
         }
     }
 
+    /// Go `GeneratePlanCacheStmtWithAST`'s `StmtCacheable` and
+    /// `UncacheableReason`. A refused statement warns; one prepared while the
+    /// plan cache is off does not, and every EXECUTE of it reports that.
+    fn plan_cache_stmt_cacheable(
+        &mut self,
+        statement: &mut Stmt,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    ) -> Result<(), String> {
+        use super::plan_cacheable_checker::PlanCacheableChecker as _;
+        if !self.session_vars().enable_prepared_plan_cache() {
+            return Err("plan cache is disabled".to_owned());
+        }
+        let cacheable = self.prepared_statement_cacheable(statement, catalog);
+        if let Err(reason) = &cacheable {
+            let message = format!("skip prepared plan-cache: {reason}");
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, message));
+        }
+        cacheable
+    }
+
     /// Go `GeneratePlanCacheStmtWithAST`'s `destBuilder.Build` over the
     /// information schema PREPARE resolves against, for the protocol PREPARE
     /// and `PREPARE ... FROM` alike.
     fn check_prepare_plan(
         &mut self,
+        statement: &Stmt,
         validated_query: Option<&Stmt>,
         param_count: usize,
         catalog: &tidb_infoschema::SessionExtendedInfoSchema,
@@ -298,52 +273,30 @@ pub trait PrepareExec: super::CompilerSession {
         // go's PrepareExec builds the plan AT PREPARE, so plan errors
         // surface here rather than at the first EXECUTE (oracle m21:
         // `PREPARE st2 FROM 'SELECT no_such_col'` answers 1054 with the
-        // error row). Marker-carrying statements plan against BOUND
-        // parameters at EXECUTE, so only marker-free ones validate here.
-        // The built plan is discarded -- the cache envelope above and
-        // the EXECUTE-time plan remain the execution source.
+        // error row). The built plan is discarded: EXECUTE plans its own.
+        // Go `GeneratePlanCacheStmtWithAST` builds this plan with every
+        // marker's `Datum.SetNull()` and `InExecute = false`; an INSERT's,
+        // UPDATE's or DELETE's is the build its visit infos are kept from,
+        // below.
+        let marked;
+        let ctx = if param_count == 0 {
+            planner_context
+        } else {
+            marked = planner_context
+                .with_isolated_warnings()
+                .with_prepared_params(vec![Datum::Null; param_count].into());
+            &marked
+        };
         match validated_query {
-            Some(tidb_ast::Stmt::Query(query)) if param_count == 0 => {
-                self.retrieving_memory_tables(planner_context, |session| {
-                    crate::plan_query_meta_stmt(
-                        query,
-                        catalog,
-                        session.session_vars().current_db.as_str(),
-                        planner_context,
-                    )
-                })?;
-                self.drain_eval_warnings(planner_context);
-            }
-            // Go `GeneratePlanCacheStmtWithAST` builds this plan with
-            // every marker's `Datum.SetNull()` and `InExecute = false`;
-            // an INSERT's, UPDATE's or DELETE's is the build its visit
-            // infos are kept from, below.
             Some(tidb_ast::Stmt::Query(query)) => {
-                let ctx = planner_context
-                    .with_isolated_warnings()
-                    .with_prepared_params(vec![Datum::Null; param_count].into());
-                let current_db = self.session_vars().current_db.as_str();
-                let built = crate::plan_query_meta_stmt(query, catalog, current_db, &ctx).err();
-                // A scan of a memory table needs the session to retrieve
-                // its rows, which says nothing of the query, and a shape
-                // this tier cannot plan is no answer Go gives.
-                if let Some(error) = built.filter(|error| {
-                    !matches!(
-                        error,
-                        DriverError::MemTableRetrievalNeeded
-                            | DriverError::Unsupported(_)
-                            | DriverError::Exec(crate::ExecError::Unsupported(_))
-                            | DriverError::Exec(crate::ExecError::Eval(
-                                tidb_exprctx::EvalError::Unsupported(_)
-                            ))
-                    )
-                }) {
-                    return Err(error);
-                }
-                self.drain_eval_warnings(&ctx);
+                self.retrieving_memory_tables(ctx, |session| {
+                    crate::prepared_query_columns(query, catalog, session.session_vars().current_db.as_str(), ctx)
+                })?;
             }
-            _ => {}
+            Some(_) => return Ok(()),
+            None => self.build_prepared_statement(statement, ctx)?,
         }
+        self.drain_eval_warnings(ctx);
         Ok(())
     }
 
@@ -398,11 +351,12 @@ pub trait PrepareExec: super::CompilerSession {
         })
     }
 
-    /// The text of a prepared DDL statement named by a text-protocol
-    /// `EXECUTE name` with no `USING` values, parsed. Go's `ExecuteExec` runs
-    /// the prepared plan as the statement's body, so a node that owns DDL
-    /// routes this body itself instead of letting the session run it.
-    fn prepared_ddl_body(&self, stmt: &Stmt) -> Option<(String, Stmt)> {
+    /// The text and tree of the prepared statement a text-protocol `EXECUTE
+    /// name` with no `USING` values names, when its executor is the node's: a
+    /// DDL or a statistics statement. Go's `ExecuteExec` runs the prepared
+    /// plan as the statement's body, so the node routes that body itself
+    /// instead of letting the session run it.
+    fn prepared_node_body(&self, stmt: &Stmt) -> Option<(String, Stmt)> {
         let Stmt::Session(session) = stmt else {
             return None;
         };
@@ -413,7 +367,25 @@ pub trait PrepareExec: super::CompilerSession {
             return None;
         }
         let prepared = self.prepared_statements_ref().get(name)?;
-        if prepared.param_count != 0 || !matches!(prepared.statement, Stmt::Ddl(_)) {
+        let node_runs_it = match &prepared.statement {
+            Stmt::Ddl(_) => true,
+            Stmt::Admin(admin) => match admin.as_ref() {
+                tidb_ast::AdminStmt::AnalyzeTable(_)
+                | tidb_ast::AdminStmt::AnalyzeIncremental(_)
+                | tidb_ast::AdminStmt::LoadStats(_)
+                | tidb_ast::AdminStmt::DropStats(_)
+                | tidb_ast::AdminStmt::LockStats(_)
+                | tidb_ast::AdminStmt::UnlockStats(_)
+                | tidb_ast::AdminStmt::RefreshStats(_)
+                | tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::ClusterBindings) => true,
+                tidb_ast::AdminStmt::Flush(flush) => {
+                    matches!(flush.target, tidb_ast::FlushStmtType::StatsDelta { .. })
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if prepared.param_count != 0 || !node_runs_it {
             return None;
         }
         Some((prepared.sql.clone(), prepared.statement.clone()))
@@ -490,7 +462,6 @@ pub trait PrepareExec: super::CompilerSession {
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;
         let param_count = crate::parsed_parameter_count(&statement);
-        let limit_markers = limit_marker_orders(&statement);
         let validated_query = self.prepare_validated_query(&statement)?;
         // Build statement-local planner state before locking the catalog: the
         // context's sequence/key-decode snapshots consult that same catalog.
@@ -509,17 +480,8 @@ pub trait PrepareExec: super::CompilerSession {
             None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
         };
         let (cacheable, select_plan, dml_plan) = {
-            let cacheable = self.prepared_statement_cacheable(&mut statement, &catalog);
-            // go's plan cache records the refusal as a statement warning at
-            // PREPARE too (oracle m21: PREPARE st3 FROM 'CREATE TABLE ...'
-            // answers (ok) with `skip prepared plan-cache: not a
-            // SELECT/UPDATE/INSERT/DELETE/SET statement`), before the build's
-            // own warnings.
-            if let Err(reason) = &cacheable {
-                let message = format!("skip prepared plan-cache: {reason}");
-                self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, message));
-            }
-            self.check_prepare_plan(validated_query.as_ref(), param_count, &catalog, &planner_context)?;
+            let cacheable = self.plan_cache_stmt_cacheable(&mut statement, &catalog);
+            self.check_prepare_plan(&statement, validated_query.as_ref(), param_count, &catalog, &planner_context)?;
             // Go `GeneratePlanCacheStmtWithAST` keys the entry on the tables
             // the build resolved (`StmtCtx.RelatedTableIDs`), a view's base
             // tables included.
@@ -588,6 +550,7 @@ pub trait PrepareExec: super::CompilerSession {
         self.session_vars_mut().add_prepared_stmt().map_err(DriverError::from)?;
         let database = self.session_vars().current_db.clone();
         let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&original_sql);
+        let charset_info = self.session_vars().charset_info();
         self.prepared_statements_mut().insert(
             name.to_owned(),
             PreparedStatement {
@@ -600,12 +563,12 @@ pub trait PrepareExec: super::CompilerSession {
                 statement,
                 privilege_requests,
                 param_count,
-                limit_markers,
                 cacheable,
                 select_plan,
                 dml_plan,
                 schema_version,
                 snapshot_ts_evaluator,
+                charset_info,
                 table_names: Default::default(),
             },
         );
