@@ -453,6 +453,13 @@ func (op *PhysicalIndexLookUpReader) CloneForPlanCache(newCtx base.PlanContext) 
 	cloned.PushedLimit = op.PushedLimit.Clone()
 	cloned.CommonHandleCols = utilfuncp.CloneColumnsForPlanCache(op.CommonHandleCols, nil)
 	cloned.PlanPartInfo = op.PlanPartInfo.CloneForPlanCache()
+	if op.Helper != nil {
+		Helper, ok := op.Helper.cloneForPlanCache(newCtx)
+		if !ok {
+			return nil, false
+		}
+		cloned.Helper = Helper
+	}
 	return cloned, true
 }
 

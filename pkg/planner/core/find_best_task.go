@@ -3632,8 +3632,6 @@ func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalPro
 		helper.SortCols = append(helper.SortCols, item.Col)
 		helper.SortDesc = append(helper.SortDesc, item.Desc)
 	}
-	// The plan carries state the plan cache does not clone.
-	ds.SCtx().GetSessionVars().StmtCtx.SetSkipPlanCache("index lookup helper scan prototype")
 	return helper
 }
 

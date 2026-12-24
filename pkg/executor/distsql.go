@@ -2270,6 +2270,26 @@ type tableWorker struct {
 
 func (e *IndexLookUpExecutor) getHandle(row chunk.Row, handleIdx []int,
 	isCommonHandle bool, tp getHandleType) (handle kv.Handle, err error) {
+	handle, err = e.getHandleWithoutPartition(row, handleIdx, isCommonHandle, tp)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := e.needPartitionHandle(tp)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		pid := row.GetInt64(row.Len() - 1)
+		handle = kv.NewPartitionHandle(pid, handle)
+	}
+	return
+}
+
+// getHandleWithoutPartition decodes the handle of a row and never wraps it as a partition
+// handle. It reads only state that does not change after the executor is built, so it is
+// safe for a goroutine that runs while the workers are being started.
+func (e *IndexLookUpExecutor) getHandleWithoutPartition(row chunk.Row, handleIdx []int,
+	isCommonHandle bool, tp getHandleType) (handle kv.Handle, err error) {
 	if isCommonHandle {
 		var handleEncoded []byte
 		var datums []types.Datum
@@ -2308,14 +2328,6 @@ func (e *IndexLookUpExecutor) getHandle(row chunk.Row, handleIdx []int,
 			handle = kv.IntHandle(row.GetInt64(handleIdx[0]))
 		}
 	}
-	ok, err := e.needPartitionHandle(tp)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		pid := row.GetInt64(row.Len() - 1)
-		handle = kv.NewPartitionHandle(pid, handle)
-	}
 	return
 }
 
@@ -2338,7 +2350,10 @@ type IndexLookUpRunTimeStats struct {
 	adaptiveLimitSnapshot *exec.AdaptiveLimitSnapshot
 	// PROTOTYPE helper scan: time to read the helper range and its handles, ordered index
 	// entries skipped because of it, and the fallback's time, handles looked up and rows.
-	helperBuild, helperHandles, helperSkipped   int64
+	helperBuild, helperHandles, helperSkipped int64
+	// helperGaveUp is one of the indexLookUpHelperGaveUp reasons when the helper scan ended
+	// without a result.
+	helperGaveUp                                int64
 	fallbackTime, fallbackHandles, fallbackRows int64
 }
 
@@ -2383,6 +2398,11 @@ func (e *IndexLookUpRunTimeStats) String() string {
 				atomic.LoadInt64(&e.fallbackHandles), atomic.LoadInt64(&e.fallbackRows))
 		}
 		buf.WriteString("}")
+	} else if reason := atomic.LoadInt64(&e.helperGaveUp); reason > 0 {
+		if buf.Len() > 0 {
+			buf.WriteString(", ")
+		}
+		fmt.Fprintf(&buf, "helper:{given up:%s}", indexLookUpHelperGaveUpReasons[reason])
 	}
 	if e.adaptiveLimitSnapshot != nil {
 		separator := ""
@@ -2427,6 +2447,9 @@ func (e *IndexLookUpRunTimeStats) Merge(other execdetails.RuntimeStats) {
 	e.helperBuild += tmp.helperBuild
 	e.helperHandles += tmp.helperHandles
 	e.helperSkipped += tmp.helperSkipped
+	if e.helperGaveUp == 0 {
+		e.helperGaveUp = tmp.helperGaveUp
+	}
 	e.fallbackTime += tmp.fallbackTime
 	e.fallbackHandles += tmp.fallbackHandles
 	e.fallbackRows += tmp.fallbackRows

@@ -17,15 +17,19 @@ package distsql_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -214,22 +218,28 @@ func TestIndexReaderLimitConcurrencyWithUniqueKeyPoints(t *testing.T) {
 	require.Len(t, tk.MustQueryWithContext(expectConcurrency(1), q).Rows(), 0)
 }
 
-func TestIndexLookUpHelperScan(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
+// prepareIndexLookUpHelperTables creates t, with an integer handle, and tc, with a common
+// handle. created is a permutation of id, so the required order is not the key order;
+// v < x matches x/1000 of the 8,000 rows.
+func prepareIndexLookUpHelperTables(tk *testkit.TestKit) {
 	tk.MustExec("use test")
-	// t has an integer handle, tc a common handle. created is a permutation of id, so the
-	// required order is not the key order; v < x matches x/1000 of the rows.
 	tk.MustExec("create table t (id int primary key, grp int, created int, v int, key idx_created (grp, created, id), key idx_v (grp, v))")
 	tk.MustExec("create table tc (id varchar(20), grp int, created int, v int, primary key (grp, id) clustered, key idx_created (grp, created, id), key idx_v (grp, v))")
 	tk.MustExec("set @@cte_max_recursion_depth = 10000")
 	tk.MustExec("insert into t with recursive r(n) as (select 1 union all select n + 1 from r where n < 8000) select n, 1, (n * 7919) % 8009, n % 1000 from r")
 	tk.MustExec("insert into tc select concat('k', id), grp, created, v from t")
 	tk.MustExec("analyze table t, tc")
+}
+
+func TestIndexLookUpHelperScan(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	prepareIndexLookUpHelperTables(tk)
 
 	const (
 		fpFirst = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperFirst"
 		fpNever = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperNever"
+		fpError = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperError"
 	)
 	query := func(tbl string, x int, order string, limit string) string {
 		return fmt.Sprintf("select id, created, v from %s where grp = 1 and v < %d order by %s limit %s", tbl, x, order, limit)
@@ -339,6 +349,13 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 	require.NotContains(t, analyze, "fallback:{", analyze)
 	require.NoError(t, failpoint.Disable(fpNever))
 
+	// The helper fails: the walk completes on its own and the plan says what happened.
+	require.NoError(t, failpoint.Enable(fpError, "return"))
+	checkAll()
+	analyze = planText("explain analyze " + query("t", 10, "created, id", "100"))
+	require.Contains(t, analyze, "helper:{given up:error}", analyze)
+	require.NoError(t, failpoint.Disable(fpError))
+
 	// The helper handle set is memory-tracked: 4,000 integer handles take at least 96,000
 	// bytes, far more than the walk needs for 10 rows on its own.
 	half := query("t", 500, "created, id", "10")
@@ -376,4 +393,113 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 		return rows
 	}())
 	tk.MustExec("rollback")
+}
+
+func TestIndexLookUpHelperPlanCache(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	prepareIndexLookUpHelperTables(tk)
+	// With the helper result there before the walk starts, every row the statement returns
+	// has its handle in the helper range. A cached plan whose helper range still belonged
+	// to the parameters it was built with would lose rows as soon as v < ? gets wider.
+	const fpFirst = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperFirst"
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	defer func() { require.NoError(t, failpoint.Disable(fpFirst)) }()
+
+	// The session plan cache reuses the plan itself, the instance plan cache a clone of it.
+	for _, instanceCache := range []string{"0", "1"} {
+		tk.MustExec("set global tidb_enable_instance_plan_cache = " + instanceCache)
+		tk = testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+		tk.MustExec("set tidb_enable_adaptive_plan = 1")
+		for _, tbl := range []string{"t", "tc"} {
+			tk.MustExec(fmt.Sprintf("prepare st from 'select id, created, v from %s where grp = ? and v < ? order by created, id limit 100'", tbl))
+			for i, x := range []int{1, 500, 10, 0, 1000} {
+				expected := tk.MustQuery(fmt.Sprintf("select /*+ set_var(tidb_enable_adaptive_plan=0) */ id, created, v from %s "+
+					"where grp = 1 and v < %d order by created, id limit 100", tbl, x)).Rows()
+				tk.MustExec(fmt.Sprintf("set @g = 1, @x = %d", x))
+				tk.MustQuery("execute st using @g, @x").Check(expected)
+				require.Equal(t, i > 0, tk.Session().GetSessionVars().FoundInPlanCache, "instance cache %s, %s, v < %d", instanceCache, tbl, x)
+				// The plan that ran, cached or not, has the helper.
+				tkProcess := tk.Session().ShowProcess()
+				tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{tkProcess}})
+				tk.MustQuery(fmt.Sprintf("explain for connection %d", tkProcess.ID)).MultiCheckContain([]string{"idx_created", "helper:idx_v"})
+			}
+		}
+	}
+	tk.MustExec("set global tidb_enable_instance_plan_cache = default")
+}
+
+func TestIndexLookUpHelperConcurrency(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	prepareIndexLookUpHelperTables(tk)
+
+	// tc is not written to: its statements must return exactly what they return without
+	// the helper, whichever of the walk and the helper is ahead in each run.
+	type testCase struct {
+		sql      string
+		expected [][]any
+	}
+	var cases []testCase
+	for _, x := range []int{0, 1, 10, 500, 1000} {
+		for _, order := range []string{"created, id", "created desc, id desc"} {
+			for _, limit := range []string{"10", "100", "7000"} {
+				sql := fmt.Sprintf("select id, created, v from tc where grp = 1 and v < %d order by %s limit %s", x, order, limit)
+				cases = append(cases, testCase{sql: sql, expected: tk.MustQuery(sql).Rows()})
+			}
+		}
+	}
+	// t is written to while it is read: every transaction swaps v = 0 and v = 999 between
+	// ids 999 and 1000, which moves entries of the helper index under the running scans.
+	// The other seven rows with v < 1 must come back in order. The swapped pair is left out
+	// of the check: a snapshot scan of the mock store can miss a row that is being updated,
+	// with or without a helper.
+	const swapped = "select id, created, v from t where grp = 1 and v < 1 order by created, id limit 100"
+	stable := tk.MustQuery("select id, created, v from t where grp = 1 and v < 1 and id > 1000 order by created, id").Rows()
+	require.Len(t, stable, 7)
+
+	const readers, rounds = 8, 3
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tkw := testkit.NewTestKit(t, store)
+		tkw.MustExec("use test")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				tkw.MustExec("update t set v = 999 - v where id in (999, 1000)")
+			}
+		}
+	}()
+	var readerWg sync.WaitGroup
+	for r := range readers {
+		readerWg.Add(1)
+		go func() {
+			defer readerWg.Done()
+			tkr := testkit.NewTestKit(t, store)
+			tkr.MustExec("use test")
+			tkr.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+			tkr.MustExec("set tidb_enable_adaptive_plan = 1")
+			for round := range rounds {
+				for i := range cases {
+					c := cases[(i+r*7+round)%len(cases)]
+					tkr.MustQuery(c.sql).Check(c.expected)
+					if i%5 == 0 {
+						rows := tkr.MustQuery(swapped).Rows()
+						rows = slices.DeleteFunc(rows, func(row []any) bool { return row[0] == "999" || row[0] == "1000" })
+						assert.Equal(t, stable, rows)
+					}
+				}
+			}
+		}()
+	}
+	readerWg.Wait()
+	close(stop)
+	wg.Wait()
 }

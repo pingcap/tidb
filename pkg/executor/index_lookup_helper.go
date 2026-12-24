@@ -65,6 +65,19 @@ const (
 	indexLookUpHelperFallbackBatch = 20000
 )
 
+// Why a helper scan ended without a result, for the runtime statistics.
+const (
+	indexLookUpHelperGaveUpError int64 = iota + 1
+	indexLookUpHelperGaveUpHandles
+	indexLookUpHelperGaveUpMemory
+)
+
+var indexLookUpHelperGaveUpReasons = map[int64]string{
+	indexLookUpHelperGaveUpError:   "error",
+	indexLookUpHelperGaveUpHandles: "too many handles",
+	indexLookUpHelperGaveUpMemory:  "memory quota",
+}
+
 var errIndexLookUpHelperReady = errors.New("index lookup helper is ready")
 
 // indexLookUpHelper is the per-executor state of the helper scan.
@@ -164,10 +177,23 @@ func (e *IndexLookUpExecutor) loadHelperHandles() *kv.HandleMap {
 }
 
 // runHelper reads the whole helper range. Without a result the walk simply continues, so an
-// error only ends the helper.
+// error only ends the helper: it is logged and shown in the runtime statistics, and the
+// statement fails only if the walk meets an error of its own.
 func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 	h := e.helper
 	defer h.wg.Done()
+	giveUp := func(reason int64, err error) {
+		if ctx.Err() != nil {
+			// The statement is ending, or the fallback or Close stopped the walk.
+			return
+		}
+		if e.stats != nil {
+			atomic.StoreInt64(&e.stats.helperGaveUp, reason)
+		}
+		if err != nil {
+			logutil.Logger(ctx).Warn("IndexLookUp helper scan failed, the ordered scan continues without it", zap.Error(err))
+		}
+	}
 	// tracked is the memory consumed for the handle set. It is given back unless the set
 	// is published, whichever way the helper ends.
 	var tracked int64
@@ -187,9 +213,14 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 		<-ctx.Done()
 		failpoint.Return()
 	})
+	failpoint.Inject("indexLookUpHelperError", func() {
+		giveUp(indexLookUpHelperGaveUpError, errors.New("injected helper scan error"))
+		failpoint.Return()
+	})
 	start := time.Now()
 	if err := exec.Open(ctx, h.reader); err != nil {
 		_ = exec.Close(h.reader)
+		giveUp(indexLookUpHelperGaveUpError, err)
 		return
 	}
 	defer func() { _ = exec.Close(h.reader) }()
@@ -204,6 +235,7 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 			return
 		}
 		if err := exec.Next(ctx, h.reader, chk); err != nil {
+			giveUp(indexLookUpHelperGaveUpError, err)
 			return
 		}
 		if chk.NumRows() == 0 {
@@ -211,19 +243,25 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 		}
 		var delta int64
 		for i := range chk.NumRows() {
-			handle, err := e.getHandle(chk.GetRow(i), handleIdx, e.isCommonHandle(), getHandleFromIndex)
+			// Partitioned tables and global indexes get no helper, so the handle is never a
+			// partition handle. getHandle would also read the index request, which the
+			// index worker changes when it starts.
+			handle, err := e.getHandleWithoutPartition(chk.GetRow(i), handleIdx, e.isCommonHandle(), getHandleFromIndex)
 			if err != nil {
+				giveUp(indexLookUpHelperGaveUpError, err)
 				return
 			}
 			handles.Set(handle, struct{}{})
 			delta += handleMapEntryMemUsage(handle)
 		}
 		if handles.Len() > indexLookUpHelperMaxHandles {
+			giveUp(indexLookUpHelperGaveUpHandles, nil)
 			return
 		}
 		// The helper is optional: give it up before it is the reason the statement
 		// exceeds its memory quota.
 		if limit := h.quotaTracker.GetBytesLimit(); limit > 0 && h.quotaTracker.BytesConsumed()+delta > limit {
+			giveUp(indexLookUpHelperGaveUpMemory, nil)
 			return
 		}
 		h.memTracker.Consume(delta)

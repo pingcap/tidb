@@ -16,6 +16,7 @@ package physicalop
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -99,6 +100,22 @@ type IndexLookUpHelper struct {
 	// scan is started; 0 starts it with the walk. A walk that ends as estimated never
 	// starts one, so it adds no load to a plan whose estimates hold.
 	StartAfter float64
+}
+
+// cloneForPlanCache clones the helper for a plan taken from the plan cache. The helper plan
+// carries ranges that are rebuilt from the statement's parameters.
+func (h *IndexLookUpHelper) cloneForPlanCache(newCtx base.PlanContext) (*IndexLookUpHelper, bool) {
+	cloned := new(IndexLookUpHelper)
+	*cloned = *h
+	plan, ok := h.Plan.CloneForPlanCache(newCtx)
+	if !ok {
+		return nil, false
+	}
+	cloned.Plan = plan.(base.PhysicalPlan)
+	cloned.SortCols = utilfuncp.CloneColumnsForPlanCache(h.SortCols, nil)
+	cloned.SortDesc = slices.Clone(h.SortDesc)
+	cloned.SortColIdxs = slices.Clone(h.SortColIdxs)
+	return cloned, true
 }
 
 // Clone implements op.PhysicalPlan interface.
