@@ -217,6 +217,17 @@ pub fn extract_key_err(error: Box<dyn std::error::Error + Send + Sync>) -> Box<d
     extract_key_err_with_redaction(error, Redaction::current())
 }
 
+/// The duplicated key `error` reports. An undetermined commit reports none:
+/// its duplicate only left the result unknown.
+pub(crate) fn key_exists_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a tikv_client::error::KeyExistsError> {
+    if tikv_client::error::is_error_undetermined(error) {
+        return None;
+    }
+    tikv_client::error::chain(error).find_map(|e| e.downcast_ref())
+}
+
 /// [`extract_key_err`] under `redaction`.
 #[must_use]
 pub fn extract_key_err_with_redaction(
@@ -224,6 +235,12 @@ pub fn extract_key_err_with_redaction(
     redaction: Redaction,
 ) -> Box<dyn std::error::Error + Send + Sync> {
     let source: &(dyn std::error::Error + 'static) = error.as_ref();
+    // client-go answers the bare `ErrResultUndetermined`; the client's error
+    // carries the failure that left the result unknown, which is not the
+    // outcome.
+    if tikv_client::error::is_error_undetermined(source) {
+        return Box::new(tidb_terror::ERR_RESULT_UNDETERMINED.clone());
+    }
     // client-go's `ExtractKeyErr` decodes a key error's `SharedLockLost`; a
     // client-rust path that returns the raw key error is decoded here.
     let lost = tikv_client::error::chain(source).find_map(|e| {

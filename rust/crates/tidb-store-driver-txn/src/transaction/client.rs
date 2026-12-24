@@ -928,9 +928,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub(crate) fn extract_key_err(&mut self, error: crate::TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {
         let error = crate::driver::tikv_transaction::go_error(error);
         let source: &(dyn std::error::Error + 'static) = error.as_ref();
-        if let Some(exists) = tikv_client::error::chain(source)
-            .find_map(|e| e.downcast_ref::<tikv_client::error::KeyExistsError>())
-        {
+        if let Some(exists) = crate::txn_error::key_exists_error(source) {
             return Box::new(self.extract_key_exists_err(exists));
         }
         crate::txn_error::extract_key_err(error)

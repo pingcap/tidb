@@ -1920,6 +1920,21 @@ mod tests {
         // undetermined commit keep their TiDB errors.
         let region = sql(tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable));
         assert_eq!(region.message, "Region is unavailable");
+        // client-go's `ErrResultUndetermined` replaces the failure behind it.
+        let retried = sql(tikv_client::Error::UndeterminedError(Box::new(tikv_client::Error::RetryableKey(
+            tikv_client::error::RetryableError { message: "txn lock not found".to_owned() },
+        ))));
+        assert_eq!(retried.message, "execution result undetermined");
+        let duplicate = || {
+            tikv_client::Error::KeyExists(tikv_client::error::KeyExistsError {
+                already_exist: tikv_client::proto::kvrpcpb::AlreadyExist { key: b"k".to_vec() },
+                value: Vec::new(),
+            })
+        };
+        assert!(crate::txn_error::key_exists_error(&duplicate()).is_some());
+        let unknown = tikv_client::Error::UndeterminedError(Box::new(duplicate()));
+        assert!(crate::txn_error::key_exists_error(&unknown).is_none());
+        assert_eq!(sql(unknown).message, "execution result undetermined");
         let undetermined = sql(tikv_client::Error::UndeterminedError(Box::new(
             tikv_client::Error::StringError("commit response lost".to_owned()),
         )));

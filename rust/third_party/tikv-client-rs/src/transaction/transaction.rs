@@ -8535,9 +8535,27 @@ impl crate::interceptor::RpcInterceptor for LargeTxnHeartbeatInterceptor {
 #[derive(Clone)]
 pub(crate) struct PrewriteAmbiguityHook {
     tracked_state: Arc<(atomic::AtomicBool, Mutex<BTreeSet<Vec<u8>>>)>,
+    /// client-go `twoPhaseCommitter.prewriteCancelled`.
+    cancelled: Arc<atomic::AtomicBool>,
 }
 
 impl PrewriteAmbiguityHook {
+    /// The batch of `request` failed for good, and the others are cancelled:
+    /// the transaction did not commit, so an RPC error that ends one of them
+    /// (its cancellation is one) leaves nothing unknown. The failed batch's
+    /// own unanswered requests still count (client-go
+    /// `prewrite1BatchReqHandler.drop`).
+    pub(crate) fn cancels_others(&self, request: &dyn std::any::Any) {
+        let Some(request) = request.downcast_ref::<kvrpcpb::PrewriteRequest>() else {
+            return;
+        };
+        let mut ambiguous = self.tracked_state.1.lock().unwrap();
+        self.cancelled.store(true, atomic::Ordering::Release);
+        let own = request.mutations.iter().filter_map(|mutation| ambiguous.take(&mutation.key)).collect();
+        *ambiguous = own;
+        self.tracked_state.0.store(!ambiguous.is_empty(), atomic::Ordering::Release);
+    }
+
     pub(crate) fn observe_response(
         &self,
         request: &dyn crate::store::Request,
@@ -8553,6 +8571,9 @@ impl PrewriteAmbiguityHook {
         match result {
             Err(error) if is_transaction_transport_error(error) => {
                 let mut ambiguous = self.tracked_state.1.lock().unwrap();
+                if self.cancelled.load(atomic::Ordering::Acquire) {
+                    return;
+                }
                 ambiguous.extend(
                     prewrite_req
                         .mutations
@@ -11365,7 +11386,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let rpc_interceptor = match ambiguous_prewrite_keys.as_ref().map(Arc::clone) {
             Some(tracked_state) => {
                 let mut chain = rpc_interceptor.unwrap_or_default();
-                chain.set_prewrite_ambiguity(PrewriteAmbiguityHook { tracked_state });
+                chain.set_prewrite_ambiguity(PrewriteAmbiguityHook { tracked_state, cancelled: Arc::default() });
                 Some(chain)
             }
             None => rpc_interceptor,
@@ -14268,6 +14289,64 @@ mod tests {
         let error = committer.prewrite().await.unwrap_err();
         assert!(committer.undetermined);
         assert!(matches!(error, Error::UndeterminedError(_)));
+    }
+
+    /// client-go `prewriteCancelled`: a batch that failed for good cancels
+    /// the others, whose lost answers, before or after, leave nothing
+    /// unknown. Its own lost answer does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prewrite_cancelled_by_another_batch_leaves_nothing_unknown() {
+        for own_answer_lost in [false, true] {
+            let sent = Arc::new(Mutex::new((0, 0)));
+            let seen = Arc::clone(&sent);
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |request: &dyn Any| {
+                    let Some(request) = request.downcast_ref::<kvrpcpb::PrewriteRequest>() else {
+                        return Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>);
+                    };
+                    let lost = || Err(Error::GrpcAPI(tonic::Status::unavailable("prewrite response lost")));
+                    if request.mutations[0].key != vec![1] {
+                        // Region 2 never answers: it retries until cancelled.
+                        seen.lock().unwrap().1 += 1;
+                        return lost();
+                    }
+                    let nth = {
+                        let mut sent = seen.lock().unwrap();
+                        sent.0 += 1;
+                        sent.0
+                    };
+                    while seen.lock().unwrap().1 == 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if own_answer_lost && nth == 1 {
+                        return lost();
+                    }
+                    Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        errors: vec![kvrpcpb::KeyError {
+                            abort: "refused".to_owned(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                },
+            )));
+            let mut committer = source_test_committer(
+                rpc,
+                Some(Key::from(vec![1])),
+                vec![
+                    kvrpcpb::Mutation { op: kvrpcpb::Op::Put as i32, key: vec![1], value: vec![1], ..Default::default() },
+                    kvrpcpb::Mutation { op: kvrpcpb::Op::Put as i32, key: vec![20], value: vec![1], ..Default::default() },
+                ],
+                TransactionOptions::new_optimistic().use_async_commit().retry_options(RetryOptions::new(
+                    Backoff::no_jitter_backoff(1, 1, 1000),
+                    Backoff::no_backoff(),
+                )),
+                CommitSettings::default(),
+            );
+            let error = committer.prewrite().await.unwrap_err();
+            assert_eq!(committer.undetermined, own_answer_lost, "{error:?}");
+            assert_eq!(matches!(error, Error::UndeterminedError(_)), own_answer_lost, "{error:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -2278,14 +2278,19 @@ where
     /// wait.
     fn shard_done(
         index: usize,
+        plan: &P,
         result: Result<<Self as Plan>::Result>,
         backoff: R,
         cancel: &crate::async_util::Cancellation,
         failure_cancels_others: bool,
     ) -> ShardDone<<Self as Plan>::Result, R> {
-        let cancelled_others = failure_cancels_others
-            && multi_region_shard_error(&result).is_some_and(|error| !assertion_only_error(error))
-            && cancel.cancel_first();
+        let fails_others = failure_cancels_others
+            && !cancel.is_cancelled()
+            && multi_region_shard_error(&result).is_some_and(|error| !assertion_only_error(error));
+        if fails_others {
+            plan.cancels_others();
+        }
+        let cancelled_others = fails_others && cancel.cancel_first();
         ShardDone { index, result, backoff, cancelled_others }
     }
 
@@ -2490,7 +2495,7 @@ where
                             None,
                         )
                         .await;
-                        Self::shard_done(idx, result, backoff, &cancel, cancels_others)
+                        Self::shard_done(idx, &clone, result, backoff, &cancel, cancels_others)
                     })),
                 ),
             ));
@@ -2596,7 +2601,7 @@ where
                             one_region,
                             record_async_batch_get_metric,
                         );
-                        Self::shard_done(idx, result, backoff, &cancel, cancels_others)
+                        Self::shard_done(idx, &clone, result, backoff, &cancel, cancels_others)
                     })),
                 ),
             ));
@@ -2615,7 +2620,7 @@ where
                 one_region,
                 record_async_batch_get_metric,
             );
-            join_set.finish(Self::shard_done(0, result, backoff, &cancel, cancels_others));
+            join_set.finish(Self::shard_done(0, &clone, result, backoff, &cancel, cancels_others));
         }
         while let Some(joined) = crate::go::block_on(join_set.join_next()) {
             Self::record_shard_result(&mut state, current_plan, joined?);

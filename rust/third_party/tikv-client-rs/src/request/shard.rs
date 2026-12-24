@@ -141,6 +141,10 @@ macro_rules! impl_inner_shardable {
             self.inner.failure_cancels_others()
         }
 
+        fn cancels_others(&self) {
+            self.inner.cancels_others();
+        }
+
         fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
             self.inner.primary_goes_first(shard)
         }
@@ -344,6 +348,10 @@ pub trait Shardable {
     fn failure_cancels_others(&self) -> bool {
         true
     }
+
+    /// This shard's failure is about to cancel the others: client-go stores
+    /// `prewriteCancelled` before it calls `cancel`.
+    fn cancels_others(&self) {}
 
     /// client-go `doActionOnGroupMutations`: whether `shard` holds the
     /// transaction's primary key and the action must finish there before it
@@ -798,6 +806,17 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.request.failure_cancels_others()
     }
 
+    fn cancels_others(&self) {
+        if let Some(hook) = self
+            .env
+            .interceptor
+            .as_ref()
+            .and_then(crate::interceptor::RpcInterceptorChain::prewrite_ambiguity)
+        {
+            hook.cancels_others(crate::store::Request::as_any(&self.request));
+        }
+    }
+
     fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
         self.request.primary_goes_first(shard)
     }
@@ -1018,6 +1037,10 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.failure_cancels_others()
     }
 
+    fn cancels_others(&self) {
+        self.inner.cancels_others();
+    }
+
     fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
         self.inner.primary_goes_first(shard)
     }
@@ -1170,6 +1193,10 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
 
     fn failure_cancels_others(&self) -> bool {
         self.inner.failure_cancels_others()
+    }
+
+    fn cancels_others(&self) {
+        self.inner.cancels_others();
     }
 
     fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
