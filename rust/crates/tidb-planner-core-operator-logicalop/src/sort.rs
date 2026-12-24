@@ -114,10 +114,9 @@ impl LogicalSort {
     ///
     /// The recursion into `children[0]` belongs to the enum-level driver; see
     /// [`crate::LogicalPlan::prune_columns`].
-    pub fn prune_columns_local(&mut self, parent_used_cols: &[Column]) -> Vec<Column> {
+    pub fn prune_columns_local(&mut self, mut used: Vec<Column>) -> Vec<Column> {
         let (kept, from_items) = prune_by_items(std::mem::take(&mut self.by_items));
         self.by_items = kept;
-        let mut used = parent_used_cols.to_vec();
         used.extend(from_items);
         used
     }

@@ -7750,6 +7750,63 @@ mod tests {
         assert_eq!(rendered, ["(1 2 3,1 2 +inf]", "(1 2,1 +inf]", "(1,+inf]"]);
     }
 
+    /// Go `DataSource.PruneColumns` changes the schema and the column list
+    /// together before it asks which indexes cover the source again.
+    #[test]
+    fn pruning_after_statistics_checks_index_coverage_on_the_pruned_schema() {
+        use tidb_planner_core_operator_logicalop::DataSource;
+        let allocator = PlanIdAllocator::new();
+        let names = ["x", "a", "b"];
+        let columns: Vec<Column> = (1..=3)
+            .map(|id| {
+                let mut column = Column::new(id, FieldType::new(FieldTypeCode::LongLong));
+                column.id = id;
+                column
+            })
+            .collect();
+        let index = tidb_model::GoShared::new(tidb_model::IndexInfo {
+            columns: vec![tidb_model::IndexColumn {
+                name: tidb_ast::CiString::new("b"),
+                offset: 2,
+                length: -1,
+                ..tidb_model::IndexColumn::default()
+            }]
+            .into(),
+            ..tidb_model::IndexInfo::default()
+        });
+        let mut ds = DataSource {
+            columns: names
+                .iter()
+                .zip(1..)
+                .map(|(name, id)| {
+                    tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                        id,
+                        name: tidb_ast::CiString::new(*name),
+                        state: tidb_model::SchemaState::PUBLIC,
+                        ..tidb_model::ColumnInfo::default()
+                    })
+                })
+                .collect(),
+            ..DataSource::default()
+        };
+        ds.base.base.set_schema(Some(tidb_expr::schema::Schema::new(columns.clone())));
+        ds.base.base.set_stats(Some(StatsInfo::new(10.0, [])));
+        ds.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(index).into()];
+        let context = crate::rule::rule_tests::test_context(&allocator);
+        let (plan, error) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(
+            &context,
+            LogicalPlan::DataSource(Box::new(ds)),
+            vec![columns[2].clone()],
+        );
+        assert!(error.is_none());
+        let LogicalPlan::DataSource(source) = &plan else {
+            unreachable!()
+        };
+        assert_eq!(source.columns.len(), 1);
+        assert_eq!(source.base.base.schema().map(|schema| schema.columns.len()), Some(1));
+        assert_eq!(source.path_by_index_id(0).and_then(|path| path.is_single_scan), Some(true));
+    }
+
     #[test]
     fn prefix_single_scan_distinguishes_unpruned_full_values_and_null_arguments() {
         use tidb_planner_core_operator_logicalop::data_source::{DataSource};

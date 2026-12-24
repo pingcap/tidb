@@ -1514,7 +1514,7 @@ fn sort_prune_columns_appends_by_item_columns_to_the_parent_set() {
         BaseLogicalPlan::with_id(1, LogicalSort::TYPE, 0),
         vec![by(col_expr(5), false), by(one(), true)],
     );
-    let used = sort.prune_columns_local(&[column(9)]);
+    let used = sort.prune_columns_local(vec![column(9)]);
     assert_eq!(
         used.iter().map(|c| c.unique_id).collect::<Vec<_>>(),
         vec![9, 5]
@@ -3065,14 +3065,14 @@ fn lock_pruning_keeps_handles_only_for_a_supported_lock() {
         vec![tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols { col: column(80) })],
     );
 
-    let used = op.prune_columns_local(&[column(1)]);
+    let used = op.prune_columns_local(vec![column(1)]);
     assert_eq!(
         used.iter().map(|c| c.unique_id).collect::<Vec<_>>(),
         vec![1, 70, 71, 79, 80]
     );
 
     op.lock.lock_type = SelectLockType::None;
-    assert_eq!(op.prune_columns_local(&[column(1)]).len(), 1);
+    assert_eq!(op.prune_columns_local(vec![column(1)]).len(), 1);
     // A TopN always goes through the lock rather than removing it.
     assert!(LogicalLock::pushes_topn_into_child(true));
     assert!(!LogicalLock::pushes_topn_into_child(false));

@@ -1213,11 +1213,11 @@ impl PruneColumns<'_, '_> {
             // Go `LogicalSort.PruneColumns` (`logical_sort.go:66`).
             LogicalPlan::Sort(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(&parent_used_cols)]))
+                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(parent_used_cols)]))
             }
             // Go `LogicalTopN.PruneColumns` (`logical_top_n.go:79`).
             LogicalPlan::TopN(op) => {
-                let child_used = op.prune_columns_local(&parent_used_cols);
+                let child_used = op.prune_columns_local(parent_used_cols.clone());
                 self.stash
                     .push(PendingColumns::RebuildWithOwnColumns(parent_used_cols));
                 Descend::Children(crate::fold::Downs::from_iter([child_used]))
@@ -1264,7 +1264,7 @@ impl PruneColumns<'_, '_> {
             // Go `LogicalLock.PruneColumns` (`logical_lock.go:76`).
             LogicalPlan::Lock(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(&parent_used_cols)]))
+                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(parent_used_cols)]))
             }
             // Go `LogicalUnionAll.PruneColumns` (`logical_union_all.go:59`).
             LogicalPlan::UnionAll(_) | LogicalPlan::PartitionUnionAll(_) => {
@@ -1306,10 +1306,10 @@ impl PruneColumns<'_, '_> {
             // catalogue-owning batch's.
             LogicalPlan::DataSource(op) => {
                 op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
-                
-                if let LogicalPlan::DataSource(op) = &mut *node {
-                    op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
-                }
+                // The refresh reads the pruned schema, whose positions are
+                // those of the pruned column list.
+                op.base.base.set_schema_shared(Some(own_schema.clone()));
+                op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
                 Descend::Stop(())
             }
             // Go `LogicalCTE.PruneColumns` (`logical_cte.go:132`), whose whole
@@ -1381,6 +1381,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 | LogicalPlan::PartitionUnionAll(_)
                 | LogicalPlan::MemTable(_)
                 | LogicalPlan::TableDual(_)
+                | LogicalPlan::DataSource(_)
         );
         let (mut own_schema, original) = if takes {
             (node.base_mut().base.take_schema_shared().unwrap_or_default(), None)
