@@ -233,6 +233,9 @@ type PlanBuilder struct {
 	visitInfo     []visitInfo
 	checkColPriv  checkSelectColumnPrivOption
 	tableHintInfo []*hint.PlanHints
+	// implicitDefaultExprs tracks bare DEFAULT keywords whose Name was filled
+	// with the assignment target. They do not require SELECT on that column.
+	implicitDefaultExprs map[*ast.DefaultExpr]struct{}
 	// optFlag indicates the flags of the optimizer rules.
 	optFlag uint64
 	// capFlag indicates the capability flags.
@@ -4326,8 +4329,9 @@ func (b *PlanBuilder) getDefaultValueForInsert(col *table.Column) (*expression.C
 // resolveGeneratedColumns resolves generated columns with their generation expressions respectively.
 // If not-nil onDups is passed in, it will be **modified in place** and record columns in on-duplicate list
 func (b *PlanBuilder) resolveGeneratedColumns(ctx context.Context, columns []*table.Column, onDups map[string]struct{}, mockPlan base.LogicalPlan) (igc InsertGeneratedColumns, err error) {
+	// Computing generated columns from the incoming row requires no SELECT on their inputs.
 	originColPriv := b.checkColPriv
-	b.checkColPriv = reportColumnErrOption
+	b.checkColPriv = noCheckOption
 	defer func() {
 		b.checkColPriv = originColPriv
 	}()
@@ -4575,10 +4579,7 @@ func (p *Insert) resolveOnDuplicate(onDup []*ast.Assignment, tblInfo *model.Tabl
 			}
 			return nil, plannererrors.ErrBadGeneratedColumn.GenWithStackByArgs(assign.Column.Name.O, tblInfo.Name.O)
 		}
-		defaultExpr := extractDefaultExpr(assign.Expr)
-		if defaultExpr != nil {
-			defaultExpr.Name = assign.Column
-		}
+		b.fillImplicitDefault(assign.Expr, assign.Column)
 
 		onDupColSet[column.Name.L] = struct{}{}
 
@@ -4626,7 +4627,7 @@ func (*PlanBuilder) getAffectCols(insertStmt *ast.InsertStmt, insertPlan *Insert
 	return affectedValuesCols, nil
 }
 
-func (b PlanBuilder) getInsertColExpr(ctx context.Context, insertPlan *Insert, mockTablePlan *logicalop.LogicalTableDual, col *table.Column, expr ast.ExprNode, checkRefColumn func(n ast.Node) ast.Node) (outExpr expression.Expression, err error) {
+func (b *PlanBuilder) getInsertColExpr(ctx context.Context, insertPlan *Insert, mockTablePlan *logicalop.LogicalTableDual, col *table.Column, expr ast.ExprNode, checkRefColumn func(n ast.Node) ast.Node) (outExpr expression.Expression, err error) {
 	if col.Hidden {
 		return nil, plannererrors.ErrUnknownColumn.GenWithStackByArgs(col.Name, clauseMsg[fieldList])
 	}
@@ -4638,6 +4639,15 @@ func (b PlanBuilder) getInsertColExpr(ctx context.Context, insertPlan *Insert, m
 			if refCol == nil {
 				return nil, plannererrors.ErrUnknownColumn.GenWithStackByArgs(x.Name.OrigColName(), clauseMsg[fieldList])
 			}
+			// DEFAULT(col) reads the named column's definition and requires SELECT on it.
+			tblInfo := insertPlan.Table.Meta()
+			db, ok := b.is.SchemaByID(tblInfo.DBID)
+			if !ok {
+				return nil, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(tblInfo.DBID)
+			}
+			user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, db.Name.L, tblInfo.Name.L, refCol.Name.L,
+				plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", user, host, refCol.Name.L, tblInfo.Name.L))
 			// Cannot use DEFAULT(generated column) except for the same column
 			if col != refCol && (col.IsGenerated() || refCol.IsGenerated()) {
 				return nil, plannererrors.ErrBadGeneratedColumn.GenWithStackByArgs(col.Name.O, insertPlan.Table.Meta().Name.O)

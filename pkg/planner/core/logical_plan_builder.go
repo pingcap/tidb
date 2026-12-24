@@ -1162,7 +1162,10 @@ func (b *PlanBuilder) buildLateralJoin(ctx context.Context, leftPlan, rightPlan 
 	// Handle ON conditions if present
 	if joinNode.On != nil {
 		b.curClause = onClause
+		originColPriv := b.checkColPriv
+		b.checkColPriv = reportColumnErrOption
 		onExpr, newPlan, err := b.rewrite(ctx, joinNode.On.Expr, ap, nil, false)
+		b.checkColPriv = originColPriv
 		if err != nil {
 			return nil, err
 		}
@@ -4256,11 +4259,6 @@ func (b *PlanBuilder) resolveGbyExprs(p base.LogicalPlan, gby *ast.GroupByClause
 		names:      names,
 		skipAggMap: b.correlatedAggMapper,
 	}
-	originColPriv := b.checkColPriv
-	b.checkColPriv = reportColumnErrOption
-	defer func() {
-		b.checkColPriv = originColPriv
-	}()
 	for _, item := range gby.Items {
 		resolver.inExpr = false
 		resolver.exprDepth = 0
@@ -4279,8 +4277,14 @@ func (b *PlanBuilder) resolveGbyExprs(p base.LogicalPlan, gby *ast.GroupByClause
 }
 
 func (b *PlanBuilder) rewriteGbyExprs(ctx context.Context, p base.LogicalPlan, gby *ast.GroupByClause, items []ast.ExprNode) (base.LogicalPlan, []expression.Expression, bool, error) {
-	exprs := make([]expression.Expression, 0, len(gby.Items))
+	// The rewriter collects column privileges after GROUP BY aliases and positions have been resolved.
+	originColPriv := b.checkColPriv
+	b.checkColPriv = reportColumnErrOption
+	defer func() {
+		b.checkColPriv = originColPriv
+	}()
 
+	exprs := make([]expression.Expression, 0, len(gby.Items))
 	for _, item := range items {
 		expr, np, err := b.rewrite(ctx, item, p, nil, true)
 		if err != nil {
@@ -5592,7 +5596,6 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	ds.SampleInfo = tablesampler.NewTableSampleInfo(tn.TableSample, schema, b.partitionedTable)
 	b.isSampling = ds.SampleInfo != nil
 
-	originColPriv := b.checkColPriv
 	for i, colExpr := range ds.Schema().Columns {
 		var expr expression.Expression
 		if i < len(columns) {
@@ -5600,7 +5603,11 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 				var err error
 				originVal := b.allowBuildCastArray
 				b.allowBuildCastArray = true
+				// Computing a virtual column internally requires no SELECT on its inputs.
+				originColPriv := b.checkColPriv
+				b.checkColPriv = noCheckOption
 				expr, _, err = b.rewrite(ctx, columns[i].GeneratedExpr.Clone(), ds, nil, true)
+				b.checkColPriv = originColPriv
 				b.allowBuildCastArray = originVal
 				if err != nil {
 					return nil, err
@@ -5609,7 +5616,6 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 			}
 		}
 	}
-	b.checkColPriv = originColPriv
 
 	// Init CommonHandleCols and CommonHandleLens for data source.
 	if tableInfo.IsCommonHandle {
@@ -6713,10 +6719,7 @@ func (b *PlanBuilder) buildUpdateLists(ctx context.Context, tableList []*ast.Tab
 		var newExpr expression.Expression
 		var np base.LogicalPlan
 		if i < len(list) {
-			// If assign `DEFAULT` to column, fill the `defaultExpr.Name` before rewrite expression
-			if expr := extractDefaultExpr(assign.Expr); expr != nil {
-				expr.Name = assign.Column
-			}
+			b.fillImplicitDefault(assign.Expr, assign.Column)
 			newExpr, np, err = b.rewrite(ctx, assign.Expr, p, nil, true)
 			if err != nil {
 				return nil, nil, false, err
@@ -6744,7 +6747,10 @@ func (b *PlanBuilder) buildUpdateLists(ctx context.Context, tableList []*ast.Tab
 
 			o := b.allowBuildCastArray
 			b.allowBuildCastArray = true
+			// Internal generation expressions do not require SELECT on their inputs.
+			b.checkColPriv = noCheckOption
 			newExpr, np, err = b.rewriteWithPreprocess(ctx, assign.Expr, p, nil, nil, true, rewritePreprocess(assign))
+			b.checkColPriv = reportColumnErrOption
 			b.allowBuildCastArray = o
 			if err != nil {
 				return nil, nil, false, err
@@ -6781,14 +6787,26 @@ func (b *PlanBuilder) buildUpdateLists(ctx context.Context, tableList []*ast.Tab
 	return newList, p, allAssignmentsAreConstant, nil
 }
 
-// extractDefaultExpr extract a `DefaultExpr` from `ExprNode`,
-// If it is a `DEFAULT` function like `DEFAULT(a)`, return nil.
-// Only if it is `DEFAULT` keyword, it will return the `DefaultExpr`.
-func extractDefaultExpr(node ast.ExprNode) *ast.DefaultExpr {
-	if expr, ok := node.(*ast.DefaultExpr); ok && expr.Name == nil {
-		return expr
+// implicitDefaultOf recognizes a bare DEFAULT even when an earlier build of
+// the same prepared statement already filled its Name with the target node.
+func implicitDefaultOf(expr ast.ExprNode, col *ast.ColumnName) *ast.DefaultExpr {
+	if d, ok := expr.(*ast.DefaultExpr); ok && (d.Name == nil || d.Name == col) {
+		return d
 	}
 	return nil
+}
+
+// fillImplicitDefault resolves a bare DEFAULT while keeping it distinct from DEFAULT(col).
+func (b *PlanBuilder) fillImplicitDefault(expr ast.ExprNode, col *ast.ColumnName) {
+	d := implicitDefaultOf(expr, col)
+	if d == nil {
+		return
+	}
+	d.Name = col
+	if b.implicitDefaultExprs == nil {
+		b.implicitDefaultExprs = make(map[*ast.DefaultExpr]struct{})
+	}
+	b.implicitDefaultExprs[d] = struct{}{}
 }
 
 // IsDefaultExprSameColumn - DEFAULT or col = DEFAULT(col)

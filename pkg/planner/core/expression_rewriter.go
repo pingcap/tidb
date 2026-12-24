@@ -83,7 +83,8 @@ func evalAstExpr(ctx expression.BuildContext, expr ast.ExprNode) (types.Datum, e
 // rewriteAstExprWithPlanCtx rewrites ast expression directly.
 // Different with expression.BuildSimpleExpr, it uses planner context and is more powerful to build some special expressions
 // like subquery, window function, etc.
-func rewriteAstExprWithPlanCtx(sctx base.PlanContext, expr ast.ExprNode, schema *expression.Schema, names types.NameSlice, allowCastArray bool) (expression.Expression, []visitInfo, error) {
+// implicitDefaults are bare DEFAULT keywords whose names the caller already filled.
+func rewriteAstExprWithPlanCtx(sctx base.PlanContext, expr ast.ExprNode, schema *expression.Schema, names types.NameSlice, allowCastArray bool, implicitDefaults ...*ast.DefaultExpr) (expression.Expression, []visitInfo, error) {
 	var is infoschema.InfoSchema
 	// in tests, it may be null
 	if s, ok := sctx.GetInfoSchema().(infoschema.InfoSchema); ok {
@@ -91,6 +92,12 @@ func rewriteAstExprWithPlanCtx(sctx base.PlanContext, expr ast.ExprNode, schema 
 	}
 	b, savedBlockNames := NewPlanBuilder().Init(sctx, is, hint.NewQBHintHandler(nil))
 	b.allowBuildCastArray = allowCastArray
+	if len(implicitDefaults) > 0 {
+		b.implicitDefaultExprs = make(map[*ast.DefaultExpr]struct{}, len(implicitDefaults))
+		for _, d := range implicitDefaults {
+			b.implicitDefaultExprs[d] = struct{}{}
+		}
+	}
 	fakePlan := logicalop.LogicalTableDual{}.Init(sctx, 0)
 	if schema != nil {
 		fakePlan.SetSchema(schema)
@@ -202,7 +209,10 @@ func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNo
 	rewriter.asScalar = true
 	rewriter.allowBuildCastArray = b.allowBuildCastArray
 
+	originColPriv := b.checkColPriv
+	b.checkColPriv = reportColumnErrOption
 	expr, _, err := rewriteExprNode(rewriter, exprNode, true)
+	b.checkColPriv = originColPriv
 	return expr, err
 }
 
@@ -3113,6 +3123,10 @@ func (er *expressionRewriter) evalDefaultExprWithPlanCtx(planCtx *exprRewriterPl
 			return
 		}
 		name = er.names[idx]
+	}
+	// Only an explicit DEFAULT(col) reads the named column's definition.
+	if _, implicit := planCtx.builder.implicitDefaultExprs[v]; !implicit {
+		er.precollectColNames(name)
 	}
 
 	dbName := name.DBName

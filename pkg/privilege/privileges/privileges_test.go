@@ -2547,8 +2547,11 @@ func TestSelectColumnPrivilege(t *testing.T) {
 	userTk.MustExec(`SELECT test.t2.c FROM test.t2 ORDER BY a`)
 	// HAVING and GROUP BY clauses also require `Select` column privilege
 	tk.MustExec(`ALTER TABLE test.t1 ADD COLUMN c int`)
+	groupBy := `SELECT SUM(a) FROM test.t1 GROUP BY b + 1`
+	userTk.MustGetErrCode(groupBy, errno.ErrColumnaccessDenied)
 	userTk.MustGetErrCode(`SELECT SUM(test.t1.a) FROM test.t1 GROUP BY test.t1.b HAVING count(test.t1.c) > 0`, errno.ErrColumnaccessDenied)
 	tk.MustExec(`GRANT SELECT(b) ON test.t1 TO 'testuser'@'localhost';`)
+	userTk.MustQuery(groupBy).Check(testkit.Rows("1"))
 	userTk.MustExec(`SET @res = (SELECT b FROM test.t1)`)
 	userTk.MustExec(`DO (SELECT b FROM test.t1)`)
 	userTk.MustGetErrCode(`SELECT SUM(test.t1.a) FROM test.t1 GROUP BY test.t1.b HAVING count(test.t1.c) > 0`, errno.ErrColumnaccessDenied)
@@ -2594,6 +2597,19 @@ func TestSelectColumnPrivilegeInSubqueryAndCTE(t *testing.T) {
 	userTk.MustExec("SELECT count(*) FROM test.t1;")
 	userTk.MustExec("SELECT (SELECT count(*) FROM test.t1);")
 
+	// Building t_gc must not require SELECT on b just because c depends on it.
+	tk.MustExec("CREATE TABLE test.t_gc (a INT, b INT, c INT AS (b + 1) VIRTUAL)")
+	tk.MustExec("INSERT INTO test.t_gc (a, b) VALUES (1, 2)")
+	tk.MustExec("GRANT SELECT(a) ON test.t_gc TO 'testuser'@'localhost'")
+	userTk.MustQuery("SELECT COUNT(*) FROM t1 GROUP BY (SELECT a FROM t_gc LIMIT 1)").Check(testkit.Rows("1"))
+	userTk.MustGetErrCode("SELECT COUNT(*) FROM t1 GROUP BY (SELECT b FROM t_gc LIMIT 1)", errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode("SELECT COUNT(*) FROM t1 GROUP BY (SELECT c FROM t_gc LIMIT 1)", errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode("SELECT COUNT(*) FROM t1 GROUP BY (SELECT a FROM t_gc LIMIT 1), t1.b", errno.ErrColumnaccessDenied)
+
+	// The ON condition of a LATERAL join is checked like that of other joins.
+	userTk.MustGetErrCode("SELECT t1.a FROM t1 JOIN LATERAL (SELECT t1.a) AS d ON t1.b = 2", errno.ErrColumnaccessDenied)
+	userTk.MustQuery("SELECT t1.a FROM t1 JOIN LATERAL (SELECT t1.a AS c) AS d ON d.c = 1").Check(testkit.Rows("1"))
+
 	/* CTE */
 	userTk.MustGetErrCode(`WITH CTE AS (SELECT b from t1) SELECT * FROM cte t;`, errno.ErrColumnaccessDenied)
 	userTk.MustQuery(`WITH CTE AS (SELECT a from t1) SELECT * FROM cte t;`).Check(testkit.Rows(`1`))
@@ -2614,7 +2630,7 @@ func TestInsertColumnPrivilege(t *testing.T) {
 	tk.MustExec(`CREATE USER 'testuser'@'localhost'`)
 	tk.MustExec(`DROP TABLE IF EXISTS test.t1;`)
 	tk.MustExec(`CREATE TABLE test.t1 (a int, b int);`)
-	tk.MustExec(`CREATE TABLE test.t2 (a int, b int);`)
+	tk.MustExec(`CREATE TABLE test.t2 (a int primary key, b int, c int);`)
 
 	userTk := testkit.NewTestKit(t, store)
 	err := userTk.Session().Auth(&auth.UserIdentity{Username: "testuser", Hostname: "localhost"}, nil, nil, nil)
@@ -2639,6 +2655,90 @@ func TestInsertColumnPrivilege(t *testing.T) {
 
 	userTk.MustExec(`INSERT INTO test.t1(a) SELECT a FROM test.t2;`)
 	userTk.MustGetErrCode(`INSERT INTO test.t1(a) SELECT b FROM test.t2;`, errno.ErrColumnaccessDenied)
+
+	tk.MustExec(`INSERT INTO test.t2 VALUES (1, 2, 3)`)
+	tk.MustExec(`GRANT INSERT(a), UPDATE(c) ON test.t2 TO 'testuser'@'localhost'`)
+	userTk.MustExec(`INSERT INTO test.t2(a) VALUES (1) ON DUPLICATE KEY UPDATE c = 0`)
+	onDuplicate := `INSERT INTO test.t2(a) VALUES (1) ON DUPLICATE KEY UPDATE c = b + 1`
+	userTk.MustGetErrCode(onDuplicate, errno.ErrColumnaccessDenied)
+	tk.MustQuery(`SELECT c FROM test.t2`).Check(testkit.Rows("0"))
+	tk.MustExec(`GRANT SELECT(b) ON test.t2 TO 'testuser'@'localhost'`)
+	userTk.MustExec(onDuplicate)
+	tk.MustQuery(`SELECT c FROM test.t2`).Check(testkit.Rows("3"))
+
+	// Computing generated columns from the incoming row only requires INSERT on the inputs.
+	tk.MustExec(`CREATE TABLE test.t_gc (a INT, b INT, v INT AS (a + b) VIRTUAL, s INT AS (a * b) STORED)`)
+	tk.MustExec(`GRANT INSERT(a, b) ON test.t_gc TO 'testuser'@'localhost'`)
+	userTk.MustExec(`INSERT INTO test.t_gc(a, b) VALUES (1, 2)`)
+	userTk.MustExec(`INSERT INTO test.t_gc SET a = 3, b = 4`)
+	tk.MustQuery(`SELECT v, s FROM test.t_gc ORDER BY a`).Check(testkit.Rows("3 2", "7 12"))
+}
+
+func TestInsertDefaultColumnPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE USER 'testuser'@'localhost'`)
+	tk.MustExec(`CREATE TABLE test.t_default (a INT DEFAULT 1, b INT DEFAULT 2)`)
+	tk.MustExec(`GRANT INSERT(a) ON test.t_default TO 'testuser'@'localhost'`)
+	userTk := testkit.NewTestKit(t, store)
+	require.NoError(t, userTk.Session().Auth(&auth.UserIdentity{Username: "testuser", Hostname: "localhost"}, nil, nil, nil))
+
+	userTk.MustExec(`INSERT INTO test.t_default(a) VALUES (DEFAULT)`)
+	valuesSQL := `INSERT INTO test.t_default(a) VALUES (DEFAULT(b))`
+	setSQL := `INSERT INTO test.t_default SET a = DEFAULT(b)`
+	nestedSQL := `INSERT INTO test.t_default(a) VALUES (DEFAULT(b) + 1)`
+	userTk.MustGetErrCode(valuesSQL, errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode(setSQL, errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode(nestedSQL, errno.ErrColumnaccessDenied)
+	tk.MustExec(`GRANT SELECT(b) ON test.t_default TO 'testuser'@'localhost'`)
+	userTk.MustExec(valuesSQL)
+	userTk.MustExec(setSQL)
+	userTk.MustExec(nestedSQL)
+	tk.MustQuery(`SELECT a FROM test.t_default ORDER BY a`).Check(testkit.Rows("1", "2", "2", "3"))
+}
+
+func TestDefaultColumnPrivilegeInAssignments(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE USER 'testuser'@'localhost'`)
+	tk.MustExec(`CREATE TABLE test.t_default (id INT PRIMARY KEY, a INT DEFAULT 7, b INT DEFAULT 2)`)
+	tk.MustExec(`INSERT INTO test.t_default VALUES (1, 0, 0)`)
+	tk.MustExec(`GRANT INSERT(id, a), UPDATE(a), SELECT(id) ON test.t_default TO 'testuser'@'localhost'`)
+	userTk := testkit.NewTestKit(t, store)
+	require.NoError(t, userTk.Session().Auth(&auth.UserIdentity{Username: "testuser", Hostname: "localhost"}, nil, nil, nil))
+
+	// Rebuilding a prepared statement must still recognize a bare DEFAULT.
+	userTk.MustExec(`SET @@tidb_enable_prepared_plan_cache = 0`)
+	for _, sql := range []string{
+		`INSERT INTO test.t_default(id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE a = DEFAULT`,
+		`UPDATE test.t_default SET a = DEFAULT`,
+		`UPDATE test.t_default SET a = DEFAULT WHERE id = 1`,
+	} {
+		userTk.MustExec("PREPARE stmt FROM '" + sql + "'")
+		for range 2 {
+			tk.MustExec(`UPDATE test.t_default SET a = 0`)
+			userTk.MustExec(`EXECUTE stmt`)
+			tk.MustQuery(`SELECT a FROM test.t_default`).Check(testkit.Rows("7"))
+		}
+		userTk.MustExec(`DEALLOCATE PREPARE stmt`)
+	}
+
+	// An explicit DEFAULT(col) requires SELECT even when col is the assignment target.
+	userTk.MustGetErrCode(`UPDATE test.t_default SET a = DEFAULT(a)`, errno.ErrColumnaccessDenied)
+	assignments := []string{
+		`INSERT INTO test.t_default(id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE a = DEFAULT(b)`,
+		`UPDATE test.t_default SET a = DEFAULT(b)`,
+		`UPDATE test.t_default SET a = DEFAULT(b) WHERE id = 1`,
+	}
+	for _, sql := range assignments {
+		userTk.MustGetErrCode(sql, errno.ErrColumnaccessDenied)
+	}
+	tk.MustExec(`GRANT SELECT(b) ON test.t_default TO 'testuser'@'localhost'`)
+	for _, sql := range assignments {
+		tk.MustExec(`UPDATE test.t_default SET a = 0`)
+		userTk.MustExec(sql)
+		tk.MustQuery(`SELECT a FROM test.t_default`).Check(testkit.Rows("2"))
+	}
 }
 
 func TestUpdateColumnPrivilege(t *testing.T) {
@@ -2679,6 +2779,15 @@ func TestUpdateColumnPrivilege(t *testing.T) {
 	tk.MustExec(`GRANT SELECT(c,d) ON test.t2 TO 'testuser'@'localhost';`)
 	userTk.MustExec(`UPDATE test.t1, test.t2 SET a = c WHERE b = d`)
 	userTk.MustExec(`UPDATE test.t1, (SELECT c FROM test.t2 WHERE d = 2) AS tt SET a = tt.c	`)
+
+	// UPDATE may leave generated columns unchanged or recompute them internally.
+	tk.MustExec(`CREATE TABLE test.t_gc (a INT, b INT, v INT AS (a + 1) VIRTUAL, s INT AS (a * 2) STORED)`)
+	tk.MustExec(`INSERT INTO test.t_gc(a, b) VALUES (1, 0)`)
+	tk.MustExec(`GRANT UPDATE(a, b) ON test.t_gc TO 'testuser'@'localhost'`)
+	userTk.MustExec(`UPDATE test.t_gc SET b = 3`)
+	userTk.MustExec(`UPDATE test.t_gc SET a = 2`)
+	userTk.MustGetErrCode(`UPDATE test.t_gc SET b = a`, errno.ErrColumnaccessDenied)
+	tk.MustQuery(`SELECT a, b, v, s FROM test.t_gc`).Check(testkit.Rows("2 3 3 4"))
 }
 
 func TestColumnPrivilege4NonPreparePlanCache(t *testing.T) {
