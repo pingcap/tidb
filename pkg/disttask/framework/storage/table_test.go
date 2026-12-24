@@ -418,6 +418,12 @@ func TestGetTopUnfinishedTasks(t *testing.T) {
 	require.Len(t, tasks, 8)
 	require.Equal(t, []string{"key/6", "key/5", "key/1", "key/2", "key/3", "key/4", "key/8", "key/9"}, getTaskKeys(tasks))
 
+	defer variable.DXFTaskConcurrencyLimit.Store(variable.DXFTaskConcurrencyLimit.Swap(64))
+	tasks, err = gm.GetTopUnfinishedTasks(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 10)
+	variable.DXFTaskConcurrencyLimit.Store(0)
+
 	proto.MaxConcurrentTask = 6
 	tasks, err = gm.GetTopUnfinishedTasks(ctx)
 	require.NoError(t, err)
