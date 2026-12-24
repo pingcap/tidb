@@ -256,7 +256,8 @@ func (c *ColumnInfo) defaultStoredAsBytes() bool {
 	switch c.GetType() {
 	case mysql.TypeBit:
 		return true
-	case mysql.TypeString, mysql.TypeVarchar, mysql.TypeVarString:
+	case mysql.TypeString, mysql.TypeVarchar, mysql.TypeVarString,
+		mysql.TypeTinyBlob, mysql.TypeBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
 		return c.GetCollate() == charset.CollationBin
 	}
 	return false

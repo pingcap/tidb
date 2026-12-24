@@ -1077,6 +1077,16 @@ func TestBinaryDefaultValueNonUTF8(t *testing.T) {
 	tk.MustExec("alter table t alter column v set default null")
 	tk.MustExec("insert into t(id) values (3)")
 	tk.MustQuery("select v is null from t where id = 3").Check(testkit.Rows("1"))
+
+	// MODIFY COLUMN without rewriting rows must keep the bytes of the origin default.
+	for _, tp := range []string{"varbinary(20)", "tinyblob", "blob", "mediumblob", "longblob"} {
+		tk.MustExec("drop table if exists t3")
+		tk.MustExec("create table t3(id int primary key)")
+		tk.MustExec("insert into t3 values (1)")
+		tk.MustExec("alter table t3 add column c varbinary(8) default x'FF00FE'")
+		tk.MustExec("alter table t3 modify column c " + tp)
+		tk.MustQuery("select hex(c) from t3").Check(testkit.Rows("FF00FE"))
+	}
 }
 
 func TestMDLTruncateTable(t *testing.T) {

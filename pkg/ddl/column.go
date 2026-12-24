@@ -408,6 +408,7 @@ func updateModifyingCols(oldCol, changingCol *model.ColumnInfo) {
 	// Besides, nil data that was not backfilled in the "add column" is backfilled after the column is changed.
 	// So it can set OriginDefaultValue to nil.
 	changingCol.OriginDefaultValue = nil
+	changingCol.OriginDefaultValueBit = nil
 	oldCol.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: changingCol.Offset}
 }
 

@@ -107,7 +107,10 @@ func TestDefaultValue(t *testing.T) {
 
 func TestBinaryDefaultValueJSONRoundTrip(t *testing.T) {
 	raw := "\x00\xffA"
-	for _, tp := range []byte{mysql.TypeVarchar, mysql.TypeString} {
+	for _, tp := range []byte{
+		mysql.TypeVarchar, mysql.TypeString,
+		mysql.TypeTinyBlob, mysql.TypeBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob,
+	} {
 		col := &ColumnInfo{ID: 1, Name: ast.NewCIStr("b")}
 		col.FieldType = *types.NewFieldType(tp)
 		col.SetCharset("binary")
