@@ -272,10 +272,29 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
 // over p resolves column references against.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
-	if join, ok := p.(*logicalop.LogicalJoin); ok && join.FullSchema != nil {
-		return join.FullSchema, join.FullNames
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
+	case *logicalop.LogicalApply:
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
 	}
 	return p.Schema(), p.OutputNames()
+}
+
+// onClauseJoinPlan returns the join whose ON condition is being rewritten when p
+// is a join or a LATERAL apply. Both reject ON rewrites that change the plan.
+func onClauseJoinPlan(p base.LogicalPlan) *logicalop.LogicalJoin {
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		return x
+	case *logicalop.LogicalApply:
+		return &x.LogicalJoin
+	}
+	return nil
 }
 
 // rewriterNames returns the names an expression rewriter over p resolves column
@@ -1488,13 +1507,39 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		semiJoinRewrite = false
 	}
 
-	if b.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || hasCTEConsumerInSubPlan(np) {
+	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
+	hasCTE := hasCTEConsumerInSubPlan(np)
+	if b.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+		// When preprocessing is disabled (a DEFINER view body), an uncorrelated
+		// EXISTS subquery in a JOIN ON condition cannot be folded into a constant
+		// nor turned into an Apply over the whole join: the ON handler rejects a
+		// changed plan. Attach it to the join's right child instead, so the ON
+		// condition can reference the resulting boolean column as an expression.
+		if planCtx.curClause == onClause && b.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
+				boolCol, err := b.attachExistsSubqueryToJoinRight(joinPlan, np, v.Not, semiJoinRewrite, noDecorrelate)
+				if err != nil {
+					er.err = err
+					return true
+				}
+				// The attachment may insert hidden columns into the join's FullSchema
+				// (right-first order for RIGHT JOIN), so refresh the cached schema
+				// and names pair before resolving later column references.
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
+				er.ctxStackAppend(boolCol, types.EmptyName)
+				return true
+			}
+		}
 		planCtx.plan, er.err = b.buildSemiApply(planCtx.plan, np, nil, er.asScalar, v.Not, semiJoinRewrite, noDecorrelate)
 		if er.err != nil || !er.asScalar {
 			return true
 		}
 		er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 	} else {
+		if err := b.checkSubQueryPrivilege(ctx); err != nil {
+			er.err = err
+			return true
+		}
 		// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.
 		nthPlanBackup := b.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan
 		b.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan = -1
@@ -1633,48 +1678,8 @@ func (er *expressionRewriter) inSubqueryDistinctKeys(left expression.Expression,
 		}
 		args := eq.GetArgs()
 		key := args[1]
-		if !isInnerColumnOrCastOf(key, col) {
+		if !isInnerColumnOrCastOf(key, col) || !logicalop.CanDeduplicateJoinKey(eq, inner) {
 			return nil
-		}
-		tp := key.GetType(evalCtx)
-		// ENUM/SET labels can compare differently from their stored ordinals.
-		// BIT and YEAR lookups also require the probe to fit the column's domain.
-		leftTp := args[0].GetType(evalCtx)
-		for _, arg := range args {
-			switch arg.GetType(evalCtx).GetType() {
-			case mysql.TypeEnum, mysql.TypeSet:
-				return nil
-			case mysql.TypeBit, mysql.TypeYear:
-				if leftTp.GetType() != tp.GetType() || leftTp.GetFlen() != tp.GetFlen() {
-					return nil
-				}
-			}
-		}
-		// Equal JSON numbers or vector elements with opposite signed zeros can have distinct group keys.
-		et := tp.EvalType()
-		if et == types.ETJson || et.IsVectorKind() {
-			return nil
-		}
-		// Until #72931 is fixed, only deduplicate DECIMALs read directly
-		// from storage, where all values of the column have the same scale.
-		if et == types.ETDecimal {
-			source := inner
-			// A SELECT projection preserves the unique ID of a plain column reference.
-			if proj, ok := source.(*logicalop.LogicalProjection); ok {
-				source = proj.Children()[0]
-			}
-			ds, isDataSource := source.(*logicalop.DataSource)
-			keyCol, isCol := key.(*expression.Column)
-			if !isDataSource || !isCol || keyCol.VirtualExpr != nil || !ds.Schema().Contains(keyCol) {
-				return nil
-			}
-		}
-		if et == types.ETString {
-			_, cmpColl := eq.CharsetAndCollation()
-			// Some collators compare malformed strings equal despite different sort keys.
-			if !collate.CompatibleCollate(tp.GetCollate(), cmpColl) || (collate.NewCollationEnabled() && !collate.IsBinCollation(cmpColl)) {
-				return nil
-			}
 		}
 		keys[i] = key
 	}
@@ -1753,58 +1758,6 @@ func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
 			sliceutil.AllOf(join.OtherConditions, expression.IsImmutableFunc)
 	}
 	return true
-}
-
-// exposeInSubqueryOuterHandle passes the outer row handle through projections.
-// It returns nil if it cannot preserve row identity across repeated index lookups.
-func exposeInSubqueryOuterHandle(p base.LogicalPlan) []*expression.Column {
-	switch x := p.(type) {
-	case *logicalop.DataSource:
-		if !x.Table.Type().IsNormalTable() || x.TableInfo.GetPartitionInfo() != nil || x.SampleInfo != nil || x.HandleCols == nil {
-			return nil
-		}
-		// All components must group exactly as the storage handle does.
-		// A partition-local handle would additionally need the partition ID.
-		cols := make([]*expression.Column, 0, x.HandleCols.NumCols())
-		for col := range x.HandleCols.IterColumns() {
-			if !mysql.IsIntegerType(col.RetType.GetType()) || !x.Schema().Contains(col) {
-				return nil
-			}
-			cols = append(cols, col)
-		}
-		return cols
-	case *logicalop.LogicalSelection:
-		if sliceutil.AllOf(x.Conditions, expression.IsImmutableFunc) {
-			return exposeInSubqueryOuterHandle(x.Children()[0])
-		}
-	case *logicalop.LogicalUnionScan:
-		return exposeInSubqueryOuterHandle(x.Children()[0])
-	case *logicalop.LogicalProjection:
-		if x.Proj4Expand || !sliceutil.AllOf(x.Exprs, expression.IsImmutableFunc) {
-			return nil
-		}
-		keys := exposeInSubqueryOuterHandle(x.Children()[0])
-		var extended *expression.Schema
-		for i, key := range keys {
-			idx := slices.IndexFunc(x.Exprs, key.EqualColumn)
-			if idx >= 0 {
-				keys[i] = x.Schema().Columns[idx]
-				continue
-			}
-			// Keep the original output schema for the aggregation above the join.
-			if extended == nil {
-				extended = x.Schema().Clone()
-			}
-			extended.Append(key)
-			x.Exprs = append(x.Exprs, key)
-			x.SetOutputNames(append(x.OutputNames(), types.EmptyName))
-		}
-		if extended != nil {
-			x.SetSchema(extended)
-		}
-		return keys
-	}
-	return nil
 }
 
 // canCorrelateInInner checks expressions that an Apply would reevaluate for
@@ -2009,7 +1962,7 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			if keys == nil && allowCartesian && !planCtx.builder.buildingCTE && inSubqueryPredicatesAreImmutable(np) {
 				// Deduplicating after the join lets reorder introduce a Cartesian
 				// join between the outer table and a table from the subquery.
-				outerHandle = exposeInSubqueryOuterHandle(outer)
+				outerHandle = logicalop.ExposeOuterHandle(outer)
 			}
 		}
 	}
@@ -2193,7 +2146,34 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	correlatedColumn := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
 	noDecorrelate := isNoDecorrelate(planCtx, correlatedColumn, hintFlags, handlingScalarSubquery)
 
-	if planCtx.builder.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || hasCTEConsumerInSubPlan(np) {
+	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
+	hasCTE := hasCTEConsumerInSubPlan(np)
+	if planCtx.builder.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+		// See handleExistSubquery: attach an uncorrelated scalar subquery in a JOIN
+		// ON condition to the join's right child when preprocessing is disabled.
+		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
+				newCols := planCtx.builder.attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)
+				// See handleExistSubquery: refresh the cached schema and names pair
+				// after the attachment modifies the join's FullSchema.
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
+				if len(newCols) > 1 {
+					exprs := make([]expression.Expression, 0, len(newCols))
+					for _, col := range newCols {
+						exprs = append(exprs, col)
+					}
+					expr, err1 := er.newFunction(ast.RowFunc, newCols[0].GetType(er.sctx.GetEvalCtx()), exprs...)
+					if err1 != nil {
+						er.err = err1
+						return true
+					}
+					er.ctxStackAppend(expr, types.EmptyName)
+				} else {
+					er.ctxStackAppend(newCols[0], types.EmptyName)
+				}
+				return true
+			}
+		}
 		planCtx.plan = planCtx.builder.buildApplyWithJoinType(planCtx.plan, np, base.LeftOuterJoin, noDecorrelate)
 		if np.Schema().Len() > 1 {
 			newCols := make([]expression.Expression, 0, np.Schema().Len())
@@ -2209,6 +2189,10 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		} else {
 			er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 		}
+		return true
+	}
+	if err := planCtx.builder.checkSubQueryPrivilege(ctx); err != nil {
+		er.err = err
 		return true
 	}
 	// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.

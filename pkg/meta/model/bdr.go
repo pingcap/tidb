@@ -133,6 +133,8 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionCreateResourceGroup,
 		ActionAlterResourceGroup,
 		ActionDropResourceGroup,
+		ActionCreateAffinityTableGroup,
+		ActionDropAffinityTableGroup,
 	},
 	UnknownDDL: {
 		_DEPRECATEDActionAlterTableAlterPartition,

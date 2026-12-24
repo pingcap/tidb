@@ -970,7 +970,8 @@ func TestMDLViewWithNoPrivilege(t *testing.T) {
 	tk.MustExec("create user 'test'@'%' identified by '';")
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "test", Hostname: "%"}, nil, nil, nil))
 	_, err := tk.Exec("select * from mysql.tidb_mdl_view;")
-	require.ErrorContains(t, err, "view lack rights")
+	require.ErrorContains(t, err, "[planner:1142]")
+	require.ErrorContains(t, err, "for table 'tidb_mdl_view'")
 }
 
 func TestMDLViewWithPrivilege(t *testing.T) {

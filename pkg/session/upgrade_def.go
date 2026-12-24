@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"go.uber.org/zap"
@@ -556,6 +557,9 @@ const (
 
 	// version323 sets tidb_enable_dist_task_auto_analyze to OFF for upgraded clusters.
 	version323 = 323
+
+	// version324 preserves access to custom storage endpoints on classic clusters without SEM.
+	version324 = 324
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -569,7 +573,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version323
+var currentBootstrapVersion int64 = version324
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -767,6 +771,7 @@ var (
 		{version: version321, fn: upgradeToVer321},
 		{version: version322, fn: upgradeToVer322},
 		{version: version323, fn: upgradeToVer323},
+		{version: version324, fn: upgradeToVer324},
 	}
 )
 
@@ -2427,4 +2432,11 @@ func upgradeToVer323(s sessionapi.Session, _ int64) {
 	// Keep auto-analyze on the stats owner in upgraded clusters: a node of an
 	// old version cannot run the tasks, so only new clusters get the ON default.
 	initGlobalVariableIfNotExists(s, vardef.TiDBEnableDistTaskAutoAnalyze, vardef.Off)
+}
+
+func upgradeToVer324(s sessionapi.Session, _ int64) {
+	if kerneltype.IsClassic() && !sem.IsEnabled() {
+		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
+		initGlobalVariableIfNotExists(s, vardef.TiDBCloudStorageAllowedEndpoints, "*")
+	}
 }

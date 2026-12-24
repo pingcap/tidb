@@ -15,6 +15,7 @@ go_library(
         "add_column.go",
         "affinity.go",
         "affinity_reconcile.go",
+        "affinity_table_group.go",
         "backfill_metrics.go",
         "backfilling.go",
         "backfilling_clean_s3.go",

@@ -69,6 +69,9 @@ var (
 //		TID:1 -> int64
 //		TID:2 -> int64
 //	}
+//	AffinityTableGroups -> {
+//		ATG:1 -> affinity table group meta data []byte
+//	}
 //
 // DDL version 2
 // Names -> {
@@ -108,6 +111,9 @@ var (
 	mMetaDataLock     = []byte("metadataLock")
 	mSchemaCacheSize  = []byte("SchemaCacheSize")
 	mRequestUnitStats = []byte("RequestUnitStats")
+
+	mAffinityTableGroups      = []byte("AffinityTableGroups")
+	mAffinityTableGroupPrefix = "ATG"
 
 	mIngestMaxBatchSplitRangesKey  = []byte("IngestMaxBatchSplitRanges")
 	mIngestMaxSplitRangesPerSecKey = []byte("IngestMaxSplitRangesPerSec")
@@ -764,6 +770,50 @@ func (m *Mutator) DropResourceGroup(groupID int64) error {
 		return errors.Trace(err)
 	}
 	return nil
+}
+
+func affinityTableGroupKey(groupID int64) []byte {
+	return fmt.Appendf(nil, "%s:%d", mAffinityTableGroupPrefix, groupID)
+}
+
+func (m *Mutator) setAffinityTableGroup(group *model.AffinityTableGroupInfo) error {
+	data, err := json.Marshal(group)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(m.txn.HSet(mAffinityTableGroups, affinityTableGroupKey(group.ID), attachMagicByte(data)))
+}
+
+// CreateAffinityTableGroup creates an affinity table group.
+func (m *Mutator) CreateAffinityTableGroup(group *model.AffinityTableGroupInfo) error {
+	if group.ID == 0 {
+		return errors.New("group.ID is invalid")
+	}
+	old, err := m.GetAffinityTableGroup(group.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if old != nil {
+		return errors.Errorf("affinity table group id %d already exists", group.ID)
+	}
+	return m.setAffinityTableGroup(group)
+}
+
+// UpdateAffinityTableGroup updates an existing affinity table group.
+func (m *Mutator) UpdateAffinityTableGroup(group *model.AffinityTableGroupInfo) error {
+	old, err := m.GetAffinityTableGroup(group.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if old == nil {
+		return errors.Errorf("affinity table group id %d doesn't exist", group.ID)
+	}
+	return m.setAffinityTableGroup(group)
+}
+
+// DropAffinityTableGroup drops an affinity table group.
+func (m *Mutator) DropAffinityTableGroup(groupID int64) error {
+	return errors.Trace(m.txn.HDel(mAffinityTableGroups, affinityTableGroupKey(groupID)))
 }
 
 // CreateDatabase creates a database with db info.
@@ -1746,6 +1796,42 @@ func (m *Mutator) GetResourceGroup(groupID int64) (*model.ResourceGroupInfo, err
 	group := &model.ResourceGroupInfo{}
 	err = json.Unmarshal(value, group)
 	return group, errors.Trace(err)
+}
+
+func decodeAffinityTableGroup(value []byte) (*model.AffinityTableGroupInfo, error) {
+	value, err := detachMagicByte(value)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	group := &model.AffinityTableGroupInfo{}
+	return group, errors.Trace(json.Unmarshal(value, group))
+}
+
+// GetAffinityTableGroup gets the affinity table group with ID. It returns nil
+// when the group doesn't exist.
+func (m *Mutator) GetAffinityTableGroup(groupID int64) (*model.AffinityTableGroupInfo, error) {
+	value, err := m.txn.HGet(mAffinityTableGroups, affinityTableGroupKey(groupID))
+	if err != nil || value == nil {
+		return nil, errors.Trace(err)
+	}
+	return decodeAffinityTableGroup(value)
+}
+
+// ListAffinityTableGroups lists all affinity table groups.
+func (m *Mutator) ListAffinityTableGroups() ([]*model.AffinityTableGroupInfo, error) {
+	res, err := m.txn.HGetAll(mAffinityTableGroups)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	groups := make([]*model.AffinityTableGroupInfo, 0, len(res))
+	for _, r := range res {
+		group, err := decodeAffinityTableGroup(r.Value)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		groups = append(groups, group)
+	}
+	return groups, nil
 }
 
 func attachMagicByte(data []byte) []byte {
