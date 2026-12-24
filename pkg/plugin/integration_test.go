@@ -333,8 +333,8 @@ func TestAuditLogNormal(t *testing.T) {
 		{
 			sql:      "SPLIT TABLE t1 BETWEEN (0) AND (1000000000) REGIONS 16",
 			stmtType: "other",
-			// dbs: "test",
-			// tables: "t1",
+			dbs:      "test",
+			tables:   "t1",
 		},
 		// {
 		//	sql: "BACKUP DATABASE `test` TO '.'",

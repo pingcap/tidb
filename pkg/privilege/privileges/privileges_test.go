@@ -136,6 +136,26 @@ func TestCheckTablePrivilege(t *testing.T) {
 		user.MustGetErrCode("delete a from delete_priv_a.t a join delete_priv_a.t b on a.id=b.id", mysql.ErrTableaccessDenied)
 		root.MustQuery("select * from delete_priv_a.t").Check(testkit.Rows("1"))
 	})
+	t.Run("region privileges", func(t *testing.T) {
+		root := testkit.NewTestKit(t, store)
+		root.MustExec("create table test.region_priv(a int primary key, b int, key idx(b))")
+		root.MustExec("create user 'region_user'@'localhost'")
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "region_user", Hostname: "localhost"}, nil, nil, nil))
+
+		root.MustExec("grant select, insert on test.region_priv to 'region_user'@'localhost'")
+		splits := []string{
+			"split table test.region_priv by (100)",
+			"split table test.region_priv index idx by (100)",
+		}
+		for _, sql := range splits {
+			require.EqualError(t, user.ExecToErr(sql), "[planner:1142]ALTER command denied to user 'region_user'@'localhost' for table 'region_priv'")
+		}
+		root.MustExec("grant alter on test.region_priv to 'region_user'@'localhost'")
+		for _, sql := range splits {
+			user.MustQuery(sql)
+		}
+	})
 
 	rootTk := testkit.NewTestKit(t, store)
 	rootTk.MustExec(`CREATE USER 'test1'@'localhost';`)
