@@ -1077,6 +1077,12 @@ func TestBinaryDefaultValueNonUTF8(t *testing.T) {
 	tk.MustExec("alter table t alter column v set default null")
 	tk.MustExec("insert into t(id) values (3)")
 	tk.MustQuery("select v is null from t where id = 3").Check(testkit.Rows("1"))
+	tk.MustExec("create table t4(id int primary key, a bit(8) default b'1', b bit(8) default b'1')")
+	tk.MustExec("alter table t4 alter column a set default null")
+	tk.MustExec("insert into t4(id) values (1)")
+	tk.MustQuery("select a is null, hex(b) from t4").Check(testkit.Rows("1 1"))
+	tk.MustExec("alter table t4 alter column b drop default")
+	tk.MustGetErrCode("insert into t4(id) values (2)", errno.ErrNoDefaultForField)
 
 	// MODIFY COLUMN without rewriting rows must keep the bytes of the origin default.
 	for _, tp := range []string{"varbinary(20)", "tinyblob", "blob", "mediumblob", "longblob"} {

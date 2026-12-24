@@ -269,11 +269,10 @@ func (c *ColumnInfo) defaultStoredAsBytes() bool {
 // The mysql.TypeBit type supports the null default value.
 func (c *ColumnInfo) SetOriginDefaultValue(value any) error {
 	c.OriginDefaultValue = value
+	// Drop the raw bytes of the previous default, otherwise GetOriginDefaultValue could keep returning it.
+	c.OriginDefaultValueBit = nil
 	if c.defaultStoredAsBytes() {
 		if value == nil {
-			if c.GetType() != mysql.TypeBit {
-				c.OriginDefaultValueBit = nil
-			}
 			return nil
 		}
 		if v, ok := value.(string); ok {
@@ -281,8 +280,6 @@ func (c *ColumnInfo) SetOriginDefaultValue(value any) error {
 			return nil
 		}
 		if c.GetType() != mysql.TypeBit {
-			// Drop stale raw bytes, otherwise GetXxx would keep returning the old default.
-			c.OriginDefaultValueBit = nil
 			return nil
 		}
 		return types.ErrInvalidDefault.GenWithStackByArgs(c.Name)
@@ -303,14 +300,13 @@ func (c *ColumnInfo) GetOriginDefaultValue() any {
 // SetDefaultValue sets the default value.
 func (c *ColumnInfo) SetDefaultValue(value any) error {
 	c.DefaultValue = value
+	// Drop the raw bytes of the previous default, otherwise GetDefaultValue could keep returning it.
+	c.DefaultValueBit = nil
 	if c.defaultStoredAsBytes() {
 		// For mysql.TypeBit type, the default value storage format must be a string.
 		// Other value such as int must convert to string format first.
 		// The mysql.TypeBit type supports the null default value.
 		if value == nil {
-			if c.GetType() != mysql.TypeBit {
-				c.DefaultValueBit = nil
-			}
 			return nil
 		}
 		if v, ok := value.(string); ok {
@@ -318,8 +314,6 @@ func (c *ColumnInfo) SetDefaultValue(value any) error {
 			return nil
 		}
 		if c.GetType() != mysql.TypeBit {
-			// Drop stale raw bytes, otherwise GetXxx would keep returning the old default.
-			c.DefaultValueBit = nil
 			return nil
 		}
 		return types.ErrInvalidDefault.GenWithStackByArgs(c.Name)

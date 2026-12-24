@@ -153,6 +153,26 @@ func TestBinaryDefaultValueJSONRoundTrip(t *testing.T) {
 		require.Nil(t, bin.DefaultValueBit)
 		require.Nil(t, bin.OriginDefaultValueBit)
 	}
+
+	// The same holds for a BIT column whose default is set to nil.
+	bit := &ColumnInfo{ID: 4, Name: ast.NewCIStr("bit")}
+	bit.FieldType = *types.NewFieldType(mysql.TypeBit)
+	require.NoError(t, bit.SetDefaultValue("\x01"))
+	require.NoError(t, bit.SetOriginDefaultValue("\x01"))
+	require.NoError(t, bit.SetDefaultValue(nil))
+	require.NoError(t, bit.SetOriginDefaultValue(nil))
+	require.Nil(t, bit.GetDefaultValue())
+	require.Nil(t, bit.GetOriginDefaultValue())
+
+	// A default set while the column is not binary replaces the raw bytes of an earlier one.
+	require.NoError(t, bin.SetDefaultValue(raw))
+	require.NoError(t, bin.SetOriginDefaultValue(raw))
+	bin.SetCollate("utf8mb4_bin")
+	require.NoError(t, bin.SetDefaultValue("abc"))
+	require.NoError(t, bin.SetOriginDefaultValue("abc"))
+	bin.SetCollate("binary")
+	require.Equal(t, "abc", bin.GetDefaultValue())
+	require.Equal(t, "abc", bin.GetOriginDefaultValue())
 }
 
 func TestColumnInfoSRID(t *testing.T) {
