@@ -770,19 +770,19 @@ func (*mockStmtStorage) sync() error {
 // Called with r's lock held (see onEvict).
 func cloneRecordForLog(r *StmtRecord) *StmtRecord {
 	c := *r
-	if len(r.AuthUsers) > 0 {
+	if r.AuthUsers != nil {
 		c.AuthUsers = make(map[string]struct{}, len(r.AuthUsers))
 		for u := range r.AuthUsers {
 			c.AuthUsers[u] = struct{}{}
 		}
 	}
-	if len(r.AuthAccounts) > 0 {
+	if r.AuthAccounts != nil {
 		c.AuthAccounts = make(map[string]struct{}, len(r.AuthAccounts))
 		for a := range r.AuthAccounts {
 			c.AuthAccounts[a] = struct{}{}
 		}
 	}
-	if len(r.BackoffTypes) > 0 {
+	if r.BackoffTypes != nil {
 		c.BackoffTypes = make(map[string]int, len(r.BackoffTypes))
 		for k, v := range r.BackoffTypes {
 			c.BackoffTypes[k] = v
