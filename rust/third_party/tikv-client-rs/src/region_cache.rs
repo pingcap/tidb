@@ -412,7 +412,24 @@ fn go_store_labels(labels: &[metapb::StoreLabel]) -> String {
     serde_json::Value::Array(labels).to_string()
 }
 
-async fn pd_region_meta_call<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
+/// One region lookup at PD, through the circuit breaker, observed as `load`
+/// (client-go times and counts every attempt, retried ones included).
+async fn pd_region_meta_call<T>(
+    load: &'static str,
+    call: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let started = Instant::now();
+    let result = pd_region_meta_circuit(call).await;
+    // client-go's PD client answers a missing region with no error.
+    let answered = matches!(
+        &result,
+        Ok(_) | Err(Error::RegionForKeyNotFound { .. } | Error::RegionNotFoundInResponse { .. })
+    );
+    crate::stats::observe_region_cache_load(load, started.elapsed(), answered);
+    result
+}
+
+async fn pd_region_meta_circuit<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
     if !PD_REGION_META_CIRCUIT_BREAKER.is_enabled() {
         return call.await;
     }
@@ -2176,6 +2193,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 let loaded = crate::trace::detached_client_span(
                     "loadRegionByID",
                     pd_region_meta_call(
+                        "get_region_by_id",
                         self.inner_client.clone().get_region_by_id_with_buckets(id),
                     ),
                 )
@@ -2218,7 +2236,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             return Ok(region);
         }
         let region =
-            pd_region_meta_call(self.inner_client.clone().get_region_by_id_with_buckets(id))
+            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id_with_buckets(id))
                 .await?;
         let mut region = self.prepare_region_from_pd(region).await?;
         self.insert_region_to_cache(&mut region).await;
@@ -2339,11 +2357,12 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         backoffer: &mut RetryBackoffer,
     ) -> Result<RegionWithLeader> {
         loop {
-            let call = pd_region_meta_call(self.inner_client.clone().get_region_for_cache(
+            let lookup = self.inner_client.clone().get_region_for_cache(
                 key.clone().into(),
                 previous,
                 leader_only,
-            ));
+            );
+            let call = pd_region_meta_call("get_region_when_miss", lookup);
             let result = tokio::select! {
                 biased;
                 _ = backoffer.cancellation().cancelled() => {
@@ -2466,7 +2485,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// deliberately leave the returned metadata uncached.
     pub async fn load_region_by_id_from_pd(&self, id: RegionId) -> Result<RegionWithLeader> {
         let region =
-            pd_region_meta_call(self.inner_client.clone().get_region_by_id_with_buckets(id))
+            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id_with_buckets(id))
                 .await?;
         self.prepare_region_from_pd(region).await
     }
@@ -2501,14 +2520,12 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             end_key: end_key.clone().into(),
         }];
         loop {
-            let scan_started = Instant::now();
-            let scanned = pd_region_meta_call(self.inner_client.clone().scan_regions(
+            let scan = self.inner_client.clone().scan_regions(
                 start_key.clone().into(),
                 end_key.clone().into(),
                 count,
-            ))
-            .await;
-            crate::stats::observe_region_cache_scan(scan_started.elapsed(), scanned.is_ok());
+            );
+            let scanned = pd_region_meta_call("scan_regions", scan).await;
             let regions = match scanned {
                 Ok(regions) if !regions_have_gap_in_ranges(&ranges, &regions, Some(count)) => {
                     regions
@@ -2667,8 +2684,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     ) -> Result<Vec<RegionWithLeader>> {
         let mut allow_follower = true;
         loop {
-            let scan_started = Instant::now();
-            let scanned = pd_region_meta_call(self.inner_client.clone().batch_scan_regions(
+            let scan = self.inner_client.clone().batch_scan_regions(
                 ranges.to_vec(),
                 count,
                 RegionScanOptions {
@@ -2678,9 +2694,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     output_must_contain_all_key_range: true,
                     ..Default::default()
                 },
-            ))
-            .await;
-            crate::stats::observe_region_cache_batch_scan(scan_started.elapsed(), scanned.is_ok());
+            );
+            let scanned = pd_region_meta_call("batch_scan_regions", scan).await;
             let regions = match scanned {
                 Err(error) if is_unimplemented_batch_scan(&error) => {
                     return self
@@ -3064,7 +3079,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         // client-go `RegionCache.loadRegionByID`.
         let loaded = crate::trace::detached_client_span(
             "loadRegionByID",
-            pd_region_meta_call(self.inner_client.clone().get_region_by_id_with_buckets(id)),
+            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id_with_buckets(id)),
         )
         .await;
         let mut result = match loaded {
@@ -5440,6 +5455,34 @@ mod test {
         assert_eq!(cache.get_region_by_id(2).await?.leader.unwrap().store_id, 2);
 
         Ok(())
+    }
+
+    /// client-go `loadRegion` and `loadRegionByID` time and count every
+    /// lookup at PD, failed attempts included; a region PD does not have is
+    /// an answer.
+    #[tokio::test]
+    async fn every_region_lookup_at_pd_is_timed_and_counted() {
+        let loads = || {
+            let by_key = crate::stats::region_cache_loads("get_region_when_miss");
+            (by_key, crate::stats::region_cache_loads("get_region_by_id"))
+        };
+        let client = Arc::new(MockRetryClient::default());
+        client.get_region_responses.lock().await.extend([
+            Err(Error::GrpcAPI(tonic::Status::unavailable("injected"))),
+            Err(Error::RegionForKeyNotFound { key: b"a".to_vec() }),
+            Ok(region_with_leader(42, b"a", b"b")),
+        ]);
+        client.get_region_by_id_responses.lock().await.push_back(Ok(region_with_leader(43, b"b", b"c")));
+        let cache = RegionCache::new(client);
+        let before = loads();
+        assert_eq!(cache.get_region_by_key(&b"a".to_vec().into()).await.unwrap().id(), 42);
+        assert_eq!(cache.get_region_by_id(43).await.unwrap().id(), 43);
+        // Both are cached now: no lookup at PD, nothing observed.
+        cache.get_region_by_key(&b"a".to_vec().into()).await.unwrap();
+        let after = loads();
+        let added = |a: (u64, u64, u64), b: (u64, u64, u64)| (a.0 - b.0, a.1 - b.1, a.2 - b.2);
+        assert_eq!(added(after.0, before.0), (3, 2, 1));
+        assert_eq!(added(after.1, before.1), (1, 1, 0));
     }
 
     #[tokio::test]

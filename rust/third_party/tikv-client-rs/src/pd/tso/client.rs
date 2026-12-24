@@ -166,16 +166,6 @@ impl Cli {
         self.core.leader_url()
     }
 
-    /// What a per-thread TSO stream needs ([`super::local`]): PD's own TSO
-    /// (not the microservice), its leader, discovery and timeout.
-    pub(crate) fn local_stream_source(&self) -> Option<(String, &Arc<dyn ServiceDiscovery>, std::time::Duration)> {
-        if self.core.factory != StreamBuilderFactory::Pd || self.core.ctx.is_cancelled() {
-            return None;
-        }
-        let leader = self.core.leader_url();
-        (!leader.is_empty()).then_some((leader, &self.core.svc_discovery, self.core.timeout))
-    }
-
     /// Go `tryCreateTSODispatcher`.
     fn try_create_tso_dispatcher(self: &Arc<Self>) {
         if self.dispatcher.get().is_some() || self.core.leader_url().is_empty() {
@@ -269,12 +259,6 @@ where
 {
     const DISPATCH_RETRY_COUNT: usize = 2;
     const DISPATCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
-    let mut first = current();
-    if let Some(client) = &first {
-        if let Some(timestamp) = super::local::get_timestamp(client).await {
-            return Ok(timestamp);
-        }
-    }
     let (request, future) = Request::new();
     // pd-client `GetTSAsync`: its span covers handing the request to the
     // dispatcher; waiting on the future opens none.
@@ -286,7 +270,7 @@ where
                 crate::go::transport::sleep(DISPATCH_RETRY_DELAY).await;
             }
             // The client may be created or switched meanwhile.
-            let Some(client) = first.take().or_else(&mut current) else {
+            let Some(client) = current() else {
                 last = None;
                 continue;
             };

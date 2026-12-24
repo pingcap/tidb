@@ -909,35 +909,28 @@ pub(crate) fn observe_range_task_push_duration(task_type: &str, duration: Durati
     );
 }
 
-/// Source `LoadRegionCacheHistogramWithRegions` plus the paired ScanRegions
-/// result counter. These observations belong to every PD range-scan attempt,
-/// including attempts that will be retried by the caller.
-pub(crate) fn observe_region_cache_scan(duration: Duration, succeeded: bool) {
-    TIKV_LOAD_REGION_CACHE_DURATION.observe_with_label_values(
-        &["scan_regions"],
-        duration_to_sec(duration),
-    );
+/// Source `LoadRegionCacheHistogramWhenCacheMiss`, `...WithRegionByID`,
+/// `...WithRegions` and `...WithBatchScanRegions`, each with its paired
+/// result counter: one lookup at PD, retried ones included.
+pub(crate) fn observe_region_cache_load(load: &str, duration: Duration, succeeded: bool) {
+    TIKV_LOAD_REGION_CACHE_DURATION.observe_with_label_values(&[load], duration_to_sec(duration));
     TIKV_REGION_CACHE_OPERATIONS
-        .with_label_values(&["scan_regions", if succeeded { "ok" } else { "err" }])
+        .with_label_values(&[load, if succeeded { "ok" } else { "err" }])
         .inc();
+}
+
+/// The lookups observed as `load`: how many were timed, answered and failed.
+#[cfg(test)]
+pub(crate) fn region_cache_loads(load: &str) -> (u64, u64, u64) {
+    let count = |result| TIKV_REGION_CACHE_OPERATIONS.with_label_values(&[load, result]).get() as u64;
+    let timed = TIKV_LOAD_REGION_CACHE_DURATION.with_label_values(&[load]).get_sample_count();
+    (timed, count("ok"), count("err"))
 }
 
 /// Source `RegionCacheCounterWithInvalidateRegionFromCacheOK`.
 pub(crate) fn observe_region_cache_invalidate_region() {
     TIKV_REGION_CACHE_OPERATIONS
         .with_label_values(&["invalidate_region_from_cache", "ok"])
-        .inc();
-}
-
-/// Source `LoadRegionCacheHistogramWithBatchScanRegions` and paired result
-/// counter for each PD BatchScanRegions attempt.
-pub(crate) fn observe_region_cache_batch_scan(duration: Duration, succeeded: bool) {
-    TIKV_LOAD_REGION_CACHE_DURATION.observe_with_label_values(
-        &["batch_scan_regions"],
-        duration_to_sec(duration),
-    );
-    TIKV_REGION_CACHE_OPERATIONS
-        .with_label_values(&["batch_scan_regions", if succeeded { "ok" } else { "err" }])
         .inc();
 }
 

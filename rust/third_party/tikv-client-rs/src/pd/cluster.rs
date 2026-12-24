@@ -163,10 +163,6 @@ impl super::tso::ServiceDiscovery for TsoDiscoveryView {
         self.connection.channels.remove(url);
     }
 
-    async fn new_grpc_conn(&self, url: &str) -> Option<Result<Channel>> {
-        Some(self.connection.new_channel(url).await.map_err(Into::into))
-    }
-
     fn schedule_check_member_changed(&self) {
         let hooks = self.hooks.read().unwrap().clone();
         if let Some(hooks) = hooks {
