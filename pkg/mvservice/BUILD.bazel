@@ -19,7 +19,6 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/mvservice",
     visibility = ["//visibility:public"],
     deps = [
-        "//pkg/ddl",
         "//pkg/ddl/notifier",
         "//pkg/domain/infosync",
         "//pkg/domain/serverinfo",
