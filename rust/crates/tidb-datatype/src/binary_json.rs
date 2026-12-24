@@ -4107,15 +4107,22 @@ fn decode_one_escaped_unicode(hex: &[u8]) -> Result<char, (BinaryJSONError, bool
 
 /// Writes the integer `-0` as `0`: Go's `appendBinaryNumber` reads it as the
 /// integer 0, where `serde_json` gives the double -0.0. A `-0` with a fraction
-/// or an exponent is a double to both.
+/// or an exponent is a double to both, and one that is not where a value
+/// starts (`2024-01`) is no number.
 fn integer_zeros(text: &str) -> Cow<'_, str> {
     if memchr::memmem::find(text.as_bytes(), b"-0").is_none() {
         return Cow::Borrowed(text);
     }
     let mut output = String::with_capacity(text.len());
     let mut in_string = false;
+    let mut starts_value = true;
     let mut chars = text.char_indices();
     while let Some((at, ch)) = chars.next() {
+        let at_value = starts_value;
+        starts_value = match ch {
+            ' ' | '\t' | '\n' | '\r' => at_value,
+            _ => matches!(ch, '[' | ',' | ':'),
+        };
         match ch {
             '"' => in_string = !in_string,
             '\\' if in_string => {
@@ -4124,8 +4131,8 @@ fn integer_zeros(text: &str) -> Cow<'_, str> {
                 continue;
             }
             '-' if !in_string
+                && at_value
                 && text[at + 1..].starts_with('0')
-                && !text[..at].ends_with(['e', 'E'])
                 && !text[at + 2..].starts_with(['.', 'e', 'E']) =>
             {
                 continue;
@@ -5178,6 +5185,37 @@ fn format_node(value: &JSONNode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `ParseBinaryJSONFromString`: a `-0` where a value starts is the
+    /// integer 0; anywhere else the text is no document (error 3140).
+    #[test]
+    fn a_minus_zero_is_a_number_only_where_a_value_starts() {
+        for (text, expected) in [
+            ("-0", "0"),
+            (" [ -0,-0.0, 1E-0]", "[0, -0.0, 1.0]"),
+            (r#"{"a":-0,"b":"2024-01-02"}"#, r#"{"a": 0, "b": "2024-01-02"}"#),
+        ] {
+            assert_eq!(BinaryJSON::parse(text).unwrap().to_string(), expected, "{text}");
+        }
+        for text in ["2024-01-02", "5-0", "1.5-0", "--0"] {
+            assert!(BinaryJSON::parse(text).is_err(), "{text}");
+        }
+        // Every text of up to five of these characters is a document exactly
+        // when Go's scanner says so.
+        let alphabet = b"-01 ,[].e";
+        for len in 1..=5u32 {
+            for mut code in 0..alphabet.len().pow(len) {
+                let text: String = (0..len)
+                    .map(|_| {
+                        let ch = alphabet[code % alphabet.len()] as char;
+                        code /= alphabet.len();
+                        ch
+                    })
+                    .collect();
+                assert_eq!(BinaryJSON::parse(&text).is_ok(), crate::json_scanner::valid(text.as_bytes()), "{text}");
+            }
+        }
+    }
 
     /// Go `TestMarshalFloatInContainer`: a double inside a container renders
     /// as it does alone, whatever content precedes it in the buffer.
