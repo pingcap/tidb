@@ -18,6 +18,7 @@ import (
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -234,4 +235,80 @@ func BuildKeyInfoPortal(lp base.LogicalPlan) {
 		childSchema = append(childSchema, child.Schema())
 	}
 	lp.BuildKeyInfo(lp.Schema(), childSchema)
+}
+
+// HasMutableSubstitutedExpr reports whether replacing columns in expr with projExprs
+// (aligned with schema) would substitute any mutable or non-deterministic expression.
+func HasMutableSubstitutedExpr(expr expression.Expression, schema *expression.Schema, projExprs []expression.Expression) bool {
+	switch v := expr.(type) {
+	case *expression.Column:
+		idx := schema.ColumnIndex(v)
+		if idx != -1 && idx < len(projExprs) {
+			return expression.IsMutableEffectsExpr(projExprs[idx]) || expression.CheckNonDeterministic(projExprs[idx])
+		}
+	case *expression.ScalarFunction:
+		for _, arg := range v.GetArgs() {
+			if HasMutableSubstitutedExpr(arg, schema, projExprs) {
+				return true
+			}
+		}
+	case *expression.Constant:
+		if v.DeferredExpr != nil {
+			return HasMutableSubstitutedExpr(v.DeferredExpr, schema, projExprs)
+		}
+	}
+	return false
+}
+
+func countColumnRefs(expr expression.Expression, counts map[int64]int) {
+	switch v := expr.(type) {
+	case *expression.Column:
+		counts[v.UniqueID]++
+	case *expression.ScalarFunction:
+		for _, arg := range v.GetArgs() {
+			countColumnRefs(arg, counts)
+		}
+	case *expression.Constant:
+		if v.DeferredExpr != nil {
+			countColumnRefs(v.DeferredExpr, counts)
+		}
+	}
+}
+
+// CanInlineProjectionExprs reports whether childExprs (with schema childSchema) can be safely
+// inlined into parentExprs without duplicating side-effecting, mutable, or non-deterministic expressions.
+func CanInlineProjectionExprs(parentExprs []expression.Expression, childSchema *expression.Schema, childExprs []expression.Expression) bool {
+	if expression.ExprsHasSideEffects(childExprs) {
+		return false
+	}
+	counts := make(map[int64]int, childSchema.Len())
+	for _, expr := range parentExprs {
+		countColumnRefs(expr, counts)
+	}
+	for i, col := range childSchema.Columns {
+		if i >= len(childExprs) {
+			break
+		}
+		if counts[col.UniqueID] > 1 && (expression.IsMutableEffectsExpr(childExprs[i]) || expression.CheckNonDeterministic(childExprs[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// CanInlineAggProjectionExprs reports whether a projection beneath an aggregation can be
+// safely inlined into the aggregation's group-by items, arguments, and order-by items.
+func CanInlineAggProjectionExprs(groupByItems []expression.Expression, aggFuncs []*aggregation.AggFuncDesc, childSchema *expression.Schema, childExprs []expression.Expression) bool {
+	if expression.ExprsHasSideEffects(childExprs) {
+		return false
+	}
+	aggInputExprs := make([]expression.Expression, 0, len(groupByItems)+len(aggFuncs)*2)
+	aggInputExprs = append(aggInputExprs, groupByItems...)
+	for _, aggFunc := range aggFuncs {
+		aggInputExprs = append(aggInputExprs, aggFunc.Args...)
+		for _, oby := range aggFunc.OrderByItems {
+			aggInputExprs = append(aggInputExprs, oby.Expr)
+		}
+	}
+	return CanInlineProjectionExprs(aggInputExprs, childSchema, childExprs)
 }

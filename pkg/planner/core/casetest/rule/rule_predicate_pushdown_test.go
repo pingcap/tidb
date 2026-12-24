@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 
+	"strconv"
+
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
@@ -263,5 +265,34 @@ func testPredicatePushDown(t *testing.T) {
 		tk.MustQuery("explain format = 'plan_tree' select /* issue:31202 */ * from t31202 use index (primary);").Check(testkit.Rows(
 			"TableReader root  data:TableFullScan",
 			"└─TableFullScan cop[tikv] table:t31202 keep order:false, stats:pseudo"))
+	})
+}
+
+func TestPredicatePushDownProjectionVolatileAndSideEffects(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t1")
+		tk.MustExec("create table t1(id int primary key)")
+		tk.MustExec("insert into t1 values (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)")
+		tk.MustExec("drop sequence if exists seq")
+		tk.MustExec("create sequence seq")
+
+		// Volatile expression substituted into predicate must not be evaluated independently in Selection and Projection.
+		tk.MustQuery("SELECT count(*) FROM (SELECT uuid() AS x FROM t1) d WHERE x = x").
+			Check(testkit.Rows("10"))
+		rows := tk.MustQuery("SELECT x FROM (SELECT rand() AS x FROM t1) d WHERE x > 0.5").Rows()
+		for _, r := range rows {
+			v, err := strconv.ParseFloat(r[0].(string), 64)
+			require.NoError(t, err)
+			require.Greater(t, v, 0.5)
+		}
+
+		// Side-effecting projection expressions must block predicate pushdown across the projection.
+		tk.MustQuery("SELECT x FROM (SELECT nextval(seq) AS x FROM t1 WHERE id <= 3) d WHERE x > 0").
+			Check(testkit.Rows("1", "2", "3"))
+		tk.MustQuery("SELECT lastval(seq)").Check(testkit.Rows("3"))
+		tk.MustQuery("SELECT count(*) FROM (SELECT id, nextval(seq) AS x FROM t1 WHERE id <= 3) d WHERE id = 1").
+			Check(testkit.Rows("1"))
+		tk.MustQuery("SELECT lastval(seq)").Check(testkit.Rows("6"))
 	})
 }
