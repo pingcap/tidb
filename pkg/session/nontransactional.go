@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
@@ -75,6 +76,22 @@ func (j job) String(redacted string) string {
 	return fmt.Sprintf("job id: %d, estimated size: %d, sql: %s", j.jobID, j.jobSize, redact.String(redacted, j.sql))
 }
 
+type exactColumnPrivChecker interface {
+	RequestExactColumnVerification(activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool
+}
+
+func requestExactColumnVerification(
+	pm privilege.Manager,
+	activeRoles []*auth.RoleIdentity,
+	db, table, column string,
+	priv mysql.PrivilegeType,
+) bool {
+	if exactChecker, ok := pm.(exactColumnPrivChecker); ok {
+		return exactChecker.RequestExactColumnVerification(activeRoles, db, table, column, priv)
+	}
+	return pm.RequestVerification(activeRoles, db, table, column, priv)
+}
+
 // HandleNonTransactionalDML is the entry point for a non-transactional DML statement
 func HandleNonTransactionalDML(ctx context.Context, stmt *ast.NonTransactionalDMLStmt, se sessionapi.Session) (sqlexec.RecordSet, error) {
 	sessVars := se.GetSessionVars()
@@ -120,8 +137,8 @@ func HandleNonTransactionalDML(ctx context.Context, stmt *ast.NonTransactionalDM
 	// that it has a policy: the boundary SELECT reports the privilege error.
 	shardTable := nodeW.GetResolveContext().GetTableName(tableName)
 	pm := privilege.GetPrivilegeManager(se)
-	canSelectShardColumn := shardColumnInfo != nil && (pm == nil || pm.RequestVerification(
-		sessVars.ActiveRoles, shardTable.DBInfo.Name.L, tableName.Name.L, shardColumnInfo.Name.L, mysql.SelectPriv))
+	canSelectShardColumn := shardColumnInfo != nil && (pm == nil || requestExactColumnVerification(
+		pm, sessVars.ActiveRoles, shardTable.DBInfo.Name.L, tableName.Name.L, shardColumnInfo.Name.L, mysql.SelectPriv))
 	if canSelectShardColumn {
 		unmasked, err := core.CanReadUnmaskedColumn(ctx, se, domain.GetDomain(se).InfoSchema(), shardTable.TableInfo, shardColumnInfo)
 		if err != nil {
