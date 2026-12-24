@@ -1553,6 +1553,16 @@ func TestDynamicPrivs(t *testing.T) {
 	rootTk.MustExec("GRANT PLACEMENT_ADMIN ON *.* TO notsuper")
 	tk.MustExec("ALTER RANGE global PLACEMENT POLICY = default")
 
+	// test RESOURCE_GROUP_ADMIN
+	rootTk.MustQuery("QUERY WATCH ADD ACTION KILL SQL TEXT EXACT TO 'select 1'")
+	watchSQL := "SELECT WATCH_TEXT FROM information_schema.runaway_watches"
+	require.EqualError(t, tk.QueryToErr(watchSQL), "[planner:1227]Access denied; you need (at least one of) the PROCESS or SUPER or RESOURCE_GROUP_ADMIN privilege(s) for this operation")
+	rootTk.MustExec("GRANT PROCESS ON *.* TO notsuper")
+	tk.MustQuery(watchSQL).Check(testkit.Rows("select 1"))
+	rootTk.MustExec("REVOKE PROCESS ON *.* FROM notsuper")
+	rootTk.MustExec("GRANT RESOURCE_GROUP_ADMIN ON *.* TO notsuper")
+	tk.MustQuery(watchSQL).Check(testkit.Rows("select 1"))
+
 	// revoke SYSTEM_VARIABLES_ADMIN, confirm it is dropped
 	rootTk.MustExec("REVOKE SYSTEM_VARIABLES_AdmIn ON *.* FROM notsuper")
 	err = tk.ExecToErr("SET GLOBAL wait_timeout = 86000")

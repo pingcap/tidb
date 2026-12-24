@@ -4044,6 +4044,11 @@ func (e *memtableRetriever) setDataFromPlacementPolicies(sctx sessionctx.Context
 }
 
 func (e *memtableRetriever) setDataFromRunawayWatches(sctx sessionctx.Context) error {
+	// The watches contain SQL text. QUERY WATCH requires RESOURCE_GROUP_ADMIN, and PROCESS shows the SQL text of all users.
+	if pm := privilege.GetPrivilegeManager(sctx); !hasPriv(sctx, mysql.ProcessPriv) &&
+		!pm.RequestDynamicVerification(sctx.GetSessionVars().ActiveRoles, "RESOURCE_GROUP_ADMIN", false) {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("PROCESS or SUPER or RESOURCE_GROUP_ADMIN")
+	}
 	do := domain.GetDomain(sctx)
 	err := do.RunawayManager().UpdateNewAndDoneWatch()
 	if err != nil {
