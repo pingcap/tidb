@@ -17,6 +17,7 @@ package domain
 import (
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/infoschema/validatorapi"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/tikv/client-go/v2/tikv"
@@ -68,6 +69,7 @@ func (s *SchemaChecker) CheckBySchemaVer(txnTS uint64, startSchemaVer tikv.Schem
 		relatedChange, checkResult := s.Validator.Check(txnTS, startSchemaVer.SchemaMetaVersion(), s.relatedTableIDs, s.needCheckSchemaByDelta)
 		switch checkResult {
 		case validatorapi.ResultSucc:
+			failpoint.InjectCall("afterSchemaCheckSucc", s.relatedTableIDs)
 			return nil, nil
 		case validatorapi.ResultFail:
 			metrics.SchemaLeaseErrorCounter.WithLabelValues("changed").Inc()
