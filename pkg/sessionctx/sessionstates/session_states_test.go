@@ -100,6 +100,39 @@ func TestSystemVars(t *testing.T) {
 	testSystemVars(t, sem.V2)
 }
 
+func TestSessionStatesSnapshotSchema(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	writer := testkit.NewTestKit(t, store)
+	writer.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700'")
+	writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null)")
+	writer.MustExec("insert into test.migration_snapshot_schema values (1, 11), (2, 22)")
+	writer.MustExec("begin")
+	writer.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	snapshotTS := writer.MustQuery("select @@tidb_current_ts").Rows()[0][0].(string)
+	writer.MustExec("commit")
+	require.NotEqual(t, "0", snapshotTS)
+
+	src := testkit.NewTestKit(t, store)
+	src.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+	state := src.MustQuery("show session_states").Rows()[0][0].(string)
+	writer.MustExec("drop table test.migration_snapshot_schema")
+	writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null)")
+	writer.MustExec("insert into test.migration_snapshot_schema values (99, 999, 777)")
+
+	src.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	control := testkit.NewTestKit(t, store)
+	control.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+	control.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+
+	dst := testkit.NewTestKit(t, store)
+	dst.MustExec("set session_states " + strconv.Quote(state))
+	dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	dst.MustExec(`set session_states '{"status":2}'`)
+	dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	dst.MustExec(`set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}'`)
+	dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("99 999 777"))
+}
+
 func testSystemVars(t *testing.T, semVer string) {
 	store := testkit.CreateMockStore(t)
 
