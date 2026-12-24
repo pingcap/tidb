@@ -25,8 +25,6 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/domain/infosync"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/store/driver/backoff"
@@ -1586,33 +1584,19 @@ func TestHandleBatchCopResponse(t *testing.T) {
 	t.Run("backs off when TiKV ignores lock hints", testCoprocessorBacksOffWhenTiKVIgnoresLockHint)
 	t.Run("stops after repeated ignored lock hints", testCoprocessorStopsAfterRepeatedIgnoredLockHint)
 	t.Run("backs off once per response for ignored lock hints", testCoprocessorBacksOffOncePerResponseForIgnoredLockHints)
-	t.Run("retries a TiKV range error from a TiDB server", testRetryOfTiKVRangeErrorFromTiDB)
+	t.Run("does not retry a TiKV range error from a TiDB server", testNoRetryOfTiKVRangeErrorFromTiDB)
 }
 
-func testRetryOfTiKVRangeErrorFromTiDB(t *testing.T) {
-	mockClient, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
-	require.NoError(t, err)
-	testutils.BootstrapWithSingleStore(cluster)
-	tikvStore, err := tikv.NewTestTiKVStore(mockClient, pdClient, nil, nil, 0)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, tikvStore.Close()) })
-	copStore, err := NewStore(tikvStore, nil)
-	require.NoError(t, err)
-	t.Cleanup(copStore.Close)
-	// The retry sends the request to all TiDB servers that infosync knows. Here it is only this process.
-	_, err = infosync.GlobalInfoSyncerInit(context.Background(), "t", func() uint64 { return 1 },
-		nil, nil, nil, nil, keyspace.CodecV1, true, nil)
-	require.NoError(t, err)
-
-	worker := &copIteratorWorker{store: copStore, req: &kv.Request{StoreType: kv.TiDB}}
+func testNoRetryOfTiKVRangeErrorFromTiDB(t *testing.T) {
+	worker := &copIteratorWorker{req: &kv.Request{StoreType: kv.TiDB}}
 	task := &copTask{storeType: kv.TiDB, ranges: NewKeyRanges(BuildKeyRanges("a", "b"))}
 	resp := &copResponse{pbResp: &coprocessor.Response{OtherError: "Request range exceeds bound"}}
 	result, err := worker.handleCopResponse(
 		backoff.NewBackofferWithVars(context.Background(), 3000, nil), &requestLockHints{},
 		&tikv.RPCContext{}, resp, nil, nil, task, 0,
 	)
-	require.NoError(t, err)
-	require.Len(t, result.remains, 1)
+	require.ErrorContains(t, err, "Request range exceeds bound")
+	require.Nil(t, result)
 }
 
 func testCoprocessorBacksOffOncePerResponseForIgnoredLockHints(t *testing.T) {
