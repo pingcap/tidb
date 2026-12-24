@@ -1793,9 +1793,8 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 		if len(matchIdxes) > 1 {
 			// if matchIdxes greater than 1, we should sort this match alternative path by its CountAfterAccess.
 			alternatives := oneORBranch
-			compare := cmpAlternatives(ds)
 			slices.SortStableFunc(matchIdxes, func(a, b int) int {
-				res := compare(alternatives[a], alternatives[b])
+				res := cmpAlternatives(ds)(alternatives[a], alternatives[b])
 				if res != 0 {
 					return res
 				}
