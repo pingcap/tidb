@@ -3361,6 +3361,17 @@ fn do_modify_column_type_with_data(
             }
             let mut changing_indexes = related_indexes(&target.info, changing_id);
             reorder_changing_idx(&old_indexes, &mut changing_indexes);
+            // Go `syncMaskingPolicyForModifiedColumn(tblInfo, oldCol, targetCol)`:
+            // in the step that makes the new column public, so that no session
+            // reads it without its policy.
+            let mut target_col = changing.read().clone_like_go();
+            target_col.name = column_name.clone();
+            super::masking_policy::sync_masking_policy_for_modified_column(
+                txn,
+                &target.info,
+                &target.old.read(),
+                &target_col,
+            )?;
             update_object_state(Some(&target.old), &old_indexes, SchemaState::WRITE_ONLY);
             update_object_state(Some(&changing), &changing_indexes, SchemaState::PUBLIC);
             mark_old_object_removing(
@@ -3403,15 +3414,6 @@ fn do_modify_column_type_with_data(
             }
             let mut removed = remove_old_objects(&mut target.info, &target.old, &old_indexes);
             removed.extend(ingest_temp_index_ids(&active.job, &changing_indexes));
-            // Go `syncMaskingPolicyForModifiedColumn(tblInfo, oldCol, targetCol)`.
-            let mut target_col = changing.read().clone_like_go();
-            target_col.name = column_name.clone();
-            super::masking_policy::sync_masking_policy_for_modified_column(
-                txn,
-                &target.info,
-                &target.old.read(),
-                &target_col,
-            )?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             // Go `asyncNotifyEvent(NewModifyColumnEvent(...))`.
             if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {

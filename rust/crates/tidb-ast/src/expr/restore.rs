@@ -15,7 +15,7 @@
 //! to, mirroring the `Restore`/`Format` methods Go hangs off its expression
 //! nodes in `pkg/parser/ast/expressions.go`.
 
-use super::cast::{restore_cast_type, restore_typed_literal};
+use super::cast::restore_typed_literal;
 use super::*;
 use crate::format::{RestoreParentOp, RestoreParentSide};
 use tidb_mysql::to_lowercase as identifier_to_lower;
@@ -951,10 +951,11 @@ impl Expr {
                 CastStyle::TimeLiteral => restore_typed_literal("TIME", &cast.expr, out),
                 CastStyle::TimestampLiteral => restore_typed_literal("TIMESTAMP", &cast.expr, out),
                 CastStyle::JsonSumCrc32 => {
+                    let lowercase = context.flags().has_keyword_lowercase();
                     restore_keyword(out, "JSON_SUM_CRC32(", context);
                     cast.expr.restore_into_with_context(out, context);
                     restore_keyword(out, " AS ", context);
-                    restore_cast_type(&cast.cast_type, cast.array, out);
+                    super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, lowercase, out);
                     out.push(')');
                 }
             },

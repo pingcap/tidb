@@ -301,8 +301,7 @@ pub fn run_create_system_table_in(
     info.state = tidb_model::SchemaState::PUBLIC;
     // Go `createPerfSchemaTable`: a virtual table holds no allocators, so
     // nothing can draw an id from it.
-    let table = tidb_table::table_from_meta::cluster_table(&info, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-    .map_err(tidb_driver_error::DriverError::unsupported)?;
+    let table = tidb_table::table_from_meta::cluster_table(&info, &tidb_table::table_from_meta::AutoIdSource::Unavailable)?;
     let name = info.name.original().to_owned();
     catalog.register_kv_in(database, &name, table)
 }

@@ -35,50 +35,25 @@ fn assert_invalid_auto_random(tk: &mut TestKit, sql: &str, message: &str) {
 /// Go `serial_test.go:1127-1130` (`assertBigIntOnly`) plus `:1133-1143`
 /// (`assertNotFirstColPK`, `assertNoClusteredPK`): only a BIGINT column that
 /// is the first column of a CLUSTERED primary key may carry AUTO_RANDOM.
-///
-/// Message-shape divergence (documented in the receipt): Go renders the
-/// non-bigint type from the AST column definition, so the first arm reads
-/// "... but not on `char` column"; this tier renders the built field type,
-/// so the same refusal reads "... but not on `char(1)` column". The code,
-/// template (`autoid.AutoRandomOnNonBigIntColumn`,
-/// pkg/meta/autoid/errors.go:63) and refusal are the same on both sides.
 #[test]
 fn auto_random_create_refuses_non_bigint_misplaced_and_nonclustered_uses() {
     let mut tk = TestKit::new();
 
     // assertBigIntOnly: only bigint columns.
-    for (sql, rust_type, go_type) in [
-        (
-            "create table t (a char primary key auto_random(3), b int)",
-            "char(1)",
-            "char",
-        ),
-        (
-            "create table t (a varchar(255) primary key auto_random(3), b int)",
-            "varchar(255)",
-            "varchar",
-        ),
-        (
-            "create table t (a timestamp primary key auto_random(3), b int)",
-            "timestamp",
-            "timestamp",
-        ),
+    for (sql, column_type) in [
+        ("create table t (a char primary key auto_random(3), b int)", "char"),
+        ("create table t (a varchar(255) primary key auto_random(3), b int)", "varchar"),
+        ("create table t (a timestamp primary key auto_random(3), b int)", "timestamp"),
         (
             "create table t (a timestamp auto_random(3), b int, primary key (a, b) clustered)",
-            "timestamp",
             "timestamp",
         ),
     ] {
         assert_invalid_auto_random(
             &mut tk,
             sql,
-            &format!("auto_random option must be defined on `bigint` column, but not on `{rust_type}` column"),
+            &format!("auto_random option must be defined on `bigint` column, but not on `{column_type}` column"),
         );
-        // Go's expected message, re-derived: same template with Go's type
-        // spelling (pkg/meta/autoid/errors.go:63 + serial_test.go:1127-1130
-        // pass `char`/`varchar`), while this tier renders the built field
-        // type (`char(1)`/`varchar(255)`).
-        let _ = go_type;
     }
 
     // assertNotFirstColPK: the auto_random column must be the FIRST column of

@@ -987,7 +987,10 @@ pub fn check_table_info_valid_extra(
     check_global_indexes(append_warning, tb_info)?;
     check_columnar_index_if_need_tiflash_replica(tiflash_stores, db_name, tb_info)?;
     check_charset_and_collation(&tb_info.charset, &tb_info.collate)?;
-    check_table_info_valid(tb_info)
+    let old_state = std::mem::replace(&mut tb_info.state, tidb_model::SchemaState::PUBLIC);
+    let checked = check_table_info_valid(tb_info);
+    tb_info.state = old_state;
+    checked
 }
 
 /// Go `checkDuplicateColumn`: `ErrColumnExists` (1060) naming the second
@@ -1100,17 +1103,24 @@ pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
     Ok(())
 }
 
-/// Go `checkTableInfoValid`: Go also loads the table (`TableFromMeta`), which
-/// this port's loader does when the table is opened. What the DDL sees of it
-/// is that the CHECK constraints of missing columns leave `tbl_info`, and
+/// Go `checkTableInfoValid`: the table must build from `tbl_info`
+/// (`TableFromMeta`, which drops the CHECK constraints of missing columns
+/// from it), so that a job never stores a definition no server can load; and
 /// `checkInvisibleIndexOnPK`, since a change can turn an invisible unique
 /// index into the implicit primary key.
 ///
 /// # Errors
 ///
-/// 3522 for an invisible primary key.
+/// What building the table raises, or 3522 for an invisible primary key.
 pub fn check_table_info_valid(tbl_info: &mut TableInfo) -> Refusal<()> {
     tidb_table::table_from_meta::remove_invalid_check_constraints_info(tbl_info);
+    if !tbl_info.is_view() && !tbl_info.is_sequence() {
+        tidb_table::table_from_meta::table_from_meta(
+            tbl_info,
+            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+        )
+        .map_err(DdlAdmissionError::from_mysql_error)?;
+    }
     check_invisible_index_on_pk(tbl_info)
 }
 
@@ -1406,9 +1416,7 @@ pub fn append_check_constraints(
         mode,
         context,
     )
-    .map_err(|error| {
-        DdlAdmissionError::from_terror(&error.proto.gen_with_stack(error.message))
-    })?;
+    .map_err(DdlAdmissionError::from_mysql_error)?;
     for info in infos {
         table.constraints.push_go(info);
     }
@@ -2300,6 +2308,8 @@ pub fn hidden_index_column_info(
 /// (`ast.ColumnDef.Tp`, ALTER MATERIALIZED VIEW LOG ADD COLUMN), which the
 /// declared `ty` then does not override.
 pub fn build_added_column(
+    schema: &str,
+    table: &str,
     column: &ColumnDef,
     built_type: Option<&FieldType>,
     table_charset: &str,
@@ -2344,6 +2354,8 @@ pub fn build_added_column(
             _ => {}
         }
     }
+    crate::generated_column::find_depended_column_names(schema, table, column)
+        .map_err(default_admission_error)?;
     let (mut info, _constraints) = build_column(
         0,
         column,
@@ -3454,20 +3466,24 @@ pub fn alter_column(
 /// under STRICT_TRANS_TABLES even though MODIFY COLUMN accepts the same
 /// spelling.
 pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()> {
-    // An expression default or a clock marker has no literal to convert;
-    // Go's `getColDefaultValue` evaluates it (`GetTimeValue` takes
-    // CURRENT_TIMESTAMP and CURRENT_DATE on a time column), which cannot fail
-    // here once the session pass admitted it.
-    if info.default_is_expr || tidb_table::table_from_meta::stored_clock_marker(info).is_some() {
+    // A clock marker has no literal to convert; Go's `getColDefaultValue`
+    // evaluates it (`GetTimeValue` takes CURRENT_TIMESTAMP and CURRENT_DATE on
+    // a time column), which cannot fail here once the session pass admitted it.
+    if !info.default_is_expr && tidb_table::table_from_meta::stored_clock_marker(info).is_some() {
         return Ok(());
     }
-    let Some(text) = info.get_default_value().builtin_string().cloned() else {
+    // The job's arguments are JSON, and the check reads `DefaultValue` from
+    // them, where each byte of a BIT default that is not UTF-8 is U+FFFD.
+    let Some(text) = info.default_value.builtin_string().map(|text| {
+        tidb_goruntime::decode_go_utf8_lossy(text.as_bytes())
+    }) else {
         return Ok(());
     };
     if matches!(
         info.field_type.code(),
         FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
-    ) && text.as_bytes().eq_ignore_ascii_case(b"CURRENT_DATE")
+    ) && !info.default_is_expr
+        && text.eq_ignore_ascii_case("CURRENT_DATE")
     {
         return Ok(());
     }
@@ -3495,8 +3511,9 @@ pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()>
             ),
         ));
     }
-    // `checkDefaultValue` runs only when the column keeps a default.
-    if info.field_type.has_flag(FieldTypeFlags::NO_DEFAULT_VALUE) {
+    // `checkDefaultValue` runs only when the column keeps a default, and does
+    // not evaluate an expression.
+    if info.field_type.has_flag(FieldTypeFlags::NO_DEFAULT_VALUE) || info.default_is_expr {
         return Ok(());
     }
     crate::column_defaults::check_default_value(

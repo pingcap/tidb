@@ -457,3 +457,28 @@ fn test_reorg_ends_when_the_last_rows_of_its_range_are_deleted() {
         tk.must_exec("admin check table t");
     }
 }
+
+/// Go `doModifyColumnTypeWithData` moves a masking policy to the new column in
+/// the step that makes it public: another session never reads it unmasked.
+#[test]
+fn test_masked_column_stays_masked_during_modify_column() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (id int primary key, s bigint)");
+    tk.must_exec("insert into t values (1, 111111), (2, 222222)");
+    tk.must_exec("create masking policy p on t(s) as case when s > 0 then 0 else s end enable");
+    let tk2 = Mutex::new(tk.new_tk());
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN {
+            let result = tk2.lock().unwrap().must_query("select s from test.t order by id");
+            seen.lock().unwrap().push(result.rows().concat());
+        }
+    });
+    tk.must_exec("alter table t modify column s bigint unsigned");
+    let reads = reads.lock().unwrap();
+    assert!(reads.len() > 4, "{reads:?}");
+    assert!(reads.iter().all(|read| read == &["0", "0"]), "{reads:?}");
+}

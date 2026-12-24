@@ -237,7 +237,7 @@ fn run_ddl_job<S: MetaSnapshot>(
     // Go `doDDLWorks`: the same typed executor builders as ordinary SQL.
     let submission = match &*statement {
         tidb_ast::DdlStmt::CreateDatabase { name, if_not_exists, options } => {
-            let (charset, collate) = tidb_ddl::cluster_ddl::database_charset_collation(&options)
+            let (charset, collate) = tidb_ddl::cluster_ddl::database_charset_collation(&options, context.as_ref())
                 .map_err(|error| job_error(error.to_string()))?;
             tidb_ddl::cluster_ddl::create_schema::create_schema_with_info(
                 overlay,

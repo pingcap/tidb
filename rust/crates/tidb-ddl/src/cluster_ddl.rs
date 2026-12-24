@@ -76,10 +76,7 @@ use tidb_ddl_build::table_info_build::DdlAdmissionError;
 
 /// The catalog charset every object this node creates carries.
 ///
-/// Go derives these from the session's `character_set_server`/
-/// `collation_server`; this node negotiates no such variables, so it writes the
-/// TiDB defaults literally. A `SHOW CREATE TABLE` on the real Go server prints
-/// exactly this pair for a table created with no explicit charset.
+/// Go `charset.GetDefaultCharsetAndCollate`.
 const CATALOG_CHARSET: &str = "utf8mb4";
 /// The catalog collation paired with [`CATALOG_CHARSET`].
 const CATALOG_COLLATION: &str = "utf8mb4_bin";
@@ -277,18 +274,30 @@ pub struct RenameTablePair {
     pub to_table: String,
 }
 
-/// Go `executor.CreateSchema`: the last explicit charset/collation wins, and
-/// either explicit half replaces the corresponding server default before the
-/// pair is resolved and validated.
+/// Go `executor.CreateSchema`: the pair the options name, the last one of a
+/// kind winning, over `@@character_set_server` and `@@collation_server`. When
+/// the collation is not of the charset, the one the statement did not name
+/// gives way.
 pub fn database_charset_collation(
     options: &[DatabaseOption],
+    context: &dyn DdlSessionContext,
 ) -> Result<(String, String), DdlAdmissionError> {
-    let mut charset = None;
-    let mut collate = None;
+    let vars = context.ddl_reorg_vars();
+    let default_utf8mb4 = context.default_collation_for_utf8mb4();
+    let mut charset = vars.server_charset.as_str();
+    let mut collate = vars.server_collation.as_str();
+    let mut explicit_charset = false;
+    let mut explicit_collation = false;
     for option in options {
         match option {
-            DatabaseOption::CharacterSet(value) => charset = Some(value.as_str()),
-            DatabaseOption::Collate(value) => collate = Some(value.as_str()),
+            DatabaseOption::CharacterSet(value) => {
+                charset = value;
+                explicit_charset = true;
+            }
+            DatabaseOption::Collate(value) => {
+                collate = value;
+                explicit_collation = true;
+            }
             // Resolved when the statement is planned.
             DatabaseOption::PlacementPolicy(_) => {}
             // Go's loop has no case for them.
@@ -297,19 +306,33 @@ pub fn database_charset_collation(
             | DatabaseOption::ReadOnly(_) => {}
         }
     }
-
-    if charset.is_some() || collate.is_some() {
-        resolve_charset_collation(
-            &[
-                (charset.unwrap_or(""), collate.unwrap_or("")),
-                (CATALOG_CHARSET, CATALOG_COLLATION),
-            ],
-            "",
-        )
-        .map_err(DdlAdmissionError::from_mysql_error)
-    } else {
-        Ok((CATALOG_CHARSET.to_owned(), CATALOG_COLLATION.to_owned()))
+    // The parser keeps the charset as written; Go's gives its registered name.
+    let canonical = tidb_charset::charset::charset_names(charset).map(|(name, _)| name);
+    if let Ok(name) = &canonical {
+        charset = name;
     }
+    if !collate.is_empty() {
+        let owner = tidb_ddl_build::column_types::get_collation_by_name(collate)
+            .map_err(DdlAdmissionError::from_mysql_error)?
+            .charset_name;
+        if owner != charset {
+            if explicit_collation && !explicit_charset {
+                charset = "";
+            }
+            if !explicit_collation && explicit_charset {
+                collate = "";
+            }
+        }
+    }
+    if !explicit_collation && explicit_charset {
+        let default =
+            tidb_ddl_build::column_types::get_default_collation_for_utf8mb4(charset, default_utf8mb4);
+        if !default.is_empty() {
+            collate = default;
+        }
+    }
+    resolve_charset_collation(&[(charset, collate)], default_utf8mb4)
+        .map_err(DdlAdmissionError::from_mysql_error)
 }
 
 /// Admits the `ALTER TABLE` spelling of an index change.
@@ -837,9 +860,7 @@ fn prepare_rename_column(
             constraint.name.original(),
             from,
         );
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
-            &error.proto.gen_with_stack(error.message),
-        )));
+        return Err(DdlPlanError::from_mysql_error(error));
     }
     if wanted == to.go_to_lower() {
         return Ok(None);
@@ -1638,6 +1659,8 @@ pub(super) fn build_add_column(
         .filter(|column| !column.hidden)
         .collect::<Vec<_>>();
     let added = tidb_ddl_build::table_info_build::build_added_column(
+        schema,
+        info.name.original(),
         column,
         built_type,
         &info.charset,
@@ -1935,7 +1958,7 @@ fn is_droppable_column(
             constraint.name.original(),
             column,
         );
-        return Err(coded_refusal(error.proto, error.message));
+        return Err(DdlPlanError::from_mysql_error(error));
     }
     check_column_referenced_by_partial_condition(info, column)
 }

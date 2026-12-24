@@ -27,9 +27,12 @@ pub fn reformat_errors(
     old_value: &Datum,
 ) -> tidb_terror::MysqlError {
     let value = || {
+        // Go prints the datum's bytes; one that is not UTF-8 reaches the
+        // client as U+FFFD.
         old_value
-            .sql_string()
-            .unwrap_or_else(|_| format!("{old_value:?}"))
+            .sql_bytes()
+            .map(|bytes| tidb_goruntime::decode_go_utf8_lossy(bytes.as_slice()))
+            .unwrap_or_default()
     };
     match error.code {
         tidb_errno::errcode::WarnDataTruncated

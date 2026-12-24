@@ -277,8 +277,7 @@ fn build_compare_materialized_view_output_create_table_sql<S: MvSession>(
         columns: tidb_model::GoSharedPointerSlice::from_handles(columns.into_iter().map(|column| Some(tidb_model::GoShared::new(column))).collect()),
         ..TableInfo::default()
     };
-    let common = tidb_table::table_from_meta::table_from_meta(&output, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-        .map_err(plain)?;
+    let common = tidb_table::table_from_meta::table_from_meta(&output, &tidb_table::table_from_meta::AutoIdSource::Unavailable)?;
     let ctx = ddl.statement_context(false);
     let table_def =
         crate::show::create::construct_result_of_show_create_table(output_schema, output_table, &common, &ctx, false, &[])?;

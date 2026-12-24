@@ -207,6 +207,22 @@ fn string_value(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// How Go's `%s` prints the `ast.ValueExpr` of a refused argument: the
+/// datum's kind and value, or a nil interface for anything else.
+fn value_expr_text(expr: &Expr) -> String {
+    match expr {
+        Expr::Int(digits) if digits.parse::<i64>().is_ok() => format!("KindInt64 {digits}"),
+        Expr::Int(digits) => format!("KindUint64 {digits}"),
+        Expr::Bool(value) => format!("KindInt64 {}", i32::from(*value)),
+        Expr::Decimal(digits) => format!("KindMysqlDecimal {digits}"),
+        Expr::Null => "KindNull <nil>".to_owned(),
+        expr => match string_value(expr) {
+            Some(text) => format!("KindString {text}"),
+            None => "%!s(<nil>)".to_owned(),
+        },
+    }
+}
+
 fn computed_default(
     expr: &Expr,
     added_origin_safety: AddedOriginSafety,
@@ -463,31 +479,19 @@ fn func_call_default(
                         ]),
                 ));
             };
-            if !now_args.is_empty() {
+            if now_args.len() > 1 {
                 return Err(MysqlError::from_terror(
                     &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
                         .gen_with_stack_by_args(&["now".into()]),
                 ));
             }
-            let Some(format) = string_value(format) else {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("{name} with disallowed args").into(),
-                        ]),
-                ));
-            };
             if !matches!(
-                format,
-                "%Y-%m" | "%Y-%m-%d" | "%Y-%m-%d %H.%i.%s" | "%Y-%m-%d %H:%i:%s"
+                string_value(format),
+                Some("%Y-%m" | "%Y-%m-%d" | "%Y-%m-%d %H.%i.%s" | "%Y-%m-%d %H:%i:%s")
             ) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("KindString {format}").into(),
-                        ]),
+                        .gen_with_stack_by_args(&[column.into(), value_expr_text(format).into()]),
                 ));
             }
             computed_default(expr, AddedOriginSafety::Safe, string_charset)
@@ -576,29 +580,17 @@ fn func_call_default(
                         .gen_with_stack_by_args(&["user".into()]),
                 ));
             }
-            if let Some(separator) = string_value(separator) {
-                if separator == "@" {
-                    return computed_default(
-                        expr,
-                        AddedOriginSafety::UnsafeSystemFunction,
-                        string_charset,
-                    );
-                }
+            if string_value(separator) != Some("@") {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("KindString {separator}").into(),
-                        ]),
+                        .gen_with_stack_by_args(&[column.into(), value_expr_text(separator).into()]),
                 ));
             }
-            Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                    .gen_with_stack_by_args(&[
-                        column.into(),
-                        format!("{name} with disallowed args").into(),
-                    ]),
-            ))
+            computed_default(
+                expr,
+                AddedOriginSafety::UnsafeSystemFunction,
+                string_charset,
+            )
         }
         "str_to_date" => {
             if args.len() != 2 {
@@ -618,20 +610,9 @@ fn func_call_default(
             }
             computed_default(expr, AddedOriginSafety::Safe, string_charset)
         }
-        "json_object" => {
-            if !args.len().is_multiple_of(2) {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["json_object".into()]),
-                ));
-            }
-            computed_default(
-                expr,
-                AddedOriginSafety::UnsafeSystemFunction,
-                string_charset,
-            )
-        }
-        "json_array" => computed_default(
+        // An odd number of JSON_OBJECT arguments fails when a row needs the
+        // value: `VerifyArgsWrapper` asks only for the declared bounds.
+        "json_object" | "json_array" => computed_default(
             expr,
             AddedOriginSafety::UnsafeSystemFunction,
             string_charset,
@@ -657,17 +638,17 @@ fn func_call_default(
 }
 
 /// [`build_expression`] for an expression default, which keeps the rewriter's
-/// unknown-column error to raise when a row needs the value (Go answers 1054
-/// at INSERT, not at CREATE) and refuses every other failure.
+/// error to raise when a row needs the value (Go answers 1054 and 1582 at
+/// INSERT, not at CREATE). Only a form this node does not evaluate is refused.
 fn build_deferred_expression(
     expr: &Expr,
 ) -> Result<Result<Expression, tidb_exprctx::EvalError>, MysqlError> {
     match rewrite_expr_resolved(expr, &NoResolver) {
         Ok(expression) => Ok(Ok(expression)),
-        Err(error @ tidb_exprctx::EvalError::UnknownColumnInClause(..)) => Ok(Err(error)),
-        Err(_) => Err(MysqlError::unknown(
+        Err(tidb_exprctx::EvalError::Unsupported(_)) => Err(MysqlError::unknown(
             "a DEFAULT expression this node cannot evaluate",
         )),
+        Err(error) => Ok(Err(error)),
     }
 }
 
@@ -782,6 +763,14 @@ pub fn build_with_current_database(
             "column name is not yet supported as a default value",
         ));
     }
+    // Go `GetTimeValue` reads a string, an INT64 or NULL literal.
+    if matches!(expr, Expr::Decimal(_) | Expr::Float(_) | Expr::Hex(_) | Expr::Bit(_))
+        && crate::origin_default::is_time_type(field_type.code())
+    {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE.gen_with_stack_by_args(&[column.into()]),
+        ));
+    }
     fold(expr).map(ColumnDefault::Value)
 }
 
@@ -855,7 +844,9 @@ fn materialize_stored_literal_with_system_zone(
     system_zone: impl FnOnce() -> SessionTimeZone,
 ) -> Result<tidb_datatype::DatumConversion, DatumValueError> {
     if field_type.code() != FieldTypeCode::Timestamp {
-        return stored.convert_to_in_context(field_type, ctx, session_zone);
+        let mut converted = stored.convert_to_in_context(field_type, ctx, session_zone)?;
+        converted.value = crate::column::truncate_trailing_spaces(converted.value, field_type);
+        return Ok(converted);
     }
 
     let utc = SessionTimeZone::utc();
@@ -1023,13 +1014,76 @@ pub fn get_col_default_value(
             default,
             field_type,
             column_info_version,
-            ctx.write_conversion_flags(),
+            // Go reads the statement's one set of flags here, which for a
+            // query accepts the zero parts a strict write refuses.
+            ctx.type_flags(),
             ctx,
             row,
         )
-        .map_err(ColumnError::Eval),
+        .map_err(|error| {
+            if crate::origin_default::is_time_type(field_type.code()) {
+                ColumnError::Mysql(crate::origin_default::get_default_failed_named(name))
+            } else {
+                ColumnError::Eval(error)
+            }
+        }),
         None => get_col_default_value_from_nil(field_type, name, not_null, ctx),
     }
+}
+
+/// Go `exprstatic.NewExprContext`'s evaluation context, as a default reads it:
+/// a time zone and the current time.
+struct StaticContext {
+    zone: SessionTimeZone,
+}
+
+impl tidb_exprctx::Columns for StaticContext {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
+        None
+    }
+
+    fn time_zone(&self) -> SessionTimeZone {
+        self.zone.clone()
+    }
+
+    fn now(&self) -> Option<(i64, u32, i32)> {
+        Some(tidb_tblctx::resolve_statement_clock(None, &self.zone))
+    }
+}
+
+/// Go `GetColDefaultValue` in the strict context a table is built in
+/// (`exprstatic.NewExprContext`), for a `DEFAULT(col)` of its expressions.
+///
+/// # Errors
+/// 1364 for a column without a default, or the default's own error.
+pub fn default_of_column(
+    default: Option<&ColumnDefault>,
+    column: &tidb_model::ColumnInfo,
+    zone: &SessionTimeZone,
+) -> Result<Datum, tidb_exprctx::EvalError> {
+    let field_type = &column.field_type;
+    let Some(default) = default else {
+        if !field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
+            return Ok(Datum::Null);
+        }
+        if matches!(field_type.code(), FieldTypeCode::Enum)
+            || field_type.has_flag(tidb_datatype::FieldTypeFlags::AUTO_INCREMENT)
+        {
+            return Ok(crate::bad_null::get_zero_value(field_type));
+        }
+        return Err(tidb_exprctx::EvalError::Conversion(
+            crate::table_errors::ERR_NO_DEFAULT_VALUE.gen_with_stack_by_args(&[column.name.original().into()]),
+        ));
+    };
+    let ctx = StaticContext { zone: zone.clone() };
+    evaluate(
+        default,
+        field_type,
+        column.version,
+        tidb_datatype::STRICT_FLAGS,
+        &ctx,
+        tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 0).get_row(0),
+    )
 }
 
 /// Go `getColDefaultValueFromNil`: the value of a column with no stored

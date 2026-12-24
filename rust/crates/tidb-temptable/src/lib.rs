@@ -84,7 +84,7 @@ impl<C: TemporaryTableContext + ?Sized> TemporaryTableDdl<'_, C> {
         let id = self.sctx.gen_global_id()?;
         let name = go_to_lower(info.name.original());
         let table = tidb_table::table_from_meta::new_temporary_table_from_table_info(info, id)
-            .map_err(DriverError::unsupported)?;
+            .map_err(DriverError::from)?;
         self.sctx
             .local_temporary_tables()
             .push((db.name.lowercase().to_owned(), name, table));

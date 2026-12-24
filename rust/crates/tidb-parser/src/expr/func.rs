@@ -324,13 +324,8 @@ impl<'sql> Parser<'sql> {
     /// argument — the charset name as a string literal if `USING` was
     /// given, else a `NULL` literal — confirmed via `godump restore`:
     /// `CHAR(97, 100)` restores as `CHAR_FUNC(97, 100, NULL)`, `CHAR(1
-    /// USING gbk)` as `CHAR_FUNC(1, 'gbk')`. `CHAR()` with ZERO
-    /// arguments is a real, EARLIER short-circuit in real TiDB's own
-    /// `parseScalarFuncCall` (an empty-parens check that runs BEFORE
-    /// dispatching to any function-specific parser) — it restores as
-    /// bare `CHAR()`, the name UNCHANGED and no `NULL` sentinel
-    /// appended, so that case is handled separately here, before any
-    /// argument parsing. `CHAR_FUNC(...)` typed directly by a user (the
+    /// USING gbk)` as `CHAR_FUNC(1, 'gbk')`. `CHAR()` is a syntax error:
+    /// `"CHAR" '(' ExpressionList ')'` needs an argument. `CHAR_FUNC(...)` typed directly by a user (the
     /// desugared name itself) is NOT a lexer keyword and needs no
     /// dispatch arm at all — it already reaches the generic
     /// [`Parser::parse_named_func`] path via [`Parser::parse_ident_or_func`],
@@ -341,14 +336,6 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_char_func(&mut self) -> PResult<Expr> {
         self.advance(); // CHAR
         self.expect_op("(")?;
-        if self.is_op(")") {
-            self.advance();
-            return Ok(Expr::Func {
-                name: "CHAR".into(),
-                args: vec![],
-                origin_position: 0,
-            });
-        }
         let mut args = vec![self.parse_expr(prec::NONE)?];
         while self.is_op(",") {
             self.advance();

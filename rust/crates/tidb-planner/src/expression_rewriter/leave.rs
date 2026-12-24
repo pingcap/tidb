@@ -2002,6 +2002,11 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 }
             }
             if lowered == "values" {
+                if !resolver.has_plan_ctx() {
+                    return Err(EvalError::Unsupported(
+                        "planCtx is required when rewriting node: '*ast.ValuesExpr'",
+                    ));
+                }
                 if let [Expr::Column(path)] = args.as_slice() {
                     if let Some((offset, ret_tp)) = resolver.resolve_values(path) {
                         return tidb_expr::builtin_other::new_values_func(
@@ -2020,6 +2025,12 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                     .collect::<Result<Vec<_>, _>>()?;
                 // Go `funcCallToExpression`: every argument is one column.
                 ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+                if !resolver.has_plan_ctx() {
+                    return Err(EvalError::Unsupported(
+                        "planCtx is required when rewriting node: '*ast.FuncCallExpr', \
+                         grouping function requires plan context",
+                    ));
+                }
                 // Go: the user arguments become the signature's metadata
                 // and the function reads only the Expand's grouping id.
                 let RollExpandGrouping {
@@ -2368,6 +2379,11 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             // Go `rowToScalarFunc`. The planner expands this row constructor
             // when comparing subquery operands.
             new_function("row", args, resolver)
+        }
+        Expr::Aggregate { .. } | Expr::GroupConcat { .. } if !resolver.has_plan_ctx() => {
+            Err(EvalError::Unsupported(
+                "planCtx is required when rewriting node: '*ast.AggregateFuncExpr'",
+            ))
         }
         // Go `expressionRewriter.Enter`: an aggregate that the plan's
         // aggregation did not map (nested in another aggregate's argument)

@@ -333,6 +333,13 @@ impl crate::generated_column::GeneratedColumnSlot for crate::column::Column {
     fn column_name(&self) -> String {
         self.read().name.original().to_owned()
     }
+
+    fn column_default(
+        &self,
+        zone: &tidb_datatype::SessionTimeZone,
+    ) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+        crate::column_default::default_of_column(self.default_value.as_ref(), &self.read(), zone)
+    }
 }
 
 /// A table's effective character set and collation: what an unqualified

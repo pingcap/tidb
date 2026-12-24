@@ -132,9 +132,9 @@ pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, MysqlEr
     // region fills a DATE column with a date, a JSON column with a binary
     // document and an ENUM column with a member -- never with the bytes of
     // their printed form, which no reader of that column can hold.
-    let (Datum::Bytes(_) | Datum::String(_)) = &datum else {
+    if datum.is_null() {
         return Ok(datum);
-    };
+    }
     // Without strict SQL mode a zero-in or invalid date is kept, not refused:
     // `ADD COLUMN v DATE DEFAULT '2024-00-01'` under sql_mode '' reads back as
     // written even from a strict session.
@@ -155,7 +155,9 @@ pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, MysqlEr
         tidb_datatype::SessionTimeZone::utc_ref(),
     );
     match converted {
-        Ok(converted) if converted.error.is_none() => Ok(converted.value),
+        Ok(converted) if converted.error.is_none() => {
+            Ok(crate::column::truncate_trailing_spaces(converted.value, &column.field_type))
+        }
         // Go `errGetDefaultFailed`.
         _ if is_time_column(column) => Err(get_default_failed(column)),
         Ok(converted) => Err(MysqlError::from_terror(&converted.error.expect("matched above"))),
@@ -167,9 +169,11 @@ pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, MysqlEr
 /// time column.
 #[must_use]
 pub fn get_default_failed(column: &ColumnInfo) -> MysqlError {
-    MysqlError::from_terror(
-        &crate::table_errors::ERR_GET_DEFAULT_FAILED.gen_with_stack_by_args(&[column.name.original().into()]),
-    )
+    get_default_failed_named(column.name.original())
+}
+
+pub(crate) fn get_default_failed_named(name: &str) -> MysqlError {
+    MysqlError::from_terror(&crate::table_errors::ERR_GET_DEFAULT_FAILED.gen_with_stack_by_args(&[name.into()]))
 }
 
 /// The stored default as it is, for a column that cannot hold it. The table
@@ -193,10 +197,11 @@ fn stored_text(bytes: &[u8]) -> Datum {
 /// for these types alone; any other column's `CURRENT_TIMESTAMP` default is
 /// that text, cast like every other literal.
 pub fn is_time_column(column: &ColumnInfo) -> bool {
-    matches!(
-        column.get_type(),
-        FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
-    )
+    is_time_type(column.get_type())
+}
+
+pub(crate) fn is_time_type(code: FieldTypeCode) -> bool {
+    matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp)
 }
 
 /// The error for a default of `column` this path cannot materialise.
@@ -247,12 +252,12 @@ pub fn materialise(
                 | FieldTypeCode::Short
                 | FieldTypeCode::Int24
                 | FieldTypeCode::Long
-                | FieldTypeCode::LongLong
-                | FieldTypeCode::Year => {
+                | FieldTypeCode::LongLong => {
                     // An unsigned default reads in the unsigned domain: a
                     // `BIGINT UNSIGNED DEFAULT '12818995484625953384'` is past
-                    // `i64::MAX`. Text that is no integer (`YEAR DEFAULT
-                    // 1.5` stores `1.5`) is left to the column's cast.
+                    // `i64::MAX`. Text that is no integer is left to the
+                    // column's cast, and so is every YEAR: the text `0` is
+                    // the year 2000, the number 0 is 0000.
                     let printed = std::str::from_utf8(bytes.as_bytes()).unwrap_or_default().trim();
                     let unsigned = column.field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED);
                     let number = if unsigned {

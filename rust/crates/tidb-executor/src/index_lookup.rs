@@ -410,7 +410,7 @@ impl IndexLookUpExecutor {
                             &info,
                             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
                         )
-                        .map_err(|error| ExecError::Internal(error.into()))?;
+                        .map_err(|error| ExecError::Internal(error.message.into()))?;
                         table_meta = tidb_model::GoShared::new(info);
                         std::sync::Arc::new(common)
                     }

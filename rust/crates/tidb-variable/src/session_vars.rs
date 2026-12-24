@@ -729,6 +729,11 @@ pub struct DdlReorgVars {
     pub sql_mode_var: String,
     /// See [`Self::sql_mode_var`].
     pub time_zone_var: String,
+    /// `character_set_server` and `collation_server`, which CREATE DATABASE
+    /// uses for what its options leave out.
+    pub server_charset: String,
+    /// See [`Self::server_charset`].
+    pub server_collation: String,
     /// Go master `CaptureMViewExecutionSessionVars`, which CREATE
     /// MATERIALIZED VIEW snapshots into its job.
     pub mview_execution: crate::mview_execution::MViewExecutionSessionVars,
@@ -756,6 +761,8 @@ impl Default for DdlReorgVars {
             div_precision_increment: tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT,
             sql_mode_var: String::new(),
             time_zone_var: "SYSTEM".to_owned(),
+            server_charset: tidb_mysql::DefaultCharset.to_owned(),
+            server_collation: tidb_mysql::DefaultCollationName.to_owned(),
             mview_execution: crate::mview_execution::MViewExecutionSessionVars::default(),
             initing: false,
         }

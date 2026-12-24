@@ -79,8 +79,10 @@ impl Column {
 #[derive(Clone, Debug)]
 pub enum CastError {
     /// A cast-family error (`ErrTruncatedWrongValueForField`,
-    /// `ErrDataTooLong`, `ErrWarnDataOutOfRange`, ...), rendered.
-    Column(MysqlError),
+    /// `ErrDataTooLong`, `ErrWarnDataOutOfRange`, ...), rendered, and the
+    /// value `CastValue` returned beside it, which a statement that turns the
+    /// error into a warning stores.
+    Column(MysqlError, Box<Datum>),
     /// An evaluation error the cast returns as it is.
     Eval(tidb_exprctx::EvalError),
 }
@@ -90,8 +92,18 @@ impl CastError {
     #[must_use]
     pub fn to_mysql_error(self) -> MysqlError {
         match self {
-            Self::Column(error) => error,
+            Self::Column(error, _) => error,
             Self::Eval(error) => error.to_mysql_error(),
+        }
+    }
+
+    /// The error, and the value the cast returned beside it: what the
+    /// conversion had produced, or NULL when it produced nothing.
+    #[must_use]
+    pub fn into_error_and_value(self) -> (MysqlError, Datum) {
+        match self {
+            Self::Column(error, value) => (error, *value),
+            Self::Eval(error) => (error.to_mysql_error(), Datum::Null),
         }
     }
 }
@@ -145,7 +157,7 @@ impl From<ColumnError> for crate::tables::KvTableError {
 impl From<CastError> for ColumnError {
     fn from(error: CastError) -> Self {
         match error {
-            CastError::Column(error) => Self::Mysql(error),
+            CastError::Column(error, _) => Self::Mysql(error),
             CastError::Eval(error) => Self::Eval(error),
         }
     }
@@ -251,7 +263,7 @@ fn handle_raw_cast_error(
         },
     );
     if pending.is_some() && !force_ignore_truncate {
-        Err(CastError::Column(reported))
+        Err(CastError::Column(reported, Box::new(Datum::Null)))
     } else {
         Ok(())
     }
@@ -465,11 +477,12 @@ fn cast_contextual_value(
             // `ConvertTo` failed outright: the producer's error is what the
             // statement caller completes, as for any other conversion error.
             let producer = conversion_failure(source, field).to_sql_error();
-            return Err(CastError::Column(if force_ignore {
+            let error = if force_ignore {
                 completion.complete_ignored_error(producer, source, field, column, row)
             } else {
                 completion.complete_error(producer, source, field, column, row)
-            }));
+            };
+            return Err(CastError::Column(error, Box::new(Datum::Null)));
         }
     };
     if let Datum::Time(time) = converted.value {
@@ -518,6 +531,7 @@ fn cast_contextual_value(
                 }
                 return Err(CastError::Column(
                     completion.complete_error(raw, source, field, column, row),
+                    Box::new(converted.value),
                 ));
             } else {
                 let row = completion.handled_row(row);
@@ -525,18 +539,22 @@ fn cast_contextual_value(
                 if flags.truncate_as_warning() {
                     warn(handled);
                 } else if completion.returns_handled_error() {
-                    return Err(CastError::Column(handled));
+                    return Err(CastError::Column(handled, Box::new(converted.value)));
                 } else {
-                    return Err(CastError::Column(MysqlError::from_sql_error(raw)));
+                    return Err(CastError::Column(
+                        MysqlError::from_sql_error(raw),
+                        Box::new(converted.value),
+                    ));
                 }
             }
         } else if !tidb_datatype::is_truncation_error_code(raw.code) {
             // Go `HandleTruncate` returns any other error whatever the flags.
-            return Err(CastError::Column(if force_ignore {
+            let error = if force_ignore {
                 completion.complete_ignored_error(raw, source, field, column, row)
             } else {
                 completion.complete_error(raw, source, field, column, row)
-            }));
+            };
+            return Err(CastError::Column(error, Box::new(converted.value)));
         } else if flags.ignore_truncate_err() {
         } else if flags.truncate_as_warning() {
             let named =
@@ -545,6 +563,7 @@ fn cast_contextual_value(
         } else if !force_ignore {
             return Err(CastError::Column(
                 completion.complete_error(raw, source, field, column, row),
+                Box::new(converted.value),
             ));
         }
     }
@@ -755,13 +774,16 @@ fn apply_zero_date(
             ));
             Ok(value)
         }
-        ZeroDateAction::Refuse => Err(CastError::Column(completion.complete_error(
-            wrong_value_for(source),
-            source,
-            field_type,
-            column,
-            row_index,
-        ))),
+        ZeroDateAction::Refuse => Err(CastError::Column(
+            completion.complete_error(
+                wrong_value_for(source),
+                source,
+                field_type,
+                column,
+                row_index,
+            ),
+            Box::new(Datum::Time(converted)),
+        )),
     }
 }
 

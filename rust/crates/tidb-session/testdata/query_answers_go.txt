@@ -1867,3 +1867,742 @@ select a,b from d2
 delete from d2 where e='b' and dt='2024-01-01 12:00:00.125'
 select a from d2
 => RS 
+## origin_default_of_year_and_char
+create table z(a int primary key)
+insert into z values(1)
+alter table z add column e year default '70', add column e2 year default '5'
+select a,e+0,e2+0 from z
+=> RS 1|1970|2005
+select a from z where e=1970
+=> RS 1
+alter table z add index ie(e)
+admin check table z
+update z set a=5
+select a,e+0 from z use index(ie)
+=> RS 5|1970
+create table s(a int primary key)
+insert into s values(1)
+alter table s add column c char(5) default 'ab  ', add column g char(5) charset gbk default 'ab  ', add column b binary(5) default 'ab  ', add column v varchar(5) default 'ab  '
+select concat('[',c,']'),concat('[',g,']'),hex(b),concat('[',v,']'),length(c) from s
+=> RS [ab]|[ab]|6162202000|[ab  ]|2
+alter table s add index ic(c), add index ig(g), add index ib(b), add index iv(v)
+admin check table s
+select count(*) from s where length(c)=2
+=> RS 1
+update s set a=2
+insert into s(a) values(3)
+select concat('[',c,']'),concat('[',g,']'),hex(b),concat('[',v,']') from s
+=> RS [ab]|[ab]|6162202000|[ab  ];[ab]|[ab]|6162202000|[ab  ]
+alter table s add column e enum('a','b') default 'b', add column st set('x','y') default 'y,x', add column bi bit(10) default 5, add column d decimal(6,2) default 1.5, add column f float default 1.1, add column t time(2) default '1:2:3.456', add column u int unsigned default '7', add column dd date default '2020-01-02', add column dt datetime(1) default '2020-01-02 03:04:05.67'
+select e,st,bi+0,d,f,t,u,dd,dt from s
+=> RS b|x,y|5|1.50|1.1|01:02:03.46|7|2020-01-02|2020-01-02 03:04:05.7;b|x,y|5|1.50|1.1|01:02:03.46|7|2020-01-02|2020-01-02 03:04:05.7
+## year_defaults
+create table y(a int primary key, b year default 0, c year default '0', d year default '00', e year default 5, f year default '1999', g year default 2155)
+insert into y(a) values(1)
+select b+0,c+0,d+0,e+0,f+0,g+0 from y
+=> RS 2000|2000|2000|2005|1999|2155
+select default(b)+0,default(c)+0,default(d)+0 from y
+=> RS 2000|2000|2000
+show create table y
+=> RS y|CREATE TABLE `y` (\n  `a` int NOT NULL,\n  `b` year(4) DEFAULT '0',\n  `c` year(4) DEFAULT '0',\n  `d` year(4) DEFAULT '00',\n  `e` year(4) DEFAULT '5',\n  `f` year(4) DEFAULT '1999',\n  `g` year(4) DEFAULT '2155',\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table y add column h year default 0, add column i year default '0', add column j year default '00'
+select h+0,i+0,j+0 from y
+=> RS 2000|2000|2000
+insert into y values(2,default,default,default,default,default,default,default,default,default)
+select b+0,c+0,h+0,j+0 from y where a=2
+=> RS 2000|2000|2000|2000
+show create table y
+=> RS y|CREATE TABLE `y` (\n  `a` int NOT NULL,\n  `b` year(4) DEFAULT '0',\n  `c` year(4) DEFAULT '0',\n  `d` year(4) DEFAULT '00',\n  `e` year(4) DEFAULT '5',\n  `f` year(4) DEFAULT '1999',\n  `g` year(4) DEFAULT '2155',\n  `h` year(4) DEFAULT '0',\n  `i` year(4) DEFAULT '0',\n  `j` year(4) DEFAULT '00',\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table y alter column f set default 0
+insert into y(a) values(3)
+select f+0 from y where a=3
+=> RS 2000
+create table yb(a int, b year default 1)
+create table yb2(a int, b year default 1900)
+=> ERR 1067 Invalid default value for 'b'
+create table yb3(a int, b year default '1900')
+=> ERR 1067 Invalid default value for 'b'
+## zero_date_defaults_are_stored_as_they_are
+set sql_mode=''
+create table y(id int primary key, dt datetime not null default '0000-00-00 00:00:00', da date default '0000-00-00', ts timestamp not null default '0000-00-00 00:00:00', k int)
+create table src(id int, k int)
+insert into src values(10,1)
+set sql_mode=default
+insert into y(id,k) values (1,1)
+replace into y(id,k) values (1,2)
+insert into y(id,k) select id,k from src
+insert into y(id,k) values (1,1) on duplicate key update k=9
+insert ignore into y(id,k) values (3,1)
+show warnings
+=> RS 
+insert into y(id,k,dt) values (4,1,default)
+=> ERR 1292 Incorrect datetime value: '0000-00-00 00:00:00' for column 'dt' at row 1
+insert into y values (5,default,default,default,1)
+=> ERR 1292 Incorrect datetime value: '0000-00-00 00:00:00' for column 'dt' at row 1
+select * from y
+=> RS 10|0000-00-00 00:00:00|0000-00-00|0000-00-00 00:00:00|1;1|0000-00-00 00:00:00|0000-00-00|0000-00-00 00:00:00|9;3|0000-00-00 00:00:00|0000-00-00|0000-00-00 00:00:00|1
+prepare p from 'insert into y(id,k) values (?,1)'
+set @a=6
+execute p using @a
+select * from y where id=6
+=> RS 6|0000-00-00 00:00:00|0000-00-00|0000-00-00 00:00:00|1
+insert into y(id,dt) values(7,'0000-00-00 00:00:00')
+=> ERR 1292 Incorrect datetime value: '0000-00-00 00:00:00' for column 'dt' at row 1
+set sql_mode=''
+create table t(id int primary key, d date default '2020-00-01')
+set sql_mode='NO_ZERO_IN_DATE'
+insert into t(id) values (1)
+show warnings
+=> RS 
+select d from t
+=> RS 2020-00-01
+set sql_mode=default
+insert ignore into t(id) values (2)
+show warnings
+=> RS 
+insert into t(id) values (3)
+=> ERR 8038 Field 'd' get default value fail
+insert into t(id,d) values (4,default)
+=> ERR 8038 Field 'd' get default value fail
+select id,d,default(d) from t
+=> RS 1|2020-00-01|2020-00-01;2|2020-00-01|2020-00-01
+select * from t
+=> RS 1|2020-00-01;2|2020-00-01
+set sql_mode=''
+insert into t(id) values (5)
+select * from t
+=> RS 1|2020-00-01;2|2020-00-01;5|2020-00-01
+create table inv(id int primary key, d date default '2020-02-30')
+=> ERR 1067 Invalid default value for 'd'
+set sql_mode='ALLOW_INVALID_DATES'
+create table inv2(id int primary key, d date default '2020-02-30', dt datetime default '2020-02-30 01:02:03')
+insert into inv2(id) values(1)
+set sql_mode=default
+insert into inv2(id) values(2)
+=> ERR 8038 Field 'd' get default value fail
+insert ignore into inv2(id) values(2)
+show warnings
+=> RS Warning|8038|Field 'd' get default value fail;Warning|8038|Field 'dt' get default value fail
+select * from inv2
+=> RS 1|2020-02-30|2020-02-30 01:02:03;2|NULL|NULL
+## conversions_that_no_sql_mode_allows
+create table y1(id int primary key,v bigint unsigned)
+insert into y1 values(1,2001),(2,18446744073709551615),(3,9223372036854775808)
+set sql_mode=''
+alter table y1 modify v year
+=> ERR 1105 cannot convert datum from unsigned bigint to type year
+select * from y1
+=> RS 1|2001;2|18446744073709551615;3|9223372036854775808
+create table y2(id int primary key,d decimal(40,0),f double)
+insert into y2 values(1,2001,2001),(2,100000000000000000000,1e30)
+alter table y2 modify d year
+=> ERR 1105 cannot convert datum from decimal to type year
+alter table y2 modify f year
+=> ERR 1105 cannot convert datum from double to type year
+select * from y2
+=> RS 1|2001|2001;2|100000000000000000000|1000000000000000000000000000000
+create table y3(id int primary key, y year)
+insert into y3 select id,v from y1
+=> ERR 1105 cannot convert datum from unsigned bigint to type year
+insert into y3 values(4,1)
+update y3 set y=18446744073709551615
+=> ERR 1105 cannot convert datum from unsigned bigint to type year
+insert into y3 values(5,18446744073709551615)
+=> ERR 1105 cannot convert datum from unsigned bigint to type year
+insert into y3 values(6,1e30)
+=> ERR 1105 cannot convert datum from double to type year
+insert ignore into y3 values(6,1e30)
+show warnings
+=> RS Warning|1105|cannot convert datum from double to type year
+select id,y+0 from y3
+=> RS 4|2001;6|0
+set sql_mode=default
+alter table y1 modify v year
+=> ERR 1105 cannot convert datum from unsigned bigint to type year
+insert into y3 values(7,18446744073709551615)
+=> ERR 1105 cannot convert datum from unsigned bigint to type year
+insert ignore into y3 values(7,18446744073709551615)
+show warnings
+=> RS Warning|1105|cannot convert datum from unsigned bigint to type year
+select id,y+0 from y3
+=> RS 4|2001;6|0;7|0
+## create_database_collation
+set collation_server='utf8mb4_general_ci'
+create database zz_c1
+show create database zz_c1
+=> RS zz_c1|CREATE DATABASE `zz_c1` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */
+use zz_c1
+create table t(a varchar(10) primary key)
+insert into t values('a')
+insert into t values('A')
+=> ERR 1062 Duplicate entry 'A' for key 't.PRIMARY'
+select * from t where a='A'
+=> RS a
+set collation_server='latin1_bin'
+create database zz_c2
+show create database zz_c2
+=> RS zz_c2|CREATE DATABASE `zz_c2` /*!40100 DEFAULT CHARACTER SET latin1 */
+create database zz_c3 character set utf8mb4
+show create database zz_c3
+=> RS zz_c3|CREATE DATABASE `zz_c3` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
+create database zz_c4 collate utf8mb4_unicode_ci
+show create database zz_c4
+=> RS zz_c4|CREATE DATABASE `zz_c4` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */
+set collation_server=default
+set character_set_server='latin1'
+create database zz_c5
+show create database zz_c5
+=> RS zz_c5|CREATE DATABASE `zz_c5` /*!40100 DEFAULT CHARACTER SET latin1 */
+set character_set_server=default
+set default_collation_for_utf8mb4='utf8mb4_general_ci'
+create database zz_c6 character set utf8mb4
+show create database zz_c6
+=> RS zz_c6|CREATE DATABASE `zz_c6` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */
+create database zz_c7
+show create database zz_c7
+=> RS zz_c7|CREATE DATABASE `zz_c7` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
+create database zz_c8 character set gbk
+show create database zz_c8
+=> RS zz_c8|CREATE DATABASE `zz_c8` /*!40100 DEFAULT CHARACTER SET gbk */
+create database zz_c9 character set latin1 collate utf8mb4_bin
+=> ERR 1253 COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'latin1'
+create database zz_c9 character set nosuch
+=> ERR 1115 Unknown character set: 'nosuch'
+create database zz_c9 collate nosuch
+=> ERR 1273 Unknown collation: 'nosuch'
+create database zz_c9 character set utf8mb4 character set latin1
+show create database zz_c9
+=> RS zz_c9|CREATE DATABASE `zz_c9` /*!40100 DEFAULT CHARACTER SET latin1 */
+alter database zz_c9 character set utf8mb4
+show create database zz_c9
+=> RS zz_c9|CREATE DATABASE `zz_c9` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */
+alter database zz_c9 collate utf8mb4_unicode_ci
+show create database zz_c9
+=> RS zz_c9|CREATE DATABASE `zz_c9` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */
+drop database zz_c1
+drop database zz_c2
+drop database zz_c3
+drop database zz_c4
+drop database zz_c5
+drop database zz_c6
+drop database zz_c7
+drop database zz_c8
+drop database zz_c9
+## tables_that_could_not_be_loaded
+create table px2(a int, b int, key ib(b) where a > 1)
+insert into px2 values (1,1),(5,5)
+alter table px2 rename column a to a1
+=> ERR 1054 Unknown column 'a' in 'expression'
+select * from px2
+=> RS 1|1;5|5
+alter table px2 rename column a to a1, add column z int
+=> ERR 1054 Unknown column 'a' in 'expression'
+alter table px2 rename column b to b1
+show create table px2
+=> RS px2|CREATE TABLE `px2` (\n  `a` int DEFAULT NULL,\n  `b1` int DEFAULT NULL,\n  KEY `ib` (`b1`) WHERE `a` > 1\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table t(a int, c int, index w3(a) where c is null)
+alter table t rename column c to cc
+=> ERR 1054 Unknown column 'c' in 'expression'
+select * from t
+=> RS 
+insert into t values(1,1)
+create table t5(a int, b int, index i(a) where b = 1)
+alter table t5 rename column b to c, drop index i
+=> ERR 1054 Unknown column 'b' in 'expression'
+alter table t5 change column b c int
+=> ERR 8272 Cannot drop, change or modify column 'b': it is referenced in partial index 'i'
+alter table t5 drop column b
+=> ERR 8272 Cannot drop, change or modify column 'b': it is referenced in partial index 'i'
+show create table t5
+=> RS t5|CREATE TABLE `t5` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `i` (`a`) WHERE `b` = 1\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t5
+drop table t
+drop table px2
+## default_of_a_column_in_generated_columns
+set global tidb_enable_check_constraint=1
+create table g26 (a int, c int as (default(a)))
+insert into g26(a) values(1)
+select * from g26
+=> RS 1|NULL
+show create table g26
+=> RS g26|CREATE TABLE `g26` (\n  `a` int DEFAULT NULL,\n  `c` int GENERATED ALWAYS AS (default(`a`)) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table g27 (a int default 5, c int as (default(a)+a), d int as (default(a)*2) stored)
+insert into g27(a) values(1)
+select * from g27
+=> RS 1|6|10
+alter table g27 add column e int as (default(a)+1)
+select * from g27
+=> RS 1|6|10|6
+create table g28(a int default 5, key k((default(a))))
+insert into g28 values(3)
+select * from g28
+=> RS 3
+show create table g28
+=> RS g28|CREATE TABLE `g28` (\n  `a` int DEFAULT '5',\n  KEY `k` ((default(`a`)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table g29(a int default 5, b int, key k((default(a)+b)))
+insert into g29 values(3,4)
+select * from g29 where default(a)+b=9
+=> RS 3|4
+create table g30(a int, c int as (default(nosuch)))
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+create table g31(a int not null, c int as (default(a)))
+=> ERR 1364 Field 'a' doesn't have a default value
+create table g32(a int default 1, c int as (default(c)))
+create table g33(a varchar(36) default (uuid()), c varchar(36) as (default(a)))
+create table g34(a datetime default current_timestamp, c datetime as (default(a)))
+create table g35(a int default 5, check(default(a)>a))
+=> ERR 3814 An expression of a check constraint 'g35_chk_1' contains disallowed function: default.
+insert into g35 values(3)
+=> ERR 1146 Table 'test.g35' doesn't exist
+alter table g27 alter column a set default 9
+insert into g27(a) values(2)
+select * from g27
+=> RS 1|10|10|10;2|11|18|10
+drop table g26
+drop table g27
+drop table g28
+drop table g29
+## qualified_names_in_change_column
+create table t(id int primary key, a int, b int)
+alter table t change column t.a a2 int
+alter table t change column test.t.a2 a int
+alter table t change column a t.a2 int
+alter table t change column x.a a2 int
+=> ERR 1103 Incorrect table name 'x'
+alter table t change column nodb.t.a a2 int
+=> ERR 1102 Incorrect database name 'nodb'
+alter table t change column a x.a2 int
+=> ERR 1103 Incorrect table name 'x'
+alter table t change column a nodb.t.a2 int
+=> ERR 1102 Incorrect database name 'nodb'
+alter table t change column x.nosuch a2 int
+=> ERR 1103 Incorrect table name 'x'
+alter table t change column t.nosuch a2 int
+=> ERR 1054 Unknown column 'nosuch' in 't'
+alter table t modify column x.a bigint
+=> ERR 1103 Incorrect table name 'x'
+alter table t modify column nodb.t.a bigint
+=> ERR 1102 Incorrect database name 'nodb'
+alter table t modify column t.a bigint
+=> ERR 1054 Unknown column 'a' in 't'
+alter table t rename column a to a2
+=> ERR 1054 Unknown column 'a' in 't'
+alter table t alter column x.a2 set default 1
+alter table t drop column x.a2
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `b` int DEFAULT NULL,\n  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## alter_set_default_checks_the_default
+create table t (a int primary key, j json, x text, v vector, b bit(8), bl blob, c varchar(10), d datetime, y year, e enum('a','b'), n int not null, ti time)
+alter table t alter column j set default (json_object('a',1))
+=> ERR 1101 BLOB/TEXT/JSON column 'j' can't have a default value
+alter table t alter column x set default (uuid())
+=> ERR 1101 BLOB/TEXT/JSON column 'x' can't have a default value
+alter table t alter column bl set default (uuid())
+=> ERR 1101 BLOB/TEXT/JSON column 'bl' can't have a default value
+alter table t alter column v set default (vec_from_text('[1]'))
+=> ERR 1105 VECTOR column 'v' can't have a literal default. Use expression default instead: ((VEC_FROM_TEXT('...')))
+alter table t alter column b set default 255
+=> ERR 1067 Invalid default value for 'b'
+alter table t alter column b set default 127
+alter table t alter column b set default 256
+=> ERR 1067 Invalid default value for 'b'
+alter table t alter column b set default b'11'
+alter table t alter column b set default x'80'
+=> ERR 1067 Invalid default value for 'b'
+alter table t alter column x set default 'a'
+=> ERR 1101 BLOB/TEXT/JSON column 'x' can't have a default value
+alter table t alter column j set default '{}'
+=> ERR 1101 BLOB/TEXT/JSON column 'j' can't have a default value
+alter table t alter column j set default null
+alter table t alter column n set default null
+=> ERR 1067 Invalid default value for 'n'
+alter table t alter column c set default 'abcdefghijk'
+=> ERR 1067 Invalid default value for 'c'
+alter table t alter column c set default (uuid())
+alter table t alter column d set default 'x'
+=> ERR 1067 Invalid default value for 'd'
+alter table t alter column d set default current_timestamp
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 58 near "current_timestamp" 
+alter table t alter column y set default 1800
+=> ERR 1067 Invalid default value for 'y'
+alter table t alter column e set default 'c'
+=> ERR 1067 Invalid default value for 'e'
+alter table t alter column e set default 2
+alter table t alter column ti set default 'a'
+=> ERR 1292 Truncated incorrect time value: 'a'
+alter table t alter column nosuch set default 1
+=> ERR 1054 Unknown column 'nosuch' in 't'
+alter table t alter column nosuch drop default
+=> ERR 1054 Unknown column 'nosuch' in 't'
+alter table t modify column b bit(8) default 255
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int NOT NULL,\n  `j` json DEFAULT NULL,\n  `x` text DEFAULT NULL,\n  `v` vector DEFAULT NULL,\n  `b` bit(8) DEFAULT b'11111111',\n  `bl` blob DEFAULT NULL,\n  `c` varchar(10) DEFAULT (uuid()),\n  `d` datetime DEFAULT NULL,\n  `y` year(4) DEFAULT NULL,\n  `e` enum('a','b') DEFAULT 'b',\n  `n` int NOT NULL,\n  `ti` time DEFAULT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## unnamed_indexes_in_another_letter_case
+set global tidb_enable_check_constraint=1
+create table n1 (A int, key a (A), key (A))
+show create table n1
+=> RS n1|CREATE TABLE `n1` (\n  `A` int DEFAULT NULL,\n  KEY `a` (`A`),\n  KEY `A_2` (`A`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table n2 (Ab int unique, unique key ab (Ab))
+show create table n2
+=> RS n2|CREATE TABLE `n2` (\n  `Ab` int DEFAULT NULL,\n  UNIQUE KEY `ab` (`Ab`),\n  UNIQUE KEY `Ab_2` (`Ab`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table n3 (a int, EXPRESSION_INDEX int, key ((a+2)), key (EXPRESSION_INDEX))
+show create table n3
+=> RS n3|CREATE TABLE `n3` (\n  `a` int DEFAULT NULL,\n  `EXPRESSION_INDEX` int DEFAULT NULL,\n  KEY `expression_index` ((`a` + 2)),\n  KEY `EXPRESSION_INDEX_2` (`EXPRESSION_INDEX`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table n4 (A int, B int, key (A), key (a), key A_2 (B))
+show create table n4
+=> RS n4|CREATE TABLE `n4` (\n  `A` int DEFAULT NULL,\n  `B` int DEFAULT NULL,\n  KEY `A` (`A`),\n  KEY `a_3` (`A`),\n  KEY `A_2` (`B`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table k2 (ab int, b int, constraint AB check (b>0), key(Ab))
+show create table k2
+=> RS k2|CREATE TABLE `k2` (\n  `ab` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `Ab_2` (`ab`),\n  CONSTRAINT `AB` CHECK ((`b` > 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table n5 (`PRIMARY` int, key(`primary`))
+show create table n5
+=> RS n5|CREATE TABLE `n5` (\n  `PRIMARY` int DEFAULT NULL,\n  KEY `primary_2` (`PRIMARY`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table n6 (Id int, key Id(Id), unique (ID))
+show create table n6
+=> RS n6|CREATE TABLE `n6` (\n  `Id` int DEFAULT NULL,\n  KEY `Id` (`Id`),\n  UNIQUE KEY `ID_2` (`Id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## expression_defaults_and_their_arguments
+set global tidb_enable_check_constraint=1
+create table d1 (a varchar(30) default (date_format(now(3),'%Y-%m-%d')))
+show create table d1
+=> RS d1|CREATE TABLE `d1` (\n  `a` varchar(30) DEFAULT (date_format(now(3), _utf8mb4'%Y-%m-%d'))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table d2 (a varchar(30) default (date_format(now(3,1),'%Y-%m-%d')))
+=> ERR 1582 Incorrect parameter count in the call to native function 'now'
+create table d3 (a varchar(30) default (date_format(now(),'%Y-%m-%d %H.%i.%s')))
+create table d4 (a json default (json_object('a')))
+insert into d4 values()
+=> ERR 1582 Incorrect parameter count in the call to native function 'json_object'
+create table d5 (a varchar(30) default (date_format(now(),1)))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `KindInt64 1`.
+create table d6 (a varchar(30) default (date_format(now(), '%x')))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `KindString %x`.
+create table d7 (a varchar(30) default (upper(substring_index(user(),1,1))))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `KindInt64 1`.
+create table d8 (a varchar(30) default (upper(substring_index(user(),'@',2))))
+create table d9 (a varchar(30) default (upper(substring_index(user(),'@',1))))
+create table d10 (a varchar(20) primary key auto_random)
+=> ERR 8216 Invalid auto random: auto_random option must be defined on `bigint` column, but not on `varchar` column
+create table d11 (a decimal(5,2) primary key auto_random)
+=> ERR 8216 Invalid auto random: auto_random option must be defined on `bigint` column, but not on `decimal` column
+create table d12 (a int primary key auto_random)
+=> ERR 8216 Invalid auto random: auto_random option must be defined on `bigint` column, but not on `int` column
+create table d13 (a varchar(20) default (now(3)))
+=> ERR 1067 Invalid default value for 'a'
+create table d14 (a datetime(3) default (now(3)))
+create table d15 (a varchar(30) default (date_format(current_timestamp(9),'%Y-%m-%d')))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `date_format with disallowed args`.
+create table d16 (a varchar(30) default (replace(upper(uuid()),'-','')))
+create table d17 (a varchar(30) default (replace(uuid(),'-','')))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `replace with disallowed args`.
+create table d18 (a varchar(30) default (str_to_date('2020-01-01','%Y-%m-%d')))
+create table d19 (a varchar(30) default (str_to_date(1,'%Y-%m-%d')))
+create table d20 (a int, check (1))
+=> ERR 3812 An expression of non-boolean type specified to a check constraint 'd20_chk_1'.
+create table d21 (a int check (1))
+=> ERR 1105 unsupported expression in check constraint
+create table d22 (a int, check ('a'))
+=> ERR 3812 An expression of non-boolean type specified to a check constraint 'd22_chk_1'.
+create table d23 (a int, check (null))
+=> ERR 3812 An expression of non-boolean type specified to a check constraint 'd23_chk_1'.
+create table d24 (a int, check (true))
+## temporal_literal_defaults
+create table t1 (c time default 'a')
+=> ERR 1292 Truncated incorrect time value: 'a'
+create table t2 (c time default 99999999)
+=> ERR 1292 Incorrect time value: '99999999'
+create table t3 (c time default 18446744073709551615)
+=> ERR 1690 constant 18446744073709551615 overflows bigint
+create table t4 (c time default '1:2:3.4567')
+create table t5 (c time(2) default 10203.456)
+create table t6 (c time default 1.5e0)
+create table t7 (c time default x'41')
+=> ERR 1067 Invalid default value for 'c'
+create table t8 (c time default '900:00:00')
+=> ERR 1292 Truncated incorrect time value: '900:00:00'
+create table t9 (c time default '')
+=> ERR 1292 Truncated incorrect time value: ''
+create table t (a int)
+alter table t add column c time default 'a'
+=> ERR 1292 Truncated incorrect time value: 'a'
+alter table t add column c time default '1:1:1'
+alter table t alter column c set default 'a'
+=> ERR 1292 Truncated incorrect time value: 'a'
+alter table t alter column c set default 99999999
+=> ERR 1292 Incorrect time value: '99999999'
+set sql_mode=''
+create table t11 (c time default 'a')
+=> ERR 1292 Truncated incorrect time value: 'a'
+create table t12 (c time default 99999999)
+=> ERR 1292 Incorrect time value: '99999999'
+create table t13 (c time default 18446744073709551615)
+=> ERR 1690 constant 18446744073709551615 overflows bigint
+create table t14 (c time default '900:00:00')
+=> ERR 1292 Truncated incorrect time value: '900:00:00'
+create table a1(id int, v datetime(2) default 20200101101112.5)
+=> ERR 1067 Invalid default value for 'v'
+create table a2(id int, v date default 20200101.0)
+=> ERR 1067 Invalid default value for 'v'
+create table a3(id int, v timestamp default 1.5e0)
+=> ERR 1067 Invalid default value for 'v'
+create table a4(id int, v date default 20200101)
+create table a5(id int, v datetime default x'3230323030313031')
+=> ERR 1067 Invalid default value for 'v'
+create table a6(id int, v datetime default b'1')
+=> ERR 1067 Invalid default value for 'v'
+create table a7(id int, v date default true)
+=> ERR 1067 Invalid default value for 'v'
+create table a8(id int, v datetime default -1)
+=> ERR 1067 Invalid default value for 'v'
+create table a9(id int, v date default 0)
+create table a10(id int, v date default '')
+=> ERR 1067 Invalid default value for 'v'
+set sql_mode=default
+create table b1(id int, v datetime(2) default 20200101101112.5)
+=> ERR 1067 Invalid default value for 'v'
+create table b2(id int, v date default 20200101.0)
+=> ERR 1067 Invalid default value for 'v'
+create table b3(id int, v date default 20200101)
+create table b4(id int, v date default 0)
+=> ERR 1067 Invalid default value for 'v'
+create table b5(id int, v date default 1.0e8)
+=> ERR 1067 Invalid default value for 'v'
+alter table b3 add column w date default 20200101.0
+=> ERR 1067 Invalid default value for 'w'
+alter table b3 alter column v set default 20200101.0
+=> ERR 1067 Invalid default value for 'v'
+alter table b3 modify column v date default 20200101.0
+=> ERR 1067 Invalid default value for 'v'
+show create table t4
+=> RS t4|CREATE TABLE `t4` (\n  `c` time DEFAULT '01:02:03'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show create table t5
+=> RS t5|CREATE TABLE `t5` (\n  `c` time(2) DEFAULT '01:02:03.46'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show create table b3
+=> RS b3|CREATE TABLE `b3` (\n  `id` int DEFAULT NULL,\n  `v` date DEFAULT '2020-01-01'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## names_in_added_generated_columns
+create table g19(a int, b int)
+alter table g19 add column f2 int as (zz.g19.a+1)
+=> ERR 1102 Incorrect database name 'zz'
+alter table g19 add column f2 int as (zz.a+1)
+=> ERR 1103 Incorrect table name 'zz'
+alter table g19 add column f2 int as (test.g19.a+1)
+alter table g19 add column f3 int as (g19.a+1)
+alter table g19 add column f4 int as (nosuch+1)
+=> ERR 1054 Unknown column 'nosuch' in 'generated column function'
+alter table g19 add column f4 int as (zz.g19.nosuch+1)
+=> ERR 1102 Incorrect database name 'zz'
+alter table g19 add column c1 int, add column f5 int as (zz.g19.c1+1)
+=> ERR 1102 Incorrect database name 'zz'
+create table g20(a int, b int as (zz.g20.a))
+=> ERR 1102 Incorrect database name 'zz'
+create table g20(a int, b int as (zz.a))
+=> ERR 1103 Incorrect table name 'zz'
+alter table g19 modify column f3 int as (zz.g19.a+1)
+=> ERR 1102 Incorrect database name 'zz'
+show create table g19
+=> RS g19|CREATE TABLE `g19` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  `f2` int GENERATED ALWAYS AS (`a` + 1) VIRTUAL,\n  `f3` int GENERATED ALWAYS AS (`a` + 1) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## functions_in_generated_columns_and_checks
+set global tidb_enable_check_constraint=1
+create sequence sq
+create sequence s1
+create table t2(a int, g varchar(10) as (char(a)))
+insert into t2(a) values(65)
+select * from t2
+=> RS 65|A
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` int DEFAULT NULL,\n  `g` varchar(10) GENERATED ALWAYS AS (char_func(`a`, null)) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table t3(a int, g varchar(10) as (char(a,66)))
+insert into t3(a) values(65)
+select * from t3
+=> RS 65|AB
+create table t4(a int, g varchar(10) as (char(a using utf8mb4)))
+insert into t4(a) values(65)
+select * from t4
+=> RS 65|A
+create table t6(a int, check(char(a)='A'))
+insert into t6 values(65)
+insert into t6 values(66)
+=> ERR 3819 Check constraint 't6_chk_1' is violated.
+show create table t6
+=> RS t6|CREATE TABLE `t6` (\n  `a` int DEFAULT NULL,\n  CONSTRAINT `t6_chk_1` CHECK ((char_func(`a`, null) = _utf8mb4'A'))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table t7 (s json, g bigint as (json_sum_crc32(s as unsigned array)))
+insert into t7(s) values('[1,2]')
+select * from t7
+=> RS [1, 2]|2662510020
+show create table t7
+=> RS t7|CREATE TABLE `t7` (\n  `s` json DEFAULT NULL,\n  `g` bigint GENERATED ALWAYS AS (json_sum_crc32(`s` as unsigned array)) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table t8 (a int, g bigint as (nextval(sq)))
+insert into t8(a) values(1)
+select * from t8
+=> RS 1|2
+show create table t8
+=> RS t8|CREATE TABLE `t8` (\n  `a` int DEFAULT NULL,\n  `g` bigint GENERATED ALWAYS AS (nextval(`sq`)) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table t9 (a int, g bigint as (lastval(sq)))
+create table t10 (a int, g bigint as (nextval(nosuch)))
+create table t11 (a int, key ((char(a))))
+=> ERR 8200 Unsupported creating expression index containing unsafe functions without allow-expression-index in config
+insert into t11 values(65)
+=> ERR 1146 Table 'test.t11' doesn't exist
+select * from t11 where char(a)='A'
+=> ERR 1146 Table 'test.t11' doesn't exist
+create table t12 (a int, key ((nextval(sq))))
+=> ERR 8200 Unsupported creating expression index containing unsafe functions without allow-expression-index in config
+create table t13 (a int, check(nextval(sq)>0))
+alter table t2 add column h varchar(10) as (char(a+1))
+select * from t2
+=> RS 65|A|B
+create table t14(a int, g varchar(10) as (char()))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near ")))" 
+create table t15(a int, g varchar(10) as (char(a using nosuch)))
+=> ERR 1115 Unknown character set: 'nosuch'
+select char(a),char(a,66) from t2
+=> RS A|AB
+## check_constraint_expression_errors
+set global tidb_enable_check_constraint=1
+create table u1 (a int, check(values(a)>1))
+=> ERR 1105 planCtx is required when rewriting node: '*ast.ValuesExpr'
+create table u3 (a int, v varchar(20), s json, dt datetime)
+alter table u3 add constraint c6 check(values(a)>1)
+=> ERR 1105 planCtx is required when rewriting node: '*ast.ValuesExpr'
+create table u4 (a int, check(nosuchfn(a)=1))
+=> ERR 1305 FUNCTION test.nosuchfn does not exist
+create table u4 (a int, dt datetime, check(to_char(dt,'yyyy')='1'))
+=> ERR 1305 FUNCTION test.to_char does not exist
+create table u4 (a int, check(json_extract(a,'$.x') is null))
+=> ERR 3146 Invalid data type for JSON data in argument 1 to function json_extract; a JSON string or JSON type is required.
+create table u4 (a int, check(a>1 collate utf8mb4_bin))
+=> ERR 1253 COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'binary'
+create table u4 (a int, check(tidb_row_checksum()='a'))
+=> ERR 1235 FUNCTION tidb_row_checksum can only be used as a select field in a fast point plan
+create table u4 (a int, s json, check(cast(s as signed array)))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create table u4 (a int, s json, check(1 member of (cast(s as signed array))))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create table d2(a int, c varchar(20), check ((a collate utf8mb4_bin)=c))
+=> ERR 1253 COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'binary'
+create table d2(a int, check (sum(a)>1))
+=> ERR 1105 planCtx is required when rewriting node: '*ast.AggregateFuncExpr'
+create table d2(a int, check (grouping(a)>1))
+=> ERR 1105 planCtx is required when rewriting node: '*ast.FuncCallExpr', grouping function requires plan context
+create table d2(a int, check (count(*)>1))
+=> ERR 1105 planCtx is required when rewriting node: '*ast.AggregateFuncExpr'
+create table d2(a int, check (row_number() over ()>1))
+=> ERR 1105 planCtx is required when rewriting node: '*ast.WindowFuncExpr'
+create table d2(a int, check ((select 1)>1))
+=> ERR 3815 An expression of a check constraint 'd2_chk_1' contains disallowed function.
+create table d2(a int, check (exists(select 1)))
+=> ERR 3815 An expression of a check constraint 'd2_chk_1' contains disallowed function.
+create table d2(a int, check (a in (select 1)))
+=> ERR 3815 An expression of a check constraint 'd2_chk_1' contains disallowed function.
+create table d2(a int, check (a > any (select 1)))
+=> ERR 3815 An expression of a check constraint 'd2_chk_1' contains disallowed function.
+create table d2(a int, check (@a>1))
+=> ERR 3816 An expression of a check constraint 'd2_chk_1' cannot refer to a user or system variable.
+create table d2(a int, check (@@sql_mode='a'))
+=> ERR 3816 An expression of a check constraint 'd2_chk_1' cannot refer to a user or system variable.
+create table d2(a int, check (now()>a))
+=> ERR 3814 An expression of a check constraint 'd2_chk_1' contains disallowed function: now.
+create table d2(a int, check (rand()>a))
+=> ERR 3814 An expression of a check constraint 'd2_chk_1' contains disallowed function: rand.
+create table d2(a int, check (nosuch>1))
+=> ERR 3820 Check constraint 'd2_chk_1' refers to non-existing column 'nosuch'.
+create table d2(a int, check ((a,1)=(1,1)))
+create table d2(a int, check ((a,1)=1))
+=> ERR 1241 Operand should contain 2 column(s)
+create table d2(a int, check (a+1))
+=> ERR 3812 An expression of non-boolean type specified to a check constraint 'd2_chk_1'.
+create table d2(a int, check (abs(a,1)>1))
+=> ERR 1582 Incorrect parameter count in the call to native function 'abs'
+create table d3(a int, check (default(a)>1))
+=> ERR 3814 An expression of a check constraint 'd3_chk_1' contains disallowed function: default.
+create table d4(a int, check (default(nosuch)>1))
+=> ERR 3814 An expression of a check constraint 'd4_chk_1' contains disallowed function: default.
+alter table u3 add check (nosuchfn(a)=1)
+=> ERR 1305 FUNCTION test.nosuchfn does not exist
+alter table u3 add check (a>1 collate utf8mb4_bin)
+=> ERR 1253 COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'binary'
+alter table u3 add check (sum(a)>1)
+=> ERR 1105 planCtx is required when rewriting node: '*ast.AggregateFuncExpr'
+alter table u3 add column z int check (sum(z)>1)
+## long_varchar_columns_and_comments
+create table t(id int primary key, b varchar(10), key(b))
+alter table t add column z varchar(70000)
+=> ERR 1074 Column length too big for column 'z' (max = 16383); use BLOB or TEXT instead
+alter table t add column z varchar(20000) charset utf8mb4
+=> ERR 1074 Column length too big for column 'z' (max = 16383); use BLOB or TEXT instead
+alter table t add column z varchar(70000) charset latin1
+=> ERR 1074 Column length too big for column 'z' (max = 65535); use BLOB or TEXT instead
+alter table t add column z varchar(70000) charset gbk
+=> ERR 1074 Column length too big for column 'z' (max = 32767); use BLOB or TEXT instead
+alter table t add column z char(300)
+=> ERR 1074 Column length too big for column 'z' (max = 255); use BLOB or TEXT instead
+alter table t add column z varbinary(70000)
+=> ERR 1074 Column length too big for column 'z' (max = 65535); use BLOB or TEXT instead
+alter table t modify b varchar(70000)
+=> ERR 1074 Column length too big for column 'b' (max = 16383); use BLOB or TEXT instead
+alter table t modify id varchar(70000)
+=> ERR 1074 Column length too big for column 'id' (max = 16383); use BLOB or TEXT instead
+alter table t change b b varchar(70000) charset latin1
+=> ERR 1074 Column length too big for column 'b' (max = 65535); use BLOB or TEXT instead
+create table t1(z varchar(70000))
+=> ERR 1074 Column length too big for column 'z' (max = 16383); use BLOB or TEXT instead
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `b` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,\n  KEY `b` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table tx(id int primary key, b varchar(10))
+alter table tx modify b varchar(70000)
+=> ERR 1074 Column length too big for column 'b' (max = 16383); use BLOB or TEXT instead
+set sql_mode=''
+alter table t add column z varchar(70000)
+show warnings
+=> RS Warning|1246|Converting column 'z' from VARCHAR to TEXT
+alter table tx modify b varchar(70000)
+show warnings
+=> RS Warning|1246|Converting column 'b' from VARCHAR to TEXT
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `b` varchar(10) DEFAULT NULL,\n  `z` mediumtext DEFAULT NULL,\n  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,\n  KEY `b` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+set @c=1
+set sql_mode=default
+## refused_modifications_of_binary_values
+create table bb(a int primary key,x varbinary(10),y bit(16),v blob,c varchar(10))
+insert into bb values(1,x'ff41fe',b'0100000101000010',x'e4ff','ab')
+alter table bb modify column x varbinary(2)
+=> ERR 1265 Data truncated for column 'x', value is '�A�'
+alter table bb modify column y bit(8)
+=> ERR 1265 Data truncated for column 'y', value is 'AB'
+alter table bb modify column v json
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+alter table bb modify column c json
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+alter table bb modify column c int
+=> ERR 1292 Truncated incorrect DOUBLE value: 'ab'
+alter table bb modify column c datetime
+=> ERR 1292 Incorrect datetime value: 'ab'
+alter table bb modify column c date
+=> ERR 1292 Incorrect date value: 'ab'
+alter table bb modify column c time
+=> ERR 1292 Truncated incorrect time value: 'ab'
+alter table bb modify column c year
+=> ERR 1292 Truncated incorrect DOUBLE value: 'ab'
+alter table bb modify column c varchar(1)
+=> ERR 1265 Data truncated for column 'c', value is 'ab'
+alter table bb modify column c decimal(5,2)
+=> ERR 1292 Truncated incorrect DECIMAL value: 'ab'
+alter table bb modify column c double
+=> ERR 1292 Truncated incorrect DOUBLE value: 'ab'
+alter table bb modify column c enum('x')
+=> ERR 1265 Data truncated for column 'c', value is 'ab'
+alter table bb modify column c set('x')
+=> ERR 1265 Data truncated for column 'c', value is 'ab'
+alter table bb modify column c bit(4)
+=> ERR 8200 Unsupported modify column: change from original type varchar(10) to bit(4) is currently unsupported yet
+alter table bb modify column v int
+=> ERR 1292 Truncated incorrect DOUBLE value: '��'
+select a,hex(x),y+0,hex(v),c from bb
+=> RS 1|FF41FE|16706|E4FF|ab
+## comments_cut_inside_a_character
+set sql_mode=''
+create table c1(a int comment 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx汉y', b int, key kb(b) comment 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx汉y') comment='xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx汉y'
+select hex(right(column_comment,6)) from information_schema.columns where table_schema='test' and table_name='c1' and column_name='a'
+=> RS 78787878EFBFBDEFBFBD
+select hex(right(index_comment,6)) from information_schema.statistics where table_schema='test' and table_name='c1'
+=> RS 78787878EFBFBDEFBFBD
+select hex(right(table_comment,6)) from information_schema.tables where table_schema='test' and table_name='c1'
+=> RS 78787878EFBFBDEFBFBD

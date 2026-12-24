@@ -114,7 +114,7 @@ impl BaseKVEncoder {
             meta,
             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
         )
-        .map_err(EncodeError::Other)?
+        .map_err(|error| EncodeError::Other(error.message))?
         .with_new_collation_mode(use_new_collation);
         let mut session = Session::new(&config.session_options);
         session.ctx = session.ctx.clone().with_new_collation(use_new_collation);

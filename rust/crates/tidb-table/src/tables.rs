@@ -2377,7 +2377,7 @@ impl TableCommon {
                 KvTableError::CheckConstraint {
                     name: name.to_owned(),
                     detail: format!("{error:?}"),
-                    eval: None,
+                    eval: Some(error),
                 }
             })?;
         if let Some(missing) = resolver.missing_name() {

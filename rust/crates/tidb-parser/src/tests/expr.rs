@@ -808,10 +808,8 @@ fn char_func() {
         r("select c0 from t0 where char(204355900)"),
         "SELECT `c0` FROM `t0` WHERE CHAR_FUNC(204355900, NULL)"
     );
-    // `CHAR()` with ZERO arguments is a real, EARLIER short-circuit in
-    // real TiDB's own `parseScalarFuncCall` — the name stays `CHAR`
-    // (not renamed to `CHAR_FUNC`) and no `NULL` sentinel is appended.
-    assert_eq!(r("select char()"), "SELECT CHAR()");
+    // `ExpressionList` holds at least one expression.
+    assert!(crate::parse("select char()").is_err());
     // The desugared name itself, typed directly by a user, is an
     // ordinary function call with no extra sentinel appended.
     assert_eq!(r("select char_func(97, 100)"), "SELECT CHAR_FUNC(97, 100)");

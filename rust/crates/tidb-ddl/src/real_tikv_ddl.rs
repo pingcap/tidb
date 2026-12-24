@@ -1052,7 +1052,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
             &opener, &mut job_w, &mut schema_state, timeout, job_done, notifier,
             backfiller, schema_sync, check_owner, wait_retry, &reorg_slot,
         );
-        match result {
+        let sync_failed = match result {
             Ok(()) if job_w.job.as_ref().unwrap().read().in_final_state() => {
                 // Go InFinalState also includes PAUSED: release this worker,
                 // retaining the active row for an explicit resume.
@@ -1062,15 +1062,24 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
                     PersistedDdlJobOutcome::Finished
                 });
             }
-            Ok(()) => {}
+            Ok(()) => false,
             Err(error) => {
+                let sync_failed = matches!(error, ClusterDdlError::SchemaSync(_));
                 tidb_ddl_logutil::ddl_logger().info(
                     "transit one job step and wait sync failed", &[zap_error(error)],
                 );
+                sync_failed
             }
-        }
+        };
         if !refresh_delivered_job(backfiller, &mut job_w, check_owner, wait_retry)? {
             return Ok(PersistedDdlJobOutcome::Finished);
+        }
+        if sync_failed {
+            // Go's wait for the other servers blocks while one cannot load
+            // the new version; here it reports the failure, so the next try
+            // waits.
+            wait_retry(crate::worker::get_wait_time_when_error_occurred())
+                .map_err(ClusterDdlError::SchemaSync)?;
         }
         if job_w
             .job

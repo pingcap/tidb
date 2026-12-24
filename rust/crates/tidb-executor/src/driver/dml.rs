@@ -1218,10 +1218,8 @@ fn run_insert_rows(
         // otherwise cannot tell apart.
         let mut auto_rows: Vec<(usize, bool)> = Vec::new();
         let mut auto_random_rows: Vec<(usize, bool)> = Vec::new();
-        // Per column of the row being built: whether it has a value, and
-        // whether that value is already cast.
+        // Per column of the row being built: whether it has a value.
         let mut assigned = vec![false; column_list.len()];
-        let mut cast_done = vec![false; column_list.len()];
         let mut new_rows: Vec<Vec<Datum>> = Vec::with_capacity(row_count);
         // Go `buildValuesListOfInsert` checks arity in two steps: the FIRST row
         // against the target columns, and every later row against the one before
@@ -1262,7 +1260,6 @@ fn run_insert_rows(
             // Go `evalRow` and `getRow` cast each value as it is produced, in the
             // statement's column order; the cast value is what a later
             // expression of the row reads.
-            cast_done.fill(false);
             for (position, &offset) in target_offsets.iter().enumerate().take(width) {
                 let value = match source_rows.as_ref() {
                     Some(_) if load_row.is_some() => load_row.as_ref().unwrap()[position].clone(),
@@ -1302,16 +1299,16 @@ fn run_insert_rows(
                     // the duplicate-key error group
                     // (`HandleErrorWithAlias(kv.ErrKeyExists, ...)`), a warning
                     // under IGNORE and in a LOAD DATA that is not restrictive;
-                    // the value stays the failed conversion's zero datum.
+                    // the row keeps the value the failed conversion returned.
                     Err(error) if lenient => {
-                        let rendered = error.to_mysql_error();
+                        let (rendered, value) = error.into_error_and_value();
                         ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
                 tidb_context::WarningLevel::Warning,
                 rendered.code,
                 rendered.message.clone(),
                 rendered.identity,
             ));
-                        Datum::Null
+                        value
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -1320,7 +1317,6 @@ fn run_insert_rows(
                 }
                 row[offset] = value;
                 assigned[offset] = true;
-                cast_done[offset] = true;
             }
             // Go fills the auto-increment column before the default and NOT NULL
             // rules run, so an omitted auto column never looks like a missing
@@ -1331,7 +1327,7 @@ fn run_insert_rows(
                 // NOT NULL check, so a NULL here is never a bad-null error.
                 let supplied = assigned[offset] && row[offset] != Datum::Null;
                 if !supplied {
-                    row[offset] = Datum::Int(0);
+                    row[offset] = crate::bad_null::get_zero_value(&column_meta[offset].field_type);
                 }
                 assigned[offset] = true;
                 auto_rows.push((new_rows.len(), supplied));
@@ -1341,7 +1337,7 @@ fn run_insert_rows(
             if let Some(offset) = auto_random_offset.and_then(visible_position) {
                 let supplied = assigned[offset] && row[offset] != Datum::Null;
                 if !supplied {
-                    row[offset] = Datum::Int(0);
+                    row[offset] = crate::bad_null::get_zero_value(&column_meta[offset].field_type);
                 }
                 assigned[offset] = true;
                 auto_random_rows.push((new_rows.len(), supplied));
@@ -1364,6 +1360,8 @@ fn run_insert_rows(
             // then 1364-for-b. The statement's own values were cast in
             // `evalRow` before this, which is why their truncation warnings
             // (1406) precede every constraint warning (oracle-captured order).
+            // A default has its column's type already and is stored as it is:
+            // a zero date an older sql_mode let in raises nothing here.
             for offset in 0..row.len() {
                 if offset < column_list.len() && !assigned[offset] {
                     let cacheable = cache_defaults
@@ -1374,42 +1372,29 @@ fn run_insert_rows(
                         );
                     row[offset] = match &default_cache[offset] {
                         Some(value) if cacheable => value.clone(),
-                        _ => {
-                            let value =
-                                column_default(&column_meta, offset, ctx, eval_chunk.get_row(0))?;
-                            if cacheable {
-                                default_cache[offset] = Some(value.clone());
+                        _ => match column_default(&column_meta, offset, ctx, eval_chunk.get_row(0)) {
+                            Ok(value) => {
+                                if cacheable {
+                                    default_cache[offset] = Some(value.clone());
+                                }
+                                value
                             }
-                            value
-                        }
+                            // Go `fillColValue`: `handleErr` keeps the NULL
+                            // beside the ignored error.
+                            Err(error) if lenient => {
+                                let rendered = error.to_mysql_error();
+                                ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+                                    tidb_context::WarningLevel::Warning,
+                                    rendered.code,
+                                    rendered.message.clone(),
+                                    rendered.identity,
+                                ));
+                                assigned[offset] = true;
+                                Datum::Null
+                            }
+                            Err(error) => return Err(error),
+                        },
                     };
-                    // Go `getColDefaultValueFromNil`'s zero value for a NOT NULL
-                    // column without a default is final: `fillColValue` stores
-                    // it uncast (only a stored default goes through `CastValue`,
-                    // inside `GetColDefaultValue`), so a zero DATETIME raises no
-                    // 1292 beside its 1364.
-                    if column_meta[offset].default_value.is_none() && column_meta[offset].not_null {
-                        cast_done[offset] = true;
-                    }
-                }
-                // Cast what the row filled in (a default or the auto-increment
-                // marker); the statement's own values were cast already. The
-                // row is one wider than the table when the statement wrote
-                // `_tidb_rowid`: Go gives that slot a synthetic column built
-                // from `NewExtraHandleColInfo()`, cast as its `TypeLonglong`.
-                if !cast_done[offset] {
-                    let (field_type, name) = (
-                        &column_meta[offset].field_type,
-                        column_meta[offset].name.original(),
-                    );
-                    row[offset] = cast_value_for_column(
-                        std::mem::replace(&mut row[offset], Datum::Null),
-                        field_type,
-                        name,
-                        first_value_row + new_rows.len(),
-                        ctx,
-                        lenient,
-                    )?;
                 }
                 // Go `Column.HandleBadNull`: an explicit NULL in a NOT NULL
                 // column is ErrColumnCantNull, a different error from omitting a

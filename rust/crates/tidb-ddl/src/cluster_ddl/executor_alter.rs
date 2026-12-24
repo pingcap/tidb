@@ -454,13 +454,17 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             column,
             position,
         } => {
-            let [old] = old_name.as_slice() else {
-                return Err(DdlAdmissionError::plain(
-                    "CHANGE COLUMN takes an unqualified source column name here",
-                )
-                .into());
-            };
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
+            let Some((old, old_qualifier)) = old_name.split_last() else {
+                return Err(DdlAdmissionError::plain("CHANGE COLUMN names no column").into());
+            };
+            tidb_ddl_build::column_changes::check_change_column_qualifiers(
+                &column.qualifier,
+                old_qualifier,
+                &schema,
+                &table,
+            )
+            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
             return modify_column::modify_column_with_info(
                 snapshot,
                 catalog,

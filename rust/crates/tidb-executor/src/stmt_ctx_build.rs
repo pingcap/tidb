@@ -986,6 +986,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .session_vars()
                 .get_system("time_zone")
                 .unwrap_or_else(|_| defaults.time_zone_var.clone()),
+            server_charset: self
+                .session_vars()
+                .get_system("character_set_server")
+                .unwrap_or_else(|_| defaults.server_charset.clone()),
+            server_collation: self
+                .session_vars()
+                .get_system("collation_server")
+                .unwrap_or_else(|_| defaults.server_collation.clone()),
             mview_execution: tidb_variable::mview_execution::MViewExecutionSessionVars::capture(|name| {
                 self.session_vars().get_system(name).ok()
             }),

@@ -1310,8 +1310,7 @@ fn table_with_plan_index<'a>(
     let Some(hypo) = ctx.hypo_indexes().and_then(|hypo| hypo.index_by_id(index_id)) else {
         return Ok(table);
     };
-    let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_columns())
-        .map_err(DriverError::unsupported)?;
+    let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_columns())?;
     Arc::make_mut(table.to_mut()).add_index(index, false);
     Ok(table)
 }

@@ -734,6 +734,7 @@ fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
         &names,
         &types,
         &SessionTimeZone::default(),
+        &|_, _| Ok(Datum::Null),
     )
     .expect("the generation expression resolves");
     let generated = &mut std::sync::Arc::make_mut(&mut harness.tables_mut()[0].columns)[1];

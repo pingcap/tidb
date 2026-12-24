@@ -2732,6 +2732,7 @@ mod schema_sync_tests {
             waits: Mutex::new(Vec::new()),
             cleaned: Mutex::new(Vec::new()),
         };
+        let retry_waits = std::sync::atomic::AtomicUsize::new(0);
         let run = |id,
                    notifier: Option<&dyn SchemaVersionNotifier>,
                    check: &(dyn Fn() -> Result<(), String> + Sync)| {
@@ -2744,7 +2745,10 @@ mod schema_sync_tests {
                 &test_backfiller(&opener),
                 &barrier,
                 check,
-                &|_| panic!("this job must not wait after an action error"),
+                &|_| {
+                    retry_waits.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
             )
         };
         let before = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
@@ -2769,7 +2773,13 @@ mod schema_sync_tests {
             load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap()[0].state,
             JobState::QUEUEING
         );
+        assert_eq!(retry_waits.load(Ordering::Relaxed), 0);
         assert!(run(500, Some(&FailedNotifier), &|| Ok(())).is_err());
+        assert_eq!(
+            retry_waits.load(Ordering::Relaxed),
+            1,
+            "a step whose schema version was not synchronized waits before the next try"
+        );
         // The attempt that lost ownership before committing had generated
         // its version in a transaction of its own (Go `setSchemaVersion`),
         // so the committed step takes the next one.
@@ -4855,7 +4865,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     ids: &ids,
                 },
             )
-            .map_err(exchange_validation_internal)?
+            .map_err(LockSqlError::from)?
             .with_new_collation_mode(tidb_datatype::new_collation_enabled());
             return table
                 .reorg_partition_batch(
@@ -5061,7 +5071,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
     ) -> Result<(), LockSqlError> {
         let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
         let mut probe = cluster_table(table, &AutoIdSource::Unavailable)
-            .map_err(exchange_validation_internal)?;
+            .map_err(LockSqlError::from)?;
         probe.enable_cache(&mut storage).map_err(|error| {
             let error = match error {
                 tidb_table::tables::KvTableError::Mysql(error) => error,
@@ -5141,7 +5151,7 @@ fn reorg_table(
         }
     }
     Ok(cluster_table(&info, &AutoIdSource::Unavailable)
-        .map_err(exchange_validation_internal)?
+        .map_err(LockSqlError::from)?
         .with_new_collation_mode(tidb_datatype::new_collation_enabled()))
 }
 

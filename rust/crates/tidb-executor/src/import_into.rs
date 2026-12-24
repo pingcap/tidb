@@ -302,8 +302,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let table = tidb_table::table_from_meta::table_from_meta(
             &table_info,
             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-        )
-        .map_err(other)?
+        )?
         .with_new_collation_mode(new_collate);
         let mut controller = LoadDataController::new(import_plan, table, ASTArgs::from_import_plan(plan))?;
         if from_select {

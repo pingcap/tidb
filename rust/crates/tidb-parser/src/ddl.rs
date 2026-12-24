@@ -1576,7 +1576,12 @@ impl<'sql> Parser<'sql> {
                     self.advance();
                 }
                 let if_exists = self.parse_if_exists()?;
-                let name = self.parse_ident_like_name()?;
+                // A `ColumnName`, of which DDL reads the last part only.
+                let name = self
+                    .parse_column_name_path()?
+                    .last()
+                    .expect("a column name has a part")
+                    .to_string();
                 // MySQL's optional RESTRICT/CASCADE suffix is accepted by
                 // Go and intentionally omitted by AlterTableSpec.Restore.
                 if self.is_kw(kw::RESTRICT) || self.is_kw(kw::CASCADE) {

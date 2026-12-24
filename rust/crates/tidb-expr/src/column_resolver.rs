@@ -97,6 +97,13 @@ pub trait MatchAgainstPlanCtx {
 /// schema/name resolution Go's `expression_rewriter` performs against the
 /// plan's schema (`resolveColumn`).
 pub trait ColumnResolver {
+    /// Go `er.planCtx != nil`: whether the expression is rewritten for a
+    /// plan. A table's own expressions are built without one, and refuse the
+    /// nodes that need it (`requirePlanCtx`).
+    fn has_plan_ctx(&self) -> bool {
+        true
+    }
+
     /// Go `er.planCtx` for a MATCH AGAINST; a rewrite outside the planner
     /// has none.
     fn match_against_plan_ctx(&self) -> Option<&dyn MatchAgainstPlanCtx> {
@@ -374,6 +381,9 @@ pub trait ColumnResolver {
 // Keep a borrowed resolver's complete context, including trait objects, when
 // passing it through the rewriter's statically dispatched recursive helpers.
 impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
+    fn has_plan_ctx(&self) -> bool {
+        (**self).has_plan_ctx()
+    }
     fn match_against_plan_ctx(&self) -> Option<&dyn MatchAgainstPlanCtx> {
         (**self).match_against_plan_ctx()
     }

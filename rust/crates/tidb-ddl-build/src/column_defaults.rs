@@ -104,6 +104,17 @@ pub fn check_column_default_value(
             ));
         }
     }
+    if !value.is_null() && field_type.code() == FieldTypeCode::Bit {
+        let bits = tidb_datatype::BinaryLiteral::from(value.sql_bytes().unwrap_or_default());
+        let number = bits.to_int();
+        let width = field_type.flen();
+        if number.is_truncated() || (width < 64 && number.value() >= 1 << width) {
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE
+                    .gen_with_stack_by_args(&[column.to_owned().into()]),
+            ));
+        }
+    }
     if value.is_null()
         || !matches!(
             field_type.code(),
@@ -310,7 +321,9 @@ pub fn get_default_value(
             // Go `GetTimeValue`: a value `ParseTime` refuses is an invalid
             // default, while the truncation `parseDatetime` appends directly
             // (`'2020-03-27 20:20:20 123456'` has a seventh part) is the
-            // statement's warning and the default is kept.
+            // statement's warning and the default is kept. A TIME goes through
+            // `ConvertTo`, whose own error is the statement's.
+            let duration = field_type.code() == tidb_datatype::FieldTypeCode::Duration;
             #[derive(Default)]
             struct Warnings(std::cell::RefCell<Vec<tidb_terror::TerrorError>>);
             impl tidb_context::ConversionWarningAppender for Warnings {
@@ -327,8 +340,8 @@ pub fn get_default_value(
             let converted = value
                 .convert_to_in_context(field_type, &context, zone)
                 .map_err(|_| invalid())?;
-            if converted.error.is_some() {
-                return Err(invalid());
+            if let Some(error) = converted.error {
+                return Err(if duration { MysqlError::from_terror(&error) } else { invalid() });
             }
             if let Some(ctx) = ctx {
                 for warning in warnings.0.into_inner() {

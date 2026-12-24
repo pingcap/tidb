@@ -1814,6 +1814,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
             &names,
             &types,
             SessionTimeZone::utc_ref(),
+            &|_, _| Ok(tidb_datatype::Datum::Null),
         )
         .unwrap(),
     );

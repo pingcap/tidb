@@ -115,7 +115,7 @@ fn show_restored_create_table(
         table,
         &tidb_table::table_from_meta::AutoIdSource::Unavailable,
     )
-    .map_err(query_error)?;
+    .map_err(|error| query_error(error.message))?;
     let text = crate::show::create::construct_result_of_show_create_table(
         db_name,
         table.name.original(),

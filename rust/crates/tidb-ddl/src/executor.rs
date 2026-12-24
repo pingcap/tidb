@@ -577,7 +577,7 @@ pub fn create_schema<E: ExecutorStore>(
     options: &[tidb_ast::DatabaseOption],
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
-    let (charset, collate) = crate::cluster_ddl::database_charset_collation(options)
+    let (charset, collate) = crate::cluster_ddl::database_charset_collation(options, context)
         .map_err(|error| SqlQueryError::from(error.to_mysql_error()))?;
     let policy = options.iter().rev().find_map(|option| match option {
         tidb_ast::DatabaseOption::PlacementPolicy(policy) => Some(policy.as_str()),
