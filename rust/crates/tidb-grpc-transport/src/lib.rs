@@ -24,7 +24,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use rustls::pki_types::ServerName;
 use tidb_goruntime::proc::{self, TcpStream, WorkerSleep};
 use tikv_client::go::grpc_stream::RawStream;
 use tikv_client::go::transport::{self, Channel, Settings, Tls, Transport};
-use tokio::sync::Mutex;
+use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 use tonic::{body::Body, Status};
 
@@ -281,25 +281,49 @@ async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<()
     .await
 }
 
+/// A dial's outcome, `None` while it runs.
+type Dialed = Option<Result<Connection, Status>>;
+
 struct Slot {
-    dialer: Dialer,
-    /// None until a lazy slot's first call dials it.
-    connection: Mutex<Option<Connection>>,
+    dialer: Arc<Dialer>,
+    /// The last dial, `None` until a lazy slot's first call.
+    dial: Mutex<Option<watch::Receiver<Dialed>>>,
 }
 
 impl Slot {
     /// The open connection's request half, dialing when there is none yet or
     /// the last one has ended.
     async fn sender(&self) -> Result<h2::client::SendRequest<Bytes>, Status> {
-        let sender = {
-            let mut connection = self.connection.lock().await;
-            let connection = match &mut *connection {
-                Some(open) if !open.ended.load(Ordering::Acquire) => open,
-                slot => slot.insert(self.dialer.dial().await?),
-            };
-            connection.sender.clone()
+        let sender = match self.connection() {
+            Ok(open) => open.sender,
+            Err(mut dialing) => match &*dialing.wait_for(Option::is_some).await.map_err(unavailable)? {
+                Some(Ok(open)) => open.sender.clone(),
+                Some(Err(status)) => return Err(status.clone()),
+                None => unreachable!("wait_for answered an unfinished dial"),
+            },
         };
         sender.ready().await.map_err(unavailable)
+    }
+
+    /// The open connection, or the dial to wait for: grpc-go's `addrConn`
+    /// dials in a goroutine of its own, and every call blocked on it goes on
+    /// when it is done. No call waits for another one to run.
+    fn connection(&self) -> Result<Connection, watch::Receiver<Dialed>> {
+        let mut dial = self.dial.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = &*dial {
+            match &*last.borrow() {
+                Some(Ok(open)) if !open.ended.load(Ordering::Acquire) => return Ok(open.clone()),
+                None if last.has_changed().is_ok() => return Err(last.clone()),
+                _ => {}
+            }
+        }
+        let (done, dialing) = watch::channel(None);
+        let dialer = Arc::clone(&self.dialer);
+        proc::spawn_io(async move {
+            let _ = done.send(Some(dialer.dial().await));
+        });
+        *dial = Some(dialing.clone());
+        Err(dialing)
     }
 
     /// The request as sent: the connection's scheme and authority, tonic's
@@ -380,15 +404,15 @@ fn grpc_timeout(req: &Request<Body>) -> Option<Duration> {
 /// A connection dialed now: TiKV's (client-go `NewRPCClient`).
 pub async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
     let dialer = dialer(settings)?;
-    let connection = Mutex::new(Some(dialer.dial().await?));
-    Ok(channel(Slot { dialer, connection }))
+    let (_, dialed) = watch::channel(Some(Ok(dialer.dial().await?)));
+    Ok(channel(Slot { dialer: Arc::new(dialer), dial: Mutex::new(Some(dialed)) }))
 }
 
 /// A connection its first call dials (grpc-go's non-blocking dial): the PD
 /// client's. Bad TLS material fails each call, as a dial would.
 pub fn connect_lazy(settings: Settings) -> Channel {
     match dialer(settings) {
-        Ok(dialer) => channel(Slot { dialer, connection: Mutex::new(None) }),
+        Ok(dialer) => channel(Slot { dialer: Arc::new(dialer), dial: Mutex::new(None) }),
         Err(error) => {
             let status = Status::unavailable(error.to_string());
             Channel::Shared(Arc::new(move |_| {
