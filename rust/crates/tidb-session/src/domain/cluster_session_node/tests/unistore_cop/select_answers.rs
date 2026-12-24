@@ -19,6 +19,9 @@ use super::sql_kit::*;
 
 go_answers! { "select_answers_go.txt":
     a_filter_above_a_scalar_aggregate,
+    /// A partition holding rows of other partitions' keys (EXCHANGE PARTITION
+    /// WITHOUT VALIDATION) returns only the keys that route to it.
+    batch_point_get_of_one_partition,
     batch_point_get_order,
     cached_merge_sort_ranges,
     cached_multi_valued_index,
@@ -33,6 +36,8 @@ go_answers! { "select_answers_go.txt":
     json_join_keys,
     lateral_aggregates_keep_outer_rows,
     like_keeps_its_column,
+    /// An order hint refuses scans, never a point get.
+    order_hint_on_a_point_get,
     outer_join_filter_uses_the_session,
     static_partition_index_merge,
     trim_of_null,
@@ -40,4 +45,21 @@ go_answers! { "select_answers_go.txt":
     window_alias_in_having,
     window_columns_of_two_tables,
     year_against_a_date,
+}
+
+/// Go preloads the masking policies of a schema version, through that version,
+/// before sessions see it. Without them `tryPointGetPlan` gives way to normal
+/// planning (`masking policy cache requires normal planning`), so a plan could
+/// change right after any DDL.
+#[test]
+fn a_ddl_leaves_the_fast_plan_available() {
+    let (stack, _users) = super::cop_backed_stack();
+    let mut tk = session(&stack, 911);
+    let catalog = &stack.factory.catalog;
+    for i in 0..3 {
+        let started = std::time::Instant::now();
+        exec_all(&mut tk, &[&format!("create table t{i}(a int primary key)")]);
+        assert!(catalog.get_latest().masking_policies_loaded(), "t{i}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "the preload ran out of its budget");
+    }
 }

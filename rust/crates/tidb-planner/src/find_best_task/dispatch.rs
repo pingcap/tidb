@@ -2399,6 +2399,31 @@ impl OrderMatch {
     }
 }
 
+/// Go `BatchPointGetPlan.PrunePartitionsAndValues` under `SinglePartition`: a
+/// batch over one partition reads only the keys that route to it. The
+/// partition may hold rows of other keys (EXCHANGE PARTITION WITHOUT
+/// VALIDATION), which are not its to return. `offsets` names the key's columns.
+fn ranges_of_single_partition(
+    ds: &tidb_planner_core_operator_logicalop::DataSource,
+    physical_id: i64,
+    mut ranges: tidb_ranger::types::Ranges,
+    ctx: &dyn tidb_exprctx::Columns,
+    offsets: impl FnOnce(&tidb_table::tables::TableCommon) -> Vec<usize>,
+) -> tidb_ranger::types::Ranges {
+    let Some(table) = ds.table.as_ref().filter(|table| physical_id != ds.table_id() && table.partition().is_some()) else {
+        return ranges;
+    };
+    let offsets = offsets(table);
+    let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
+    ranges.retain(|range| {
+        for (offset, value) in offsets.iter().zip(&range.low_val) {
+            row[*offset] = value.clone();
+        }
+        table.row_partition_route(&row, ctx).is_some_and(|(_, id)| id == physical_id)
+    });
+    ranges
+}
+
 /// Go `matchProperty`'s sort-item walk over `idxCols` (Cases 1-4) and the
 /// `GroupRangesByCols` group cap. `columns` carries each column with its
 /// prefix length, `fixed` the columns an equality condition pins (Go
@@ -4153,11 +4178,10 @@ fn find_best_task_4_logical_data_source_paths(
                     // prefix order required by the executor.
                     continue 'paths;
                 }
-                if (!ordered && path.force_keep_order)
-                    || (ordered && path.force_no_keep_order)
-                {
-                    continue 'paths;
-                }
+                // Go `convertToTableScan` refuses a scan against an order
+                // hint; `convertToPointGet`, tried first, does not look at it.
+                let order_refused = (!ordered && path.force_keep_order)
+                    || (ordered && path.force_no_keep_order);
                 // Go `getBestIndexJoinInnerTaskByProp` builds the inner cop task
                 // whatever single/multi-read kind the parent asked for; only a
                 // root request converts it afterwards.
@@ -4487,7 +4511,16 @@ fn find_best_task_4_logical_data_source_paths(
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
                             index_id: None,
                             access_cols: Some(ds.table_columns.clone()),
-                            ranges: ranges.into_inner(),
+                            ranges: ranges_of_single_partition(
+                                ds,
+                                explicit_physical_id.unwrap_or(ds.physical_table_id),
+                                ranges.into_inner(),
+                                tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink),
+                                |table| match table.pk_handle_offset() {
+                                    Some(offset) => vec![offset],
+                                    None => table.common_handle_offsets().to_vec(),
+                                },
+                            ),
                             unsigned_handle: handle_type.is_unsigned(),
                             partition_ids: None,
                             partition_names: ds.partition_names.clone(),
@@ -4528,7 +4561,7 @@ fn find_best_task_4_logical_data_source_paths(
                     // (`compareTaskCost(pointGetTask, t)`).
                     break 'table_path Task::Root(root);
                 }
-                if skipped_by_store_hint {
+                if skipped_by_store_hint || order_refused {
                     continue 'paths;
                 }
                 base.base.set_id(ctx.allocator.alloc());
@@ -5121,11 +5154,10 @@ fn find_best_task_4_logical_data_source_paths(
                 {
                     continue 'paths;
                 }
-                if (!keep_order && path.force_keep_order)
-                    || (keep_order && path.force_no_keep_order)
-                {
-                    continue 'paths;
-                }
+                // Go `convertToIndexScan` refuses a scan against an order
+                // hint; `convertToPointGet`, tried first, does not look at it.
+                let order_refused = (!keep_order && path.force_keep_order)
+                    || (keep_order && path.force_no_keep_order);
                 let order_match = if let Some(order_match) = probe_order_match {
                     if order_match.matched() { order_match } else { OrderMatch::NOT_MATCHED }
                 } else if ordered {
@@ -5388,7 +5420,13 @@ fn find_best_task_4_logical_data_source_paths(
                             } else {
                                 ds.table_columns.clone()
                             }),
-                            ranges: ranges.to_vec(),
+                            ranges: ranges_of_single_partition(
+                                ds,
+                                ds.physical_table_id,
+                                ranges.to_vec(),
+                                tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink),
+                                |_| source_index.read().columns.iter_deref().map(|column| column.read().offset as usize).collect(),
+                            ),
                             unsigned_handle: false,
                             partition_ids: None,
                             partition_names: ds.partition_names.clone(),
@@ -5426,7 +5464,7 @@ fn find_best_task_4_logical_data_source_paths(
                     root.set_plan(point);
                     break 'index_path Task::Root(root);
                 }
-                if skipped_by_store_hint {
+                if skipped_by_store_hint || order_refused {
                     continue 'paths;
                 }
                 base.base.set_id(ctx.allocator.alloc());

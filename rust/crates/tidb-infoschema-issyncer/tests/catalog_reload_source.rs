@@ -1594,6 +1594,14 @@ fn test_masking_policy_reorganizing_column_cache() {
     use tidb_infoschema::masking_policy::{MaskingPolicySession, MaskingPolicySessionFactory};
     struct EmptySession;
     impl MaskingPolicySession for EmptySession {
+        fn bind_snapshot(
+            &self,
+            _: u64,
+            _: &tidb_infoschema::SessionExtendedInfoSchema,
+        ) -> Result<(), tidb_terror::MysqlError> {
+            Ok(())
+        }
+
         fn exec_restricted_sql(
             &self,
             _: u64,

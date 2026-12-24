@@ -101,11 +101,10 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 /// built, a schema whose `DBInfo` the previous image already built taken
 /// from it. The domain installs it, as only the domain holds the auto-id
 /// allocators the tables are built over.
-/// Runs on each schema version this cache publishes, with no cache lock held:
-/// Go `Loader.preloadMaskingPolicies` warms the schema there. Go warms it
-/// before publication, inside its loader; this cache's builds hold the
-/// `loading` lock, which the warm-up's snapshot read needs, so it runs right
-/// after publication instead.
+/// Runs on each schema version just before this cache publishes it (Go
+/// `Loader.preloadMaskingPolicies`), so no session sees a version that is not
+/// warm. The `loading` lock is held: what runs here reads through the schema
+/// it is given and must not load one from this cache.
 pub type PublishHook = Box<dyn Fn(&SessionExtendedInfoSchema) + Send + Sync>;
 
 /// Its `bool` is Go `LoadWithTS`'s `isSnapshot`: the image is built for a
@@ -269,7 +268,7 @@ impl InfoCache {
     /// cache holds the start-up schema before the domain, whose sessions the
     /// warm-up runs on, exists. The start-up calls this once it does.
     pub fn warm_latest(&self) {
-        self.after_publish(&self.get_latest());
+        self.warm(&self.get_latest());
     }
 
     fn advance_v2_schema_ts(&self, ts: u64) {
@@ -342,7 +341,7 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
-    fn after_publish(&self, schema: &SessionExtendedInfoSchema) {
+    fn warm(&self, schema: &SessionExtendedInfoSchema) {
         if let Some(hook) = self
             .publish_hook
             .read()
@@ -697,15 +696,13 @@ impl InfoCache {
             .loading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.warm(&schema);
         let mut versions = self
             .historical
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         versions.upsert(Arc::clone(&schema), schema_ts);
-        self.publish(Arc::clone(&schema));
-        drop(versions);
-        drop(_loading);
-        self.after_publish(&schema);
+        self.publish(schema);
     }
 
     /// The historical cache's `upsert`, then publication: admits `catalog` and publishes it unless a newer
@@ -732,6 +729,9 @@ impl InfoCache {
             .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest()), false));
         let version = built.schema_meta_version();
         self.check_old_versions(version);
+        if version >= self.latest_schema_meta_version() {
+            self.warm(&built);
+        }
         // Keep admission, the version check and publication under one lock
         // so concurrent publishers preserve version order.
         let mut versions = self
@@ -750,10 +750,7 @@ impl InfoCache {
         } else {
             versions.insert(Arc::clone(&built), built.schema_commit_ts());
         }
-        self.publish(Arc::clone(&built));
-        drop(versions);
-        drop(_loading);
-        self.after_publish(&built);
+        self.publish(built);
         true
     }
 }
@@ -1173,6 +1170,23 @@ mod tests {
         let historic = cache.get_by_snapshot_ts(70).unwrap();
         assert_eq!(historic.schema_ts(), 70);
         assert_eq!(cache.get_latest().schema_ts(), newer);
+    }
+
+    /// Go `Loader.LoadWithTS` preloads the masking policies before
+    /// `infoCache.Insert`: no session sees a version that is not warm.
+    #[test]
+    fn a_version_is_warmed_before_sessions_see_it() {
+        let cache = Arc::new(InfoCache::new(catalog_at(7)));
+        let warmed = Arc::new(Mutex::new(Vec::new()));
+        let (seen, published) = (Arc::clone(&warmed), Arc::downgrade(&cache));
+        cache.install_publish_hook(Box::new(move |schema| {
+            let latest = published.upgrade().unwrap().get_latest().schema_meta_version();
+            seen.lock().unwrap().push((schema.schema_meta_version(), latest));
+        }));
+        assert!(cache.upsert(catalog_at(8)));
+        cache.upsert_replacing(Arc::new(catalog_at(9)), 0);
+        assert_eq!(*warmed.lock().unwrap(), [(8, 7), (9, 8)]);
+        assert_eq!(cache.get_latest().schema_meta_version(), 9);
     }
 
     /// Go `Syncer.Reload` preloads the masking policies on a cache hit too:

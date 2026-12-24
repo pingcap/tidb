@@ -2032,7 +2032,7 @@ impl SessionExtendedInfoSchema {
         &self,
         ctx: &tidb_gocontext::Context,
     ) -> Result<(), tidb_terror::MysqlError> {
-        self.schema.masking_policies.preload_masking_policies(ctx)
+        self.schema.masking_policies.preload_masking_policies(ctx, self)
     }
 
     /// Go `UpdateMaskingPolicySnapshotTS`.

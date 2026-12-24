@@ -30,9 +30,7 @@ select count(*) from t group by a with rollup
 (select count(*) from t group by a with rollup) union all (select bit_and(a) from t)
 (select count(*) from t group by a,b with rollup) union all (select c from t)
 (select count(*) from t group by a with rollup) union all (select a from t where a>1)
--- expect-diff: open audit finding
 (select 1) union all (select 1)
--- expect-diff: open audit finding
 (select 1) union all (select '1')
 (select 1) union all (select 1.0)
 select * from (select 1) p join (select 1) q

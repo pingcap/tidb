@@ -6,7 +6,6 @@ alter table pt exchange partition p1 with table nt without validation
 set tidb_partition_prune_mode='static'
 explain format='brief' select * from pt where a in (2,5,6)
 select * from pt where a in (2,5,6)
--- expect-diff: open audit finding
 select * from pt partition(p1) where a in (2,5,6)
 set tidb_partition_prune_mode='dynamic'
 explain format='brief' select * from pt where a in (2,5,6)

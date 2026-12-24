@@ -45,6 +45,10 @@ pub trait DomainSysSession:
     /// Go `StmtCommit` + `CommitTxn` (`pkg/ddl/session.Session.Commit`).
     fn commit_txn(&self) -> Result<(), String>;
 
+    /// Go `GetSessionVars().SnapshotTS = ts` and
+    /// `GetSessionVars().SnapshotInfoschema = schema`.
+    fn bind_snapshot(&self, ts: u64, schema: &tidb_infoschema::SessionExtendedInfoSchema) -> Result<(), String>;
+
     /// Go `GetSessionVars().EnableNonPreparedPlanCache = enabled`.
     fn set_enable_non_prepared_plan_cache(&self, enabled: bool);
 

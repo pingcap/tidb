@@ -1540,6 +1540,14 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
         .map_err(|error| error.to_string())
     }
 
+    fn bind_snapshot(&self, ts: u64, schema: &tidb_infoschema::SessionExtendedInfoSchema) -> Result<(), String> {
+        self.with_session(|session| {
+            session.session.bind_snapshot(ts, schema.clone());
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+    }
+
     fn set_enable_non_prepared_plan_cache(&self, enabled: bool) {
         self.set_var(
             tidb_vardef::tidb_vars::TIDB_ENABLE_NON_PREPARED_PLAN_CACHE,

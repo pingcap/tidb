@@ -16,7 +16,6 @@ select /*+ order_index(t, uc) */ * from t where c in (1,2)
 show warnings
 explain format='brief' select /*+ order_index(t, primary) */ * from t where id=1
 show warnings
--- expect-diff: open audit finding
 explain format='brief' select /*+ no_order_index(t, uc) */ * from t where c=1 order by c
 explain format='brief' select * from t force index for order by (uc) where c=1
 explain format='brief' select _tidb_commit_ts is null, a from t where c=1

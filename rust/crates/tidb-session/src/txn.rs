@@ -1141,6 +1141,12 @@ impl Session {
         Ok(self.lock_catalog()?.schema_meta_version())
     }
 
+    /// Go `vars.SnapshotTS = ts` and `vars.SnapshotInfoschema = schema`.
+    pub(crate) fn bind_snapshot(&mut self, ts: u64, schema: SessionExtendedInfoSchema) {
+        self.vars.restore_snapshot_ts(ts);
+        self.snapshot_schema = Some((ts, schema));
+    }
+
     /// Go `SessionVars.SnapshotInfoschema`: whether a SET-time snapshot is retained.
     pub fn has_snapshot_info_schema(&self) -> bool {
         self.snapshot_schema.is_some()

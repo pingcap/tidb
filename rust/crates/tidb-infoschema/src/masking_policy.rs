@@ -15,6 +15,14 @@ use tidb_terror::MysqlError;
 
 /// Go `factory`'s session resource. Dropping it closes the acquired resource.
 pub trait MaskingPolicySession: Send {
+    /// Go sets `vars.SnapshotTS` and `vars.SnapshotInfoschema`: the session
+    /// reads at `ts` through `schema`, which the domain may not hold yet.
+    ///
+    /// # Errors
+    ///
+    /// The session is closed.
+    fn bind_snapshot(&self, ts: u64, schema: &crate::SessionExtendedInfoSchema) -> Result<(), MysqlError>;
+
     /// Go `ExecRestrictedSQL` with `ExecOptionUseCurSession` and snapshot TS.
     fn exec_restricted_sql(
         &self,
@@ -222,23 +230,32 @@ impl MaskingPolicyCache {
         state.loaded && state.policies.is_empty()
     }
 
-    /// Go `PreloadMaskingPolicies`: load before the schema is published.
+    /// Go `PreloadMaskingPolicies`: load through `schema`, the image this
+    /// cache belongs to, before it is published.
     ///
     /// # Errors
     ///
     /// The load failed or `ctx` ended.
-    pub fn preload_masking_policies(&self, ctx: &Context) -> Result<(), MysqlError> {
-        self.load_masking_policies(ctx)
+    pub fn preload_masking_policies(
+        &self,
+        ctx: &Context,
+        schema: &crate::SessionExtendedInfoSchema,
+    ) -> Result<(), MysqlError> {
+        self.load_masking_policies(ctx, Some(schema))
     }
 
     /// Go `infoSchema.loadMaskingPoliciesIfNeeded`.
     fn load_masking_policies_if_needed(&self, ctx: &Context) -> Result<(), MysqlError> {
-        self.load_masking_policies(ctx)
+        self.load_masking_policies(ctx, None)
     }
 
     /// Go `infoSchema.loadMaskingPolicies`: only one caller loads, others
     /// wait for it.
-    fn load_masking_policies(&self, ctx: &Context) -> Result<(), MysqlError> {
+    fn load_masking_policies(
+        &self,
+        ctx: &Context,
+        snapshot_schema: Option<&crate::SessionExtendedInfoSchema>,
+    ) -> Result<(), MysqlError> {
         let mut deadline: Option<Instant> = None;
         loop {
             let mut state = self.lock();
@@ -282,7 +299,7 @@ impl MaskingPolicyCache {
             let snapshot_ts = state.snapshot_ts;
             drop(state);
 
-            let mut result = load_masking_policies_with_table_ids(factory, &[], snapshot_ts);
+            let mut result = load_masking_policies_with_table_ids(factory, &[], snapshot_ts, snapshot_schema);
             let caller_err = ctx.err();
             if let Some(err) = caller_err {
                 result = Err(ctx_error(err));
@@ -467,7 +484,7 @@ pub fn load_masking_policies(
     factory: &MaskingPolicySessionFactory,
     snapshot_ts: u64,
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
-    load_masking_policies_with_table_ids(factory, &[], snapshot_ts)
+    load_masking_policies_with_table_ids(factory, &[], snapshot_ts, None)
 }
 
 /// Go `normalizeMaskingPolicyTableIDs`.
@@ -499,7 +516,8 @@ pub fn build_load_masking_policies_query(table_ids: &[i64]) -> String {
 pub fn load_masking_policies_with_table_ids(
     factory: &MaskingPolicySessionFactory,
     table_ids: &[i64],
-    snapshot_ts: u64,
+    mut snapshot_ts: u64,
+    snapshot_schema: Option<&crate::SessionExtendedInfoSchema>,
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
     const MAX_BATCH_SIZE: usize = 1024;
     tidb_failpoint::inject_call(
@@ -512,6 +530,13 @@ pub fn load_masking_policies_with_table_ids(
         return Err(MysqlError::unknown("mock masking policy load error"));
     }
     let session = factory()?;
+    // Go: "This schema may not be in Domain's cache yet. Bind it directly to
+    // the dedicated internal session instead of recursively resolving its
+    // timestamp."
+    if let (Some(schema), true) = (snapshot_schema, snapshot_ts > 0) {
+        session.bind_snapshot(snapshot_ts, schema)?;
+        snapshot_ts = 0;
+    }
     let (ids, has_filter) = normalize_masking_policy_table_ids(table_ids);
     if has_filter && ids.is_empty() {
         return Ok(Vec::new());
@@ -920,6 +945,9 @@ mod snapshot_tests {
         }
     }
     impl MaskingPolicySession for SnapshotSession {
+        fn bind_snapshot(&self, _: u64, _: &crate::SessionExtendedInfoSchema) -> Result<(), MysqlError> {
+            Ok(())
+        }
         fn exec_restricted_sql(
             &self,
             ts: u64,
@@ -938,6 +966,34 @@ mod snapshot_tests {
     /// reads ENABLED at the prior snapshot, DISABLED at current; All sorts a
     /// before Z, both lookup forms identify Z case-insensitively.
     /// Go `TestLoadMaskingPoliciesWithTableIDs` (zzprobe/d01).
+    /// Go `loadMaskingPoliciesWithTableIDs(.., snapshotSchema)`: a candidate
+    /// schema, not in the domain's cache yet, is bound to the session with its
+    /// timestamp, and the query does not resolve that timestamp again. A later
+    /// load has no candidate and reads at the timestamp.
+    #[test]
+    fn a_preload_reads_through_the_schema_it_warms() {
+        #[derive(Clone, Default)]
+        struct Calls(Arc<std::sync::Mutex<Vec<String>>>);
+        impl MaskingPolicySession for Calls {
+            fn bind_snapshot(&self, ts: u64, schema: &crate::SessionExtendedInfoSchema) -> Result<(), MysqlError> {
+                self.0.lock().unwrap().push(format!("bind {ts} v{}", schema.schema_meta_version()));
+                Ok(())
+            }
+            fn exec_restricted_sql(&self, ts: u64, _: &str, _: &[i64]) -> Result<Vec<Vec<Datum>>, MysqlError> {
+                self.0.lock().unwrap().push(format!("read {ts}"));
+                Ok(Vec::new())
+            }
+        }
+        let calls = Calls::default();
+        let opened = calls.clone();
+        let factory: MaskingPolicySessionFactory = Arc::new(move || Ok(Box::new(opened.clone())));
+        let schema = crate::SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 9);
+        for (ts, candidate) in [(42, Some(&schema)), (42, None), (0, Some(&schema))] {
+            load_masking_policies_with_table_ids(&factory, &[], ts, candidate).unwrap();
+        }
+        assert_eq!(*calls.0.lock().unwrap(), ["bind 42 v9", "read 0", "read 42", "read 0"]);
+    }
+
     #[test]
     fn test_load_masking_policies_with_table_ids() {
         struct RecordingSession {
@@ -950,6 +1006,9 @@ mod snapshot_tests {
             }
         }
         impl MaskingPolicySession for RecordingSession {
+            fn bind_snapshot(&self, _: u64, _: &crate::SessionExtendedInfoSchema) -> Result<(), MysqlError> {
+                Ok(())
+            }
             fn exec_restricted_sql(
                 &self,
                 ts: u64,
@@ -979,7 +1038,7 @@ mod snapshot_tests {
             }
         });
         let ids: Vec<_> = [0, -1, 1, 1].into_iter().chain(1..=1025).collect();
-        let policies = load_masking_policies_with_table_ids(&factory, &ids, 0).unwrap();
+        let policies = load_masking_policies_with_table_ids(&factory, &ids, 0, None).unwrap();
         assert_eq!(policies.len(), 1);
         assert_eq!(policies[0].name.original(), "p");
         assert_eq!(
@@ -988,7 +1047,7 @@ mod snapshot_tests {
         );
         assert_eq!(closed.load(Ordering::SeqCst), 1);
         batches.lock().unwrap().clear();
-        assert!(load_masking_policies_with_table_ids(&factory, &[0, -1], 0)
+        assert!(load_masking_policies_with_table_ids(&factory, &[0, -1], 0, None)
             .unwrap()
             .is_empty());
         assert!(batches.lock().unwrap().is_empty());
@@ -1007,6 +1066,9 @@ mod snapshot_tests {
                 Some(Arc::new(move || {
                     struct Session(bool);
                     impl MaskingPolicySession for Session {
+                        fn bind_snapshot(&self, _: u64, _: &crate::SessionExtendedInfoSchema) -> Result<(), MysqlError> {
+                            Ok(())
+                        }
                         fn exec_restricted_sql(&self, _: u64, _: &str, _: &[i64]) -> Result<Vec<Vec<Datum>>, MysqlError> {
                             Ok(if self.0 { vec![row(1, "p", "ENABLED")] } else { Vec::new() })
                         }
@@ -1018,12 +1080,12 @@ mod snapshot_tests {
         };
         let mut empty = with_rows(false);
         assert!(!empty.loaded_without_policies(), "cold");
-        empty.preload_masking_policies(&Context::background()).unwrap();
+        empty.preload_masking_policies(&Context::background(), &crate::SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)).unwrap();
         assert!(empty.loaded_without_policies());
         empty.reset_masking_policy_cache();
         assert!(!empty.loaded_without_policies(), "a reset image is cold again");
         let full = with_rows(true);
-        full.preload_masking_policies(&Context::background()).unwrap();
+        full.preload_masking_policies(&Context::background(), &crate::SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)).unwrap();
         assert!(!full.loaded_without_policies());
         assert!(!full.clone_for_builder().loaded_without_policies());
         assert!(empty.clone_for_builder().loaded_without_policies() == empty.loaded_without_policies());
@@ -1040,6 +1102,9 @@ mod snapshot_tests {
                 Some(Arc::new(move || {
                     struct Session(bool);
                     impl MaskingPolicySession for Session {
+                        fn bind_snapshot(&self, _: u64, _: &crate::SessionExtendedInfoSchema) -> Result<(), MysqlError> {
+                            Ok(())
+                        }
                         fn exec_restricted_sql(&self, _: u64, _: &str, _: &[i64]) -> Result<Vec<Vec<Datum>>, MysqlError> {
                             Ok(if self.0 { vec![row(1, "p", "ENABLED")] } else { Vec::new() })
                         }
@@ -1053,7 +1118,7 @@ mod snapshot_tests {
             let cold = with_rows(rows);
             assert!(!cold.loaded_without_policies(), "a cold cache is not known to be empty");
             assert_eq!(cold.loaded_without_policies(), two_calls(&with_rows(rows)));
-            cold.preload_masking_policies(&Context::background()).unwrap();
+            cold.preload_masking_policies(&Context::background(), &crate::SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)).unwrap();
             assert_eq!(cold.loaded_without_policies(), !rows);
             assert_eq!(cold.loaded_without_policies(), two_calls(&cold));
         }
