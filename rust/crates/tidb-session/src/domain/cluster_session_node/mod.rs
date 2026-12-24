@@ -655,8 +655,6 @@ struct NodeCommitHooks {
 
 /// The node's half of a session's [`NodeCommitHooks`].
 pub(crate) struct NodeCommitShared {
-    /// Go `domain.BindingHandle()`, read at commit.
-    pub(crate) bindings: tidb_domain_core::domain::BindingHandleSlot,
     pub(crate) schema_validator: Option<Arc<SchemaValidator>>,
     /// The node's MDL record and this connection's key in it, where the
     /// tables the transaction skipped MDL on are kept (fd418040e3b).

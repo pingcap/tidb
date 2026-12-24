@@ -89,7 +89,6 @@ pub(crate) fn create_cross_ks_session_over(
         ),
         commit_hooks: Box::new({
             let shared = Arc::new(super::NodeCommitShared {
-                bindings: Arc::default(),
                 schema_validator: Some(validator.clone()),
                 schema_pins: target.schema_pins.clone(),
                 connection_id,

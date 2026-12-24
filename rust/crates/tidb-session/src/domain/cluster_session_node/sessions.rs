@@ -304,7 +304,6 @@ impl DomainSessions for Domain {
             ),
             commit_hooks: Box::new({
                 let shared = Arc::new(super::NodeCommitShared {
-                    bindings: self.binding_handle_slot(),
                     schema_validator: self.schema_validator.clone(),
                     schema_pins: Arc::clone(&self.schema_pins),
                     connection_id,
