@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -242,4 +243,61 @@ func TestRevokeColumnScope(t *testing.T) {
 		tk.MustQuery(`SELECT Column_name FROM mysql.columns_priv WHERE User='testColCaseSchemaRevoke' AND Host='%' AND DB='test' AND Table_name='issue68406_revoke_col'`).
 			Check(testkit.Rows())
 	})
+}
+
+func TestRevokeScopedUsage(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec(`CREATE DATABASE IF NOT EXISTS usage_db`)
+	tk.MustExec(`CREATE TABLE usage_db.t1 (c1 int)`)
+	tk.MustExec(`CREATE USER 'u_usage'@'localhost'`)
+
+	// DB-scoped GRANT/REVOKE USAGE should succeed without creating an empty mysql.db row.
+	tk.MustExec(`GRANT USAGE ON usage_db.* TO 'u_usage'@'localhost'`)
+	tk.MustQuery(`SELECT DB FROM mysql.db WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+	tk.MustExec(`REVOKE USAGE ON usage_db.* FROM 'u_usage'@'localhost'`)
+	tk.MustQuery(`SELECT DB FROM mysql.db WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+
+	// Table- and column-scoped GRANT/REVOKE USAGE should succeed without creating empty privilege rows.
+	tk.MustExec(`GRANT USAGE ON usage_db.t1 TO 'u_usage'@'localhost'`)
+	tk.MustQuery(`SELECT Table_name FROM mysql.tables_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+	tk.MustExec(`REVOKE USAGE ON usage_db.t1 FROM 'u_usage'@'localhost'`)
+	tk.MustQuery(`SELECT Table_name FROM mysql.tables_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+
+	tk.MustExec(`GRANT USAGE (c1) ON usage_db.t1 TO 'u_usage'@'localhost'`)
+	tk.MustQuery(`SELECT Table_name FROM mysql.tables_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+	tk.MustQuery(`SELECT Column_name FROM mysql.columns_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+	tk.MustExec(`REVOKE USAGE (c1) ON usage_db.t1 FROM 'u_usage'@'localhost'`)
+	tk.MustQuery(`SELECT Table_name FROM mysql.tables_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+	tk.MustQuery(`SELECT Column_name FROM mysql.columns_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
+
+	// Revoking actual privileges (or mixed USAGE + actual privileges / GRANT OPTION) without an existing row must still fail.
+	err := tk.ExecToErr(`REVOKE SELECT ON usage_db.* FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on database usage_db")
+	err = tk.ExecToErr(`REVOKE SELECT ON usage_db.t1 FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on table usage_db.t1")
+	err = tk.ExecToErr(`REVOKE USAGE, SELECT ON usage_db.* FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on database usage_db")
+	err = tk.ExecToErr(`REVOKE USAGE, SELECT ON usage_db.t1 FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on table usage_db.t1")
+	err = tk.ExecToErr(`REVOKE GRANT OPTION ON usage_db.* FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on database usage_db")
+	err = tk.ExecToErr(`REVOKE USAGE, GRANT OPTION ON usage_db.* FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on database usage_db")
+
+	// Scoped GRANT/REVOKE USAGE must not shadow or disturb wildcard database privileges.
+	tk.MustExec(`CREATE DATABASE IF NOT EXISTS app_1`)
+	tk.MustExec(`CREATE TABLE app_1.t1 (id int)`)
+	tk.MustExec(`INSERT INTO app_1.t1 VALUES (42)`)
+	tk.MustExec(`CREATE USER 'u_wild'@'localhost'`)
+	tk.MustExec("GRANT SELECT ON `app_%`.* TO 'u_wild'@'localhost'")
+	tk.MustExec(`GRANT USAGE ON app_1.* TO 'u_wild'@'localhost'`)
+	tk.MustExec(`REVOKE USAGE ON app_1.* FROM 'u_wild'@'localhost'`)
+	tk.MustQuery(`SELECT DB, Select_priv FROM mysql.db WHERE User='u_wild' AND Host='localhost' ORDER BY DB`).
+		Check(testkit.Rows("app_% Y"))
+
+	tkUser := testkit.NewTestKit(t, store)
+	require.NoError(t, tkUser.Session().Auth(&auth.UserIdentity{Username: "u_wild", Hostname: "localhost"}, nil, nil, nil))
+	tkUser.MustQuery(`SELECT id FROM app_1.t1`).Check(testkit.Rows("42"))
 }

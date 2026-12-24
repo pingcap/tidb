@@ -159,36 +159,46 @@ func (e *RevokeExec) revokeOneUser(ctx context.Context, internalSession sessionc
 	}
 	requestedDBName := dbName
 
-	// If there is no privilege entry in corresponding table, insert a new one.
+	hasScopedPriv := false
+	for _, priv := range e.Privs {
+		if priv.Priv != mysql.UsagePriv {
+			hasScopedPriv = true
+			break
+		}
+	}
+
+	// Verify that a privilege entry exists when revoking non-USAGE scoped privileges.
 	// DB scope:		mysql.DB
 	// Table scope:		mysql.Tables_priv
 	// Column scope:	mysql.Columns_priv
-	switch e.Level.Level {
-	case ast.GrantLevelDB:
-		dbName = getTargetSchemaName(e.Ctx(), dbName, e.is)
-		ok, err := dbUserExists(internalSession, user, host, dbName)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errors.Errorf("There is no such grant defined for user '%s' on host '%s' on database %s", user, host, requestedDBName)
-		}
-	case ast.GrantLevelTable:
-		requestedTblName := e.Level.TableName
-		dbName, tbl, err := getTargetSchemaAndTable(ctx, e.Ctx(), dbName, e.Level.TableName, e.is)
-		if err != nil && !terror.ErrorEqual(err, infoschema.ErrTableNotExists) {
-			return err
-		}
-		tblName := requestedTblName
-		if tbl != nil {
-			tblName = tbl.Meta().Name.O
-		}
-		ok, err := tableUserExists(internalSession, user, host, dbName, tblName)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errors.Errorf("There is no such grant defined for user '%s' on host '%s' on table %s.%s", user, host, requestedDBName, requestedTblName)
+	if hasScopedPriv {
+		switch e.Level.Level {
+		case ast.GrantLevelDB:
+			dbName = getTargetSchemaName(e.Ctx(), dbName, e.is)
+			ok, err := dbUserExists(internalSession, user, host, dbName)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.Errorf("There is no such grant defined for user '%s' on host '%s' on database %s", user, host, requestedDBName)
+			}
+		case ast.GrantLevelTable:
+			requestedTblName := e.Level.TableName
+			dbName, tbl, err := getTargetSchemaAndTable(ctx, e.Ctx(), dbName, e.Level.TableName, e.is)
+			if err != nil && !terror.ErrorEqual(err, infoschema.ErrTableNotExists) {
+				return err
+			}
+			tblName := requestedTblName
+			if tbl != nil {
+				tblName = tbl.Meta().Name.O
+			}
+			ok, err := tableUserExists(internalSession, user, host, dbName, tblName)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.Errorf("There is no such grant defined for user '%s' on host '%s' on table %s.%s", user, host, requestedDBName, requestedTblName)
+			}
 		}
 	}
 
