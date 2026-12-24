@@ -149,11 +149,12 @@ func (s *fileScanner) CreateSchemaAndTableByName(ctx context.Context, schema, ta
 				s.config.concurrency,
 			)
 
-			err := importer.Run(ctx, []*mydump.MDDatabaseMeta{{
-				Name:       dbMeta.Name,
-				SchemaFile: dbMeta.SchemaFile,
-				Tables:     []*mydump.MDTableMeta{tblMeta},
-			}})
+			// Copy the database meta to keep its unexported charset, so that
+			// GetSchema can decode the schema file with the right character set.
+			dbMetaCopy := *dbMeta
+			dbMetaCopy.Tables = []*mydump.MDTableMeta{tblMeta}
+			dbMetaCopy.Views = nil
+			err := importer.Run(ctx, []*mydump.MDDatabaseMeta{&dbMetaCopy})
 			if err != nil {
 				return errors.Annotatef(ErrCreateSchema, "source=%s, schema=%s, table=%s, err=%v", s.sourcePath, schema, table, err)
 			}
