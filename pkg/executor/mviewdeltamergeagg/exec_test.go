@@ -1084,6 +1084,34 @@ func TestRejectMinMaxForStage1(t *testing.T) {
 	require.ErrorContains(t, err, "requires MinMaxRecompute metadata")
 }
 
+func TestMinMaxTextValueTypes(t *testing.T) {
+	text := types.NewFieldType(mysql.TypeBlob)
+	text.SetCharset("utf8mb4")
+	text.SetCollate("utf8mb4_bin")
+	text.SetFlen(65535)
+	medium := text.Clone()
+	medium.SetType(mysql.TypeMediumBlob)
+	medium.SetFlen(16777215)
+	require.NoError(t, validateMinMaxValueTypes(medium, text, text))
+	require.Error(t, validateMinMaxValueTypes(text, medium, medium))
+	require.Error(t, validateMinMaxValueTypes(medium, text, medium))
+	other := text.Clone()
+	other.SetCollate("utf8mb4_general_ci")
+	require.Error(t, validateMinMaxValueTypes(medium, other, other))
+	other = text.Clone()
+	other.SetCharset("utf8")
+	other.SetCollate("utf8_bin")
+	require.Error(t, validateMinMaxValueTypes(medium, other, other))
+	other = text.Clone()
+	other.SetFlen(100)
+	require.Error(t, validateMinMaxValueTypes(medium, other, other))
+	medium.SetCharset("binary")
+	medium.SetCollate("binary")
+	text.SetCharset("binary")
+	text.SetCollate("binary")
+	require.Error(t, validateMinMaxValueTypes(medium, text, text))
+}
+
 func TestMinMaxStringCollation(t *testing.T) {
 	for _, field := range []struct {
 		collation   string
