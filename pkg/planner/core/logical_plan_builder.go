@@ -5857,6 +5857,28 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	if err != nil {
 		return nil, err
 	}
+<<<<<<< HEAD
+=======
+	if b.buildingFoundRows {
+		// View definitions are expanded after preprocessing. Check them as inner queries,
+		// preserving legacy modifiers as noops and rejecting or falling back on non-repeatable expressions.
+		if err := b.checkViewForFoundRows(selectNode); err != nil {
+			return nil, err
+		}
+	}
+	if !b.disableSubQueryPreprocessing && tableInfo.View.Security != ast.SecurityDefiner {
+		// Verify the enclosing statement's privileges before swapping in the
+		// view-body visit slice, so a nested pre-evaluation in an INVOKER view
+		// body cannot run before outer FROM/DML target or the view's own SELECT
+		// privileges are checked. DEFINER view bodies disable subquery
+		// pre-evaluation below and verify their references against the definer,
+		// so they keep the existing invalid-view error semantics and must not
+		// run this caller-side pre-check.
+		if err := b.checkSubQueryPrivilege(ctx); err != nil {
+			return nil, err
+		}
+	}
+>>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 	originalVisitInfo := b.visitInfo
 	b.visitInfo = make([]visitInfo, 0)
 
@@ -5926,7 +5948,19 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 		b.ctx.GetSessionVars().PlannerSelectBlockAsName.Store(originPlannerSelectBlockAsName)
 	}()
 	nodeW := resolve.NewNodeWWithCtx(selectNode, b.resolveCtx)
+	// A DEFINER view's body is verified against the definer's privileges only
+	// after it is built (see below). Pre-evaluating non-correlated subqueries
+	// during the build would run them before that verification, and if the body
+	// turns out invalid or the caller is denied at statement level, their results
+	// could still be observed through error messages, warnings or timing. Defer
+	// them to execution time for DEFINER views. INVOKER views keep evaluating
+	// with the caller's privileges, checking each subquery before it runs.
+	originDisableSubQueryPreprocessing := b.disableSubQueryPreprocessing
+	if tableInfo.View.Security == ast.SecurityDefiner {
+		b.disableSubQueryPreprocessing = true
+	}
 	selectLogicalPlan, err := b.Build(ctx, nodeW)
+	b.disableSubQueryPreprocessing = originDisableSubQueryPreprocessing
 	if err != nil {
 		logutil.BgLogger().Error("build plan for view failed", zap.Error(err))
 		if terror.ErrorNotEqual(err, plannererrors.ErrViewRecursive) &&
@@ -5935,6 +5969,12 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 			terror.ErrorNotEqual(err, plannererrors.ErrFieldNotInGroupBy) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
+			// A subquery denied by the pre-evaluation privilege check reports the
+			// same access-denied error the statement-level check would raise.
+			terror.ErrorNotEqual(err, plannererrors.ErrTableaccessDenied) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrSpecificAccessDenied) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrPrivilegeCheckFail) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrDBaccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
@@ -6019,6 +6059,107 @@ func (b *PlanBuilder) buildProjUponView(_ context.Context, dbName pmodel.CIStr, 
 	projUponView.SetChildren(selectLogicalPlan.(base.LogicalPlan))
 	projUponView.SetSchema(projSchema)
 	return projUponView, nil
+}
+
+// attachSubqueryToJoinRight attaches a plan built from an uncorrelated
+// subquery to the right child of joinPlan, exposing the appended columns at the
+// end of the join output as hidden columns. It is used when subquery
+// preprocessing is disabled (for example inside a DEFINER view body): the
+// subquery cannot be folded to a constant while building the ON condition, and
+// attaching it to the right child preserves the join semantics for every join
+// type because the subquery only appends columns without changing right rows.
+func attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.LogicalPlan, origRightLen int) []*expression.Column {
+	hiddenCols := make([]*expression.Column, 0, newRight.Schema().Len()-origRightLen)
+	for i := origRightLen; i < newRight.Schema().Len(); i++ {
+		col := newRight.Schema().Columns[i].Clone().(*expression.Column)
+		col.IsHidden = true
+		newRight.Schema().Columns[i] = col
+		hiddenCols = append(hiddenCols, col)
+	}
+	leftPlan := joinPlan.Children()[0]
+	joinPlan.SetChildren(leftPlan, newRight)
+	// Append the hidden columns to the existing join schema instead of rebuilding
+	// it from the children: the outer-join nullability reset already applied to
+	// the join schema (inner side columns made nullable for LEFT/RIGHT/FULL)
+	// must be preserved, and rebuilding from children would restore their
+	// original NotNull flags. The appended columns belong to the inner side for
+	// LEFT/FULL joins, so clear their NotNull flag as well.
+	schema := joinPlan.Schema()
+	origSchemaLen := schema.Len()
+	schema.Append(hiddenCols...)
+	if joinPlan.JoinType == base.LeftOuterJoin || joinPlan.JoinType == base.FullOuterJoin {
+		util.ResetNotNullFlag(schema, origSchemaLen, schema.Len())
+	}
+	oldNames := joinPlan.OutputNames()
+	names := make(types.NameSlice, len(oldNames)+len(hiddenCols))
+	copy(names, oldNames)
+	for i := range hiddenCols {
+		names[len(oldNames)+i] = types.EmptyName
+	}
+	joinPlan.SetOutputNames(names)
+	if joinPlan.FullSchema != nil && len(joinPlan.FullNames) == joinPlan.FullSchema.Len() {
+		insertPos := joinPlan.FullSchema.Len()
+		if joinPlan.JoinType == base.RightOuterJoin {
+			// The FullSchema of a RIGHT JOIN is ordered as (right, left), so the
+			// new right-side columns go after the existing right-side columns.
+			leftFullLen := leftPlan.Schema().Len()
+			switch left := leftPlan.(type) {
+			case *logicalop.LogicalJoin:
+				if left.FullSchema != nil {
+					leftFullLen = left.FullSchema.Len()
+				}
+			case *logicalop.LogicalApply:
+				if left.FullSchema != nil {
+					leftFullLen = left.FullSchema.Len()
+				}
+			}
+			insertPos = joinPlan.FullSchema.Len() - leftFullLen
+		}
+		fullCols := make([]*expression.Column, 0, len(hiddenCols))
+		for _, col := range hiddenCols {
+			fullCols = append(fullCols, col.Clone().(*expression.Column))
+		}
+		cols := make([]*expression.Column, 0, len(joinPlan.FullSchema.Columns)+len(fullCols))
+		cols = append(cols, joinPlan.FullSchema.Columns[:insertPos]...)
+		cols = append(cols, fullCols...)
+		cols = append(cols, joinPlan.FullSchema.Columns[insertPos:]...)
+		joinPlan.FullSchema.Columns = cols
+		fullNames := make(types.NameSlice, 0, len(joinPlan.FullNames)+len(fullCols))
+		fullNames = append(fullNames, joinPlan.FullNames[:insertPos]...)
+		for range fullCols {
+			fullNames = append(fullNames, types.EmptyName)
+		}
+		fullNames = append(fullNames, joinPlan.FullNames[insertPos:]...)
+		joinPlan.FullNames = fullNames
+		if joinPlan.JoinType == base.LeftOuterJoin || joinPlan.JoinType == base.FullOuterJoin {
+			util.ResetNotNullFlag(joinPlan.FullSchema, insertPos, insertPos+len(fullCols))
+		}
+	}
+	return hiddenCols
+}
+
+// attachScalarSubqueryToJoinRight wraps the right child of joinPlan with an
+// Apply that evaluates an uncorrelated scalar subquery and returns its hidden
+// output columns.
+func (b *PlanBuilder) attachScalarSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, np base.LogicalPlan, noDecorrelate bool) []*expression.Column {
+	rightPlan := joinPlan.Children()[1]
+	origRightLen := rightPlan.Schema().Len()
+	newRight := b.buildApplyWithJoinType(rightPlan, np, base.LeftOuterJoin, noDecorrelate)
+	return attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
+}
+
+// attachExistsSubqueryToJoinRight wraps the right child of joinPlan with a
+// LeftOuterSemiJoin Apply that evaluates an uncorrelated EXISTS subquery and
+// returns the hidden boolean column.
+func (b *PlanBuilder) attachExistsSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, np base.LogicalPlan, not, semiJoinRewrite, noDecorrelate bool) (*expression.Column, error) {
+	rightPlan := joinPlan.Children()[1]
+	origRightLen := rightPlan.Schema().Len()
+	newRight, err := b.buildSemiApply(rightPlan, np, nil, true, not, semiJoinRewrite, noDecorrelate)
+	if err != nil {
+		return nil, err
+	}
+	cols := attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
+	return cols[len(cols)-1], nil
 }
 
 // buildApplyWithJoinType builds apply plan with outerPlan and innerPlan, which apply join with particular join type for
