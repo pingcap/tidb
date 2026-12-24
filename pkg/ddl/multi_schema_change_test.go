@@ -1599,6 +1599,39 @@ func forEachMultiSchemaReorgMode(tk *testkit.TestKit, run func()) {
 }
 
 func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
+	t.Run("MSC auto random allocator", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_allow_remove_auto_inc = 1")
+		tk.MustExec("create table t(id bigint auto_increment primary key, v int)")
+		tk.MustExec("insert into t(v) values(1),(2)")
+		tk.MustExec("alter table t modify column id bigint auto_random(5), add column x int")
+		tk.MustExec("insert into t(v) values(3)")
+		tk.MustQuery("select id > 2, x is null from t where v=3").Check(testkit.Rows("1 1"))
+	})
+
+	const convert = "convert to character set utf8mb4 collate utf8mb4_bin"
+	const add = "add column c varchar(10) charset latin1"
+	for _, clauses := range []string{add + ", " + convert, convert + ", " + add} {
+		t.Run("MSC "+clauses, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+			tk.MustExec("use test")
+			tk.MustExec("create table t(a int) charset utf8mb4 collate utf8mb4_bin")
+			tk.MustExec("alter table t " + clauses)
+			tk.MustQuery("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t' and column_name='c'").
+				Check(testkit.Rows("utf8mb4 utf8mb4_bin"))
+		})
+	}
+	for _, clauses := range []string{add + ", add index ic(c), " + convert, convert + ", " + add + " not null, add primary key(c) nonclustered"} {
+		t.Run("MSC reject "+clauses, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+			tk.MustExec("use test")
+			tk.MustExec("create table t(a int) charset utf8mb4 collate utf8mb4_bin")
+			tk.MustGetErrCode("alter table t "+clauses, errno.ErrUnsupportedDDLOperation)
+			tk.MustQuery("show columns from t like 'c'").Check(testkit.Rows())
+		})
+	}
+
 	for _, tc := range []struct{ suffix, column string }{
 		{"", "a"},
 		{", rename column a to b", "b"},
@@ -2157,6 +2190,23 @@ func TestMultiSchemaChangeDependencyMView(t *testing.T) {
 }
 
 func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
+	t.Run("MSC self reference conflict", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t(id int primary key, a int, index ia(a))")
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() { t.Error("unexpected DDL job submission") })
+		for _, ref := range []string{"t", "test.t"} {
+			tk.MustGetErrCode("alter table t drop column a, add constraint fk1 foreign key(id) references "+ref+"(a)", errno.ErrUnsupportedDDLOperation)
+		}
+	})
+	t.Run("MSC drop self reference", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t(id int primary key, a int, index idx_ref(a), constraint fk_self foreign key(id) references t(a))")
+		tk.MustExec("alter table t drop foreign key fk_self, drop index idx_ref")
+		tk.MustQuery("show index from t where key_name='idx_ref'").Check(testkit.Rows())
+	})
+
 	for _, index := range []string{", index ip(pid)", ""} {
 		name := "rollback add FK with existing index"
 		if index == "" {

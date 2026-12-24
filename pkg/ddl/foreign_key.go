@@ -509,7 +509,7 @@ func checkTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, sch
 	return referredFK, nil
 }
 
-func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner) error {
+func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, multiSchema bool) error {
 	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
 	if len(tbInfo.ForeignKeys) == 0 && len(referredFKs) == 0 {
 		return nil
@@ -547,11 +547,34 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 			return err
 		}
 	}
+	// A proxy job does not carry its siblings. Match cached FK columns by ID
+	// to see renames already applied in the atomic commit batch.
+	var original *model.TableInfo
+	if multiSchema && len(referredFKs) > 0 {
+		var err error
+		original, err = is.TableInfoByName(ast.NewCIStr(dbName), tbInfo.Name)
+		if err != nil {
+			return errors.Trace(err)
+		}
+	}
 	for _, referredFK := range referredFKs {
+		// An earlier DROP FOREIGN KEY is already reflected in the altered table.
+		if referredFK.ChildSchema.L == dbName && referredFK.ChildTable.L == tbInfo.Name.L &&
+			model.FindFKInfoByName(tbInfo.ForeignKeys, referredFK.ChildFKName.L) == nil {
+			continue
+		}
 		cols := referredFK.Cols
-		if planner != nil {
+		if original != nil {
 			cols = slices.Clone(cols)
-			planner.projectForeignKeyColumns(cols)
+			for i, name := range cols {
+				old := model.FindColumnInfo(original.Columns, name.L)
+				if old == nil {
+					continue
+				}
+				if col := tbInfo.FindColumnByID(old.ID); col != nil {
+					cols[i] = col.Name
+				}
+			}
 		}
 		err := checkFn(cols)
 		if err != nil {
@@ -566,7 +589,7 @@ func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *m
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, nil)
+	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, job.MultiSchemaInfo != nil)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return err

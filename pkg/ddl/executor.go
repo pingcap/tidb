@@ -2250,6 +2250,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	var planner *multiSchemaPlanner
 	if len(validSpecs) > 1 {
 		planner = newMultiSchemaPlanner(tb.Meta())
+		planner.schema = ident.Schema.L
 		if err := planner.prepare(validSpecs); err != nil {
 			return err
 		}
@@ -4318,7 +4319,14 @@ func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx se
 			return errors.Trace(err)
 		}
 	}
-	doNothing, err := checkAlterTableCharset(tb.Meta(), schema, toCharset, toCollate, needsOverwriteCols)
+	tblInfo := tb.Meta()
+	if bctx != nil && needsOverwriteCols {
+		tblInfo = bctx.validationTable(tblInfo)
+		if err := bctx.planner.checkIndexCharsetConversion(toCharset, toCollate); err != nil {
+			return err
+		}
+	}
+	doNothing, err := checkAlterTableCharset(tblInfo, schema, toCharset, toCollate, needsOverwriteCols)
 	if err != nil {
 		return err
 	}
@@ -6552,7 +6560,7 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		); err != nil {
 			return errors.Trace(err)
 		}
-		err = checkIndexNeededInForeignKey(is, schema.Name.L, t.Meta(), indexInfo, nil)
+		err = checkIndexNeededInForeignKey(is, schema.Name.L, t.Meta(), indexInfo, false)
 		if err != nil {
 			return err
 		}

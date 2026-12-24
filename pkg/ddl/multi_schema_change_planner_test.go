@@ -26,6 +26,26 @@ import (
 )
 
 func TestMultiSchemaPlannerGraph(t *testing.T) {
+	t.Run("MSC owner checks renamed parent key", func(t *testing.T) {
+		b, b2 := ast.NewCIStr("b"), ast.NewCIStr("b2")
+		parent := &model.TableInfo{ID: 42, Name: ast.NewCIStr("parent"), Columns: []*model.ColumnInfo{{ID: 1, Name: b, State: model.StatePublic}}}
+		is := &recoverTableForeignKeyInfoSchema{
+			InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{parent}),
+			referred:   []*model.ReferredFKInfo{{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("child"), Cols: []ast.CIStr{b}}},
+		}
+		cache := infoschema.NewCache(nil, 1)
+		cache.Insert(is, 1)
+		// The earlier rename is visible in the owner's transaction but not in InfoSchema.
+		current := parent.Clone()
+		current.Columns[0].Name = b2
+		idx := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("idx_b"), Columns: []*model.IndexColumn{{Name: b2}}}
+		current.Indices = []*model.IndexInfo{idx}
+		job := &model.Job{Type: model.ActionDropIndex, MultiSchemaInfo: &model.MultiSchemaInfo{Seq: 1}}
+		err := checkIndexNeededInForeignKeyInOwner(cache, job, "test", current, idx)
+		require.True(t, dbterror.ErrDropIndexNeededInForeignKey.Equal(err), err)
+		require.Equal(t, b, is.referred[0].Cols[0])
+	})
+
 	orig := &model.TableInfo{Name: ast.NewCIStr("t"), Columns: []*model.ColumnInfo{{ID: 1, Name: ast.NewCIStr("b"), State: model.StatePublic}}}
 	bind := func(sql string) *multiSchemaPlanner {
 		t.Helper()
