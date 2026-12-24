@@ -270,7 +270,9 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 		return ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 	}
 
-	// If the user is authenticated using extension auth plugin, populate the plugin request verification funcs
+	// The callbacks survive COM_RESET_CONNECTION. Capture only the connection's
+	// TLS state so they don't keep the original session variables alive.
+	tlsState := sessionVars.TLSConnectionState
 	if authPlugin.VerifyPrivilege != nil {
 		p.authPluginRequestVerification = func(user, host string, activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
 			return authPlugin.VerifyPrivilege(extension.VerifyStaticPrivRequest{
@@ -280,7 +282,7 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 				Table:       table,
 				Column:      column,
 				StaticPriv:  priv,
-				ConnState:   sessionVars.TLSConnectionState,
+				ConnState:   tlsState,
 				ActiveRoles: activeRoles,
 			})
 		}
@@ -291,7 +293,7 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 				User:        user,
 				Host:        host,
 				DynamicPriv: privName,
-				ConnState:   sessionVars.TLSConnectionState,
+				ConnState:   tlsState,
 				ActiveRoles: activeRoles,
 				WithGrant:   grantable,
 			})
@@ -1207,38 +1209,38 @@ func (pl *PasswordLocking) CheckAutoLock(user, host string) (bool, error) {
 }
 
 // ParseJSON parses information about PasswordLocking.
-func (passwordLocking *PasswordLocking) ParseJSON(passwordLockingJSON types.BinaryJSON) error {
+func (pl *PasswordLocking) ParseJSON(passwordLockingJSON types.BinaryJSON) error {
 	var err error
 
-	passwordLocking.FailedLoginAttempts, err =
+	pl.FailedLoginAttempts, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.failed_login_attempts")
 	if err != nil {
 		return err
 	}
-	passwordLocking.FailedLoginAttempts = min(passwordLocking.FailedLoginAttempts, math.MaxInt16)
-	passwordLocking.FailedLoginAttempts = max(passwordLocking.FailedLoginAttempts, 0)
+	pl.FailedLoginAttempts = min(pl.FailedLoginAttempts, math.MaxInt16)
+	pl.FailedLoginAttempts = max(pl.FailedLoginAttempts, 0)
 
-	passwordLocking.PasswordLockTimeDays, err =
+	pl.PasswordLockTimeDays, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.password_lock_time_days")
 	if err != nil {
 		return err
 	}
-	passwordLocking.PasswordLockTimeDays = min(passwordLocking.PasswordLockTimeDays, math.MaxInt16)
-	passwordLocking.PasswordLockTimeDays = max(passwordLocking.PasswordLockTimeDays, -1)
+	pl.PasswordLockTimeDays = min(pl.PasswordLockTimeDays, math.MaxInt16)
+	pl.PasswordLockTimeDays = max(pl.PasswordLockTimeDays, -1)
 
-	passwordLocking.FailedLoginCount, err =
+	pl.FailedLoginCount, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.failed_login_count")
 	if err != nil {
 		return err
 	}
 
-	passwordLocking.AutoLockedLastChanged, err =
+	pl.AutoLockedLastChanged, err =
 		extractTimeUnixFromJSON(passwordLockingJSON, "$.Password_locking.auto_locked_last_changed")
 	if err != nil {
 		return err
 	}
 
-	passwordLocking.AutoAccountLocked, err =
+	pl.AutoAccountLocked, err =
 		extractBoolFromJSON(passwordLockingJSON, "$.Password_locking.auto_account_locked")
 	if err != nil {
 		return err

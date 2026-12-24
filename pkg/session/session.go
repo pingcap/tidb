@@ -3630,6 +3630,15 @@ type inCloseSession struct{}
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
 func (s *session) Close() {
+	s.close(true)
+}
+
+// CloseForReset leaves the memory pool available to the session using the same connection ID.
+func (s *session) CloseForReset() {
+	s.close(false)
+}
+
+func (s *session) close(removeMemPool bool) {
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
@@ -3665,7 +3674,7 @@ func (s *session) Close() {
 	if s.sessionPlanCache != nil {
 		s.sessionPlanCache.Close()
 	}
-	if s.sessionVars.ConnectionID != 0 {
+	if removeMemPool && s.sessionVars.ConnectionID != 0 {
 		memory.RemovePoolFromGlobalMemArbitrator(s.sessionVars.ConnectionID)
 	}
 	// Detach session trackers during session cleanup.
@@ -4235,14 +4244,17 @@ func (s *session) MatchIdentity(ctx context.Context, username, remoteHost string
 
 // ResetConnection restores the authenticated account and saved database on a fresh session.
 // Matching the client host again could select a different account without a password check.
-func (s *session) ResetConnection(ctx context.Context, user *auth.UserIdentity, dbName string) error {
-	pm := privilege.GetPrivilegeManager(s)
-	info, err := pm.VerifyResetConnectionAccount(ctx, s, user)
+func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error {
+	user := *old.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(old)
+	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
 	if err != nil {
 		return errors.New("Could not reset connection")
 	}
-	pm.AuthSuccess(user.AuthUsername, user.AuthHostname)
-	s.sessionVars.User = user
+	// Reuse the authenticated manager so the login plugin checks even the
+	// internal USE. Active roles still reset to the account's current defaults.
+	privilege.BindPrivilegeManager(s, pm)
+	s.sessionVars.User = &user
 	s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
 
 	// Restore the saved database before entering password sandbox mode. The

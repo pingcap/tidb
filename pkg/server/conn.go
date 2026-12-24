@@ -2780,9 +2780,7 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	restoreOldSession := func() {
 		newResourceGroup := cc.currentResourceGroupName()
 		if newCtx := cc.getCtx(); newCtx != nil && newCtx != oldCtx {
-			if err := newCtx.Close(); err != nil {
-				logutil.Logger(ctx).Debug("close new context failed", zap.Error(err))
-			}
+			newCtx.CloseForReset()
 		}
 		cc.SetCtx(oldCtx)
 		cc.moveResourceGroupCounter(newResourceGroup)
@@ -2829,9 +2827,7 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 		return err
 	}
 	if oldCtx != nil {
-		if err := oldCtx.Close(); err != nil {
-			logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
-		}
+		oldCtx.CloseForReset()
 	}
 	return cc.handleCommonConnectionReset(ctx)
 }
@@ -2848,20 +2844,15 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 		return err
 	}
 	// Keep the old session until both account and database restoration succeed.
-	resetUser := *oldCtx.GetSessionVars().User
-	if err := tidbCtx.ResetConnection(ctx, &resetUser, cc.dbname); err != nil {
-		if closeErr := tidbCtx.Close(); closeErr != nil {
-			logutil.Logger(ctx).Debug("close new context failed", zap.Error(closeErr))
-		}
+	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
+		tidbCtx.CloseForReset()
 		return err
 	}
 
 	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
-	if err = oldCtx.Close(); err != nil {
-		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
-	}
+	oldCtx.CloseForReset()
 	return cc.handleCommonConnectionReset(ctx)
 }
 

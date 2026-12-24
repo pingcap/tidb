@@ -70,8 +70,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	tlsutil "github.com/pingcap/tidb/pkg/util/tls"
 	"github.com/prometheus/client_golang/prometheus"
@@ -514,6 +516,76 @@ func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
 
 	tk.MustExec("DROP USER 'reset_host'@'%'")
 	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+}
+
+func TestResetConnectionKeepsAuthPluginPrivileges(t *testing.T) {
+	extension.Reset()
+	t.Cleanup(extension.Reset)
+	plugin := &extension.AuthPlugin{
+		Name:               "reset_plugin",
+		AuthenticateUser:   func(extension.AuthenticateRequest) error { return nil },
+		GenerateAuthString: func(string) (string, bool) { return "", true },
+		ValidateAuthString: func(string) bool { return true },
+		VerifyPrivilege: func(req extension.VerifyStaticPrivRequest) bool {
+			return req.StaticPriv != mysql.SelectPriv
+		},
+		VerifyDynamicPrivilege: func(req extension.VerifyDynamicPrivRequest) bool {
+			return req.DynamicPriv != "RESTRICTED_TABLES_ADMIN"
+		},
+	}
+	require.NoError(t, extension.Register("reset", extension.WithCustomAuthPlugins([]*extension.AuthPlugin{plugin})))
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE TABLE test.reset_plugin (id INT)")
+	tk.MustExec("CREATE USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'reset_plugin'")
+	tk.MustExec("GRANT SELECT, RESTRICTED_TABLES_ADMIN ON *.* TO 'reset_plugin'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_plugin")
+	ctx := context.Background()
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "metrics_schema"...)))
+	// Changing the login plugin only affects future logins.
+	tk.MustExec("ALTER USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'mysql_native_password'")
+
+	// Under SEM, restoring metrics_schema must consult the plugin's dynamic privilege check.
+	sem.Enable()
+	t.Cleanup(sem.Disable)
+	old := conn.Context()
+	err := conn.Dispatch(ctx, []byte{mysql.ComResetConnection})
+	require.True(t, exeerrors.ErrDBaccessDenied.Equal(err), "unexpected reset result: %v", err)
+	require.Same(t, old, conn.Context())
+
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
+	require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	client := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+	client.MustGetErrCode("SELECT * FROM reset_plugin", mysql.ErrTableaccessDenied)
+	client.MustGetErrCode("USE metrics_schema", mysql.ErrDBaccessDenied)
+}
+
+func TestResetConnectionKeepsMemoryPool(t *testing.T) {
+	memory.SetupGlobalMemArbitratorForTest(t.TempDir())
+	t.Cleanup(memory.CleanupGlobalMemArbitratorForTest)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_pool'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_pool")
+	arb := memory.GlobalMemArbitrator()
+	require.NotNil(t, arb)
+	id := conn.ID()
+	_, pool, err := arb.EmplaceRootPool(id)
+	require.NoError(t, err)
+
+	// Check the original entry directly, even if asynchronous cleanup has already removed it.
+	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT LOCK")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.True(t, arb.RestartEntryByContext(pool, nil))
+	arb.ResetRootPoolByID(id, 0, false)
+
+	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT UNLOCK")
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.True(t, arb.RestartEntryByContext(pool, nil))
+	arb.ResetRootPoolByID(id, 0, false)
+
+	conn.Close()
+	require.False(t, arb.RestartEntryByContext(pool, nil))
 }
 
 func TestResetConnectionRejectsLockedAccount(t *testing.T) {
