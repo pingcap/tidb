@@ -1,0 +1,11 @@
+-- gorun 2d5f0e4a879e
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a1 from 'select * from secret.t'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a2 from 'select * from secret.t where a=?'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a3 from 'update secret.t set b=1'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a4 from 'insert into secret.t values(?,?)'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a5 from 'delete from secret.t where a=?'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a6 from 'select * from secret.t where a>?'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a7 from 'drop table secret.t'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a8 from 'select count(*) from secret.t t1 join secret.t t2 on t1.a=t2.b'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare a9 from 'select * from secret.nope'"
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 2 near "u1> prepare b1 from 'explain select * from secret.t'"

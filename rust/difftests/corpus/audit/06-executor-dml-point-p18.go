@@ -1,0 +1,30 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+RS:  └─IndexReader|3.00|root||index:IndexRangeScan;Limit|1.00|root||offset:2, count:1;└─IndexRangeScan|3.00|cop[tikv]|table:t3, index:ib(b)|range:[-inf,4), (4,+inf], keep order:true, desc, stats:pseudo;└─UnionScan|3.00|root||ne(test.t3.b, 4)
+RS:14
+RS:13
+RS:3
+RS:11
+RS:1
+RS:3
+RS:8
+RS:11
+RS:3
+RS:13
+RS:3
+RS:14
+RS:3
+RS:13
+RS:8
+RS:10
+RS:9
+RS:7
+RS:3
+RS:0|14
+OK

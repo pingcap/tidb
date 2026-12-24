@@ -1,0 +1,15 @@
+create table t_outer(id int primary key)
+create table t_inner(a int, b int)
+insert into t_outer values(1),(2),(3),(4)
+insert into t_inner values(0,1),(0,1),(0,1)
+select count(*) from t_outer where (0,1) in (select a,b from t_inner)
+select id from t_outer where (id,0) in (select b,a from t_inner)
+select id from t_outer where id in (select b from t_inner)
+select id from t_outer where (id,id) in (select b,b from t_inner)
+select id from t_outer where (id,id+0) in (select a+1,b from t_inner)
+select id from t_outer where 1 in (select b from t_inner)
+explain format='brief' select id from t_outer where (id,0) in (select b,a from t_inner)
+update t_outer set id=id+10 where (id,0) in (select b,a from t_inner)
+select * from t_outer
+set tidb_opt_insubq_to_join_and_agg=0
+select id-10 from t_outer where (id-10,0) in (select b,a from t_inner)

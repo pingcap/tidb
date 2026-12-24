@@ -1,0 +1,4 @@
+create table t(a decimal(65,0), c bigint, x decimal(40,20))
+insert into t values(99999999999999999999999999999999999999999999999999999999999999999,1000000000,1234.12345678901234567891)
+select a*c from t
+select x*x*x*x from t

@@ -1,0 +1,10 @@
+create table h(id int, s date)
+insert into h values(1,'2020-01-01')
+create table k(id int, s varchar(20))
+insert into k values(1,'2020-01-01'),(1,'20200101'),(1,'2020-1-1')
+select * from h where (id,s) in (select id,s from k)
+create table t(a int,b int)
+insert into t values(1,2)
+select distinct grouping(a) ga, grouping(b) gb from t group by a,b with rollup order by ga,gb
+create table t2(c0 int, c1 varchar(10))
+insert into t2 values(1,'x'),(2,'y')

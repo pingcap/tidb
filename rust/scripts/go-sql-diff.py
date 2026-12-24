@@ -70,6 +70,7 @@ def one_line(text):
 
 def normal_go(answer):
     answer = re.sub(r"^ERR: \[[\w-]+:(\d+)\]", r"ERR: \1 ", answer.strip())
+    answer = re.sub(r"^ERR: (?!\d+ )", "ERR: 1105 ", answer)  # the protocol's code of an error without one
     answer = re.sub(r"BYTES_HEX:([0-9A-Fa-f]+)", lambda m: one_line(bytes.fromhex(m[1]).decode("utf-8", "replace")), answer)
     answer = re.sub(r"\b(int|bigint|smallint|mediumint|tinyint)\((?!1\))\d+\)(?! unsigned zerofill)", r"\1", answer)
     return "RS:" + ";".join(sorted(answer[3:].strip().split(";"))) if answer.startswith("RS:") else answer
@@ -81,7 +82,9 @@ def run_go(statements):
         [str(GORUN)], input="\n".join(s for s, _ in statements) + "\n", capture_output=True, text=True, errors="replace",
         timeout=90, cwd=tempfile.gettempdir(), env=dict(os.environ, GORUN_ERRTEXT="1"),
     )
-    answers = [normal_go(l) for l in done.stdout.splitlines() if l.startswith(("RS:", "OK", "ERR"))]
+    # Go's log goes to stdout too, in the middle of a line if need be.
+    out = re.sub(r"\[20\d\d/\d\d/\d\d [^\n]*\n", "", done.stdout)
+    answers = [normal_go(l) for l in out.splitlines() if l.startswith(("RS:", "OK", "ERR"))]
     if len(answers) != len(statements):
         raise RuntimeError(f"gorun answered {len(answers)} of {len(statements)} statements:\n{done.stderr[-2000:]}")
     return answers
@@ -145,24 +148,29 @@ class Rust:
             self.dir.cleanup()
 
     def connect(self, db=None):
-        return pymysql.connect(
+        connection = pymysql.connect(
             host="127.0.0.1", port=self.port, user="root", database=db, conv={}, use_unicode=False,
             autocommit=None, read_timeout=TIMEOUT,
         )
+        # A column name need not be UTF-8; statements are sent as bytes.
+        connection.encoding = "latin-1"
+        return connection
 
     def run(self, statements):
         db = "d_" + uuid.uuid4().hex[:10]
         text = lambda v: "<nil>" if v is None else one_line(v.decode("utf-8", "replace"))
         admin = self.connect()
         admin.cursor().execute(f"create database {db}")
+        # gorun is a testkit, which runs with redaction off; the default is on.
+        admin.cursor().execute("set global tidb_redact_log = off")
         connection, out = self.connect(db), []
         for statement, _ in statements:
             try:
                 cursor = connection.cursor()
-                cursor.execute(statement)
+                cursor.execute(statement.encode())
                 out.append("OK" if cursor.description is None else cells([map(text, r) for r in cursor.fetchall()]))
             except pymysql.err.MySQLError as e:
-                out.append("ERR: " + one_line(" ".join(map(str, e.args))))
+                out.append("ERR: " + one_line(" ".join(map(str, e.args))).strip())
                 if e.args and e.args[0] in (2006, 2013):  # the connection is gone: a hang or a crash
                     try:
                         connection = self.connect(db)

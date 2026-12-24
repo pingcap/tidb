@@ -1,0 +1,120 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+ERR: 1292 Truncated incorrect DOUBLE value: 'x'
+OK
+OK
+OK
+OK
+OK
+OK
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+OK
+OK
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+OK
+OK
+OK
+OK
+OK
+OK
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+OK
+OK
+OK
+OK
+OK
+OK
+ERR: 1292 Truncated incorrect INTEGER value: 'x'
+OK
+ERR: 3158 JSON documents may not contain NULL member names.
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+RS:1|;2|
+OK
+RS:1|;2|
+OK
+RS:1|c;2|
+OK
+RS:1|;2|
+OK
+RS:1|a.b.c;2|a.b.c
+OK
+RS:1|abc;2|abc
+OK
+RS:1|zz;2|zz
+ERR: 1301 Result of lpad() was larger than max_allowed_packet (67108864) - truncated
+RS:1|zz;2|zz
+OK
+RS:1|;2|
+OK
+RS:1|0;2|0
+OK
+RS:1|0;2|0
+OK
+RS:1|<nil>;2|<nil>
+OK
+RS:1|b,abc;2|
+OK
+RS:1|bbb;2|abcabcabc
+OK
+RS:1|64;2|64
+OK
+RS:1|1;2|1
+OK
+RS:1|1111111111111111111111111111111111111111111111111111111111111111;2|1000000000000000000000000000000000000000000000000000000000000000
+OK
+RS:1|FFFFFFFFFFFFFFFF;2|8000000000000000
+OK
+RS:1|1777777777777777777777;2|1000000000000000000000
+OK
+RS:1|FFFFFFFFFFFFFFFF;2|8000000000000000
+OK
+RS:1|130;2|0
+ERR: 1690 BIGINT UNSIGNED value is out of range in 'round(18446744073709551615, -19)'
+RS:1|130;2|0
+OK
+RS:1|18446744073709551610;2|9223372036854775800
+ERR: 1366 Incorrect string value '\xFF' for column 'r'
+RS:1|3138343436373434303733373039353531363130;2|39323233333732303336383534373735383030
+RS:||c||a.b.c|abc|zz|<nil>|0|<nil>;||||a.b.c|abc|zz|<nil>|0|<nil>
