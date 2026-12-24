@@ -1391,6 +1391,7 @@ func TestAdminCommand(t *testing.T) {
 	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
 	planReplayerStmts := []string{
 		"PLAN REPLAYER LOAD 'plan_replayer.zip'",
+		"PLAN REPLAYER CAPTURE REMOVE '123' '123'",
 	}
 	for _, sql := range planReplayerStmts {
 		require.EqualError(t, tk.ExecToErr(sql), "[planner:1227]Access denied; you need (at least one of) the SUPER privilege(s) for this operation", sql)

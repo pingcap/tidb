@@ -6887,8 +6887,9 @@ func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, er
 	if pc.HistoricalStatsInfo != nil {
 		return nil, errors.New("WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
 	}
-	if pc.Load {
-		// It changes global variables, schemas, statistics, and bindings.
+	if pc.Load || pc.Remove {
+		// LOAD changes global variables, schemas, statistics, and bindings.
+		// REMOVE deletes capture tasks, which do not record their owner.
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER")
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SuperPriv, "", "", "", err)
 	}
