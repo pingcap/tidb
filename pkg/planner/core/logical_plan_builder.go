@@ -5432,7 +5432,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 			}
 		}
 		p, err := b.BuildDataSourceFromView(ctx, dbName, tableInfo, currentQBNameMap4View, currentViewHints)
-		if err != nil && len(b.buildingViewStack) == 0 && terror.ErrorEqual(err, plannererrors.ErrViewNoExplain) {
+		if err != nil && len(b.buildingViewStack) == 0 && !sessionVars.StmtCtx.InExplainAnalyzeStmt && terror.ErrorEqual(err, plannererrors.ErrViewNoExplain) {
 			if pm := privilege.GetPrivilegeManager(b.ctx); pm != nil {
 				if selectErr := CheckPrivilege(sessionVars.ActiveRoles, pm, appendVisitInfo(nil, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)); selectErr != nil {
 					return nil, selectErr

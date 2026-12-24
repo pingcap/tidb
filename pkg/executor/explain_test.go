@@ -25,9 +25,12 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -625,4 +628,63 @@ func TestExplainFormatPlanTree(t *testing.T) {
 	err := testKit.ExecToErr("explain analyze format='plan_tree' select * from t")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "plan_tree")
+}
+
+func TestExplainViewPrivilegeAndViewDepth(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	rootTK := testkit.NewTestKit(t, store)
+	require.NoError(t, rootTK.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+
+	rootTK.MustExec("USE test")
+	rootTK.MustExec("CREATE TABLE base_t (a int)")
+	rootTK.MustExec("INSERT INTO base_t VALUES (1)")
+	rootTK.MustExec("CREATE VIEW v_inner AS SELECT a FROM base_t")
+	rootTK.MustExec("CREATE VIEW v_outer AS SELECT a FROM v_inner")
+	rootTK.MustExec("CREATE VIEW v_sib1 AS SELECT a FROM base_t")
+	rootTK.MustExec("CREATE VIEW v_sib2 AS SELECT a FROM base_t")
+
+	rootTK.MustExec("CREATE USER 'u_nested'@'%'")
+	rootTK.MustExec("GRANT SHOW VIEW ON test.v_outer TO 'u_nested'@'%'")
+	rootTK.MustExec("GRANT SHOW VIEW ON test.v_inner TO 'u_nested'@'%'")
+
+	rootTK.MustExec("CREATE USER 'u_sib'@'%'")
+	rootTK.MustExec("GRANT SELECT, SHOW VIEW ON test.v_sib1 TO 'u_sib'@'%'")
+	rootTK.MustExec("GRANT SHOW VIEW ON test.v_sib2 TO 'u_sib'@'%'")
+
+	t.Run("nested view plain EXPLAIN vs EXPLAIN ANALYZE", func(t *testing.T) {
+		tkUser := testkit.NewTestKit(t, store)
+		require.NoError(t, tkUser.Session().Auth(&auth.UserIdentity{Username: "u_nested", Hostname: "%"}, nil, nil, nil))
+
+		// Plain EXPLAIN without SELECT on v_outer reports outer SELECT denial (1142).
+		err := tkUser.ExecToErr("EXPLAIN SELECT * FROM test.v_outer")
+		require.EqualError(t, err, "[planner:1142]SELECT command denied to user 'u_nested'@'%' for table 'v_outer'")
+
+		// EXPLAIN ANALYZE preserves ErrViewNoExplain (1345) for nested definer views.
+		err = tkUser.ExecToErr("EXPLAIN ANALYZE SELECT * FROM test.v_outer")
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewNoExplain), "unexpected error: %v", err)
+
+		// Once outer SELECT is granted (still missing SELECT on v_inner), both return 1345.
+		rootTK.MustExec("GRANT SELECT ON test.v_outer TO 'u_nested'@'%'")
+		err = tkUser.ExecToErr("EXPLAIN SELECT * FROM test.v_outer")
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewNoExplain), "unexpected error: %v", err)
+		err = tkUser.ExecToErr("EXPLAIN ANALYZE SELECT * FROM test.v_outer")
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewNoExplain), "unexpected error: %v", err)
+	})
+
+	t.Run("sibling views do not leak ViewDepth", func(t *testing.T) {
+		tkUser := testkit.NewTestKit(t, store)
+		require.NoError(t, tkUser.Session().Auth(&auth.UserIdentity{Username: "u_sib", Hostname: "%"}, nil, nil, nil))
+
+		// v_sib2 is a top-level sibling view (not nested in v_sib1), so both EXPLAIN
+		// and EXPLAIN ANALYZE must report SELECT denial on v_sib2 (1142), not 1345.
+		err := tkUser.ExecToErr("EXPLAIN SELECT * FROM test.v_sib1 JOIN test.v_sib2")
+		require.EqualError(t, err, "[planner:1142]SELECT command denied to user 'u_sib'@'%' for table 'v_sib2'")
+		err = tkUser.ExecToErr("EXPLAIN ANALYZE SELECT * FROM test.v_sib1 JOIN test.v_sib2")
+		require.EqualError(t, err, "[planner:1142]SELECT command denied to user 'u_sib'@'%' for table 'v_sib2'")
+
+		// After granting SELECT on v_sib2, EXPLAIN succeeds and ViewDepth returns to 0.
+		rootTK.MustExec("GRANT SELECT ON test.v_sib2 TO 'u_sib'@'%'")
+		tkUser.MustQuery("EXPLAIN SELECT * FROM test.v_sib1 JOIN test.v_sib2")
+		require.Equal(t, int32(0), tkUser.Session().GetSessionVars().StmtCtx.ViewDepth)
+	})
 }
