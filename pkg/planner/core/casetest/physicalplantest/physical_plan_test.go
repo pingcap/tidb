@@ -1680,6 +1680,22 @@ func TestLimitPushdown(t *testing.T) {
 		tk.MustQuery("explain format = 'plan_tree' " + tt).Check(testkit.Rows(output[i].Plan...))
 		require.Equal(t, output[i].Warn, testdata.ConvertSQLWarnToStrings(tk.Session().GetSessionVars().StmtCtx.GetWarnings()))
 	}
+
+	// A lock with no outer TopN must still allow pushdown inside the derived table.
+	tk.MustExec("create table t2(id int primary key, v int)")
+	for _, tc := range []struct{ orderBy, operator string }{
+		{"id", "Limit"},
+		{"v", "TopN"},
+	} {
+		t.Run(tc.operator, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustQuery(fmt.Sprintf(`explain format='plan_tree' select n.id
+				from (select id from t2 order by %s limit 1) h
+				join t2 n on n.id = h.id for update of n`, tc.orderBy)).
+				MultiCheckContain([]string{"SelectLock", tc.operator + " cop[tikv]"})
+		})
+	}
 }
 
 func TestAllocMPPID(t *testing.T) {
