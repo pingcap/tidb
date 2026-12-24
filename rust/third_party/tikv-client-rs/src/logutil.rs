@@ -640,6 +640,8 @@ pub(crate) mod test_capture {
     use std::sync::{Mutex, Once};
 
     static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    type Observer = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+    static OBSERVER: Mutex<Option<Observer>> = Mutex::new(None);
     static LOGGER: CaptureLogger = CaptureLogger;
     static LOGGER_INIT: Once = Once::new();
 
@@ -666,6 +668,10 @@ pub(crate) mod test_capture {
         fn log(&self, record: &log::Record) {
             let mut line = format!("{} {}", record.level(), record.args());
             let _ = record.key_values().visit(&mut CaptureFields(&mut line));
+            let observer = OBSERVER.lock().unwrap().clone();
+            if let Some(observer) = observer {
+                observer(&line);
+            }
             if let Ok(mut logs) = CAPTURED_LOGS.lock() {
                 logs.push(line);
             }
@@ -681,6 +687,12 @@ pub(crate) mod test_capture {
             let _ = log::set_logger(&LOGGER);
             log::set_max_level(log::LevelFilter::Debug);
         });
+    }
+
+    /// Calls `observer` with each line, inside the log call that made it.
+    pub(crate) fn observe(observer: impl Fn(&str) + Send + Sync + 'static) {
+        install();
+        *OBSERVER.lock().unwrap() = Some(std::sync::Arc::new(observer));
     }
 
     /// The lines captured so far, across every test in the process.

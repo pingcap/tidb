@@ -137,14 +137,20 @@ impl TemporaryTableHandler {
 /// temporary tables this transaction uses, which are never locked in the
 /// store.
 #[must_use]
-pub fn filter_temporary_table_keys<K: AsRef<[u8]>>(tables: &TemporaryTables, keys: Vec<K>) -> Vec<K> {
+pub fn filter_temporary_table_keys<'a, K: AsRef<[u8]> + Clone>(
+    tables: &TemporaryTables,
+    keys: impl Into<std::borrow::Cow<'a, [K]>>,
+) -> std::borrow::Cow<'a, [K]>
+where
+    K: 'a,
+{
+    let mut keys = keys.into();
     let tables = tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if tables.is_empty() {
-        return keys;
+    if !tables.is_empty() {
+        keys.to_mut()
+            .retain(|key| !tables.contains_key(&tidb_tablecodec::table_key::decode_table_id(key.as_ref())));
     }
-    keys.into_iter()
-        .filter(|key| !tables.contains_key(&tidb_tablecodec::table_key::decode_table_id(key.as_ref())))
-        .collect()
+    keys
 }
 
 /// Go `SessionVars.GetTemporaryTable`: the transaction's entry for a

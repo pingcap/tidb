@@ -8,6 +8,9 @@
 
 //! Process-global logger exports transcreated from `global.go` and the global
 //! portion of `log.go`.
+//!
+//! The logging calls are cold: a statement that logs nothing keeps the code
+//! that builds their fields out of its hot path.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -109,30 +112,35 @@ pub fn with(fields: &[Field]) -> Logger {
 }
 
 /// Logs at debug level through the global logger.
+#[cold]
 #[track_caller]
 pub fn debug(message: &str, fields: &[Field]) {
     l().debug(message, fields);
 }
 
 /// Logs at info level through the global logger.
+#[cold]
 #[track_caller]
 pub fn info(message: &str, fields: &[Field]) {
     l().info(message, fields);
 }
 
 /// Logs at warn level through the global logger.
+#[cold]
 #[track_caller]
 pub fn warn(message: &str, fields: &[Field]) {
     l().warn(message, fields);
 }
 
 /// Logs at error level through the global logger.
+#[cold]
 #[track_caller]
 pub fn error(message: &str, fields: &[Field]) {
     l().error(message, fields);
 }
 
 /// Logs and panics through the global logger.
+#[cold]
 #[track_caller]
 pub fn panic(message: &str, fields: &[Field]) -> ! {
     l().panic(message, fields)

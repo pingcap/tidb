@@ -224,6 +224,12 @@ pub trait StmtMemTableRetrieval {
     fn mem_table_retrieval(&self) -> &MemTableRetrieval;
 }
 
+/// Whether `ctx`'s statement has asked for a retrieval; one that never
+/// touched a memory table has no state to look at.
+pub(crate) fn has_pending_retrieval(ctx: &crate::StmtContext) -> bool {
+    ctx.mem_table_retrieval_slot().get().is_some() && ctx.mem_table_retrieval().has_pending()
+}
+
 impl StmtMemTableRetrieval for crate::StmtContext {
     fn mem_table_retrieval(&self) -> &MemTableRetrieval {
         self.mem_table_retrieval_slot()

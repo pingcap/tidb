@@ -95,7 +95,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             vars.runtime_stats
                 .source
                 .clone()
-                .map(|source| crate::StoredPlan::new(Arc::new(source))),
+                .map(|source| crate::StoredPlan::of_any(source as _)),
         );
         // Go's session `InfoSchema` holds the LOCAL temporary tables beside
         // the stored ones, so the cache update reloads them too.

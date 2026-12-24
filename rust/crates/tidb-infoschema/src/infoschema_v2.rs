@@ -1028,7 +1028,9 @@ pub(crate) struct ReaderPins {
 /// not handed to later clones, so what it keeps alive stays bounded.
 #[derive(Debug, Default)]
 struct PinSet {
-    entries: BorrowCache<Pinned>,
+    entries: BorrowCache<crate::CatalogTableKey, Arc<Pinned>>,
+    /// The pins looked up by table ID ([`ReaderPins::get_entry_by_id`]).
+    by_id: BorrowCache<i64, (crate::CatalogTableKey, Arc<Pinned>)>,
     pinned: std::sync::atomic::AtomicUsize,
 }
 
@@ -1082,7 +1084,7 @@ impl ReaderPins {
         database: &str,
         table: &str,
         refill: bool,
-        (key, pinned): (&'a crate::CatalogTableKey, &'a Pinned),
+        (key, pinned): (&'a crate::CatalogTableKey, &'a Arc<Pinned>),
     ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError> {
         if self.is_validated(pinned.index) {
             return Ok(Some((key, &pinned.table)));
@@ -1125,7 +1127,7 @@ impl ReaderPins {
         });
         let set = self.shared.get_or_init(Arc::default);
         let index = set.pinned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (key, pinned) = set.entries.insert(key, Pinned { table, cache_key, index });
+        let (key, pinned) = set.entries.insert(key, Arc::new(Pinned { table, cache_key, index }));
         // This reader just loaded it (or found it pinned by a racing one).
         self.mark_validated(pinned.index);
         Ok((key, &pinned.table))
@@ -1164,6 +1166,32 @@ impl ReaderPins {
         let key = crate::CatalogTableKey { database: database.to_owned(), table: table.to_owned() };
         self.pin(is, &item, key, refill).map(Some)
     }
+    /// The table `id` names, once [`Self::remember_id`] filed it: the V2
+    /// indexes answer an ID with two tree walks and a name lookup, each
+    /// under their lock, and every reader executor asks.
+    pub fn get_entry_by_id<'a>(
+        &'a self,
+        is: &InfoSchemaV2,
+        id: i64,
+    ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError>
+    {
+        let Some((_, (key, pinned))) = self.shared.get().and_then(|set| set.by_id.get(&id)) else {
+            return Ok(None);
+        };
+        is.keep_alive();
+        self.revalidate(is, &key.database, &key.table, false, (key, pinned))
+    }
+    /// Files the pin of `key` under its table ID. A partition's ID is not
+    /// filed, and only a set still handed to clones is worth filing in: what
+    /// an image keeps stays bounded.
+    pub fn remember_id(&self, id: i64, key: &crate::CatalogTableKey) {
+        let Some(set) = self.shared.get() else {
+            return;
+        };
+        if let Some((key, pinned)) = set.entries.get(key).filter(|(_, pinned)| pinned.index < SHARED_PINS) {
+            set.by_id.insert(id, (key.clone(), Arc::clone(pinned)));
+        }
+    }
     pub fn get<'a>(
         &'a self,
         is: &InfoSchemaV2,
@@ -1187,27 +1215,27 @@ impl ReaderPins {
 /// objects accessed by this reader. OnceLock keeps published addresses stable
 /// without unsafe lifetime extension; random hash order avoids sorted-name chains.
 #[derive(Debug)]
-pub(crate) struct BorrowCache<T> {
+pub(crate) struct BorrowCache<K, T> {
     /// One tree per value of the hash's top bits: a lookup walks one of
     /// them, six levels (cold cache lines) shallower than a single tree.
-    roots: [std::sync::OnceLock<Box<BorrowNode<T>>>; BORROW_ROOTS],
+    roots: [std::sync::OnceLock<Box<BorrowNode<K, T>>>; BORROW_ROOTS],
     /// Randomly seeded, as the catalog's own maps (foldhash): every name
     /// lookup of every statement hashes here, and SipHash cost 0.06% of CPU
     /// at 256 threads on the testbed.
     hash: foldhash::quality::RandomState,
 }
 #[derive(Debug)]
-struct BorrowNode<T> {
+struct BorrowNode<K, T> {
     hash: u64,
-    key: crate::CatalogTableKey,
+    key: K,
     value: T,
-    left: std::sync::OnceLock<Box<BorrowNode<T>>>,
-    right: std::sync::OnceLock<Box<BorrowNode<T>>>,
+    left: std::sync::OnceLock<Box<BorrowNode<K, T>>>,
+    right: std::sync::OnceLock<Box<BorrowNode<K, T>>>,
 }
 /// [`BorrowCache`]'s trees, selected by the hash's top six bits.
 const BORROW_ROOTS: usize = 64;
 
-impl<T> Default for BorrowCache<T> {
+impl<K, T> Default for BorrowCache<K, T> {
     fn default() -> Self {
         Self {
             roots: std::array::from_fn(|_| std::sync::OnceLock::new()),
@@ -1215,64 +1243,77 @@ impl<T> Default for BorrowCache<T> {
         }
     }
 }
-impl<T> BorrowCache<T> {
-    fn hash_parts(&self, database: &str, table: &str) -> u64 {
-        use std::hash::{BuildHasher, Hash, Hasher};
-        let mut hasher = self.hash.build_hasher();
-        database.hash(&mut hasher);
-        table.hash(&mut hasher);
-        hasher.finish()
-    }
-    fn root(&self, hash: u64) -> &std::sync::OnceLock<Box<BorrowNode<T>>> {
+impl<K: std::hash::Hash + Ord, T> BorrowCache<K, T> {
+    fn root(&self, hash: u64) -> &std::sync::OnceLock<Box<BorrowNode<K, T>>> {
         &self.roots[(hash >> (64 - BORROW_ROOTS.trailing_zeros())) as usize]
     }
-    fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
-        self.hash_parts(&key.database, &key.table)
-    }
+    /// The entry whose key hashes to `hash` and is `compare`'s equal.
     #[inline]
-    pub fn get(&self, key: &crate::CatalogTableKey) -> Option<(&crate::CatalogTableKey, &T)> {
-        self.get_by_strs(&key.database, &key.table)
-    }
-    pub fn get_by_strs(&self, database: &str, table: &str) -> Option<(&crate::CatalogTableKey, &T)> {
-        let hash = self.hash_parts(database, table);
+    fn find(&self, hash: u64, compare: impl Fn(&K) -> std::cmp::Ordering) -> Option<(&K, &T)> {
         let mut cell = self.root(hash);
         loop {
             let node = cell.get()?;
-            match (hash, database, table).cmp(&(
-                node.hash,
-                node.key.database.as_str(),
-                node.key.table.as_str(),
-            )) {
+            match hash.cmp(&node.hash).then_with(|| compare(&node.key)) {
                 std::cmp::Ordering::Equal => return Some((&node.key, &node.value)),
                 std::cmp::Ordering::Less => cell = &node.left,
                 std::cmp::Ordering::Greater => cell = &node.right,
             }
         }
     }
-    pub fn insert(&self, key: crate::CatalogTableKey, value: T) -> (&crate::CatalogTableKey, &T) {
-        let hash = self.hash(&key);
-        let mut value = Some(value);
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<(&K, &T)> {
+        use std::hash::BuildHasher;
+        self.find(self.hash.hash_one(key), |node| key.cmp(node))
+    }
+    pub fn insert(&self, key: K, value: T) -> (&K, &T) {
+        use std::hash::BuildHasher;
+        let hash = self.hash.hash_one(&key);
         let mut cell = self.root(hash);
-        loop {
-            let node = cell.get_or_init(|| {
-                Box::new(BorrowNode {
-                    hash,
-                    key: key.clone(),
-                    value: value.take().unwrap(),
-                    left: Default::default(),
-                    right: Default::default(),
-                })
-            });
-            match (hash, &key.database, &key.table).cmp(&(
-                node.hash,
-                &node.key.database,
-                &node.key.table,
-            )) {
+        while let Some(node) = cell.get() {
+            match hash.cmp(&node.hash).then_with(|| key.cmp(&node.key)) {
                 std::cmp::Ordering::Equal => return (&node.key, &node.value),
                 std::cmp::Ordering::Less => cell = &node.left,
                 std::cmp::Ordering::Greater => cell = &node.right,
             }
         }
+        self.insert_at(cell, hash, key, value)
+    }
+    /// [`Self::insert`] at the empty cell its walk ended in, which another
+    /// thread may fill first: the walk then goes on below that node.
+    fn insert_at<'a>(
+        &'a self,
+        mut cell: &'a std::sync::OnceLock<Box<BorrowNode<K, T>>>,
+        hash: u64,
+        key: K,
+        value: T,
+    ) -> (&'a K, &'a T) {
+        let mut new = Some(Box::new(BorrowNode {
+            hash,
+            key,
+            value,
+            left: Default::default(),
+            right: Default::default(),
+        }));
+        loop {
+            let node = cell.get_or_init(|| new.take().expect("a node is placed once"));
+            let Some(unplaced) = &new else {
+                return (&node.key, &node.value);
+            };
+            match hash.cmp(&node.hash).then_with(|| unplaced.key.cmp(&node.key)) {
+                std::cmp::Ordering::Equal => return (&node.key, &node.value),
+                std::cmp::Ordering::Less => cell = &node.left,
+                std::cmp::Ordering::Greater => cell = &node.right,
+            }
+        }
+    }
+}
+impl<T> BorrowCache<crate::CatalogTableKey, T> {
+    pub fn get_by_strs(&self, database: &str, table: &str) -> Option<(&crate::CatalogTableKey, &T)> {
+        use std::hash::BuildHasher;
+        // The hash and the order `CatalogTableKey` derives from its fields.
+        self.find(self.hash.hash_one((database, table)), |key| {
+            (database, table).cmp(&(key.database.as_str(), key.table.as_str()))
+        })
     }
 }
 
@@ -1288,7 +1329,7 @@ mod borrow_cache_tests {
     /// published, from any thread, and an absent one is not.
     #[test]
     fn names_are_found_where_first_inserted() {
-        let cache = super::BorrowCache::<usize>::default();
+        let cache = super::BorrowCache::<CatalogTableKey, usize>::default();
         std::thread::scope(|scope| {
             for worker in 0..4 {
                 let cache = &cache;

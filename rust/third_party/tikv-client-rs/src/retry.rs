@@ -375,23 +375,42 @@ impl BackoffWait {
     }
 }
 
-/// A cumulative retry budget. A zero max sleep is unlimited, matching Go.
-pub struct RetryBackoffer {
-    id: u64,
-    ancestors: Vec<u64>,
+/// What a [`RetryBackoffer`]'s waits, and its ancestors', left behind: made by
+/// the first wait. Every request makes, forks and drops backoffers, and few of
+/// them ever wait.
+#[derive(Clone, Default)]
+struct RetryHistory {
     ancestor_types: Vec<&'static str>,
-    cancellation: Cancellation,
-    max_sleep_ms: u64,
-    total_sleep_ms: u64,
-    excluded_sleep_ms: u64,
-    noop: bool,
-    variables: Arc<Variables>,
     functions: BTreeMap<&'static str, BackoffFnState>,
     errors: Vec<BackoffRecord>,
     errors_num: usize,
     sleep_by_type: BTreeMap<&'static str, u64>,
     times_by_type: BTreeMap<&'static str, u64>,
     configs: Vec<RetryConfig>,
+}
+
+/// The history of a backoffer that never waited.
+static NO_HISTORY: RetryHistory = RetryHistory {
+    ancestor_types: Vec::new(),
+    functions: BTreeMap::new(),
+    errors: Vec::new(),
+    errors_num: 0,
+    sleep_by_type: BTreeMap::new(),
+    times_by_type: BTreeMap::new(),
+    configs: Vec::new(),
+};
+
+/// A cumulative retry budget. A zero max sleep is unlimited, matching Go.
+pub struct RetryBackoffer {
+    id: u64,
+    ancestors: smallvec::SmallVec<[u64; 2]>,
+    cancellation: Cancellation,
+    max_sleep_ms: u64,
+    total_sleep_ms: u64,
+    excluded_sleep_ms: u64,
+    noop: bool,
+    variables: Arc<Variables>,
+    history: Option<Box<RetryHistory>>,
     /// client-go's `bo.GetCtx()` interceptor (`interceptor.WithRPCInterceptor`):
     /// the caller's interceptors, run around every RPC a sender issues for
     /// this backoffer, retries included.
@@ -466,20 +485,14 @@ impl RetryBackoffer {
         let max_sleep_ms = Self::weighted_max_sleep(max_sleep_ms, &variables);
         Self {
             id: next_backoffer_id(),
-            ancestors: Vec::new(),
-            ancestor_types: Vec::new(),
+            ancestors: smallvec::SmallVec::new(),
             cancellation,
             max_sleep_ms,
             total_sleep_ms: 0,
             excluded_sleep_ms: 0,
             noop: false,
             variables,
-            functions: BTreeMap::new(),
-            errors: Vec::new(),
-            errors_num: 0,
-            sleep_by_type: BTreeMap::new(),
-            times_by_type: BTreeMap::new(),
-            configs: Vec::new(),
+            history: None,
             rpc_interceptor: None,
             client_spans: crate::trace::BoSpanSlot::from_current(),
             exec_details: crate::util::current_stmt_exec_details(),
@@ -536,6 +549,14 @@ impl RetryBackoffer {
         }
     }
 
+    fn history(&self) -> &RetryHistory {
+        self.history.as_deref().unwrap_or(&NO_HISTORY)
+    }
+
+    fn history_mut(&mut self) -> &mut RetryHistory {
+        self.history.get_or_insert_default()
+    }
+
     pub fn total_sleep_ms(&self) -> u64 {
         self.total_sleep_ms
     }
@@ -551,19 +572,19 @@ impl RetryBackoffer {
         self.excluded_sleep_ms
     }
     pub fn errors_num(&self) -> usize {
-        self.errors_num
+        self.history().errors_num
     }
     pub fn latest_errors(&self) -> &[BackoffRecord] {
-        &self.errors
+        &self.history().errors
     }
     pub fn times_by_type(&self) -> &BTreeMap<&'static str, u64> {
-        &self.times_by_type
+        &self.history().times_by_type
     }
     pub fn sleep_by_type(&self) -> &BTreeMap<&'static str, u64> {
-        &self.sleep_by_type
+        &self.history().sleep_by_type
     }
     pub fn total_backoff_times(&self) -> u64 {
-        self.times_by_type.values().sum()
+        self.times_by_type().values().sum()
     }
     pub fn variables(&self) -> &Arc<Variables> {
         &self.variables
@@ -587,10 +608,12 @@ impl RetryBackoffer {
     /// A fork first copies the parent's configs, so—as in client-go—the
     /// parent portion can intentionally duplicate earlier type names.
     pub fn types(&self) -> Vec<&'static str> {
-        self.configs
+        let history = self.history();
+        history
+            .configs
             .iter()
             .map(|config| config.name)
-            .chain(self.ancestor_types.iter().copied())
+            .chain(history.ancestor_types.iter().copied())
             .collect()
     }
 
@@ -672,7 +695,7 @@ impl RetryBackoffer {
             return Err(self.exhausted(reason));
         }
         self.push_error(reason.clone());
-        self.configs.push(config);
+        self.history_mut().configs.push(config);
         let selected_delay_ms = self.next_delay_ms(config);
         let delay_ms =
             max_single_sleep_ms.map_or(selected_delay_ms, |limit| selected_delay_ms.min(limit));
@@ -700,8 +723,9 @@ impl RetryBackoffer {
         if config.excluded_budget_limit_ms.is_some() {
             self.excluded_sleep_ms = self.excluded_sleep_ms.saturating_add(real_sleep_ms);
         }
-        *self.sleep_by_type.entry(config.name).or_default() += real_sleep_ms;
-        *self.times_by_type.entry(config.name).or_default() += 1;
+        let history = self.history_mut();
+        *history.sleep_by_type.entry(config.name).or_default() += real_sleep_ms;
+        *history.times_by_type.entry(config.name).or_default() += 1;
         if let Some(details) = &self.exec_details {
             details.add_backoff(Duration::from_millis(real_sleep_ms));
         }
@@ -714,7 +738,7 @@ impl RetryBackoffer {
             .txn_start_ts
             .map_or_else(|| "null".to_owned(), |ts| ts.to_string());
         log::debug!(
-            error:% = self.errors.last().map_or("", |error| error.reason.as_str()),
+            error:% = self.latest_errors().last().map_or("", |error| error.reason.as_str()),
             totalSleep = self.total_sleep_ms,
             excludedSleep = self.excluded_sleep_ms,
             maxSleep = self.max_sleep_ms,
@@ -738,7 +762,9 @@ impl RetryBackoffer {
     }
 
     pub fn reset(&mut self) {
-        self.functions.clear();
+        if let Some(history) = &mut self.history {
+            history.functions.clear();
+        }
         self.total_sleep_ms = 0;
         self.excluded_sleep_ms = 0;
     }
@@ -771,34 +797,50 @@ impl RetryBackoffer {
     /// exponential functions, matching client-go's `Fork`.
     pub fn fork(&self) -> (Self, Cancellation) {
         let cancellation = self.cancellation.child();
+        (self.fork_under(cancellation.clone()), cancellation)
+    }
+
+    /// [`Self::fork`] in this backoffer's own cancellation scope, for a fork
+    /// nothing cancels on its own: a scope of its own could only ever end
+    /// with this one.
+    pub(crate) fn fork_in_scope(&self) -> Self {
+        self.fork_under(self.cancellation.clone())
+    }
+
+    fn fork_under(&self, cancellation: Cancellation) -> Self {
         let mut ancestors = self.ancestors.clone();
         ancestors.push(self.id);
-        let ancestor_types = self.types();
-        (
-            Self {
-                id: next_backoffer_id(),
-                ancestors,
-                ancestor_types,
-                cancellation: cancellation.clone(),
-                max_sleep_ms: self.max_sleep_ms,
-                total_sleep_ms: self.total_sleep_ms,
-                excluded_sleep_ms: self.excluded_sleep_ms,
-                // client-go deliberately omits `noop` from Clone and Fork.
-                noop: false,
-                variables: self.variables.clone(),
-                functions: BTreeMap::new(),
-                errors: self.errors.clone(),
-                errors_num: self.errors_num,
-                sleep_by_type: self.sleep_by_type.clone(),
-                times_by_type: self.times_by_type.clone(),
-                configs: self.configs.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                client_spans: self.client_spans.copied(),
-                exec_details: self.exec_details.clone(),
-                txn_start_ts: self.txn_start_ts,
-            },
+        Self {
+            ancestors,
+            history: self.history.as_ref().map(|history| {
+                Box::new(RetryHistory {
+                    ancestor_types: self.types(),
+                    functions: BTreeMap::new(),
+                    ..RetryHistory::clone(history)
+                })
+            }),
+            ..self.copied_under(cancellation)
+        }
+    }
+
+    /// What `Clone` and `Fork` both copy, with a fresh identity.
+    fn copied_under(&self, cancellation: Cancellation) -> Self {
+        Self {
+            id: next_backoffer_id(),
+            ancestors: smallvec::SmallVec::new(),
             cancellation,
-        )
+            max_sleep_ms: self.max_sleep_ms,
+            total_sleep_ms: self.total_sleep_ms,
+            excluded_sleep_ms: self.excluded_sleep_ms,
+            // client-go deliberately omits `noop` from Clone and Fork.
+            noop: false,
+            variables: self.variables.clone(),
+            history: None,
+            rpc_interceptor: self.rpc_interceptor.clone(),
+            client_spans: self.client_spans.copied(),
+            exec_details: self.exec_details.clone(),
+            txn_start_ts: self.txn_start_ts,
+        }
     }
 
     /// Merges mutable accounting from a no-longer-used fork into this exact
@@ -809,10 +851,14 @@ impl RetryBackoffer {
         }
         self.total_sleep_ms = forked.total_sleep_ms;
         self.excluded_sleep_ms = forked.excluded_sleep_ms;
-        self.errors = forked.errors.clone();
-        self.errors_num = forked.errors_num;
-        self.sleep_by_type = forked.sleep_by_type.clone();
-        self.times_by_type = forked.times_by_type.clone();
+        if self.history.is_none() && forked.history.is_none() {
+            return;
+        }
+        let (history, forked) = (self.history_mut(), forked.history());
+        history.errors.clone_from(&forked.errors);
+        history.errors_num = forked.errors_num;
+        history.sleep_by_type.clone_from(&forked.sleep_by_type);
+        history.times_by_type.clone_from(&forked.times_by_type);
     }
 
     fn budget_exhausted(&self, config: RetryConfig) -> bool {
@@ -842,12 +888,15 @@ impl RetryBackoffer {
 
     /// The non-excluded class responsible for the terminal budget error.
     pub fn longest_sleep_config(&self) -> Option<RetryConfig> {
-        self.configs
+        let history = self.history();
+        history
+            .configs
             .iter()
             .copied()
             .filter(|config| config.excluded_budget_limit_ms.is_none())
             .max_by_key(|config| {
-                self.sleep_by_type
+                history
+                    .sleep_by_type
                     .get(config.name)
                     .copied()
                     .unwrap_or_default()
@@ -867,11 +916,11 @@ impl RetryBackoffer {
             "{config} backoffer.maxSleep {}ms is exceeded, errors:",
             self.max_sleep_ms
         );
-        for error in &self.errors {
+        for error in self.latest_errors() {
             let _ = write!(message, "\n{error}");
         }
         let detail = self
-            .times_by_type
+            .times_by_type()
             .iter()
             .map(|(name, times)| format!("{name}:{times}"))
             .collect::<Vec<_>>()
@@ -883,7 +932,7 @@ impl RetryBackoffer {
         );
         if let Some(longest) = self.longest_sleep_config() {
             let time = self
-                .sleep_by_type
+                .sleep_by_type()
                 .get(longest.name)
                 .copied()
                 .unwrap_or_default();
@@ -902,18 +951,19 @@ impl RetryBackoffer {
             max_sleep_ms: self.max_sleep_ms,
             terminal,
             reason,
-            recent_errors: self.errors.clone(),
+            recent_errors: self.latest_errors().to_vec(),
         }
     }
 
     fn push_error(&mut self, reason: String) {
-        self.errors_num += 1;
-        self.errors.push(BackoffRecord {
+        let history = self.history_mut();
+        history.errors_num += 1;
+        history.errors.push(BackoffRecord {
             reason,
             time: SystemTime::now(),
         });
-        if self.errors.len() > MAX_RECORD_BACKOFF_ERR_COUNT {
-            self.errors.remove(0);
+        if history.errors.len() > MAX_RECORD_BACKOFF_ERR_COUNT {
+            history.errors.remove(0);
         }
     }
 
@@ -923,7 +973,7 @@ impl RetryBackoffer {
         } else {
             config.base_ms.max(2)
         };
-        let state = self.functions.entry(config.name).or_insert(BackoffFnState {
+        let state = self.history_mut().functions.entry(config.name).or_insert(BackoffFnState {
             attempts: 0,
             last_sleep_ms: base,
         });
@@ -943,6 +993,7 @@ impl RetryBackoffer {
 
     fn complete_delay(&mut self, config: RetryConfig, delay_ms: u64) {
         let state = self
+            .history_mut()
             .functions
             .get_mut(config.name)
             .expect("backoff function state is created before sleeping");
@@ -1004,26 +1055,14 @@ fn civil_date_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 impl Clone for RetryBackoffer {
     fn clone(&self) -> Self {
         Self {
-            id: next_backoffer_id(),
             ancestors: self.ancestors.clone(),
-            ancestor_types: self.ancestor_types.clone(),
-            cancellation: self.cancellation.clone(),
-            max_sleep_ms: self.max_sleep_ms,
-            total_sleep_ms: self.total_sleep_ms,
-            excluded_sleep_ms: self.excluded_sleep_ms,
-            // client-go deliberately omits `noop` from Clone and Fork.
-            noop: false,
-            variables: self.variables.clone(),
-            functions: BTreeMap::new(),
-            errors: self.errors.clone(),
-            errors_num: self.errors_num,
-            sleep_by_type: self.sleep_by_type.clone(),
-            times_by_type: self.times_by_type.clone(),
-            configs: self.configs.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-            client_spans: self.client_spans.copied(),
-            exec_details: self.exec_details.clone(),
-            txn_start_ts: self.txn_start_ts,
+            history: self.history.as_ref().map(|history| {
+                Box::new(RetryHistory {
+                    functions: BTreeMap::new(),
+                    ..RetryHistory::clone(history)
+                })
+            }),
+            ..self.copied_under(self.cancellation.clone())
         }
     }
 }
@@ -1034,7 +1073,7 @@ impl fmt::Display for RetryBackoffer {
             return Ok(());
         }
         write!(formatter, " backoff({}ms [", self.total_sleep_ms)?;
-        for (index, config) in self.configs.iter().enumerate() {
+        for (index, config) in self.history().configs.iter().enumerate() {
             if index != 0 {
                 formatter.write_str(" ")?;
             }
@@ -1066,12 +1105,35 @@ mod tests {
     }
 
     fn assert_clone_or_fork_equal(left: &RetryBackoffer, right: &RetryBackoffer) {
-        assert_eq!(left.errors, right.errors);
-        assert_eq!(left.errors_num, right.errors_num);
-        assert_eq!(left.sleep_by_type, right.sleep_by_type);
-        assert_eq!(left.times_by_type, right.times_by_type);
+        assert_eq!(left.latest_errors(), right.latest_errors());
+        assert_eq!(left.errors_num(), right.errors_num());
+        assert_eq!(left.sleep_by_type(), right.sleep_by_type());
+        assert_eq!(left.times_by_type(), right.times_by_type());
         assert_eq!(left.excluded_sleep_ms, right.excluded_sleep_ms);
         assert_eq!(left.total_sleep_ms, right.total_sleep_ms);
+    }
+
+    /// A shard's fork ends with the fan-out it belongs to, and what it waited
+    /// reaches the parent only through `update_using_forked`.
+    #[tokio::test(start_paused = true)]
+    async fn a_fork_in_scope_shares_the_cancellation_and_keeps_its_own_history() {
+        let mut parent = RetryBackoffer::new(Cancellation::default(), 1_000);
+        let mut shard = parent.fork_in_scope();
+        assert!(shard.history.is_none(), "a fork that never waited holds no history");
+        shard.backoff(BO_REGION_MISS, "region miss").await.unwrap();
+        assert_eq!(shard.errors_num(), 1);
+        assert_eq!((parent.errors_num(), parent.total_backoff_times()), (0, 0));
+
+        parent.update_using_forked(&shard);
+        assert_clone_or_fork_equal(&parent, &shard);
+        // The parent's own configs are not the fork's (client-go's
+        // `UpdateUsingForked` leaves them out).
+        assert!(parent.types().is_empty());
+        assert_eq!(shard.fork_in_scope().types(), ["regionMiss", "regionMiss"]);
+
+        parent.cancellation().cancel();
+        assert!(shard.is_cancelled());
+        assert!(matches!(shard.backoff(BO_REGION_MISS, "late").await, Err(RetryError::Cancelled { .. })));
     }
 
     /// A Backoffer's identity (what a fork's `ancestors` record) stays
@@ -1089,7 +1151,7 @@ mod tests {
         let parent = RetryBackoffer::new(Cancellation::default(), 100);
         let (child, _) = parent.fork();
         assert_ne!(parent.id, child.id);
-        assert_eq!(child.ancestors, vec![parent.id]);
+        assert_eq!(child.ancestors.as_slice(), [parent.id]);
     }
 
     #[test]
@@ -1562,13 +1624,14 @@ mod tests {
         }
         let terminal_error = terminal_error.expect("source loop must exhaust its retry budget");
         let expected = backoffer
+            .history()
             .configs
             .iter()
             .copied()
             .filter(|config| config.excluded_budget_limit_ms.is_none())
             .max_by_key(|config| {
                 backoffer
-                    .sleep_by_type
+                    .sleep_by_type()
                     .get(config.name)
                     .copied()
                     .unwrap_or_default()
@@ -1763,7 +1826,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(backoffer.total_sleep_ms(), 1);
-        let state = backoffer.functions.get(config.name).unwrap();
+        let state = backoffer.history().functions.get(config.name).unwrap();
         assert_eq!(state.attempts, 1);
         assert!((20..=59).contains(&state.last_sleep_ms));
     }

@@ -293,7 +293,7 @@ pub struct CursorMaterializationAuthority {
     /// for; `None` holds back every keyspace's.
     pub keyspace_id: Option<u32>,
     /// The result's column types.
-    pub field_types: Vec<tidb_datatype::FieldType>,
+    pub field_types: Arc<[tidb_datatype::FieldType]>,
     /// Go `SessionVars.InitChunkSize`.
     pub init_chunk_size: usize,
     /// Go `SessionVars.MaxChunkSize`.
@@ -315,14 +315,9 @@ enum PreparedDefinition {
 /// current values per EXECUTE. Transaction control reuses its parsed node.
 #[derive(Clone, Debug)]
 pub struct PreparedGeneral {
-    /// Shared with every execute's observation (Go keeps one string).
-    sql: std::sync::Arc<str>,
-    /// Go `PlanCacheStmt.NormalizedSQL`, computed once at PREPARE.
-    normalized_sql: std::sync::Arc<str>,
-    /// Go `PlanCacheStmt.SQLDigest`, computed once at PREPARE.
-    sql_digest: tidb_parser::Digest,
-    /// Hex digest string cached alongside [`Self::sql_digest`].
-    digest: String,
+    /// The text with Go `PlanCacheStmt.NormalizedSQL` and `SQLDigest`,
+    /// computed once at PREPARE and shared with every execute's observation.
+    source: Arc<tidb_sessionctx::StatementSource>,
     parameter_count: usize,
     result_fields: Vec<ResultFieldMetadata>,
     definition: PreparedDefinition,
@@ -332,13 +327,9 @@ impl PreparedGeneral {
     /// Creates one from its statement text and the metadata a PREPARE reports.
     #[must_use]
     pub fn new(sql: String, parameter_count: usize, result_fields: Vec<ResultFieldMetadata>) -> Self {
-        let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&sql);
-        let digest = sql_digest.to_string();
+        let (normalized, digest) = tidb_parser::normalize_digest(&sql);
         Self {
-            sql: sql.into(),
-            normalized_sql: normalized_sql.into(),
-            sql_digest,
-            digest,
+            source: Arc::new(tidb_sessionctx::StatementSource::new(sql.into(), normalized.into(), digest)),
             parameter_count,
             result_fields,
             definition: PreparedDefinition::Text,
@@ -366,13 +357,9 @@ impl PreparedGeneral {
         prepared_ast: crate::PreparedAst,
         result_fields: Vec<ResultFieldMetadata>,
     ) -> Self {
-        let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(prepared_ast.sql());
-        let digest = sql_digest.to_string();
+        let (normalized, digest) = tidb_parser::normalize_digest(prepared_ast.sql());
         Self {
-            sql: prepared_ast.sql().into(),
-            normalized_sql: normalized_sql.into(),
-            sql_digest,
-            digest,
+            source: Arc::new(tidb_sessionctx::StatementSource::new(prepared_ast.sql().into(), normalized.into(), digest)),
             parameter_count: prepared_ast.parameter_count(),
             result_fields,
             definition: PreparedDefinition::Planned(prepared_ast),
@@ -390,25 +377,19 @@ impl PreparedGeneral {
     /// The statement text, whose markers an execute binds.
     #[must_use]
     pub fn sql(&self) -> &std::sync::Arc<str> {
-        &self.sql
+        &self.source.sql
     }
 
     /// The digest of [`Self::sql`], fixed at PREPARE.
     #[must_use]
-    pub fn digest(&self) -> &str {
-        &self.digest
+    pub fn digest(&self) -> &Arc<str> {
+        self.source.digest.shared_str()
     }
 
-    /// Go `PlanCacheStmt.NormalizedSQL`, fixed at PREPARE.
+    /// The text, its normalized form and its digest, fixed at PREPARE.
     #[must_use]
-    pub fn normalized_sql(&self) -> &std::sync::Arc<str> {
-        &self.normalized_sql
-    }
-
-    /// Go `PlanCacheStmt.SQLDigest`, fixed at PREPARE.
-    #[must_use]
-    pub fn sql_digest(&self) -> &tidb_parser::Digest {
-        &self.sql_digest
+    pub fn source(&self) -> &Arc<tidb_sessionctx::StatementSource> {
+        &self.source
     }
 
     /// Positional markers the execute packet must supply.
@@ -497,7 +478,7 @@ impl<'a> QueryResult<'a> {
     #[must_use]
     pub fn with_cursor_materialization(
         mut self,
-        field_types: Vec<tidb_datatype::FieldType>,
+        field_types: impl Into<Arc<[tidb_datatype::FieldType]>>,
         mut authority: crate::ResultMaterializationAuthority,
     ) -> Self {
         let current_tso = authority.take_current_tso();
@@ -508,7 +489,7 @@ impl<'a> QueryResult<'a> {
             current_tso,
             start_ts_guard,
             keyspace_id,
-            field_types,
+            field_types: field_types.into(),
             init_chunk_size,
             max_chunk_size,
             memory,

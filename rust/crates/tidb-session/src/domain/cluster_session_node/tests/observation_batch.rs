@@ -24,8 +24,8 @@ fn completed(sql: &str) -> (i64, i64) {
             let record = record.lock().unwrap();
             if record.digest == digest.to_string() {
                 (
-                    executions + record.cumulative.exec_count,
-                    errors + record.cumulative.sum_errors,
+                    executions + record.cumulative().exec_count,
+                    errors + record.cumulative().sum_errors,
                 )
             } else {
                 (executions, errors)

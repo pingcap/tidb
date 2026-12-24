@@ -52,6 +52,7 @@ impl SetStmt {
     /// Go `SetStmt.SecureText`: the restore, which redacts the credentials
     /// in a `tidb_cloud_storage_uri` URL, for processlist, logging, and
     /// audit consumers.
+    #[inline(never)]
     pub fn secure_text(&self) -> String {
         let mut out = String::new();
         self.restore_into(&mut out);

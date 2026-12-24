@@ -1243,7 +1243,7 @@ where
             std::time::SystemTime::now(),
         );
         let lock_outcome =
-            match transaction.lock_keys(&mut lock_ctx, vec![tidb_meta::key::next_global_id_kv_key()], Default::default()) {
+            match transaction.lock_keys(&mut lock_ctx, &[tidb_meta::key::next_global_id_kv_key().into()], Default::default()) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     let _ = transaction.rollback();

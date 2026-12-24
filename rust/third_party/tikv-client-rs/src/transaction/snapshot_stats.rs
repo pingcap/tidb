@@ -6,6 +6,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use crate::util::sync::Mutex;
 use std::time::Duration;
@@ -357,21 +358,22 @@ pub type SnapshotPoolTaskDetails = crate::util::PoolTaskDetails;
 /// contract.
 #[derive(Default)]
 pub struct SnapshotRuntimeStats {
-    inner: Mutex<SnapshotRuntimeStatsInner>,
-    region_request_stats: Arc<crate::RegionRequestRuntimeStats>,
+    // Both made by the first read that records into them: most of a write's
+    // collectors (its snapshot's, its auto-ID allocator's) never do.
+    inner: OnceLock<Box<Mutex<SnapshotRuntimeStatsInner>>>,
+    region_request_stats: OnceLock<Arc<crate::RegionRequestRuntimeStats>>,
 }
 
 impl Clone for SnapshotRuntimeStats {
     fn clone(&self) -> Self {
-        Self {
-            inner: Mutex::new(
-                self.inner
-                    .lock()
-                    .expect("snapshot stats lock poisoned")
-                    .clone(),
-            ),
-            region_request_stats: Arc::new((*self.region_request_stats).clone()),
+        let clone = Self::default();
+        if self.inner.get().is_some() {
+            *clone.inner() = self.inner().clone();
         }
+        if let Some(stats) = self.region_request_stats.get() {
+            let _ = clone.region_request_stats.set(Arc::new((**stats).clone()));
+        }
+        clone
     }
 }
 
@@ -381,11 +383,20 @@ impl SnapshotRuntimeStats {
         Self::default()
     }
 
-    /// Return the number of completed physical RPCs for `command`.
-    pub fn rpc_count(&self, command: SnapshotRpcCommand) -> u64 {
+    fn inner(&self) -> impl std::ops::DerefMut<Target = SnapshotRuntimeStatsInner> + '_ {
         self.inner
+            .get_or_init(Box::default)
             .lock()
             .expect("snapshot stats lock poisoned")
+    }
+
+    fn region_requests(&self) -> &Arc<crate::RegionRequestRuntimeStats> {
+        self.region_request_stats.get_or_init(Arc::default)
+    }
+
+    /// Return the number of completed physical RPCs for `command`.
+    pub fn rpc_count(&self, command: SnapshotRpcCommand) -> u64 {
+        self.inner()
             .rpc
             .get(command)
             .map_or(0, |stat| stat.count)
@@ -394,9 +405,7 @@ impl SnapshotRuntimeStats {
     /// Return the cumulative transport duration for completed physical RPCs
     /// for `command`.
     pub fn rpc_duration(&self, command: SnapshotRpcCommand) -> Duration {
-        self.inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        self.inner()
             .rpc
             .get(command)
             .map_or(Duration::ZERO, |stat| stat.duration)
@@ -404,16 +413,14 @@ impl SnapshotRuntimeStats {
 
     /// Return a point-in-time copy of the accumulated TiKV scan detail.
     pub fn scan_detail(&self) -> SnapshotScanDetail {
-        self.inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        self.inner()
             .scan_detail
             .clone()
     }
 
     /// Return a point-in-time copy of point-read response statistics.
     pub fn point_response_stats(&self) -> PointResponseStats {
-        let inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let inner = self.inner();
         PointResponseStats {
             scan_detail: PointReadScanDetail {
                 total_keys: inner.scan_detail.total_keys as i64,
@@ -430,19 +437,14 @@ impl SnapshotRuntimeStats {
 
     /// Return a point-in-time copy of the accumulated TiKV execution times.
     pub fn time_detail(&self) -> SnapshotTimeDetail {
-        self.inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        self.inner()
             .time_detail
             .clone()
     }
 
     /// Return a point-in-time copy of TiKV read-pool task details, if any.
     pub fn read_pool_task_details(&self) -> Option<SnapshotPoolTaskDetails> {
-        let detail = self
-            .inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        let detail = self.inner()
             .read_pool_task_details
             .clone();
         (!detail.is_empty()).then_some(detail)
@@ -450,18 +452,14 @@ impl SnapshotRuntimeStats {
 
     /// Return time spent resolving locks encountered by this snapshot's reads.
     pub fn resolve_lock_duration(&self) -> Duration {
-        self.inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        self.inner()
             .resolve_lock_duration
     }
 
     /// Return the number of completed snapshot backoff sleeps for a
     /// client-go retry class such as `regionMiss` or `txnLockFast`.
     pub fn backoff_count(&self, retry_type: &str) -> u64 {
-        self.inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        self.inner()
             .backoff
             .get(retry_type)
             .map_or(0, |stat| stat.count)
@@ -469,9 +467,7 @@ impl SnapshotRuntimeStats {
 
     /// Return the scheduled sleep accumulated for a client-go retry class.
     pub fn backoff_duration(&self, retry_type: &str) -> Duration {
-        self.inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        self.inner()
             .backoff
             .get(retry_type)
             .map_or(Duration::ZERO, |stat| stat.duration)
@@ -480,25 +476,25 @@ impl SnapshotRuntimeStats {
     /// Return bounded region- and transport-error counts collected by the
     /// physical region sender.
     pub fn request_error_stats(&self) -> crate::RequestErrorStats {
-        self.region_request_stats.error_stats()
+        self.region_requests().error_stats()
     }
 
     /// Return the first failed replica attempts and their peer-level overflow
     /// counts for this snapshot.
     pub fn replica_access_stats(&self) -> crate::ReplicaAccessStats {
-        self.region_request_stats.replica_access_stats()
+        self.region_requests().replica_access_stats()
     }
 
     /// Merge another collector into this one, matching client-go's
     /// `SnapshotRuntimeStats.Merge` ownership model.
     pub fn merge(&self, other: &Self) {
-        let other_region_request_stats = (*other.region_request_stats).clone();
-        let other = other
-            .inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        if other.inner.get().is_none() && other.region_request_stats.get().is_none() {
+            return;
+        }
+        let other_region_request_stats = (**other.region_requests()).clone();
+        let other = other.inner()
             .clone();
-        let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let mut inner = self.inner();
         for (command, stat) in other.rpc.iter() {
             let merged = inner.rpc.entry(command);
             merged.count += stat.count;
@@ -517,16 +513,16 @@ impl SnapshotRuntimeStats {
             merged.duration += stat.duration;
         }
         drop(inner);
-        self.region_request_stats.merge(&other_region_request_stats);
+        self.region_requests().merge(&other_region_request_stats);
     }
 
     pub(crate) fn region_request_runtime_stats(&self) -> Arc<crate::RegionRequestRuntimeStats> {
-        Arc::clone(&self.region_request_stats)
+        Arc::clone(self.region_requests())
     }
 
     #[cfg(test)]
     fn record_rpc(&self, command: SnapshotRpcCommand, duration: Duration) {
-        let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let mut inner = self.inner();
         let stat = inner.rpc.entry(command);
         stat.count += 1;
         stat.duration += duration;
@@ -534,7 +530,7 @@ impl SnapshotRuntimeStats {
 
     #[cfg(test)]
     fn record_exec_detail(&self, detail: &kvrpcpb::ExecDetailsV2) {
-        let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let mut inner = self.inner();
         Self::merge_exec_detail(&mut inner, detail);
     }
 
@@ -546,7 +542,7 @@ impl SnapshotRuntimeStats {
         if rpc.is_none() && point.is_none() {
             return;
         }
-        let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let mut inner = self.inner();
         if let Some((command, duration)) = rpc {
             let stat = inner.rpc.entry(command);
             stat.count += 1;
@@ -576,9 +572,7 @@ impl SnapshotRuntimeStats {
     }
 
     pub(crate) fn record_resolve_lock(&self, duration: Duration) {
-        self.inner
-            .lock()
-            .expect("snapshot stats lock poisoned")
+        self.inner()
             .resolve_lock_duration += duration;
     }
 
@@ -592,7 +586,7 @@ impl SnapshotRuntimeStats {
         count: u64,
         duration: Duration,
     ) {
-        let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
+        let mut inner = self.inner();
         let stat = inner.backoff.entry(retry_type).or_default();
         stat.count += count;
         stat.duration += duration;
@@ -649,8 +643,8 @@ impl SnapshotReadHook {
 
 impl fmt::Display for SnapshotRuntimeStats {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = self.inner.lock().expect("snapshot stats lock poisoned");
-        let request_errors = self.region_request_stats.error_stats();
+        let inner = self.inner();
+        let request_errors = self.region_requests().error_stats();
         let mut output = String::new();
         for (index, (command, stat)) in inner.rpc.iter().enumerate() {
             let separator = if index == 0 { "" } else { "," };
@@ -1198,7 +1192,7 @@ mod tests {
         });
         stats.record_resolve_lock(Duration::from_millis(6));
         stats.record_backoff("regionMiss", Duration::from_millis(7));
-        stats.region_request_stats.record_error("region_not_found");
+        stats.region_requests().record_error("region_not_found");
         let cloned = stats.clone();
         stats.record_rpc(SnapshotRpcCommand::Get, Duration::from_millis(2));
 
@@ -1243,7 +1237,7 @@ mod tests {
     fn assert_display_matches_client_go_runtime_stat_format() {
         let stats = SnapshotRuntimeStats::new();
         stats.record_rpc(SnapshotRpcCommand::Get, Duration::from_nanos(9_412_345));
-        stats.region_request_stats.record_error("region_not_found");
+        stats.region_requests().record_error("region_not_found");
         stats.record_backoff("regionMiss", Duration::from_nanos(10_412_345));
         stats.record_resolve_lock(Duration::from_nanos(100_450));
         stats.record_exec_detail(&kvrpcpb::ExecDetailsV2 {

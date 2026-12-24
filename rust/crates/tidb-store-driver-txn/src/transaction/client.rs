@@ -426,14 +426,7 @@ impl<S: PdClient> TikvTxn<S> {
                 let pipelined = self.applied_kv_context.resource_group_tagger.is_some()
                     && self.kv_txn.inner_mut().is_pipelined();
                 if !pipelined {
-                    let tagger = Arc::clone(tagger);
-                    self.kv_txn
-                        .inner_mut()
-                        .set_resource_group_tagger(Some(Arc::new(
-                            move |request: &mut dyn tikv_client::tikv::Request| {
-                                tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
-                            },
-                        )));
+                    self.kv_txn.inner_mut().set_resource_group_tagger(Some(tagger.for_requests()));
                 }
             }
             self.applied_kv_context
@@ -446,7 +439,7 @@ impl<S: PdClient> TikvTxn<S> {
             if let Some(source_type) = &context.request_source_type {
                 self.kv_txn
                     .inner_mut()
-                    .set_request_source_type(source_type.to_string());
+                    .set_request_source_type(source_type.clone());
             }
             self.applied_kv_context
                 .request_source_type
@@ -464,7 +457,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// `SetExplicitRequestSourceType`.
     pub fn set_request_source(&mut self, source: &tidb_kv::RequestSource) {
         self.set_request_source_internal(source.internal);
-        self.set_request_source_type(source.source_type.to_string());
+        self.set_request_source_type(source.source_type.clone());
         self.set_explicit_request_source_type(source.explicit_source_type.clone());
     }
     /// Go `KVTxn.SetRequestSourceInternal`.
@@ -472,7 +465,7 @@ impl<S: PdClient> TikvTxn<S> {
         self.kv_txn.inner_mut().set_request_source_internal(internal);
     }
     /// Go `KVTxn.SetRequestSourceType`.
-    pub fn set_request_source_type(&mut self, source_type: String) {
+    pub fn set_request_source_type(&mut self, source_type: std::borrow::Cow<'static, str>) {
         self.kv_txn.inner_mut().set_request_source_type(source_type);
     }
     /// Go `KVTxn.SetExplicitRequestSourceType`.
@@ -605,7 +598,11 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(context) = &options.kv_context {
             self.set_statement_kv_context(context.clone());
         }
-        Self::apply_snapshot_read_options(self.kv_txn.inner_mut().get_snapshot(), options);
+        // A transaction's statements read by the same rules, each with
+        // handles of its own: Go sets one option for each of those.
+        if !self.snapshot_read_options.as_ref().is_some_and(|installed| installed.same_rules(options)) {
+            Self::apply_snapshot_read_options(self.kv_txn.inner_mut().get_snapshot(), options);
+        }
         self.set_snapshot_runtime_stats(
             options
                 .runtime_stats
@@ -614,6 +611,14 @@ impl<S: PdClient> TikvTxn<S> {
         );
         self.snapshot.state().rpc_interceptor = Some(options.rpc_interceptor.clone());
         self.snapshot_read_options = Some(options.clone());
+    }
+
+    /// Go `snapshot.SetOption(kv.CollectRuntimeStats, nil)`.
+    pub fn clear_snapshot_runtime_stats(&mut self) {
+        if let Some(installed) = &mut self.snapshot_read_options {
+            installed.runtime_stats = None;
+        }
+        self.set_snapshot_runtime_stats(None);
     }
 
     /// The statement's read settings on the snapshot a transaction reads
@@ -777,12 +782,7 @@ impl<S: PdClient> TikvTxn<S> {
             transaction.set_caller_context(caller.clone());
         }
         if let Some(tagger) = &self.applied_kv_context.resource_group_tagger {
-            let tagger = Arc::clone(tagger);
-            transaction.set_resource_group_tagger(Some(Arc::new(
-                move |request: &mut dyn tikv_client::tikv::Request| {
-                    tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
-                },
-            )));
+            transaction.set_resource_group_tagger(Some(tagger.for_requests()));
         }
         Ok(tikv_client::transaction::SyncTransaction::new(
             transaction,
@@ -1069,7 +1069,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn lock_keys_in_statement(
         &mut self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Vec<u8>],
+        keys: &[impl AsRef<[u8]>],
         call: &tidb_gocontext::Context,
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.calls.set(call);
@@ -1081,16 +1081,11 @@ impl<S: PdClient> TikvTxn<S> {
         let result = self.lock_keys(lock_ctx, keys);
         self.max_conflict_ts = self.max_conflict_ts.max(lock_ctx.max_locked_with_conflict_ts);
         result?;
-        let mut values = std::collections::BTreeMap::new();
-        if lock_ctx.return_values {
-            for key in keys {
-                if let Some(value) = lock_ctx.returned_value(key) {
-                    if !value.already_locked && value.locked_with_conflict_ts == 0 {
-                        values.insert(key.clone(), value.exists.then(|| value.value.clone()));
-                    }
-                }
-            }
-        }
+        let values = if lock_ctx.return_values {
+            lock_ctx.take_values_not_locked().collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         Ok(tidb_kv::transaction::AcquiredLocks {
             for_update_ts: lock_ctx.for_update_ts,
             values,
@@ -1103,12 +1098,15 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn lock_keys(
         &mut self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Vec<u8>],
+        keys: &[impl AsRef<[u8]>],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // client-go's `LockKeys` runs on the statement's goroutine: without
         // a trace span to carry into the client, the lock chain runs
         // synchronously and parks the goroutine on its sends.
-        let result = self.run(|transaction| transaction.lock_keys_with_context_blocking(lock_ctx, keys.to_vec()));
+        // The lock's one copy of its keys: the request owns them.
+        let result = self.run(|transaction| {
+            transaction.lock_keys_with_context_blocking(lock_ctx, keys.iter().map(|key| key.as_ref().to_vec()))
+        });
         result.map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
         generate_write_conflict_for_locked_with_conflict(self.start_ts, lock_ctx, keys)
     }
@@ -1129,7 +1127,7 @@ impl<S: PdClient> TikvTxn<S> {
 fn generate_write_conflict_for_locked_with_conflict(
     start_ts: u64,
     lock_ctx: &tidb_kv::LockCtx,
-    keys: &[Vec<u8>],
+    keys: &[impl AsRef<[u8]>],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let max = lock_ctx.max_locked_with_conflict_ts;
     if max == 0 {
@@ -1140,10 +1138,10 @@ fn generate_write_conflict_for_locked_with_conflict(
         .iter()
         .find(|key| {
             lock_ctx
-                .returned_value(key)
+                .returned_value(key.as_ref())
                 .is_some_and(|value| value.locked_with_conflict_ts >= max)
         })
-        .map_or_else(|| ("<unknown>".to_owned(), String::new()), |key| crate::txn_error::pretty_write_key(key));
+        .map_or_else(|| ("<unknown>".to_owned(), String::new()), |key| crate::txn_error::pretty_write_key(key.as_ref()));
     // TODO in Go too: the primary is not exported here.
     Err(Box::new(tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
         start_ts.into(),

@@ -230,7 +230,7 @@ fn process_admin_batch_processlist_reads_target_statement_state() {
     registry.statement_started_with_digest(
         4,
         "execute prepared using @arg",
-        Some("prepared-sql-digest"),
+        Some(&"prepared-sql-digest".into()),
         "autocommit",
     );
     let ts = (1_609_459_200_123_u64 << 18) + 9;

@@ -203,6 +203,85 @@ pub fn get_column_compare_func(field_type: &FieldType) -> Option<ColumnCompareFu
     Some(func)
 }
 
+/// A number per cell that agrees with [`get_column_compare_func`]'s order: a
+/// cell with a smaller prefix is the smaller one, and equal prefixes decide
+/// nothing. A sort keeps it beside each row, so most comparisons read no cell.
+#[derive(Clone, Copy)]
+pub enum KeyPrefix {
+    /// Signed integers, and durations (nanoseconds).
+    Signed,
+    /// Unsigned integers.
+    Unsigned,
+    /// `FLOAT`.
+    Float,
+    /// `DOUBLE`.
+    Double,
+    /// Strings, in their collation's order.
+    Text(Collator),
+    /// A type with no cheap prefix: every cell's is zero.
+    Undecided,
+}
+
+impl KeyPrefix {
+    /// The prefix of `field_type`'s cells.
+    #[must_use]
+    pub fn of(field_type: &FieldType) -> Self {
+        match field_type.code() {
+            FieldTypeCode::Tiny
+            | FieldTypeCode::Short
+            | FieldTypeCode::Int24
+            | FieldTypeCode::Long
+            | FieldTypeCode::LongLong
+            | FieldTypeCode::Year => {
+                if field_type.is_unsigned() {
+                    Self::Unsigned
+                } else {
+                    Self::Signed
+                }
+            }
+            FieldTypeCode::Duration => Self::Signed,
+            FieldTypeCode::Float => Self::Float,
+            FieldTypeCode::Double => Self::Double,
+            _ => string_key_collator(field_type).map_or(Self::Undecided, Self::Text),
+        }
+    }
+
+    /// The prefix of row `row`'s cell. NULL sorts first and has the smallest
+    /// prefix; a value that shares it is told apart by the full comparison.
+    #[inline]
+    #[must_use]
+    pub fn get(self, column: &Column, row: usize) -> u64 {
+        if column.is_null(row) {
+            return 0;
+        }
+        match self {
+            Self::Signed => (column.get_int64(row) as u64) ^ (1 << 63),
+            Self::Unsigned => column.get_uint64(row),
+            Self::Float => float_prefix(f64::from(column.get_float32(row))),
+            Self::Double => float_prefix(column.get_float64(row)),
+            Self::Text(collator) => match column.borrow_nonnull_var_cell(row) {
+                Some(cell) => collator.key_prefix(cell),
+                None => collator.key_prefix(&column.get_bytes(row)),
+            },
+            Self::Undecided => 0,
+        }
+    }
+}
+
+/// [`cmp_float`]'s order as a number: a NaN first, both zeros the same.
+fn float_prefix(value: f64) -> u64 {
+    if value.is_nan() {
+        return 0;
+    }
+    // `-0.0 + 0.0` is `0.0`.
+    let bits = (value + 0.0).to_bits();
+    if bits >> 63 == 0 {
+        bits | (1 << 63)
+    } else {
+        !bits
+    }
+}
+
 /// The collator a string-typed sort key compares by (Go `keyCmpFuncs`'s
 /// `cmpStringWithCollationInfo`), `None` for any other type.
 #[must_use]
@@ -1392,5 +1471,52 @@ mod tests {
             cmp_bit(selected.get_row(0), 0, selected.get_row(3), 1),
             Ordering::Less,
         );
+    }
+}
+
+#[cfg(test)]
+mod key_prefix_tests {
+    use super::*;
+
+    /// Every pair of `cells`: different prefixes are in the comparator's
+    /// order. Returns how many pairs the prefixes decide.
+    fn decided(field_type: &FieldType, cells: &[Datum]) -> usize {
+        let mut chunk = crate::chunk::Chunk::new_chunk_with_capacity(std::slice::from_ref(field_type), cells.len());
+        for cell in cells {
+            chunk.append_datum(0, cell);
+        }
+        let column = chunk.column(0);
+        let compare = get_column_compare_func(field_type).unwrap();
+        let prefix = KeyPrefix::of(field_type);
+        let mut decided = 0;
+        for left in 0..cells.len() {
+            for right in 0..cells.len() {
+                let order = prefix.get(&column, left).cmp(&prefix.get(&column, right));
+                if order != Ordering::Equal {
+                    decided += 1;
+                    assert_eq!(order, compare(&column, left, &column, right), "{:?} {:?}", cells[left], cells[right]);
+                }
+            }
+        }
+        decided
+    }
+
+    #[test]
+    fn a_prefix_agrees_with_the_comparator() {
+        let ints = [i64::MIN, -2, -1, 0, 1, i64::MAX].map(Datum::Int);
+        let with_null = |cells: &[Datum]| [&[Datum::Null], cells].concat();
+        // Seven cells make 42 ordered pairs of different cells; NULL and the
+        // smallest value share a prefix.
+        assert_eq!(decided(&FieldType::new(FieldTypeCode::LongLong), &with_null(&ints)), 40);
+        let uints = [0, 1, 1 << 63, u64::MAX].map(Datum::UInt);
+        assert_eq!(decided(&FieldType::new(FieldTypeCode::LongLong).with_unsigned(true), &with_null(&uints)), 18);
+        // A NaN shares NULL's prefix, and the zeros are equal.
+        let reals = [f64::NAN, f64::NEG_INFINITY, -1.5, -0.0, 0.0, 1e-300, 2.0, f64::INFINITY].map(Datum::Real);
+        assert_eq!(decided(&FieldType::new(FieldTypeCode::Double), &with_null(&reals)), 68);
+        assert!(decided(&FieldType::new(FieldTypeCode::Float), &with_null(&reals)) > 50);
+        let texts = ["", " ", "a", "a ", "a\0", "a\t", "a!", "abcdefgh", "abcdefghi", "abcdefgz", "\u{e9}", "B", "b"]
+            .map(|text| Datum::Bytes(text.as_bytes().to_vec()));
+        // Every collation's own order is checked beside `Collator::key_prefix`.
+        assert!(decided(&FieldType::new(FieldTypeCode::Varchar), &with_null(&texts)) > 130);
     }
 }

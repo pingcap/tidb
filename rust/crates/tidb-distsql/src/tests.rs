@@ -105,21 +105,18 @@ fn test_context_detach_preserves_handles_and_copies_owned_state() {
     assert_eq!(context.warnings()[1].level, WarningLevel::Note);
 }
 
+/// The request `RequestBuilder` builds from `context` alone.
+fn request_from_context(context: &DistSqlContext) -> tidb_kv::KvRequestMetadata {
+    RequestBuilder::from_context(context).build().unwrap()
+}
+
 #[test]
-fn test_query_cop_store_limiter_projects_into_read_and_kv_requests() {
+fn test_query_cop_store_limiter_projects_into_the_request() {
     let limiter = tidb_kv::new_query_cop_store_limiter(3).expect("positive limit");
     let mut context = DistSqlContext::new();
     context.request.query_cop_store_limiter = Some(Arc::clone(&limiter));
 
-    let metadata = ReadRequestMetadata::from_context(&context);
-    let metadata_limiter = metadata
-        .query_cop_store_limiter
-        .as_ref()
-        .expect("read metadata carries query limiter");
-    assert_eq!(metadata_limiter.capacity(), 3);
-    assert!(Arc::ptr_eq(metadata_limiter, &limiter));
-
-    let request = crate::request_from_context(&context);
+    let request = request_from_context(&context);
     let request_limiter = request
         .query_cop_store_limiter
         .as_ref()
@@ -205,7 +202,7 @@ fn test_request_builder_maps_session_settings_without_transport() {
     context.request.max_keys_read = 1_000;
     context.execution.max_keys_read_counter = Some(Arc::new(AtomicU64::new(3)));
 
-    let metadata = ReadRequestMetadata::from_context(&context);
+    let metadata = request_from_context(&context);
     assert_eq!(metadata.concurrency, 15);
     assert_eq!(metadata.isolation_level, IsolationLevel::Snapshot);
     assert_eq!(metadata.priority, tidb_kv::Priority::Low);
@@ -235,20 +232,20 @@ fn test_request_builder_preserves_go_priority_and_isolation_precedence() {
     ] {
         let mut context = DistSqlContext::new();
         context.request.priority = priority;
-        let metadata = ReadRequestMetadata::from_context(&context);
+        let metadata = request_from_context(&context);
         assert_eq!(metadata.priority, expected);
     }
 
     let mut context = DistSqlContext::new();
     context.request.replica_read = ReplicaReadType::Follower;
     context.request.rc_check_ts = true;
-    let metadata = ReadRequestMetadata::from_context(&context);
+    let metadata = request_from_context(&context);
     assert_eq!(metadata.isolation_level, IsolationLevel::RcCheckTs);
     assert_eq!(metadata.replica_read, ReplicaReadType::Leader);
 
     context.request.weak_consistency = true;
     context.request.replica_read = ReplicaReadType::Follower;
-    let metadata = ReadRequestMetadata::from_context(&context);
+    let metadata = request_from_context(&context);
     assert_eq!(metadata.isolation_level, IsolationLevel::ReadCommitted);
     assert_eq!(metadata.replica_read, ReplicaReadType::Follower);
 }
@@ -259,14 +256,16 @@ fn test_request_builder_clamps_explicit_concurrency_and_shares_counter() {
     context.request.dist_sql_concurrency = 15;
     context.execution.max_keys_read_counter = Some(Arc::new(AtomicU64::new(2)));
 
-    let metadata = ReadRequestBuilder::new()
-        .set_concurrency(50)
-        .from_context(&context)
-        .build();
+    let mut builder = RequestBuilder::new();
+    builder.set_concurrency(50).set_from_context(&context);
+    let metadata = builder.build().unwrap();
     assert_eq!(metadata.concurrency, 15);
 
-    let second = ReadRequestMetadata::from_context(&context);
-    assert!(metadata.shares_max_keys_counter_with(&second));
+    let second = request_from_context(&context);
+    assert!(Arc::ptr_eq(
+        metadata.max_keys_read_counter.as_ref().unwrap(),
+        second.max_keys_read_counter.as_ref().unwrap()
+    ));
 }
 
 #[test]

@@ -100,7 +100,17 @@ pub fn in_runtime_unless_goroutine<R>(runtime: &tokio::runtime::Runtime, run: im
 /// runs as is: a call that never waits completes, and one that waits fails
 /// at its wait.
 pub(crate) fn run_sync<R>(run: impl FnOnce() -> R) -> R {
-    if BLOCKING_BRIDGE.get().is_some_and(|bridge| (bridge.applies)()) {
+    let mut run = Some(run);
+    let mut output = None;
+    call_in_place(&mut || output = run.take().map(|run| run()));
+    output.expect("the synchronous call ran")
+}
+
+/// [`run_sync`] for every closure type: the choice of context is compiled
+/// once, and each closure's body once instead of once per context.
+#[inline(never)]
+fn call_in_place(run: &mut dyn FnMut()) {
+    if on_bridged_goroutine() {
         return run();
     }
     match tokio::runtime::Handle::try_current() {
@@ -119,16 +129,53 @@ pub(crate) fn run_sync<R>(run: impl FnOnce() -> R) -> R {
 pub(crate) fn block_on_bridged<F: std::future::Future>(future: F) -> F::Output {
     let output = std::cell::Cell::new(None);
     {
-        let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
-        match BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) {
-            Some(bridge) => (bridge.run)(future.as_mut()),
-            None => match tokio::runtime::Handle::try_current() {
-                Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future.as_mut())),
-                Err(_) => futures::executor::block_on(future.as_mut()),
-            },
-        }
+        // Polled where it was pinned: an async block awaiting it would move
+        // the whole future (a request plan's, kilobytes) into its own state.
+        let future = std::pin::pin!(future);
+        drive(std::pin::pin!(Capture { future, output: &output }));
     }
     output.into_inner().expect("the blocking wait completed its future")
+}
+
+/// Drives `future` to completion on the calling goroutine, or thread. One
+/// function for every future type: tokio's and the local executor's loops
+/// are compiled once, not into each caller that waits.
+#[inline(never)]
+fn drive(future: std::pin::Pin<&mut dyn std::future::Future<Output = ()>>) {
+    match BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) {
+        Some(bridge) => (bridge.run)(future),
+        None => drive_on_thread(future),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drive_on_thread(future: std::pin::Pin<&mut dyn std::future::Future<Output = ()>>) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+        Err(_) => futures::executor::block_on(future),
+    }
+}
+
+/// A pinned future whose output is stored aside, as a unit future a
+/// [`BlockingBridge`] drives.
+struct Capture<'a, F: std::future::Future> {
+    future: std::pin::Pin<&'a mut F>,
+    output: &'a std::cell::Cell<Option<F::Output>>,
+}
+
+impl<F: std::future::Future> std::future::Future for Capture<'_, F> {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        match self.future.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => {
+                self.output.set(Some(output));
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
 }
 
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.

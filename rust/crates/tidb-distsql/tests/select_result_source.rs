@@ -194,7 +194,7 @@ fn update_cop_runtime_stats_preserves_source_gates_and_merge_order() {
     );
     assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 200);
 
-    metadata.cop_plan_ids = vec![1234];
+    metadata.cop_plan_ids = [1234].into();
     iter.update_runtime_stats(
         &metadata,
         true,

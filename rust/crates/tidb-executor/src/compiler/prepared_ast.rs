@@ -67,14 +67,14 @@ pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
 pub struct PreparedTableNames(Arc<tidb_goruntime::sync::Mutex<Option<(u64, Arc<[(String, String)]>)>>>);
 
 impl PreparedTableNames {
-    /// The names preprocessed under `schema_version`, if any.
-    #[must_use]
-    pub fn get(&self, schema_version: u64) -> Option<Arc<[(String, String)]>> {
+    /// Hands `read` the names preprocessed under `schema_version`; `None`
+    /// when there are none.
+    pub fn with<R>(&self, schema_version: u64, read: impl FnOnce(&[(String, String)]) -> R) -> Option<R> {
         let names = self.0.lock().ok()?;
         names
             .as_ref()
             .filter(|(version, _)| *version == schema_version)
-            .map(|(_, names)| Arc::clone(names))
+            .map(|(_, names)| read(names))
     }
 
     /// Keeps the names preprocessed under `schema_version`.

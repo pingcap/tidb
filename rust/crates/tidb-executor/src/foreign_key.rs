@@ -601,7 +601,7 @@ impl FKCheckExec {
         // Go `doLockKeys`: "Skip the temporary table keys."
         let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
             ctx.txn_temporary_tables(),
-            self.to_be_locked_keys.clone(),
+            self.to_be_locked_keys.as_slice(),
         );
         let locked = store.stmt_for_update_ts().and_then(|for_update_ts| {
             let kv_context = ctx.statement_kv_context();

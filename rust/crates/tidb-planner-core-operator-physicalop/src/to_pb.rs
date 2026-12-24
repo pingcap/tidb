@@ -247,6 +247,7 @@ impl crate::PhysicalLocalIndexLookUp {
 
 impl PhysicalSelection {
     /// Go `PhysicalSelection.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let conditions = expressions_to_pb_list(ctx, &self.conditions, child_schema(plan)?)?;
         let mut sel_exec = tipb::Selection { conditions, ..tipb::Selection::default() };
@@ -266,6 +267,7 @@ impl PhysicalSelection {
 
 impl PhysicalProjection {
     /// Go `PhysicalProjection.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let exprs = projection_expressions_to_pb_list(ctx, &self.exprs, child_schema(plan)?)?;
         let mut proj_exec = tipb::Projection { exprs, ..tipb::Projection::default() };
@@ -287,6 +289,7 @@ impl PhysicalProjection {
 
 impl crate::expand::PhysicalExpand {
     /// Go `PhysicalExpand.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         if !self.level_exprs.is_empty() {
             return self.to_pb_v2(plan, ctx, store_type);
@@ -307,6 +310,7 @@ impl crate::expand::PhysicalExpand {
     }
 
     /// Go `PhysicalExpand.toPBV2`.
+    #[inline(never)]
     fn to_pb_v2(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let input = child_schema(plan)?;
         let mut proj_exprs_pb = Vec::with_capacity(self.level_exprs.len());
@@ -349,6 +353,7 @@ fn prefix_column(plan: &PhysicalPlan, prefix_col: Option<i64>) -> Result<Option<
 
 impl PhysicalLimit {
     /// Go `PhysicalLimit.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let input = child_schema(plan)?;
         let mut limit_exec = tipb::Limit { limit: Some(self.count), ..tipb::Limit::default() };
@@ -375,6 +380,7 @@ impl PhysicalLimit {
 
 impl PhysicalTopN {
     /// Go `PhysicalTopN.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let input = child_schema(plan)?;
         let mut top_n_exec = tipb::TopN { limit: Some(self.count), ..tipb::TopN::default() };
@@ -400,6 +406,7 @@ impl PhysicalTopN {
 
 impl PhysicalTableScan {
     /// Go `PhysicalTableScan.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let table = self
             .table
@@ -460,6 +467,7 @@ impl PhysicalTableScan {
 
 impl crate::PhysicalIndexScan {
     /// Go `PhysicalIndexScan.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan) -> Result<tipb::Executor, PlanError> {
         let no = |what: &str| PlanError::internal(format!("plan {} has no {what}", plan.explain_id(false)));
         let table = self.table.as_ref().ok_or_else(|| no("table"))?.read();
@@ -568,6 +576,7 @@ fn encoded_tasks(tasks: &[crate::MppTask]) -> Vec<Vec<u8>> {
 
 impl PhysicalExchangeSender {
     /// Go `PhysicalExchangeSender.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let child = child_to_pb(plan, ctx, StoreType::TiFlash)?;
         let encoded_task = encoded_tasks(&self.target_tasks);
@@ -632,6 +641,7 @@ fn schema_field_types(plan: &PhysicalPlan, store_type: StoreType) -> Result<Vec<
 
 impl crate::PhysicalCTESink {
     /// Go `PhysicalCTESink.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let child = child_to_pb(plan, ctx, store_type)?;
         let field_types = schema_field_types(plan, store_type)?;
@@ -652,6 +662,7 @@ impl crate::PhysicalCTESink {
 
 impl crate::PhysicalCTESource {
     /// Go `PhysicalCTESource.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let field_types = schema_field_types(plan, store_type)?;
         Ok(tipb::Executor {
@@ -670,6 +681,7 @@ impl crate::PhysicalCTESource {
 
 impl PhysicalExchangeReceiver {
     /// Go `PhysicalExchangeReceiver.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>) -> Result<tipb::Executor, PlanError> {
         let encoded_task = encoded_tasks(&self.tasks);
         let schema = plan.schema().ok_or_else(|| PlanError::internal("an exchange receiver has no schema"))?;
@@ -715,6 +727,7 @@ fn aggregation_to_pb(
 
 impl PhysicalHashAgg {
     /// Go `PhysicalHashAgg.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let mut agg_exec = aggregation_to_pb(plan, ctx, store_type, &self.group_by_items, &self.agg_funcs)?;
         let mut executor_id = String::new();
@@ -747,6 +760,7 @@ impl PhysicalHashAgg {
 
 impl PhysicalStreamAgg {
     /// Go `PhysicalStreamAgg.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         let mut agg_exec = aggregation_to_pb(plan, ctx, store_type, &self.group_by_items, &self.agg_funcs)?;
         let mut executor_id = String::new();
@@ -767,6 +781,7 @@ impl PhysicalHashJoin {
     /// Go `PhysicalHashJoin.ToPB`. The join's keys and side conditions are
     /// resolved against their own side's child, its other conditions against
     /// both children's schemas.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         use tidb_planner_core_base::LogicalJoinType;
 
@@ -885,6 +900,7 @@ impl PhysicalHashJoin {
 
 impl PhysicalSort {
     /// Go `PhysicalSort.ToPB`: only a partial sort is pushed.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         if !self.is_partial_sort {
             return Err(PlanError::internal(format!(
@@ -946,6 +962,7 @@ fn frame_bound_to_pb(
 
 impl PhysicalWindow {
     /// Go `PhysicalWindow.ToPB`.
+    #[inline(never)]
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         use tidb_planner_core_operator_logicalop::window::FrameType;
         let input = child_schema(plan)?;

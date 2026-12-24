@@ -71,8 +71,8 @@ impl SessionExtendedInfoSchema {
         schemas.get(&table_id).cloned().or_else(|| {
             let v2 = self.v2()?;
             let id = v2.table_id_by_partition_id(table_id).unwrap_or(table_id);
-            let table = v2.table_by_id(id, None)?;
             let item = v2.table_item_by_id(id)?;
+            let table = v2.table_for_item(&item, false).ok()?;
             let meta = table.info.read();
             Some(Arc::new(tidb_stats::PseudoStatsTable {
                 info: table.info.clone(), partitioned: meta.get_partition_info().is_some(),

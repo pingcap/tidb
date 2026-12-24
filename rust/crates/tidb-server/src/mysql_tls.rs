@@ -737,7 +737,21 @@ impl ClientStream {
     /// of the stream. The stream is held only while it processes what the
     /// socket already holds, so writes never queue behind a waiting reader.
     pub(crate) fn read_nonblocking(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        match &mut *self.inner.lock().expect("client stream lock") {
+        Self::read_available(&mut self.inner.lock().expect("client stream lock"), buffer)
+    }
+
+    /// A liveness check must not wait for a writer stalled on the same client.
+    pub(crate) fn probe_read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut stream = match self.inner.try_lock() {
+            Ok(stream) => stream,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(io::Error::other("client stream lock poisoned")),
+        };
+        Self::read_available(&mut stream, buffer)
+    }
+
+    fn read_available(stream: &mut ClientStreamInner, buffer: &mut [u8]) -> io::Result<usize> {
+        match stream {
             ClientStreamInner::Plain(socket) => socket.recv_nonblocking(buffer),
             ClientStreamInner::Tls(stream, _) => {
                 let stream = stream.as_mut();

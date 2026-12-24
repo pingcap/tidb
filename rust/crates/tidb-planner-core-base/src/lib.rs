@@ -171,6 +171,10 @@ pub struct BasePlan {
     /// plan tree (join reorder, predicate push-down, the task memo) does not
     /// copy every column of every operator.
     schema: Option<Arc<Schema>>,
+    /// The result types of [`Self::schema`]'s columns, derived once: every
+    /// execution of a cached plan builds its executors from them. Every
+    /// schema mutator clears it.
+    ret_types: std::sync::OnceLock<Option<Arc<[tidb_datatype::FieldType]>>>,
     /// Go `types.NameSlice`, shared like the slice header Go copies;
     /// `None` is the empty slice.
     output_names: Option<Arc<Vec<FieldName>>>,
@@ -321,22 +325,43 @@ impl BasePlan {
     /// The operator's own schema for an in-place change, copied first when
     /// another plan shares it (Go changes the `*expression.Schema` itself).
     pub fn schema_mut(&mut self) -> Option<&mut Schema> {
+        self.ret_types = std::sync::OnceLock::new();
         self.schema.as_mut().map(Arc::make_mut)
+    }
+
+    /// The result types of the schema's columns, derived on first use;
+    /// `None` without a schema or when a column has no result type.
+    #[must_use]
+    pub fn ret_types(&self) -> Option<&Arc<[tidb_datatype::FieldType]>> {
+        self.ret_types
+            .get_or_init(|| {
+                let schema = self.schema.as_deref()?;
+                schema
+                    .columns
+                    .iter()
+                    .map(|column| column.ret_type.as_deref().cloned())
+                    .collect::<Option<Vec<_>>>()
+                    .map(Arc::from)
+            })
+            .as_ref()
     }
 
     /// Sets the operator's own schema.
     pub fn set_schema(&mut self, schema: Option<Schema>) {
+        self.ret_types = std::sync::OnceLock::new();
         self.schema = schema.map(Arc::new);
     }
 
     /// Takes the operator's schema handle out, so a caller holding the only
     /// reference can change it in place without a copy; it must put it back.
     pub fn take_schema_shared(&mut self) -> Option<Arc<Schema>> {
+        self.ret_types = std::sync::OnceLock::new();
         self.schema.take()
     }
 
     /// Sets the operator's schema to one already shared with another plan.
     pub fn set_schema_shared(&mut self, schema: Option<Arc<Schema>>) {
+        self.ret_types = std::sync::OnceLock::new();
         self.schema = schema;
     }
 
@@ -594,6 +619,26 @@ pub fn possible_properties_equal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The result types kept beside a plan's schema follow every change of
+    /// the schema.
+    #[test]
+    fn ret_types_follow_the_schema() {
+        use tidb_datatype::{FieldType, FieldTypeCode};
+        let column = |id, code| tidb_expr::column::Column::new(id, FieldType::new(code));
+        let mut plan = BasePlan::new(&PlanIdAllocator::new(), "Projection", 0);
+        assert!(plan.ret_types().is_none(), "no schema, no types");
+        plan.set_schema(Some(Schema::new(vec![column(1, FieldTypeCode::LongLong)])));
+        assert_eq!(plan.ret_types().unwrap().len(), 1);
+        plan.schema_mut().unwrap().columns.push(column(2, FieldTypeCode::VarString));
+        let types = plan.ret_types().unwrap();
+        assert_eq!(types.len(), 2);
+        assert_eq!(types[1].code(), FieldTypeCode::VarString);
+        let shared = plan.take_schema_shared();
+        assert!(plan.ret_types().is_none());
+        plan.set_schema_shared(shared);
+        assert_eq!(plan.ret_types().unwrap().len(), 2);
+    }
 
     /// The hand-built `{tp}_{id}` is exactly Go's `fmt.Sprintf("%s_%d")`.
     #[test]

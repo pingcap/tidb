@@ -82,7 +82,7 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     );
 
     let outcome = transaction
-        .lock_keys(&mut new_lock_ctx(&transaction), vec![row_key(1)], Default::default())
+        .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(1).into()], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(
         matches!(outcome, LockKeysOutcome::Locked { .. }),
@@ -107,7 +107,7 @@ fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() 
         SessionTransaction::begin_pessimistic(opener, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
     let outcome = transaction
-        .lock_keys(&mut new_lock_ctx(&transaction), vec![row_key(2)], Default::default())
+        .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(2).into()], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(matches!(outcome, LockKeysOutcome::Locked { .. }));
     assert!(

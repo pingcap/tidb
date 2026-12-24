@@ -167,7 +167,7 @@ pub(crate) struct Savepoint {
     /// no store transaction backs (a stale read).
     buffer: Option<BufferCheckpoint>,
     /// The Go `TxnCtx.TableDeltaMap` alongside the row checkpoint.
-    table_delta: tidb_variable::table_delta::TableDeltas,
+    table_delta: tidb_variable::table_delta::TableDeltaSavepoint,
 }
 
 /// The session's LOCAL temporary tables while they are OFF the catalog, and
@@ -222,18 +222,13 @@ impl TemporaryTableOverlay {
 /// Adds every GLOBAL temporary table's id to `kinds`.
 ///
 /// Memoized walk (Go answers this from `temptable`'s session map, not by
-/// iterating infoschema): a session with no global temporary tables -- every
-/// OLTP workload -- pays one epoch compare per call.
+/// iterating infoschema).
 fn global_temporary_kinds(
-    catalog: &mut SessionExtendedInfoSchema,
+    catalog: &SessionExtendedInfoSchema,
     kinds: &mut std::collections::HashMap<i64, tidb_model::TempTableType>,
 ) {
-    let ids = catalog.global_temporary_table_ids_memo();
-    if ids.is_empty() {
-        return;
-    }
-    for (database, name) in ids.to_vec() {
-        if let Some((_, table)) = catalog.table_info_by_name(&database, &name) {
+    for (database, name) in catalog.global_temporary_table_ids_memo() {
+        if let Some((_, table)) = catalog.table_info_by_name(database, name) {
             kinds.insert(table.read().id, tidb_model::TempTableType::GLOBAL);
         }
     }

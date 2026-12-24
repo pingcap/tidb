@@ -418,6 +418,7 @@ impl Session {
 
     /// Parses one text-protocol statement and resolves its statement-scoped
     /// resource group before any snapshot or transaction is opened.
+    #[inline(never)]
     pub fn statement_resource_group_sql(&self, sql: &str) -> Result<String, DriverError> {
         let stmt = self.parse(sql)?;
         Ok(self.statement_resource_group(&stmt).into_owned())
@@ -428,6 +429,7 @@ impl Session {
     /// visit infos -- SYSTEM_VARIABLES_ADMIN for GLOBAL/INSTANCE,
     /// RESTRICTED_VARIABLES_ADMIN under SEM -- so a denied assignment leaves
     /// the earlier ones unapplied, then `SetExecutor`.
+    #[inline(never)]
     fn run_set_stmt(&mut self, set: &tidb_ast::SetStmt) -> Result<(), DriverError> {
         // Go's `rewriteSystemVariable` reads a system variable while the
         // value is built: `SET @@x = 7, @y = @@x` stores the OLD `@@x`.
@@ -824,6 +826,12 @@ impl Session {
         if hints.is_empty() {
             return Ok(());
         }
+        self.apply_hints(stmt, hints)
+    }
+
+    /// [`Self::apply_set_var_hints`] of a statement that carries hints.
+    #[inline(never)]
+    fn apply_hints(&mut self, stmt: &Stmt, hints: &tidb_ast::HintList) -> Result<(), DriverError> {
         let current_database = self.vars.current_db.clone();
         let (mut stmt_hints, _, warnings) = {
             let catalog = self.lock_catalog()?;
@@ -1096,6 +1104,11 @@ pub(crate) fn parse_statement_hints_without_catalog(
         // Go `ParseStmtHints` of no hints: the defaults.
         return tidb_hint::StmtHints::default();
     };
+    parse_hints_without_catalog(hints, current_database)
+}
+
+#[inline(never)]
+fn parse_hints_without_catalog(hints: &tidb_ast::HintList, current_database: &str) -> tidb_hint::StmtHints {
     let mut set_var_checker = set_var_hint_checker;
     let mut hypo_index_checker = |_database: &str, _table: &str, _column: &str| {
         Err("hypothetical-index metadata is unavailable in this hint consumer".to_owned())

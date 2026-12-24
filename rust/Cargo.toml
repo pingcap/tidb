@@ -3,6 +3,9 @@
 # See docs/design/2026-07-11-tidb-rust-rewrite.md. This workspace is a standalone
 # process tree: it never links into the Go binary and contains no cgo. All
 # cross-language boundaries are the existing serialized network protocols.
+# `profile-rustflags`: the release profile's `rustflags` (see there).
+cargo-features = ["profile-rustflags"]
+
 [workspace]
 resolver = "2"
 members = [
@@ -624,9 +627,22 @@ opt-level = 2
 # The price is the release link: ~27 minutes and ~43 GB of memory there
 # (thin, 16 units: 7 minutes). Tests and iteration use the gate profile and
 # benchmarks the bench profile below; neither pays it.
+#
+# `relocation-model=static`: the server is a position-dependent executable on
+# Linux, as Go links TiDB's by default (macOS links a position-independent one
+# whatever the flag says). Its tables of function and string addresses need no
+# relocation at start and its code addresses them absolutely. Same source and
+# pod, sysbench at 256 threads, three rounds each: read_write 3,787 -> 3,885
+# TPS, read_only 6,034 -> 6,210. As with Go's, the executable's own address is
+# not randomized; its heap, stacks and libraries are.
 [profile.release]
 lto = "fat"
 codegen-units = 1
+rustflags = ["-Crelocation-model=static"]
+
+# Build scripts and proc macros run in the build and are shared objects there.
+[profile.release.build-override]
+rustflags = []
 
 # Benchmarks are rebuilt on every edit while a measurement is in progress, and
 # `tidb-executor` alone is 114k lines: thin LTO with release's single codegen

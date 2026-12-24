@@ -21,6 +21,7 @@ Guidance for agents working in this repository. MUST is required, SHOULD is the 
 - Before a commit, run the suites of the crates whose behavior changed. Workspace-wide runs and the integration-corpus replay (`cargo test -p tidb-server --lib integration_corpus_matches_recordings -- --ignored`) are milestone checks, not per-commit ones.
 - A pure move or rename (behavior unchanged) is verified by `cargo check --tests` alone; batch several such steps before any test run.
 - Build with one setting throughout: `CARGO_INCREMENTAL=1` for checks and tests alike (switching rebuilds every workspace crate). Incremental cuts a one-crate edit's rebuild of the `tidb-session` tests from ~60 s to ~11 s at the same test speed, for ~8 GB more target. Iterate under `--profile gate` / `--cargo-profile gate`, the profile the gate uses.
+- MUST NOT repeat work whose result is already recorded: a benchmark, profile, build, gate or test run of an unchanged commit. Record each result with its commit and settings, run only what is new, and compare with the stored result. A benchmark measures the new build alone, not the old one (or Go) beside it. Repeat a run only when its own result is invalid (a disturbed environment, a crash) or the setup changed, and say so.
 - A test failure that also fails on the unchanged tip is not yours; confirm that once and move on.
 - MUST NOT run `make bazel_lint_changed` unless the user asks.
 

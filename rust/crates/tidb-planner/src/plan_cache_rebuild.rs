@@ -1257,6 +1257,7 @@ fn point_key_part(
     })
 }
 
+#[inline(never)]
 fn rebuild_point_constants(
     constants: &PointConstantsRebuild,
     plan_id: i32,

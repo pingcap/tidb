@@ -552,9 +552,8 @@ impl TxnManager {
         if self.explicit().is_some() {
             return None;
         }
-        let pipelined = self.buffer.is_pipelined();
         let entered = self.txn.take()?;
-        self.implicit_txn_pipelined = pipelined;
+        self.implicit_txn_pipelined = self.buffer.is_pipelined();
         Some(entered.provider.into_txn())
     }
 
@@ -585,9 +584,8 @@ impl TxnManager {
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
             let resource_group = owned_group(resource_group);
-            let options = options.clone();
             let read_ts = read_ts.clone();
-            Box::new(move |pipelined| {
+            Box::new(move |pipelined, options| {
                 assert_tso_not_request(internal);
                 // Go `prepareTxn`'s `newOracleFuture`.
                 if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
@@ -599,7 +597,7 @@ impl TxnManager {
                     false,
                     low_resolution,
                     pipelined,
-                    options,
+                    options.clone(),
                 );
                 oracle_opener(pending, read_ts, last_commit_ts)
             })
@@ -637,7 +635,7 @@ impl TxnManager {
         let pending = self.transactions.prepare_stale_read(ts, resource_group, options.clone());
         let opener: TransactionOpener = Box::new(move |_options| pending.and_then(|pending| pending.wait()));
         let txn: Box<dyn OpenClusterTransaction> =
-            Box::new(LazyClusterTransaction::new_implicit_read(options, self.buffer.clone(), opener));
+            Box::new(LazyClusterTransaction::new_implicit_read(options, opener));
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
         self.could_retry = false;
         self.txn = Some(EnteredTxn {
@@ -775,7 +773,7 @@ impl TxnManager {
         let last_commit_ts = Arc::clone(&session.last_commit_ts_cell);
         let opener: TransactionOpener = Box::new(move |options| {
             let transaction =
-                transactions.begin(pessimistic, fair_locking, &resource_group, options)?;
+                transactions.begin(pessimistic, fair_locking, &resource_group, options.clone())?;
             // Go `txnFuture.wait`.
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
             check_start_ts(transaction.start_ts(), &last_commit_ts)?;
@@ -788,7 +786,7 @@ impl TxnManager {
         // Go `prepareTxn`'s future is the warm-up's (or the activation's);
         // until then the transaction is not prepared.
         let internal = session.vars().restricted_sql;
-        let oracle: OracleFuture = Box::new(move |_pipelined| {
+        let oracle: OracleFuture = Box::new(move |_pipelined, _options| {
             assert_tso_not_request(internal);
             // Go `prepareTxn`'s `newOracleFuture`.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
@@ -1026,20 +1024,21 @@ impl TxnManager {
             .filter(|transaction| !transaction.is_read_only() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
-        let write_details = self.buffer_write_details();
-        self.autocommit_txn_bytes = self.buffer.staged_bytes();
-        // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
-        // committing from here on.
-        session.publish_transaction_committing();
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         let Some(mut transaction) = transaction else {
             // Go `doCommitWithRetry` returns for a transaction that is not
             // valid: a statement that entered none staged nothing (a write
             // activates the transaction it stages in).
             debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
+            self.autocommit_txn_bytes = 0;
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        let write_details = self.buffer_write_details();
+        self.autocommit_txn_bytes = write_details.0.unsigned_abs();
+        // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
+        // committing from here on.
+        session.publish_transaction_committing();
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         // Built only now: a statement that commits nothing needs none.
         let hooks = hooks.build(session);
         let hooks = hooks.as_ref();
@@ -1109,6 +1108,7 @@ impl TxnManager {
     }
 
     /// Go `SetOptionsBeforeCommit`'s checks of a pipelined transaction.
+    #[inline(never)]
     fn check_pipelined_before_commit(session: &Session, commit_ts_checker: bool) -> Result<(), SqlQueryError> {
         if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
             return Err(SqlQueryError::unknown(

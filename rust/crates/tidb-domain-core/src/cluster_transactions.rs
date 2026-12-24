@@ -553,7 +553,7 @@ pub trait OpenClusterTransaction: Send {
     fn lock_keys(
         &self,
         _lock_ctx: &mut tidb_kv::LockCtx,
-        _keys: Vec<Vec<u8>>,
+        _keys: &[tidb_kv::Key],
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         Err("only a pessimistic transaction locks statement keys".to_owned())
@@ -719,61 +719,52 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
 /// A statement that read at the max-ts shortcut records `u64::MAX`, which is
 /// not a timestamp; [`TikvStorage::begin_at`] refuses it,
 /// so such a statement fails closed instead of publishing anywhere.
+///
+/// One reference count, whatever it carries: the statement, its transaction
+/// manager and its pending transaction each hold it.
 #[derive(Clone, Debug, Default)]
-pub struct StatementReadTs {
-    value: Arc<Mutex<Option<u64>>>,
+pub struct StatementReadTs(Arc<StatementReadTsState>);
+
+#[derive(Debug, Default)]
+struct StatementReadTsState {
+    /// Zero, which no transaction starts at, is "never read".
+    value: std::sync::atomic::AtomicU64,
     current_tso: tidb_exprctx::CurrentTso,
+    /// Told the read timestamp as it is taken.
     observer: Option<tidb_sessmgr::ProcessTransactionObserver>,
     /// Where the open records Go's `DurationWaitTS`.
     phase_durations: Option<tidb_variable::phase_durations::SessionPhaseDurations>,
 }
 
 impl StatementReadTs {
-    /// A statement read TS drawn from `current_tso`.
-    pub fn new(current_tso: tidb_exprctx::CurrentTso) -> Self {
-        Self {
-            value: Arc::default(),
-            current_tso,
-            observer: None,
-            phase_durations: None,
-        }
-    }
-
-    /// Records the statement's timestamp wait on the session's clocks.
-    pub fn with_phase_durations(
-        mut self,
-        phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
+    /// A statement's read timestamp, published to `current_tso` and the
+    /// process `observer`; the wait for it goes to `phase_durations`.
+    pub fn new(
+        current_tso: tidb_exprctx::CurrentTso,
+        observer: Option<tidb_sessmgr::ProcessTransactionObserver>,
+        phase_durations: Option<tidb_variable::phase_durations::SessionPhaseDurations>,
     ) -> Self {
-        self.phase_durations = Some(phase_durations);
-        self
+        Self(Arc::new(StatementReadTsState {
+            value: 0.into(),
+            current_tso,
+            observer,
+            phase_durations,
+        }))
     }
 
-    /// An adapter over `set_duration_wait_ts`: Go `LazyTxn.Wait`'s deferred `DurationWaitTS = time.Since(begin)`:
-    /// the pending transaction became valid after `waited`.
-    /// Go `DurationWaitTS`: the time the statement waited for its timestamp.
+    /// Go `LazyTxn.Wait`'s deferred `DurationWaitTS = time.Since(begin)`: the
+    /// pending transaction became valid after `waited`.
     pub fn record_wait_ts(&self, waited: Duration) {
-        if let Some(phase_durations) = &self.phase_durations {
+        if let Some(phase_durations) = &self.0.phase_durations {
             phase_durations.set_duration_wait_ts(waited);
         }
     }
 
-    /// Reports the read TS to the process `observer` as it is taken.
-    pub fn with_observer(
-        mut self,
-        observer: Option<tidb_sessmgr::ProcessTransactionObserver>,
-    ) -> Self {
-        self.observer = observer;
-        self
-    }
-
     /// The statement's transaction is valid at `start_ts`.
     pub fn record(&self, start_ts: u64) {
-        *self
-            .value
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(start_ts);
-        self.current_tso.publish(start_ts);
-        if let Some(observer) = &self.observer {
+        self.0.value.store(start_ts, std::sync::atomic::Ordering::SeqCst);
+        self.0.current_tso.publish(start_ts);
+        if let Some(observer) = &self.0.observer {
             observer.activated(start_ts);
         }
     }
@@ -787,10 +778,7 @@ impl StatementReadTs {
 
     /// The timestamp the statement read at, or `None` if it never read.
     pub fn get(&self) -> Option<u64> {
-        *self
-            .value
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        Some(self.0.value.load(std::sync::atomic::Ordering::SeqCst)).filter(|ts| *ts != 0)
     }
 }
 
@@ -1377,7 +1365,7 @@ where
     fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints).map_err(|error| error.to_string())

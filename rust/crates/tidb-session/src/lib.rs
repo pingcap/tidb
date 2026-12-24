@@ -423,18 +423,24 @@ impl MdlStatementLocks {
     /// do not take MDL on the DDL framework tables (recording a write's
     /// skip), and an internal read-only statement skips the tables it has
     /// not locked already.
-    pub(crate) fn skips_lock(self, ddl_system_table: bool, already_locked: bool, record_skipped: impl FnOnce(bool)) -> bool {
+    pub(crate) fn skips_lock(
+        self,
+        ddl_system_table: impl FnOnce() -> bool,
+        already_locked: bool,
+        record_skipped: impl FnOnce(bool),
+    ) -> bool {
         match self {
             Self::Off => true,
-            Self::Lock { internal: true, read_only } if ddl_system_table => {
-                if !read_only {
+            Self::Lock { internal: true, read_only } => {
+                let skips = ddl_system_table();
+                if skips && !read_only {
                     record_skipped(false);
                 }
-                true
+                skips
             }
-            Self::Lock { .. } => false,
+            Self::Lock { internal: false, .. } => false,
             Self::InternalReadOnlySkip => {
-                if !ddl_system_table && !already_locked {
+                if !already_locked && !ddl_system_table() {
                     record_skipped(true);
                 }
                 true
@@ -589,7 +595,7 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
-    previous_summary_statement: Option<(Arc<dyn tidb_variable::vars::StatementText>, tidb_parser::Digest)>,
+    previous_summary_statement: Option<Arc<tidb_executor::exec_stmt_observation::StatementLogText>>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
@@ -1605,9 +1611,14 @@ pub use vars::{SessionVars, VarError};
 pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
-    /// The index view of [`Self::latest`].
-    fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
-        self.latest().latest_index_schema()
+
+    /// The latest schema's version while its names resolve as in `image`.
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+        self.latest().version_of_image(image)
+    }
+    /// Lends the index view of [`Self::latest`].
+    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
+        read(self.latest().latest_index_schema());
     }
     /// Go `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(.., dbID, info), info)`.
     ///
@@ -1889,7 +1900,7 @@ impl Session {
         Some(std::sync::Arc::new(move |table_id: i64| {
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
-            if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
+            if mode.skips_lock(|| is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
                 sink.record_skipped(table_id, read_only);
             }) {
                 return;
@@ -2044,14 +2055,14 @@ impl Session {
     #[must_use]
     pub fn table_delta_savepoint(
         &self,
-    ) -> tidb_variable::table_delta::TableDeltas {
+    ) -> tidb_variable::table_delta::TableDeltaSavepoint {
         self.transaction_table_delta.snapshot()
     }
 
     /// Restores Go's table-delta part of one transaction savepoint.
     pub fn restore_table_delta_savepoint(
         &self,
-        savepoint: tidb_variable::table_delta::TableDeltas,
+        savepoint: tidb_variable::table_delta::TableDeltaSavepoint,
     ) {
         self.transaction_table_delta.restore(savepoint);
     }
@@ -2662,6 +2673,7 @@ impl Session {
 
     /// [`Self::exec_statement_parsed`] over the text of a statement whose
     /// markers take `params`.
+    #[inline(never)]
     pub(crate) fn exec_statement_with_params(
         &mut self,
         sql: &str,
@@ -3448,8 +3460,8 @@ impl Session {
         if let Some(guard) = &self.process {
             let digest = normalized
                 .as_ref()
-                .map(|(_, digest)| digest.as_str())
-                .or_else(|| observation.map(|(_, digest)| digest.as_str()));
+                .map(|(_, digest)| digest.shared_str())
+                .or_else(|| observation.map(|(_, digest)| digest.shared_str()));
             // Go reads these off typed `SessionVars` fields; the snapshot is
             // their parsed form, refreshed only when the variable table
             // changes, so a statement start does not re-parse five values.
@@ -4429,14 +4441,33 @@ impl Session {
     pub(crate) fn pipelined_dml_decision(&self) -> Arc<dyn tidb_sessionctx::SessionTxnFuture> {
         let decision = PipelinedDmlDecision::from_session(self);
         let mut cached = self.statement_handles.pipelined_dml_decision.borrow_mut();
-        // The facts rarely change between statements: the previous decision
-        // serves when they are the same.
+        // Go decides over the session itself: the previous statement's
+        // decision is written over in place once nothing else holds it.
+        if let Some(kept) = cached.as_mut() {
+            if let Some(slot) = Arc::get_mut(kept) {
+                *slot = decision;
+                return Arc::clone(kept) as Arc<dyn tidb_sessionctx::SessionTxnFuture>;
+            }
+        }
         if let Some(kept) = cached.as_ref().filter(|kept| kept.same_facts(&decision)) {
             return Arc::clone(kept) as Arc<dyn tidb_sessionctx::SessionTxnFuture>;
         }
         let decision = Arc::new(decision);
         *cached = Some(Arc::clone(&decision));
         decision
+    }
+}
+
+impl StatementHandles {
+    /// The kept decision lets go of the ended statement's phases: even a weak
+    /// reference keeps the next statement from resetting them in place.
+    pub(crate) fn release_decision_phases(&mut self) {
+        let slot = self.pipelined_dml_decision.get_mut();
+        match slot.as_mut().map(Arc::get_mut) {
+            Some(Some(decision)) => decision.phases = None,
+            Some(None) => *slot = None,
+            None => {}
+        }
     }
 }
 
@@ -4539,7 +4570,7 @@ pub(crate) struct StatementHandles {
     /// The last few statements' taggers, by plan kind: a transaction's
     /// statements alternate digests, so one slot would miss every time.
     pub(crate) statement_taggers: std::cell::RefCell<
-        [Vec<(u64, Arc<crate::observation::SessionStatementTagger>, Arc<dyn tidb_kv::StatementTagger>)>; 2],
+        [Vec<(u64, Arc<crate::observation::SessionStatementTagger>, tidb_kv::StatementResourceGroupTagger)>; 2],
     >,
     /// The last statement's observation hooks, reset in place for the next
     /// statement once nothing holds them ([`Session::statement_hooks`]).
@@ -4585,7 +4616,7 @@ pub(crate) struct StatementHandles {
 /// (`SessionExtendedInfoSchema::name_lookup_key`).
 #[derive(Default)]
 pub(crate) struct MdlNameIds {
-    key: Option<(Arc<dyn std::any::Any + Send + Sync>, usize, usize)>,
+    key: Option<(tidb_infoschema::CatalogImage, usize, usize)>,
     entries: Vec<(Box<str>, Box<str>, Option<Option<i64>>)>,
 }
 

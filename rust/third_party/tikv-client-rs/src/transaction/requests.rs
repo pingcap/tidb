@@ -302,7 +302,7 @@ impl_txn_v2_response!(
 );
 
 /// The shards of one region's group of keys.
-type RegionShards<S> = Vec<Result<(S, RegionWithLeader)>>;
+pub(super) type RegionShards<S> = Vec<Result<(S, RegionWithLeader)>>;
 
 /// A request's shards: its sorted keys grouped by region (client-go
 /// `GroupSortedMutationsByRegion`), each group expanded into the region's
@@ -747,16 +747,15 @@ impl Batchable for PrewriteShardBatcher {
 /// its batches (client-go `doActionOnGroupMutations` over
 /// `GroupSortedMutationsByRegion`).
 #[allow(clippy::type_complexity)]
-fn prewrite_shard_plan(
+fn prewrite_shard_plan<S: 'static>(
     mutations: Vec<kvrpcpb::Mutation>,
     pessimistic_actions: &[i32],
     for_update_ts_constraints: &[kvrpcpb::prewrite_request::ForUpdateTsConstraint],
     retry: bool,
+    shard: fn(<kvrpcpb::PrewriteRequest as Shardable>::Shard) -> S,
 ) -> (
     Vec<PrewriteShardItem>,
-    impl FnMut(Vec<PrewriteShardItem>, RegionWithLeader) -> RegionShards<<kvrpcpb::PrewriteRequest as Shardable>::Shard>
-        + Send
-        + 'static,
+    impl FnMut(Vec<PrewriteShardItem>, RegionWithLeader) -> RegionShards<S> + Send + 'static,
 ) {
     let has_constraints = !for_update_ts_constraints.is_empty();
     let mut constraints_by_index = if has_constraints {
@@ -807,7 +806,7 @@ fn prewrite_shard_plan(
                 }
             }
             let is_single_batch = batch_mutations.len() == input_len;
-            (batch_mutations, batch_actions, batch_constraints, region_txn_size, is_single_batch)
+            shard((batch_mutations, batch_actions, batch_constraints, region_txn_size, is_single_batch))
         })
     };
     (items, expand)
@@ -820,8 +819,28 @@ fn prewrite_shards_from_parts<'a>(
     retry: bool,
     pd_client: &'a Arc<impl PdClient>,
 ) -> BoxStream<'a, Result<(<kvrpcpb::PrewriteRequest as Shardable>::Shard, RegionWithLeader)>> {
-    let (items, expand) = prewrite_shard_plan(mutations, pessimistic_actions, for_update_ts_constraints, retry);
+    let (items, expand) = prewrite_shard_plan(mutations, pessimistic_actions, for_update_ts_constraints, retry, |shard| shard);
     shard_stream(items, pd_client, expand)
+}
+
+/// A prewrite's shards as `shard` makes them, taking its mutations.
+pub(super) fn take_prewrite_shards_blocking<S: 'static>(
+    request: &mut kvrpcpb::PrewriteRequest,
+    pd_client: &Arc<impl PdClient>,
+    shard: fn(<kvrpcpb::PrewriteRequest as Shardable>::Shard) -> S,
+) -> RegionShards<S> {
+    let retry = request
+        .context
+        .as_ref()
+        .is_some_and(|context| context.is_retry_request);
+    let (items, expand) = prewrite_shard_plan(
+        std::mem::take(&mut request.mutations),
+        &std::mem::take(&mut request.pessimistic_actions),
+        &std::mem::take(&mut request.for_update_ts_constraints),
+        retry,
+        shard,
+    );
+    shards_blocking(items, pd_client, expand)
 }
 
 impl Shardable for kvrpcpb::PrewriteRequest {
@@ -875,17 +894,7 @@ impl Shardable for kvrpcpb::PrewriteRequest {
         &mut self,
         pd_client: &Arc<impl PdClient>,
     ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
-        let retry = self
-            .context
-            .as_ref()
-            .is_some_and(|context| context.is_retry_request);
-        let (items, expand) = prewrite_shard_plan(
-            std::mem::take(&mut self.mutations),
-            &std::mem::take(&mut self.pessimistic_actions),
-            &std::mem::take(&mut self.for_update_ts_constraints),
-            retry,
-        );
-        shards_blocking(items, pd_client, expand)
+        take_prewrite_shards_blocking(self, pd_client, |shard| shard)
     }
 
     // client-go `doActionOnGroupMutations` for a prewrite: every grouping
@@ -1058,22 +1067,34 @@ impl_txn_v2_response!(
 
 /// The sorted keys of a 2PC key request and the expansion of one region's
 /// group into its batches.
-fn two_pc_key_shard_plan<B: Batchable<Item = Vec<u8>>>(
+fn two_pc_key_shard_plan<B: Batchable<Item = Vec<u8>>, S: 'static>(
     keys: Vec<Vec<u8>>,
+    shard: fn(Vec<Vec<u8>>) -> S,
 ) -> (
     Vec<Vec<u8>>,
-    impl FnMut(Vec<Vec<u8>>, RegionWithLeader) -> RegionShards<Vec<Vec<u8>>> + Send + 'static,
+    impl FnMut(Vec<Vec<u8>>, RegionWithLeader) -> RegionShards<S> + Send + 'static,
 ) {
     let batch_size = two_pc_batch_size();
-    (sorted_keys(keys), move |keys, region| region_batches(B::batches(keys, batch_size), region, |batch| batch))
+    (sorted_keys(keys), move |keys, region| region_batches(B::batches(keys, batch_size), region, shard))
 }
 
 fn two_pc_key_shards<'a, B: Batchable<Item = Vec<u8>>>(
     keys: Vec<Vec<u8>>,
     pd_client: &'a Arc<impl PdClient>,
 ) -> BoxStream<'a, Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
-    let (keys, expand) = two_pc_key_shard_plan::<B>(keys);
+    let (keys, expand) = two_pc_key_shard_plan::<B, _>(keys, |batch| batch);
     shard_stream(keys, pd_client, expand)
+}
+
+/// A commit's shards as `shard` makes them, taking its keys.
+pub(super) fn take_commit_shards_blocking<S: 'static>(
+    request: &mut kvrpcpb::CommitRequest,
+    pd_client: &Arc<impl PdClient>,
+    shard: fn(Vec<Vec<u8>>) -> S,
+) -> RegionShards<S> {
+    let (keys, expand) =
+        two_pc_key_shard_plan::<kvrpcpb::CommitRequest, _>(std::mem::take(&mut request.keys), shard);
+    shards_blocking(keys, pd_client, expand)
 }
 
 impl Shardable for kvrpcpb::CommitRequest {
@@ -1097,8 +1118,7 @@ impl Shardable for kvrpcpb::CommitRequest {
         &mut self,
         pd_client: &Arc<impl PdClient>,
     ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
-        let (keys, expand) = two_pc_key_shard_plan::<Self>(std::mem::take(&mut self.keys));
-        shards_blocking(keys, pd_client, expand)
+        take_commit_shards_blocking(self, pd_client, |batch| batch)
     }
 
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
@@ -1382,12 +1402,13 @@ impl_txn_v2_response!(
 /// A pessimistic lock's sorted mutations and the expansion of one region's
 /// group into its batches, each keeping the request's wake-up mode.
 #[allow(clippy::type_complexity)]
-fn pessimistic_lock_shard_plan(
+fn pessimistic_lock_shard_plan<S: 'static>(
     mut mutations: Vec<kvrpcpb::Mutation>,
     wake_up_mode: i32,
+    shard: fn((Vec<kvrpcpb::Mutation>, i32)) -> S,
 ) -> (
     Vec<kvrpcpb::Mutation>,
-    impl FnMut(Vec<kvrpcpb::Mutation>, RegionWithLeader) -> RegionShards<(Vec<kvrpcpb::Mutation>, i32)> + Send + 'static,
+    impl FnMut(Vec<kvrpcpb::Mutation>, RegionWithLeader) -> RegionShards<S> + Send + 'static,
 ) {
     if !mutations.windows(2).all(|pair| pair[0].key <= pair[1].key) {
         mutations.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1395,7 +1416,7 @@ fn pessimistic_lock_shard_plan(
     let batch_size = two_pc_batch_size();
     (mutations, move |mutations, region| {
         region_batches(kvrpcpb::PessimisticLockRequest::batches(mutations, batch_size), region, |batch| {
-            (batch, wake_up_mode)
+            shard((batch, wake_up_mode))
         })
     })
 }
@@ -1405,8 +1426,19 @@ fn pessimistic_lock_shards_from_mutations<'a>(
     wake_up_mode: i32,
     pd_client: &'a Arc<impl PdClient>,
 ) -> BoxStream<'a, Result<((Vec<kvrpcpb::Mutation>, i32), RegionWithLeader)>> {
-    let (mutations, expand) = pessimistic_lock_shard_plan(mutations, wake_up_mode);
+    let (mutations, expand) = pessimistic_lock_shard_plan(mutations, wake_up_mode, |shard| shard);
     shard_stream(mutations, pd_client, expand)
+}
+
+/// A pessimistic lock's shards as `shard` makes them, taking its mutations.
+pub(super) fn take_pessimistic_lock_shards_blocking<S: 'static>(
+    request: &mut kvrpcpb::PessimisticLockRequest,
+    pd_client: &Arc<impl PdClient>,
+    shard: fn((Vec<kvrpcpb::Mutation>, i32)) -> S,
+) -> RegionShards<S> {
+    let (mutations, expand) =
+        pessimistic_lock_shard_plan(std::mem::take(&mut request.mutations), request.wake_up_mode, shard);
+    shards_blocking(mutations, pd_client, expand)
 }
 
 impl Shardable for kvrpcpb::PessimisticLockRequest {
@@ -1441,9 +1473,7 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         &mut self,
         pd_client: &Arc<impl PdClient>,
     ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
-        let (mutations, expand) =
-            pessimistic_lock_shard_plan(std::mem::take(&mut self.mutations), self.wake_up_mode);
-        shards_blocking(mutations, pd_client, expand)
+        take_pessimistic_lock_shards_blocking(self, pd_client, |shard| shard)
     }
 
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
@@ -1538,7 +1568,7 @@ pub(crate) struct PessimisticLockOutput {
     pub(crate) max_locked_with_conflict_ts: u64,
 }
 
-fn collect_pessimistic_lock(
+pub(super) fn collect_pessimistic_lock(
     input: Vec<
         Result<ResponseWithShard<kvrpcpb::PessimisticLockResponse, (Vec<kvrpcpb::Mutation>, i32)>>,
     >,

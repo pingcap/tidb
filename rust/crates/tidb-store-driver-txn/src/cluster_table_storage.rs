@@ -190,7 +190,7 @@ fn acquire_statement_locks<S: StoreClient>(
     transaction: &mut TikvTxn<S>,
     lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
-    keys: &[Vec<u8>],
+    keys: &[Key],
     duplicate_hints: &TableInfoCache,
     call: &tidb_gocontext::Context,
 ) -> LockKeysOutcome {
@@ -416,6 +416,10 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
         self.with_transaction(|transaction| transaction.set_snapshot_read_options(&options));
     }
 
+    fn clear_snapshot_runtime_stats(&self) {
+        self.with_transaction(|transaction| transaction.clear_snapshot_runtime_stats());
+    }
+
     fn set_request_source(&self, source: &tidb_kv::RequestSource) {
         self.with_transaction(|transaction| transaction.set_request_source(source));
     }
@@ -554,6 +558,10 @@ impl<S: StoreClient> fmt::Debug for MaxTsSnapshot<S> {
 impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.settings().read_options = options;
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.settings().read_options.runtime_stats = None;
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
@@ -720,7 +728,7 @@ fn lock_pessimistic<S: StoreClient>(
     fair_locking: bool,
     lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
-    keys: &[Vec<u8>],
+    keys: &[Key],
     duplicate_hints: &TableInfoCache,
 ) -> Option<LockKeysOutcome> {
     arm_fair_locking(state, fair_locking);
@@ -1092,7 +1100,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[Key],
         duplicate_hints: TableInfoCache,
     ) -> Result<LockKeysOutcome, StorageError> {
         let mut state = self
@@ -1104,7 +1112,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             &self.shared.pessimistic_lock_cache,
             lock_ctx,
-            &keys,
+            keys,
             &duplicate_hints,
         );
         match (outcome, &*state) {
@@ -1696,6 +1704,10 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         settings.read_options.rc_check_ts |= settings.check_ts_in_write_stmt;
     }
 
+    fn clear_snapshot_runtime_stats(&self) {
+        self.settings().read_options.runtime_stats = None;
+    }
+
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
         // Go's `optimizeForNotFetchingLatestTS` is the provider's (its plan
         // advisor tells the `getForUpdateTs` this handle asks).
@@ -1834,8 +1846,8 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     fn start_ts(&self) -> u64 {
         // The timestamp this snapshot READS at, which is the statement's when
         // it has one. Both callers stamp it into a request that names an MVCC
-        // version -- `PushdownScanRequest::snapshot_ts`
-        // (`tidb-executor/src/cluster_storage.rs`) -- so answering the
+        // version (a coprocessor read's `start_ts`,
+        // `tidb-executor/src/cop_reader.rs`), so answering the
         // transaction's `start_ts` while the statement's point reads use its
         // advanced `for_update_ts` would read one statement at two
         // timestamps. Go re-executes a retried pessimistic statement wholly
@@ -1858,7 +1870,6 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let mut state = self
             .shared.state
             .lock()
@@ -1872,7 +1883,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             // As Go's `LockKeys`: no deadline beyond each RPC's own.
             let call = tidb_gocontext::Context::background();
             return transaction
-                .lock_keys_in_statement(lock_ctx, &keys, &call)
+                .lock_keys_in_statement(lock_ctx, keys, &call)
                 .map(|_| ())
                 .map_err(|failure| StorageError::Backend(format!("{failure:?}")));
         }
@@ -1896,7 +1907,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             &self.shared.pessimistic_lock_cache,
             lock_ctx,
-            &keys,
+            keys,
             &hints,
         )
         .expect("checked pessimistic above");
@@ -2147,8 +2158,8 @@ mod tests {
     /// A snapshot serving a RETRIED pessimistic statement reports the
     /// statement's timestamp, not the transaction's.
     ///
-    /// `ClusterSnapshot::start_ts` is stamped into
-    /// `PushdownScanRequest::snapshot_ts`, which names the MVCC version the
+    /// `ClusterSnapshot::start_ts` is stamped into a
+    /// coprocessor read's `start_ts`, which names the MVCC version the
     /// coprocessor reads. A retried statement's point reads already use the
     /// advanced `for_update_ts` (`SessionTransaction::snapshot_at`), so
     /// answering `start_ts` here would read ONE statement at TWO timestamps

@@ -69,7 +69,9 @@ mod malloc_conf {
 }
 
 #[cfg(feature = "count-allocations")]
-pub use counting::{exchange_thread_counts, thread_allocated_bytes, thread_allocations, trace_sites};
+pub use counting::{
+    exchange_thread_counts, process_instructions, thread_allocated_bytes, thread_allocations, trace_sites,
+};
 
 /// Test builds only: jemalloc behind a per-thread allocation counter, read by
 /// the allocation-budget tests ([`thread_allocations`]).
@@ -108,33 +110,52 @@ mod counting {
         )
     }
 
+    /// The instructions this process has run so far, user and kernel, or 0
+    /// where the kernel does not say (it does on macOS): unlike time, a
+    /// benchmark's instructions repeat on a busy machine.
+    #[must_use]
+    pub fn process_instructions() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+            // SAFETY: `usage` is a zeroed `rusage_info_v4`, the struct
+            // `RUSAGE_INFO_V4` asks the kernel to fill, valid when all zero.
+            unsafe {
+                libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast());
+                usage.assume_init().ri_instructions
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        0
+    }
+
     thread_local! {
         static TRACING: Cell<bool> = const { Cell::new(false) };
         static IN_TRACE: Cell<bool> = const { Cell::new(false) };
-        static TRACES: std::cell::RefCell<Vec<std::backtrace::Backtrace>> =
+        static TRACES: std::cell::RefCell<Vec<(usize, std::backtrace::Backtrace)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// Runs `f`, capturing one backtrace per allocation this thread makes
-    /// meanwhile (the allocations the capture itself makes are not traced).
-    pub fn trace_sites(f: impl FnOnce()) -> Vec<std::backtrace::Backtrace> {
+    /// Runs `f`, capturing the size and backtrace of each allocation this
+    /// thread makes meanwhile (the allocations the capture itself makes are not traced).
+    pub fn trace_sites(f: impl FnOnce()) -> Vec<(usize, std::backtrace::Backtrace)> {
         TRACING.with(|t| t.set(true));
         f();
         TRACING.with(|t| t.set(false));
         TRACES.with(|t| std::mem::take(&mut *t.borrow_mut()))
     }
 
-    fn trace() {
+    fn trace(bytes: usize) {
         if TRACING.try_with(Cell::get).unwrap_or(false) && !IN_TRACE.try_with(Cell::get).unwrap_or(true) {
             IN_TRACE.with(|t| t.set(true));
             let bt = std::backtrace::Backtrace::force_capture();
-            let _ = TRACES.try_with(|t| t.borrow_mut().push(bt));
+            let _ = TRACES.try_with(|t| t.borrow_mut().push((bytes, bt)));
             IN_TRACE.with(|t| t.set(false));
         }
     }
 
     fn count(bytes: usize) {
-        trace();
+        trace(bytes);
         // `try_with`: a thread's last frees and allocations can run after
         // its locals are gone.
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));

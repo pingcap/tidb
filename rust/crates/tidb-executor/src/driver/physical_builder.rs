@@ -125,7 +125,7 @@ pub(crate) struct DmlExec {
     /// Go `e.AllocPool`, which `newDMLChildChunk` allocates the child chunk
     /// from.
     pub(crate) alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
-    calls: Option<Arc<Mutex<PhysicalCallStats>>>,
+    calls: Option<Mutex<PhysicalCallStats>>,
     /// Go `exec.Open` / `exec.Next` / `exec.Close`'s `BasicRuntimeStats` of
     /// the root in the statement's `RuntimeStatsColl`, which receives the
     /// one `Next` [`Self::calls`] adds up when the executor is dropped.
@@ -136,9 +136,9 @@ pub(crate) struct DmlExec {
     plan_id: i64,
     /// Go `InsertValues.stats` of an `InsertExec` / `ReplaceExec` whose
     /// runtime stats are collected (`collectRuntimeStatsEnabled`).
-    insert: Option<Arc<Mutex<super::dml::InsertRuntimeStat>>>,
+    insert: Option<Mutex<super::dml::InsertRuntimeStat>>,
     /// Go `UpdateExec.stats`, likewise.
-    update: Option<Arc<super::dml::UpdateRuntimeStats>>,
+    update: Option<super::dml::UpdateRuntimeStats>,
     /// Go `writeStats` (`InsertValues` / `UpdateExec` / `DeleteExec`):
     /// the processed DML work of this `Open`, when runtime stats are
     /// collected.
@@ -158,7 +158,7 @@ impl DmlExec {
             .and_then(|source| source.for_executor(i64::from(plan.id())));
         let calls = runtime_stats
             .is_some()
-            .then(|| Arc::new(Mutex::new(PhysicalCallStats::default())));
+            .then(|| Mutex::new(PhysicalCallStats::default()));
         // Go `Open`'s `memory.NewTracker(e.ID(), -1)` + `AttachTo`.
         let start = Instant::now();
         let mem_tracker = ctx.statement_memory().write_accountant(i64::from(plan.id()));
@@ -220,7 +220,7 @@ impl DmlExec {
         let mut dml = Self::new(plan, ctx);
         // Go `collectRuntimeStatsEnabled`: the statement collects runtime stats.
         if dml.runtime_stats.is_some() {
-            dml.insert = Some(Arc::new(Mutex::new(super::dml::InsertRuntimeStat::default())));
+            dml.insert = Some(Mutex::new(super::dml::InsertRuntimeStat::default()));
         }
         dml
     }
@@ -234,18 +234,18 @@ impl DmlExec {
         let mut dml = Self::new(plan, ctx);
         // Go `collectRuntimeStatsEnabled`: the statement collects runtime stats.
         if dml.runtime_stats.is_some() {
-            dml.update = Some(Arc::new(super::dml::UpdateRuntimeStats::default()));
+            dml.update = Some(super::dml::UpdateRuntimeStats::default());
         }
         dml
     }
 
     /// The `updateRuntimeStats` this executor's runtime stats carry.
-    pub(crate) fn update_stats(&self) -> Option<&Arc<super::dml::UpdateRuntimeStats>> {
+    pub(crate) fn update_stats(&self) -> Option<&super::dml::UpdateRuntimeStats> {
         self.update.as_ref()
     }
 
     /// The `InsertRuntimeStat` this executor's runtime stats carry.
-    pub(crate) fn insert_stats(&self) -> Option<&Arc<Mutex<super::dml::InsertRuntimeStat>>> {
+    pub(crate) fn insert_stats(&self) -> Option<&Mutex<super::dml::InsertRuntimeStat>> {
         self.insert.as_ref()
     }
 
@@ -282,7 +282,7 @@ impl DmlExec {
     /// The root's open, its one `Next` (no rows: a write returns none) and
     /// its close, into the statement's `RuntimeStatsColl`, when the executor
     /// is dropped (its close time includes detaching its tracker).
-    fn flush_runtime_stats(&self) {
+    fn flush_runtime_stats(&mut self) {
         let (Some(stats), Some(calls)) = (&self.runtime_stats, &self.calls) else {
             return;
         };
@@ -295,17 +295,17 @@ impl DmlExec {
         let Some(source) = self.runtime_stats_source.as_ref() else {
             return;
         };
-        if let Some(insert) = &self.insert {
+        if let Some(insert) = self.insert.take() {
             source.register_stats(
                 self.plan_id,
                 Box::new(super::dml::RegisteredInsertRuntimeStat {
-                    stat: Arc::clone(insert),
+                    stat: insert,
                     basic_time: calls.open + calls.next + calls.close,
                 }),
             );
         }
-        if let Some(update) = &self.update {
-            source.register_stats(self.plan_id, Box::new(super::dml::RegisteredUpdateRuntimeStats(Arc::clone(update))));
+        if let Some(update) = self.update.take() {
+            source.register_stats(self.plan_id, Box::new(super::dml::RegisteredUpdateRuntimeStats(update)));
         }
         // Go `Close`'s first deferred registration, `writeStats`, runs last.
         if let Some(write) = &self.write {
@@ -893,12 +893,18 @@ fn inline_projection_offsets(output: &Schema, child: &Schema) -> Option<Vec<usiz
 
 fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl Into<Arc<Schema>>) -> ExecutorMeta {
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    ExecutorMeta::new_shared(
-        schema.into(),
-        i64::from(plan.base().base.id()),
-        init_cap,
-        max_chunk_size,
-    )
+    let schema = schema.into();
+    let id = i64::from(plan.base().base.id());
+    // The plan's own schema: its result types are kept beside it.
+    let base = &plan.base().base;
+    let kept = base
+        .schema_shared()
+        .filter(|own| Arc::ptr_eq(own, &schema))
+        .and_then(|_| base.ret_types());
+    match kept {
+        Some(types) => ExecutorMeta::new_with_types(schema, Arc::clone(types), id, init_cap, max_chunk_size),
+        None => ExecutorMeta::new_shared(schema, id, init_cap, max_chunk_size),
+    }
     .with_alloc_pool(ctx.chunk_allocator())
 }
 
@@ -1082,6 +1088,7 @@ pub(crate) fn correlated_table_range_rebuilder(
     }))
 }
 
+#[inline(never)]
 fn build_table_sample(
     plan: &PhysicalPlan,
     sample: &PhysicalTableSample,
@@ -1239,11 +1246,11 @@ fn retrieval_error(error: DriverError) -> crate::ExecError {
 /// Go's executors take the plan's `*IndexInfo`; a plan here names its index
 /// by id, so a session's hypothetical index (which only a plain EXPLAIN
 /// builds) joins the table it indexes for the build.
-fn table_with_plan_index(
-    mut table: Arc<crate::TableCommon>,
+fn table_with_plan_index<'a>(
+    mut table: std::borrow::Cow<'a, Arc<crate::TableCommon>>,
     index_id: Option<i64>,
     ctx: &crate::StmtContext,
-) -> Result<Arc<crate::TableCommon>, DriverError> {
+) -> Result<std::borrow::Cow<'a, Arc<crate::TableCommon>>, DriverError> {
     let Some(index_id) = index_id else {
         return Ok(table);
     };
@@ -1255,7 +1262,7 @@ fn table_with_plan_index(
     };
     let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_columns())
         .map_err(DriverError::unsupported)?;
-    Arc::make_mut(&mut table).add_index(index, false);
+    Arc::make_mut(table.to_mut()).add_index(index, false);
     Ok(table)
 }
 
@@ -1305,6 +1312,7 @@ fn memory_table_rows(
     }
 }
 
+#[inline(never)]
 fn build_mem_table(
     plan: &PhysicalPlan,
     scan: &PhysicalMemTable,
@@ -1781,6 +1789,7 @@ fn build_stream_agg_from_child_exec(
 /// Go `executorBuilder.buildWindow`: `windows.Build(sctx, v, childExec,
 /// false)` over the window plan, its expressions resolved against the
 /// child's schema (Go `PhysicalWindow.ResolveIndices`).
+#[inline(never)]
 fn build_window(
     plan: &PhysicalPlan,
     window: &tidb_planner_core_operator_physicalop::PhysicalWindow,
@@ -2288,10 +2297,10 @@ fn index_join_probe_key_domains(
     let table_id = join.inner_access_table_id.ok_or_else(|| {
         DriverError::unsupported("a physical index join has no retained inner table ID")
     })?;
-    let table = catalog.physical_kv_table_by_id(table_id).ok_or_else(|| {
+    let table = catalog.physical_kv_table_ref_by_id(table_id).ok_or_else(|| {
         DriverError::unsupported("a physical index-join table ID is absent from the catalog")
     })?;
-    let table = table_with_plan_index(table, join.inner_access_index_id, ctx)?;
+    let table = table_with_plan_index(table, join.inner_access_index_id, ctx)?.into_owned();
     let object_types = if let Some(index_id) = join.inner_access_index_id {
         let index = table
             .plan_indexes()
@@ -3469,6 +3478,7 @@ fn build_index_look_up_join(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn build_join(
     plan: &PhysicalPlan,
     join_type: LogicalJoinType,
@@ -3660,6 +3670,7 @@ fn is_ga_for_hash_join_v2(join: &tidb_planner_core_operator_physicalop::Physical
 
 /// Go `buildHashJoinFromChildExecs`: the V1 hash join over children already
 /// built.
+#[inline(never)]
 fn build_hash_join_from_child_execs(
     plan: &PhysicalPlan,
     join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
@@ -3702,6 +3713,7 @@ fn build_hash_join_from_child_execs(
 
 /// Go `buildHashJoinV2`: the children, then
 /// [`build_hash_join_v2_from_child_execs`].
+#[inline(never)]
 fn build_hash_join_v2(
     plan: &PhysicalPlan,
     join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
@@ -4236,8 +4248,12 @@ fn point_output(
     memo: &tidb_planner_core_operator_physicalop::ExecMemo,
     schema: &Schema,
     table: &Arc<crate::TableCommon>,
-) -> Result<crate::point_get::PointOutput, DriverError> {
-    Ok(point_get_memo(memo, schema, table)?.output.clone())
+) -> Result<Arc<crate::point_get::PointOutput>, DriverError> {
+    let kept = memo.read(|kept: &PointGetMemo| Arc::ptr_eq(&kept.table, table).then(|| Arc::clone(&kept.output)));
+    if let Some(output) = kept.flatten() {
+        return Ok(output);
+    }
+    Ok(Arc::clone(&compile_point_get_memo(memo, schema, table)?.output))
 }
 
 /// What a point plan's executor derives from the plan and its table, kept
@@ -4245,7 +4261,7 @@ fn point_output(
 /// `PlanCacheStmt.PointGet.Executor`.
 pub(crate) struct PointGetMemo {
     table: Arc<crate::TableCommon>,
-    output: crate::point_get::PointOutput,
+    output: Arc<crate::point_get::PointOutput>,
     /// Go `PsStmt.PointGet.Executor`: the tree a clean execution returned,
     /// taken by the next one.
     executor: std::sync::Mutex<Option<Box<dyn Executor>>>,
@@ -4274,7 +4290,17 @@ fn point_get_memo(
             return Ok(kept);
         }
     }
-    let output = crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?);
+    compile_point_get_memo(memo, schema, table)
+}
+
+/// [`point_get_memo`] of a plan's first execution over `table`.
+#[inline(never)]
+fn compile_point_get_memo(
+    memo: &tidb_planner_core_operator_physicalop::ExecMemo,
+    schema: &Schema,
+    table: &Arc<crate::TableCommon>,
+) -> Result<Arc<PointGetMemo>, DriverError> {
+    let output = Arc::new(crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?));
     let kept = Arc::new(PointGetMemo {
         table: Arc::clone(table),
         output,
@@ -4962,7 +4988,7 @@ pub(super) fn point_plan_prefetch_keys(
                 return Ok((idx_keys, row_keys));
             };
             let table = catalog
-                .physical_kv_table_by_id(physical_id)
+                .physical_kv_table_ref_by_id(physical_id)
                 .ok_or_else(|| DriverError::unsupported("physical point-get table ID is absent"))?;
             let table = table_with_plan_index(table, point.index_id, ctx)?;
             if let Some(index_id) = point.index_id {
@@ -4980,7 +5006,7 @@ pub(super) fn point_plan_prefetch_keys(
         }
         PhysicalPlan::BatchPointGet(batch) => {
             let table = catalog
-                .physical_kv_table_by_id(batch.table_id)
+                .physical_kv_table_ref_by_id(batch.table_id)
                 .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
             let table = table_with_plan_index(table, batch.index_id, ctx)?;
             if let Some(index_id) = batch.index_id {
@@ -5020,9 +5046,9 @@ fn build_point_get(
         )));
     };
     let table = catalog
-        .physical_kv_table_by_id(physical_id)
+        .physical_kv_table_ref_by_id(physical_id)
         .ok_or_else(|| DriverError::unsupported("physical point-get table ID is absent"))?;
-    let table = table_with_plan_index(table, point.index_id, ctx)?;
+    let table = table_with_plan_index(table, point.index_id, ctx)?.into_owned();
     let snapshot_stats =
         configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats);
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption") {
@@ -5114,9 +5140,9 @@ fn build_batch_point_get(
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let table = catalog
-        .physical_kv_table_by_id(batch.table_id)
+        .physical_kv_table_ref_by_id(batch.table_id)
         .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
-    let table = table_with_plan_index(table, batch.index_id, ctx)?;
+    let table = table_with_plan_index(table, batch.index_id, ctx)?.into_owned();
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertBatchPointReplicaOption") {
         let assert_scope = val.string();
         if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
@@ -5225,26 +5251,18 @@ fn build_batch_point_get(
 }
 
 /// Go `snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)` beside the
-/// point reader's other snapshot options; the returned handle keeps the
-/// options to restore when the reader closes.
+/// point reader's other snapshot options; the reader clears it when it
+/// closes.
 fn configure_point_snapshot_read(
     ctx: &crate::StmtContext,
     avg_row_bytes: f64,
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats> {
-    let options = ctx.snapshot_read_options(avg_row_bytes);
-    let store = ctx.txn_store_ref().expect("a statement runs over its session's transaction store");
-    let Some(stats) = snapshot_stats else {
-        store.set_snapshot_read_options(options);
-        return None;
-    };
-    store.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
-        runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
-        ..options.clone()
-    });
-    Some(tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats {
+    let mut options = ctx.snapshot_read_options(avg_row_bytes);
+    options.runtime_stats = snapshot_stats.clone().map(tidb_kv::SnapshotRuntimeStatsHandle);
+    ctx.txn_store_ref().expect("a statement runs over its session's transaction store").set_snapshot_read_options(options);
+    snapshot_stats.map(|stats| tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats {
         stats,
-        options_without_stats: options,
         sql_cpu_usages: ctx.sql_cpu_usages().cloned(),
     })
 }
@@ -5481,6 +5499,7 @@ fn build_partial_table_worker(
     })
 }
 
+#[inline(never)]
 fn build_index_merge_reader(
     plan: &PhysicalPlan,
     reader: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
@@ -5664,7 +5683,7 @@ fn build_index_merge_reader(
             ctx: ctx.clone(),
             client,
             table_plans: tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan).into_iter().cloned().collect(),
-            columns: ts.columns.clone(),
+            columns: ts.columns.as_slice().into(),
             start_ts: crate::statement_store_ref(ctx).start_ts(),
             avg_row_size: table_plan.cop_avg_row_size(
                 false,
@@ -5734,7 +5753,7 @@ pub(crate) fn prepare_execution_plan(
     ctx.drain_fold_warnings();
     record_tiflash_contained(plan, ctx);
     prepare_execution_plan_node(plan, catalog, ctx, true)?;
-    if ctx.mem_table_retrieval().has_pending() {
+    if crate::mem_table_retrieval::has_pending_retrieval(ctx) {
         return Err(DriverError::MemTableRetrievalNeeded);
     }
     Ok(())
@@ -5876,6 +5895,7 @@ fn cluster_table_reader_read(
 /// Go `TableReaderExecutor` for a CLUSTER_* table on the `kv.TiDB` store:
 /// its rows are what the TiDBs answer its coprocessor request with, already
 /// shaped by the plans pushed into it.
+#[inline(never)]
 fn build_cluster_table_reader(
     plan: &PhysicalPlan,
     read: crate::mem_table_retrieval::MemTableRead,
@@ -6191,6 +6211,7 @@ fn build_cte_table(
 }
 
 /// Go `executorBuilder.buildShuffle`.
+#[inline(never)]
 fn build_shuffle(
     plan: &PhysicalPlan,
     shuffle: &tidb_planner_core_operator_physicalop::PhysicalShuffle,
@@ -6273,6 +6294,7 @@ fn build_shuffle(
 
 /// Go `executorBuilder.buildShuffleReceiverStub`: recover the exact receiver
 /// installed by buildShuffle, independent of the physical plan's ID.
+#[inline(never)]
 pub(crate) fn build_shuffle_receiver_stub(
     stub: &tidb_planner_core_operator_physicalop::PhysicalShuffleReceiverStub,
 ) -> Result<Box<dyn Executor>, DriverError> {
@@ -6499,6 +6521,7 @@ fn exec_handle_cols(
 /// memory table. This node materializes the same rows the session generated
 /// for the statement and the operators the planner pushed into the reader
 /// run above it as ordinary executors, which is what the cop handler does.
+#[inline(never)]
 fn build_cluster_table_scan(
     plan: &PhysicalPlan,
     scan: &PhysicalTableScan,
@@ -7253,7 +7276,7 @@ fn build_partial_worker_kv_ranges(
                 for ranges in &grouped_ranges {
                     for &pid in &tables {
                         let (first, second) = tidb_distsql::split_ranges_across_int64_boundary(
-                            ranges.clone(),
+                            ranges.as_slice(),
                             false,
                             scan.desc,
                             table_info.is_common_handle,
@@ -8300,6 +8323,8 @@ pub(super) fn open_query(
     let physical: &PhysicalPlan = shared;
     let (root, keep) = if short_point_get {
         build_short_point_get(physical, catalog, ctx)?
+    } else if matches!(physical, PhysicalPlan::PointGet(_)) && ctx.is_prepared_execution() && !ctx.is_staleness() {
+        build_txn_point_get(physical, catalog, ctx)?
     } else {
         (build(physical, catalog, ctx)?, None)
     };
@@ -8345,7 +8370,41 @@ fn build_short_point_get(
     }
     let read_ctx = ctx.statement_read_view();
     let read = read_ctx.as_ref().unwrap_or(ctx);
-    let memo = match catalog.physical_kv_table_by_id(point.table_id) {
+    build_kept_point_get(plan, point, catalog, ctx, read)
+}
+
+/// A prepared point get inside a transaction, which Go builds anew every
+/// execution (its `ExecStmt.PointGet` is autocommit's): the tree the
+/// previous execution of the cached plan kept, recreated for this one over
+/// the transaction's snapshot -- the same parts `build` derives from the
+/// plan and `ctx` -- or a new tree, kept when it closes. A locking read
+/// builds the lock around the reader, which is never kept.
+fn build_txn_point_get(
+    plan: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(Box<dyn Executor>, Option<Arc<PointGetMemo>>), DriverError> {
+    let PhysicalPlan::PointGet(point) = plan else {
+        return Ok((build(plan, catalog, ctx)?, None));
+    };
+    if point.select_lock.is_some() {
+        return Ok((build(plan, catalog, ctx)?, None));
+    }
+    // Go `buildPointGet`'s `b.getSnapshot()`.
+    get_snapshot_ts(ctx)?;
+    build_kept_point_get(plan, point, catalog, ctx, ctx)
+}
+
+/// The kept tree of `point`'s cached plan recreated over `read`, or a new
+/// tree and the memo to keep it in (an unpartitioned table's reader).
+fn build_kept_point_get(
+    plan: &PhysicalPlan,
+    point: &PointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    read: &crate::StmtContext,
+) -> Result<(Box<dyn Executor>, Option<Arc<PointGetMemo>>), DriverError> {
+    let memo = match catalog.physical_kv_table_ref_by_id(point.table_id) {
         Some(table) if table.read_meta().get_partition_info().is_none() => {
             let table = table_with_plan_index(table, point.index_id, read)?;
             Some((point_get_memo(&point.exec_memo, &*plan_schema(plan)?, &table)?, table))
@@ -8356,7 +8415,7 @@ fn build_short_point_get(
         return Ok((build(plan, catalog, ctx)?, None));
     };
     if let Some(mut kept) = memo.take_executor() {
-        if recreate_point_get(kept.as_mut(), plan, point, table, read)? {
+        if recreate_point_get(kept.as_mut(), plan, point, &table, read)? {
             #[cfg(any(test, feature = "test-util"))]
             POINT_GET_EXECUTORS_RECREATED.with(|count| count.set(count.get() + 1));
             return Ok((kept, Some(memo)));
@@ -8379,7 +8438,7 @@ fn recreate_point_get(
     kept: &mut dyn Executor,
     plan: &PhysicalPlan,
     point: &PointGetPlan,
-    table: Arc<crate::TableCommon>,
+    table: &Arc<crate::TableCommon>,
     ctx: &crate::StmtContext,
 ) -> Result<bool, DriverError> {
     let source = ctx.executor_runtime_stats_source().cloned();
@@ -8393,7 +8452,7 @@ fn recreate_point_get(
     }
     let (handle, idx) = match point.index_id {
         Some(index_id) => {
-            let mut values = unique_index_point_values(&table, index_id, &point.ranges, ctx, false, false, false)?;
+            let mut values = unique_index_point_values(table, index_id, &point.ranges, ctx, false, false, false)?;
             if values.len() != 1 {
                 return Err(DriverError::unsupported(
                     "a physical unique-index PointGet does not retain exactly one key",
@@ -8402,7 +8461,7 @@ fn recreate_point_get(
             (None, values.pop().map(|values| (index_id, values)))
         }
         None => {
-            let mut handles = point_handles(&table, &point.ranges, ctx)?;
+            let mut handles = point_handles(table, &point.ranges, ctx)?;
             if handles.len() != 1 {
                 return Err(DriverError::unsupported(
                     "a physical PointGet does not retain exactly one key",
@@ -8423,10 +8482,10 @@ fn recreate_point_get(
         registration: point_snapshot_registration(ctx, snapshot_stats.as_ref()),
         point: Some(crate::point_get::PointGetInit {
             alloc_pool: ctx.chunk_allocator(),
-            store: point_store(&table, ctx),
+            store: point_store(table, ctx),
             consistency_report: (point.index_id.is_some() && !ctx.weak_consistency())
                 .then(|| crate::admin_check::ReportContext::of(ctx)),
-            table,
+            table: Arc::as_ptr(table),
             handle,
             idx,
             lock: point_lock(point.lock, point.select_lock, ctx),
@@ -8544,19 +8603,17 @@ pub(crate) fn eval_subquery_first_row(
 /// executors consume this same physical child to obtain both the row values
 /// and the handle columns used by the write. Runtime counters are collected
 /// only for EXPLAIN ANALYZE; ordinary and cached execution use the identical
-/// builder without the metering wrappers.
+/// builder without the metering wrappers. The caller prepared the plan with
+/// its DML root.
 pub(crate) fn execute_dml_source(
-    physical: &mut PhysicalPlan,
+    physical: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     dml: Option<&DmlExec>,
     charge_chunks: bool,
     visit: impl FnMut(Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
-    prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = BuildState::default();
-    let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx)?;
+    let root = build_prepared_dml_source(physical, catalog, ctx)?;
     let field_types = root.ret_field_types().to_vec();
     super::visit_executor_row_chunks(
         root,
@@ -8587,13 +8644,9 @@ pub(crate) fn execute_dml_source_writing(
         tidb_chunk::row::Row<'_>,
     ) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
-    let mut state = BuildState::default();
-    let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx)?;
-    let field_types = root.ret_field_types().to_vec();
+    let root = build_prepared_dml_source(physical, catalog, ctx)?;
     super::visit_executor_rows_writing(
         root,
-        &field_types,
         ctx,
         &ctx.statement_memory(),
         dml,
@@ -8610,6 +8663,16 @@ pub(crate) fn build_dml_source(
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
+    build_prepared_dml_source(physical, catalog, ctx)
+}
+
+/// [`build_dml_source`] of a plan [`prepare_execution_plan`] already
+/// prepared (with the DML root above it).
+pub(crate) fn build_prepared_dml_source(
+    physical: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<Box<dyn Executor>, DriverError> {
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx)?;

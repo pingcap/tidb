@@ -447,12 +447,17 @@ pub fn memory_exceed_for_query(conn_id: u64) -> tidb_mysql::errors::SqlError {
 /// request that arrives before the command's statement exists stays latched
 /// and is replayed onto the statement's freshly reset killer.
 #[derive(Clone, Default)]
-pub struct QueryCancellation(Arc<Mutex<QueryCancellationState>>);
+pub struct QueryCancellation(Arc<QueryCancellationState>);
 
 #[derive(Default)]
 struct QueryCancellationState {
-    generation: u64,
-    requested: bool,
+    /// The command that owns the killer; held while its owner is checked and
+    /// acted on.
+    generation: Mutex<u64>,
+    /// Written under `generation`'s lock and read without it, by every
+    /// statement: a request sets it before it signals the killer, so a
+    /// statement that resets the killer first and reads it after misses none.
+    requested: AtomicBool,
 }
 
 impl QueryCancellation {
@@ -461,10 +466,10 @@ impl QueryCancellation {
     #[must_use]
     pub fn begin(&self, killer: Arc<SqlKiller>) -> StatementCancellation {
         let generation = {
-            let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-            state.generation = state.generation.wrapping_add(1);
-            state.requested = false;
-            state.generation
+            let mut generation = lock_unpoison(&self.0.generation);
+            *generation = generation.wrapping_add(1);
+            self.0.requested.store(false, SeqCst);
+            *generation
         };
         StatementCancellation {
             killer,
@@ -476,7 +481,7 @@ impl QueryCancellation {
     /// Whether the current command's cancellation was requested.
     #[must_use]
     pub fn requested(&self) -> bool {
-        self.0.lock().unwrap_or_else(|error| error.into_inner()).requested
+        self.0.requested.load(SeqCst)
     }
 }
 
@@ -487,7 +492,7 @@ impl QueryCancellation {
 /// latched and is replayed onto the freshly reset statement killer.
 pub struct StatementCancellation {
     killer: Arc<SqlKiller>,
-    state: Arc<Mutex<QueryCancellationState>>,
+    state: Arc<QueryCancellationState>,
     generation: u64,
 }
 
@@ -495,9 +500,9 @@ impl StatementCancellation {
     /// Resets the current internal task at Track/UnTrack boundaries. A stale
     /// handle cannot clear the cancellation of a reused session's next task.
     pub fn reset(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation == self.generation {
-            state.requested = false;
+        let generation = lock_unpoison(&self.state.generation);
+        if *generation == self.generation {
+            self.state.requested.store(false, SeqCst);
             self.killer.reset();
         }
     }
@@ -511,21 +516,21 @@ impl StatementCancellation {
     /// `killQuery`: `MaxExecTimeExceeded` for `max_execution_time`,
     /// `RunawayQueryExceeded` for a runaway rule).
     pub fn cancel_with(&self, signal: KillSignal) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation != self.generation {
+        let generation = lock_unpoison(&self.state.generation);
+        if *generation != self.generation {
             return;
         }
-        state.requested = true;
-        drop(state);
+        self.state.requested.store(true, SeqCst);
+        drop(generation);
         self.killer.send_kill_signal(signal);
     }
 }
 
 impl Drop for StatementCancellation {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation == self.generation {
-            state.requested = false;
+        let generation = lock_unpoison(&self.state.generation);
+        if *generation == self.generation {
+            self.state.requested.store(false, SeqCst);
         }
     }
 }

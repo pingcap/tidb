@@ -253,7 +253,7 @@ pub fn record_key_range_value_halves(
     let (signed_side, unsigned_side) = if unsigned {
         split_ranges_across_int64_boundary(materialized, true, false, false)
     } else {
-        (materialized, Vec::new())
+        (materialized.into(), Vec::new())
     };
     fn encode(half: &[Range], ids: &[i64], unsigned: bool) -> Vec<(Key, Key)> {
         let mut handle_ranges = Vec::with_capacity(half.len());

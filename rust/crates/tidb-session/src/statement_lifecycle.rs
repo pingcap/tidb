@@ -131,9 +131,11 @@ impl StatementLifecycle<'_> {
                 self.txn.buffer().set_memory_footprint_change_hook(hook);
             }
         }
-        let read_ts = transactions::StatementReadTs::new(self.session.current_tso().clone())
-            .with_observer(self.session.transaction_observer())
-            .with_phase_durations(self.session.phase_durations());
+        let read_ts = transactions::StatementReadTs::new(
+            self.session.current_tso().clone(),
+            self.session.transaction_observer(),
+            Some(self.session.phase_durations()),
+        );
         self.session
             .begin_external_executor_breakpoint_scope(notify_executor_breakpoint);
         StatementScope {
@@ -157,6 +159,16 @@ impl StatementLifecycle<'_> {
                 self.session.record_statement_txn_start_ts(ts);
             }
             self.session.current_tso().clear();
+        }
+    }
+
+    /// What the open transaction has staged, for the process list. An
+    /// autocommit statement's transaction ended with it
+    /// ([`Self::end_statement_scope`]), so its row shows none.
+    fn publish_buffer_metrics(&self) {
+        if self.txn.explicit().is_some() {
+            let (keys, bytes) = self.txn.buffer().len_and_footprint();
+            self.session.publish_transaction_buffer_metrics(keys, bytes);
         }
     }
 
@@ -260,10 +272,7 @@ impl StatementLifecycle<'_> {
             .retry_auto_ids()
             .write()
             .clean();
-        self.session.publish_transaction_buffer_metrics(
-            self.txn.buffer().len(),
-            self.txn.buffer().memory_footprint(),
-        );
+        self.publish_buffer_metrics();
         // Go charges the statement's lock activity to the dashboard families
         // once per statement (`adapter.go:580-593`): keys locked and the
         // pessimistic retry count, only when a lock actually happened.
@@ -529,7 +538,7 @@ impl StatementLifecycle<'_> {
         // Go `txnManager.OnStmtStart`'s event, before the provider's.
         if let Some(node) = node.filter(|_| !retry && self.txn.provider().is_some()) {
             let sql = String::from_utf8_lossy(node.original_text());
-            let shared = self.session.statement_observation.as_ref().map(|observation| &observation.text);
+            let shared = self.session.statement_observation.as_ref().map(|observation| &observation.source.text);
             self.txn.events_mut().on_stmt_start(&sql, shared, self.session.vars.enable_redact_log());
         }
         let Some((provider, transactions)) = self.txn.provider_and_transactions() else {
@@ -758,10 +767,7 @@ impl StatementLifecycle<'_> {
             .retry_auto_ids()
             .write()
             .clean();
-        self.session.publish_transaction_buffer_metrics(
-            self.txn.buffer().len(),
-            self.txn.buffer().memory_footprint(),
-        );
+        self.publish_buffer_metrics();
         result
     }
 
@@ -962,7 +968,7 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
     fn lock_txn_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<LockKeysOutcome, String>> {
         Some(self.txn.current()?.lock_keys(lock_ctx, keys, duplicate_hints))

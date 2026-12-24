@@ -95,6 +95,9 @@ impl CommandType {
     /// command identity. Native-only or currently unsupported commands remain
     /// `None` and are reported as `Unknown`, matching `CmdType.String`'s
     /// fallback.
+    ///
+    /// Inlined, so that a constant label leaves a constant command.
+    #[inline(always)]
     pub fn from_request_label(label: &str) -> Option<Self> {
         match label {
             "kv_get" => Some(Self::Get),
@@ -923,6 +926,8 @@ impl BatchPendingResponses {
         count
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn fail_ids_for_connection<F>(
         &self,
         connection_index: usize,
@@ -991,6 +996,8 @@ impl BatchPendingResponses {
 
     /// Retires only the requests assigned to a single pooled connection's
     /// failed direct or forwarding stream, leaving sibling connections intact.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn fail_for_host_on_connection<F>(
         &self,
         connection_index: usize,

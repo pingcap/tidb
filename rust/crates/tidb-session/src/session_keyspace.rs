@@ -32,3 +32,27 @@ impl Session {
             })
     }
 }
+
+#[test]
+fn statement_taggers_reuse_unbound_settings_and_distinguish_bound_keyspaces() {
+    let mut session = Session::new();
+    let publish = |session: &mut Session| {
+        session.run("select 1").unwrap();
+        session.statement_kv_context_cell().get().resource_group_tagger.unwrap()
+    };
+    session.keyspace = None;
+    let unbound = publish(&mut session);
+    assert!(Arc::ptr_eq(&unbound, &publish(&mut session)));
+
+    let first = Arc::new(tidb_keyspace::KeyspaceContext::new("tenant_a", Some(1)));
+    session.keyspace = Some(Arc::clone(&first));
+    let a = publish(&mut session);
+    assert!(!Arc::ptr_eq(&unbound, &a));
+    assert!(Arc::ptr_eq(&a, &publish(&mut session)));
+
+    session.keyspace = Some(Arc::new(tidb_keyspace::KeyspaceContext::new("tenant_b", Some(2))));
+    let b = publish(&mut session);
+    assert!(!Arc::ptr_eq(&a, &b));
+    session.keyspace = Some(first);
+    assert!(Arc::ptr_eq(&a, &publish(&mut session)));
+}

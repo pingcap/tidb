@@ -222,7 +222,7 @@ mod transaction_buffer_tests {
                         tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
                         std::time::SystemTime::now(),
                     ),
-                    vec![key.clone()],
+                    &[key.clone().into()],
                     Default::default(),
                 )
                 .unwrap(),

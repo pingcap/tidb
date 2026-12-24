@@ -50,11 +50,16 @@ use super::{Index, KvTableError, TableCommon};
 /// Go `mutation`: one key the stage wrote.
 #[derive(Debug, Clone, Default)]
 struct Mutation {
-    key: Vec<u8>,
-    value: Vec<u8>,
+    /// Inline for the usual index entry: a table and index prefix, a number
+    /// and an integer handle.
+    key: smallvec::SmallVec<[u8; 40]>,
+    value: smallvec::SmallVec<[u8; 16]>,
     /// Only for index mutations: the key's index id, temp-index bit kept.
     index_id: i64,
 }
+
+/// A stage's index mutations, inline for a table with an index or two.
+type IndexMutations = smallvec::SmallVec<[Mutation; 2]>;
 
 impl TableCommon {
     /// Go `CheckDataConsistency`: whether the handles and indexed values the
@@ -130,7 +135,7 @@ impl TableCommon {
                     // A deletion.
                     continue;
                 }
-                let mut org_key = m.key.clone();
+                let mut org_key = m.key.to_vec();
                 temp_index_key_to_index_key(&mut org_key)
                     .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
                 decode_index_handle(&org_key, value, columns_len)
@@ -205,7 +210,7 @@ impl TableCommon {
                 &row_col_infos,
             )
             .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-            let mut index_data = Vec::with_capacity(decoded_index_values.len());
+            let mut index_data = smallvec::SmallVec::<[Datum; 4]>::with_capacity(decoded_index_values.len());
             for (position, encoded) in decoded_index_values.iter().enumerate() {
                 let offset = index.column_offsets[position];
                 let field_type = self.columns[offset].read().field_type.array_type();
@@ -221,7 +226,7 @@ impl TableCommon {
                 row_to_insert
             };
             if let Some(input) = input {
-                self.compare_index_data(use_new_collate, &index_data, input, index)?;
+                self.compare_index_data(use_new_collate, index_data, input, index)?;
             }
         }
         Ok(())
@@ -231,16 +236,15 @@ impl TableCommon {
     fn compare_index_data(
         &self,
         use_new_collate: bool,
-        index_data: &[Datum],
+        index_data: impl IntoIterator<Item = Datum>,
         input: &[Datum],
         index: &Index,
     ) -> Result<(), KvTableError> {
         let info = index.read();
-        for (position, decoded) in index_data.iter().enumerate() {
+        for (position, mut decoded_mutation_datum) in index_data.into_iter().enumerate() {
             let offset = index.column_offsets[position];
             let column = self.columns[offset].read();
             let length = info.columns.get(position).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |column| column.read().length);
-            let mut decoded_mutation_datum = decoded.clone();
             let Some(mut expected_datum) = input.get(offset).cloned() else {
                 continue;
             };
@@ -272,7 +276,7 @@ impl TableCommon {
     /// Go `BuildRowcodecColInfoForIndexColumns`: each key part's column,
     /// Go `tblInfo.Columns[idxCol.Offset]` (which reaches a column a DDL is
     /// adding or changing), at Go's `GetIdxChangingFieldType`.
-    fn build_rowcodec_col_info_for_index_columns(&self, index: &Index) -> Vec<tidb_rowcodec::ColumnInfo> {
+    fn build_rowcodec_col_info_for_index_columns(&self, index: &Index) -> smallvec::SmallVec<[tidb_rowcodec::ColumnInfo; 4]> {
         let pk_is_handle = self.read_meta().pk_is_handle;
         let index_id = index.read().id;
         index
@@ -306,7 +310,7 @@ fn corrupt_mutations(
 ) -> Result<(), KvTableError> {
     let (mut index_mutations, _) = collect_table_mutations_from_buffer_stage(physical_table_id, &*store, sh)?;
     // Go's `key[len(key)-1]++` on a byte.
-    let bump = |bytes: &mut Vec<u8>| {
+    let bump = |bytes: &mut [u8]| {
         let last = bytes.last_mut().expect("a nonempty key or value");
         *last = last.wrapping_add(1);
     };
@@ -317,30 +321,30 @@ fn corrupt_mutations(
                 let Some(index_mutation) = index_mutations.first() else {
                     continue;
                 };
-                let mut key = index_mutation.key.clone();
+                let mut key = index_mutation.key.to_vec();
                 bump(&mut key);
                 if index_mutation.value.is_empty() {
                     store.delete(Key::from(key))?;
                 } else {
-                    store.set(Key::from(key), index_mutation.value.clone())?;
+                    store.set(Key::from(key), index_mutation.value.to_vec())?;
                 }
             }
             // an index mutation is missing; "missingIndex" should be placed in
             // front of "extraIndex"es, in case it removes the mutation that
             // was just added
             "missingIndex" => {
-                store.remove_from_buffer(&Key::from(index_mutations[0].key.clone()));
+                store.remove_from_buffer(&Key::from(index_mutations[0].key.to_vec()));
             }
             // a corrupted index mutation. Go bumps the mutation's own key
             // slice, which later commands see.
             "corruptIndexKey" => {
                 let index_mutation = &mut index_mutations[0];
-                store.remove_from_buffer(&Key::from(index_mutation.key.clone()));
+                store.remove_from_buffer(&Key::from(index_mutation.key.to_vec()));
                 bump(&mut index_mutation.key);
                 if index_mutation.value.is_empty() {
-                    store.delete(Key::from(index_mutation.key.clone()))?;
+                    store.delete(Key::from(index_mutation.key.to_vec()))?;
                 } else {
-                    store.set(Key::from(index_mutation.key.clone()), index_mutation.value.clone())?;
+                    store.set(Key::from(index_mutation.key.to_vec()), index_mutation.value.to_vec())?;
                 }
             }
             "corruptIndexValue" => {
@@ -349,7 +353,7 @@ fn corrupt_mutations(
                 };
                 if !index_mutation.value.is_empty() {
                     bump(&mut index_mutation.value);
-                    store.set(Key::from(index_mutation.key.clone()), index_mutation.value.clone())?;
+                    store.set(Key::from(index_mutation.key.to_vec()), index_mutation.value.to_vec())?;
                 }
             }
             _ => {
@@ -381,8 +385,8 @@ fn collect_table_mutations_from_buffer_stage(
     physical_table_id: i64,
     store: &dyn TableStorage,
     sh: StagingHandle,
-) -> Result<(Vec<Mutation>, Mutation), KvTableError> {
-    let mut index_mutations = Vec::new();
+) -> Result<(IndexMutations, Mutation), KvTableError> {
+    let mut index_mutations = IndexMutations::new();
     let mut row_insertion = Mutation::default();
     let mut err = None;
     store.inspect_stage(sh, &mut |key, _flags, data| {
@@ -392,8 +396,8 @@ fn collect_table_mutations_from_buffer_stage(
             return;
         }
         let mut m = Mutation {
-            key: key.to_vec(),
-            value: data.to_vec(),
+            key: key.into(),
+            value: data.into(),
             index_id: 0,
         };
         if is_record_key(key) {

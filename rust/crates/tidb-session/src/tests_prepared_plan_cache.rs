@@ -1510,7 +1510,7 @@ fn held_prepared_execution_reuses_published_digest() {
         91,
         registry.register(91, "root".into(), "local".into(), "test".into(), None),
     );
-    let digest = tidb_parser::normalize_digest(sql).1.to_string();
+    let digest = std::sync::Arc::clone(tidb_parser::normalize_digest(sql).1.shared_str());
     let hold = session
         .retain_process_statement_with_digest(sql, &digest)
         .unwrap();
@@ -1522,7 +1522,7 @@ fn held_prepared_execution_reuses_published_digest() {
         tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 91)
             .unwrap()
             .digest,
-        digest
+        &*digest
     );
     assert_eq!(registry.snapshot()[0].info.as_deref(), Some(sql));
     drop(hold);
@@ -3500,9 +3500,11 @@ fn prepared_plan_cache_invalidates_on_dirty_view_underlying_table() {
 /// `math.MaxUint64` keeps its executor (`PsStmt.PointGet.Executor`) and
 /// `Recreated`s it for the next execution, which reads the newly bound key.
 /// A read through a secondary unique index does not read at `MaxUint64`
-/// (Go `IsPointGetWithPKOrUniqueKeyByAutoCommit`), so it builds every time;
-/// an explicit transaction takes the ordinary path (no executor is kept or
-/// reused), and a schema change replans, whose first execution builds anew.
+/// (Go `IsPointGetWithPKOrUniqueKeyByAutoCommit`), so it builds every time
+/// in autocommit. Inside an explicit transaction, where Go builds anew, the
+/// kept tree is recreated over the transaction's snapshot: it reads the
+/// transaction's own writes and not another session's later commit. A
+/// schema change replans, whose first execution builds anew.
 #[test]
 fn autocommit_prepared_point_get_recreates_its_kept_executor() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};
@@ -3547,22 +3549,39 @@ fn autocommit_prepared_point_get_recreates_its_kept_executor() {
         assert_eq!(recreated() - before, kept, "{sql}");
     }
     let prepared = session.prepare_stmt("SELECT v FROM kept_point WHERE id = ?").unwrap();
+    let by_unique = session.prepare_stmt("SELECT v FROM kept_point WHERE u = ?").unwrap();
     assert_eq!(rows(&mut session, &prepared, SignedLongLong(2)), expect(Some("two")));
+    let domain = crate::domain::mock_store::domain_of(&session).expect("a mock store session");
+    let mut other = domain.new_session().expect("a second session");
+    other.run("use test").unwrap();
     session.run("BEGIN").unwrap();
-    let before = recreated();
     assert_eq!(rows(&mut session, &prepared, SignedLongLong(1)), expect(Some("one")));
-    session.run("UPDATE kept_point SET v = 'uno' WHERE id = 1").unwrap();
-    assert_eq!(rows(&mut session, &prepared, SignedLongLong(1)), expect(Some("uno")));
-    assert_eq!(recreated(), before, "an explicit transaction builds its executor");
-    session.run("COMMIT").unwrap();
+    // Another session's commit after the snapshot stays unseen, read
+    // through the tree the previous execution kept.
+    other.run("UPDATE kept_point SET v = 'eins' WHERE id = 3").unwrap();
+    let before = recreated();
     assert_eq!(rows(&mut session, &prepared, SignedLongLong(3)), expect(Some("three")));
+    assert_eq!(recreated(), before + 1, "a transaction's repeated point get runs the kept tree");
+    // The transaction's own write is read through the kept tree.
+    session.run("UPDATE kept_point SET v = 'uno' WHERE id = 1").unwrap();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(2)), expect(Some("two")));
+    let before = recreated();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(1)), expect(Some("uno")));
     assert_eq!(recreated(), before + 1);
+    // A unique-index read is kept inside the transaction too.
+    assert_eq!(rows(&mut session, &by_unique, SignedLongLong(10)), expect(Some("uno")));
+    let before = recreated();
+    assert_eq!(rows(&mut session, &by_unique, SignedLongLong(30)), expect(Some("three")));
+    assert_eq!(recreated(), before + 1);
+    session.run("COMMIT").unwrap();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(3)), expect(Some("eins")));
+    let before = recreated();
     // A schema change replans; the new plan's first execution builds.
     session.run("ALTER TABLE kept_point ADD COLUMN w INT").unwrap();
     assert_eq!(rows(&mut session, &prepared, SignedLongLong(1)), expect(Some("uno")));
-    assert_eq!(recreated(), before + 1, "a replanned statement builds its executor");
+    assert_eq!(recreated(), before, "a replanned statement builds its executor");
     assert_eq!(rows(&mut session, &prepared, SignedLongLong(2)), expect(Some("two")));
-    assert_eq!(recreated(), before + 2);
+    assert_eq!(recreated(), before + 1);
 }
 
 /// Go `SetParameterValuesIntoSCtx` sets each marker's datum for the
@@ -3705,4 +3724,37 @@ fn mdl_name_ids_follow_the_catalog() {
     session.run("create table mdl_memo_t (a int)").unwrap();
     let second = resolve(&session).expect("the table exists again").expect("a stored table");
     assert_ne!(first, second, "the recreated table has a new ID");
+}
+
+/// A transaction still on the latest schema image takes the table it already
+/// resolved, without looking the name up again; once the latest schema has
+/// moved, the name is looked up there.
+#[test]
+fn the_mdl_schema_check_looks_up_only_a_moved_schema() {
+    struct Latest(std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>);
+    impl crate::LatestInfoSchema for Latest {
+        fn latest(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+            std::sync::Arc::clone(&self.0)
+        }
+        fn table_from_meta(&self, _: &tidb_model::TableInfo, _: i64) -> Result<tidb_table::tables::TableCommon, String> {
+            unreachable!("no index changed")
+        }
+    }
+    let mut session = Session::new();
+    session.run("create table mdl_same_t (a int)").unwrap();
+    let mut own = session.lock_catalog().unwrap().clone();
+    let id = own.related_table_id_for_mdl("test", "mdl_same_t").unwrap().unwrap();
+    // An ID no table has: an answer that carries it was not looked up.
+    let unresolved = i64::MAX;
+    let check = |own: &mut tidb_infoschema::SessionExtendedInfoSchema, latest: &Latest| {
+        crate::dispatch::update_schema_if_necessary(own, latest, "test", "mdl_same_t", unresolved, false).unwrap()
+    };
+    let latest = Latest(std::sync::Arc::new(own.clone()));
+    let version = latest.0.schema_meta_version();
+    assert_eq!(check(&mut own, &latest), (unresolved, version, false));
+
+    session.run("create table mdl_other_t (a int)").unwrap();
+    let latest = Latest(std::sync::Arc::new(session.lock_catalog().unwrap().clone()));
+    let version = latest.0.schema_meta_version();
+    assert_eq!(check(&mut own, &latest), (id, version, false));
 }

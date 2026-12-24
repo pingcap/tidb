@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 
-use tidb_goruntime::chan::Receiver;
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_datatype::FieldType;
@@ -95,13 +95,13 @@ pub(crate) struct SortKeys<C> {
     pub compare_funcs: Vec<Option<ColumnCompareFunc>>,
     pub ctx: C,
     pub memory: StatementMemory,
-    pub field_types: Vec<FieldType>,
+    pub field_types: Arc<[FieldType]>,
     pub spill_storage: Arc<SpillStorage>,
 }
 
 impl<C: Columns> SortKeys<C> {
     fn new_run(&self) -> SortPartition {
-        SortPartition::new_detached(self.field_types.clone(), Arc::clone(&self.spill_storage))
+        SortPartition::new_detached(Arc::clone(&self.field_types), Arc::clone(&self.spill_storage))
     }
 
     /// Go `newMultiWayMerger(&memorySource{...}, lessRow)` drained into one
@@ -112,7 +112,7 @@ impl<C: Columns> SortKeys<C> {
         check: impl FnMut(u64) -> Result<(), ExecError>,
     ) -> Result<SortPartition, ExecError> {
         SortPartition::merge_sorted_runs(
-            self.field_types.clone(),
+            Arc::clone(&self.field_types),
             Arc::clone(&self.spill_storage),
             runs,
             &self.by_items,
@@ -388,43 +388,22 @@ where
     C: Columns + Send + Sync + 'static,
 {
     let concurrency = sort.concurrency.max(1);
-    let mut idle: VecDeque<ParallelSortWorker> = VecDeque::with_capacity(concurrency);
-    let mut created = 0usize;
-    let mut in_flight = 0usize;
-    let (completed_tx, completed_rx) =
-        tidb_goruntime::chan::bounded::<(ParallelSortWorker, Result<(), ExecError>)>(concurrency);
-    let mut first_error: Option<ExecError> = None;
+    let mut workers = Workers::new(concurrency);
     let mut sorted_rows_in_disk = Vec::new();
 
     let fetched = recover_executor_panic(|| {
-        fetch_chunks_from_child(
-            keys,
-            child,
-            sort,
-            concurrency,
-            &mut idle,
-            &mut created,
-            &mut in_flight,
-            &completed_tx,
-            &completed_rx,
-            &mut first_error,
-            &mut sorted_rows_in_disk,
-        )
+        fetch_chunks_from_child(keys, child, sort, &mut workers, &mut sorted_rows_in_disk)
     });
-    if let Err(error) = fetched {
-        first_error.get_or_insert(error);
-    }
+    workers.note(fetched);
 
     // Go's deferred tail: wait for in-flight workers, spill what they hold if
     // a spill happened, then run the signal checkpoint before final merges.
-    drain_in_flight(&completed_rx, &mut idle, &mut in_flight, &mut first_error);
-    drop(completed_tx);
-
-    if first_error.is_none() && !sorted_rows_in_disk.is_empty() {
-        if let Err(error) = spill(keys, sort, concurrency, &mut idle, &mut sorted_rows_in_disk) {
-            first_error.get_or_insert(error);
-        }
+    workers.wait_all();
+    if workers.first_error.is_none() && !sorted_rows_in_disk.is_empty() {
+        let spilled = spill(keys, sort, concurrency, &mut workers.idle, &mut sorted_rows_in_disk);
+        workers.note(spilled);
     }
+    let Workers { idle, created, mut first_error, .. } = workers;
 
     // Go `fetchChunksFromChild`'s deferred tail, before `close(chunkChannel)`.
     tidb_failpoint::inject(
@@ -515,70 +494,120 @@ where
     })
 }
 
-fn drain_completed_nonblocking(
-    completed_rx: &Receiver<(ParallelSortWorker, Result<(), ExecError>)>,
-    idle: &mut VecDeque<ParallelSortWorker>,
-    in_flight: &mut usize,
-    first_error: &mut Option<ExecError>,
-) {
-    while *in_flight > 0 {
-        match completed_rx.try_recv() {
-            Ok((worker, result)) => {
-                *in_flight -= 1;
-                if let Err(error) = result {
-                    first_error.get_or_insert(error);
-                }
-                idle.push_back(worker);
-            }
-            Err(_) => break,
-        }
-    }
+/// A worker back from a batch sort on the pool.
+type Completed = (ParallelSortWorker, Result<(), ExecError>);
+
+/// The sort's workers while the fetcher deals chunks to them.
+struct Workers {
+    concurrency: usize,
+    /// The workers not on the pool, the one used last at the back.
+    idle: VecDeque<ParallelSortWorker>,
+    created: usize,
+    in_flight: usize,
+    /// Where the pool hands workers back: made for the first batch sort.
+    completed: Option<(Sender<Completed>, Receiver<Completed>)>,
+    first_error: Option<ExecError>,
 }
 
-fn drain_in_flight(
-    completed_rx: &Receiver<(ParallelSortWorker, Result<(), ExecError>)>,
-    idle: &mut VecDeque<ParallelSortWorker>,
-    in_flight: &mut usize,
-    first_error: &mut Option<ExecError>,
-) {
-    while *in_flight > 0 {
-        match completed_rx.recv() {
-            Ok((worker, result)) => {
-                *in_flight -= 1;
-                if let Err(error) = result {
-                    first_error.get_or_insert(error);
-                }
-                idle.push_back(worker);
-            }
-            Err(_) => {
-                *in_flight = 0;
-                first_error.get_or_insert_with(|| ExecError::internal("parallel sort worker exited without reporting"));
-                break;
-            }
+impl Workers {
+    fn new(concurrency: usize) -> Self {
+        Self { concurrency, idle: VecDeque::new(), created: 0, in_flight: 0, completed: None, first_error: None }
+    }
+
+    /// Keeps the first error.
+    fn note(&mut self, result: Result<(), ExecError>) {
+        if let Err(error) = result {
+            self.first_error.get_or_insert(error);
         }
+    }
+
+    fn take_back(&mut self, (worker, result): Completed) {
+        self.in_flight -= 1;
+        self.note(result);
+        self.idle.push_back(worker);
+    }
+
+    /// Takes back the workers whose batch sorts are done.
+    fn poll(&mut self) {
+        while self.in_flight > 0 {
+            let Some(Ok(done)) = self.completed.as_ref().map(|(_, completed)| completed.try_recv()) else { break };
+            self.take_back(done);
+        }
+    }
+
+    /// Waits for one batch sort.
+    fn wait_one(&mut self) {
+        // The channel is open (its sender is here too), and a pool task
+        // reports even if it panics.
+        let (_, completed) = self.completed.as_ref().expect("a worker in flight has a channel to come back by");
+        let done = completed.recv().expect("the channel is open");
+        self.take_back(done);
+    }
+
+    fn wait_all(&mut self) {
+        while self.in_flight > 0 {
+            self.wait_one();
+        }
+    }
+
+    /// The worker the next chunk goes to; `None` after an error. That is the
+    /// last one while the chunk's rows and its batch make no more than one
+    /// full chunk, so that short chunks do not each become a run to sort and
+    /// merge. After that the chunks go to every worker in turn.
+    fn next<C: Columns>(&mut self, rows: usize, keys: &SortKeys<C>, max_chunk_size: usize) -> Option<ParallelSortWorker> {
+        let short = |worker: &mut ParallelSortWorker| {
+            let batch = worker.batch.num_rows();
+            batch > 0 && batch + rows <= max_chunk_size
+        };
+        if let Some(worker) = self.idle.pop_back_if(short) {
+            return Some(worker);
+        }
+        if self.created < self.concurrency {
+            self.created += 1;
+            return Some(ParallelSortWorker::new(self.created - 1, keys, max_chunk_size));
+        }
+        if self.idle.is_empty() {
+            self.wait_one();
+        }
+        if self.first_error.is_some() {
+            return None;
+        }
+        self.idle.pop_front()
+    }
+
+    /// Runs `worker`'s batch sort with `chunk` on the pool.
+    fn sort_on_pool<C: Columns + Send + Sync + 'static>(
+        &mut self,
+        mut worker: ParallelSortWorker,
+        chunk: Chunk,
+        memory_usage: i64,
+        keys: &Arc<SortKeys<C>>,
+    ) {
+        let concurrency = self.concurrency;
+        // One place for each worker, so sending never blocks a pool thread.
+        let (completed, _) = self.completed.get_or_insert_with(|| tidb_goruntime::chan::bounded(concurrency));
+        let (completed, keys) = (completed.clone(), Arc::clone(keys));
+        self.in_flight += 1;
+        tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
+            let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, &keys));
+            let _ = completed.send((worker, result));
+        }));
     }
 }
 
 /// Go `fetchChunksFromChild`.
-#[allow(clippy::too_many_arguments)]
 fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
     keys: &Arc<SortKeys<C>>,
     child: &mut dyn Executor,
     sort: &ParallelSortContext<'_>,
-    concurrency: usize,
-    idle: &mut VecDeque<ParallelSortWorker>,
-    created: &mut usize,
-    in_flight: &mut usize,
-    completed_tx: &tidb_goruntime::chan::Sender<(ParallelSortWorker, Result<(), ExecError>)>,
-    completed_rx: &Receiver<(ParallelSortWorker, Result<(), ExecError>)>,
-    first_error: &mut Option<ExecError>,
+    workers: &mut Workers,
     sorted_rows_in_disk: &mut Vec<SortPartition>,
 ) -> Result<(), ExecError> {
     loop {
-        drain_completed_nonblocking(completed_rx, idle, in_flight, first_error);
+        workers.poll();
         // Go's `Next` returns the first worker error, and `Close` then stops
         // the fetcher.
-        if first_error.is_some() {
+        if workers.first_error.is_some() {
             return Ok(());
         }
         let mut chunk = child.new_chunk();
@@ -591,45 +620,21 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
             chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * i64::try_from(row_count).unwrap_or(i64::MAX);
         sort.tracker.consume(memory_usage)?;
 
-        let mut worker = if *created < concurrency {
-            let id = *created;
-            *created += 1;
-            ParallelSortWorker::new(id, keys, sort.max_chunk_size)
-        } else if let Some(worker) = idle.pop_front() {
-            worker
-        } else {
-            let (worker, result) = completed_rx
-                .recv()
-                .map_err(|_| ExecError::internal("parallel sort worker exited without reporting"))?;
-            *in_flight -= 1;
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
-                idle.push_back(worker);
-                return Ok(());
-            }
-            worker
+        let Some(mut worker) = workers.next(row_count, keys, sort.max_chunk_size) else {
+            return Ok(());
         };
-
         // When adding this chunk does not trigger an intermediate batch sort,
         // appending the chunk is O(1) bookkeeping; dispatching only batch
         // sorts avoids waking a worker thread for small inputs while
         // preserving full round-robin sharding across all `concurrency`
         // workers for parallel final/spill sorts.
-        let offload = worker.batch.num_rows() + row_count >= worker.max_sorted_rows_limit;
-        if offload {
-            let keys = Arc::clone(keys);
-            let tx = completed_tx.clone();
-            *in_flight += 1;
-            tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-                let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, &keys));
-                // Channel capacity equals `concurrency`, so sending never blocks a pool thread.
-                let _ = tx.send((worker, result));
-            }));
+        if worker.batch.num_rows() + row_count >= worker.max_sorted_rows_limit {
+            workers.sort_on_pool(worker, chunk, memory_usage, keys);
         } else {
             let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, keys));
-            idle.push_back(worker);
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
+            workers.idle.push_back(worker);
+            workers.note(result);
+            if workers.first_error.is_some() {
                 return Ok(());
             }
         }
@@ -637,11 +642,11 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
         // Go `checkSpillAndExecute`.
         if sort.helper.is_spill_needed() {
             // Wait for the stop of all workers.
-            drain_in_flight(completed_rx, idle, in_flight, first_error);
-            if first_error.is_some() {
+            workers.wait_all();
+            if workers.first_error.is_some() {
                 return Ok(());
             }
-            spill(keys, sort, concurrency, idle, sorted_rows_in_disk)?;
+            spill(keys, sort, workers.concurrency, &mut workers.idle, sorted_rows_in_disk)?;
         }
         inject_parallel_sort_random_fail(3);
         // The statement's kill signal (the 8175 cancellation a fallback
@@ -1236,6 +1241,7 @@ mod tests {
             memory.clone(),
         )
         .with_concurrency(5);
+        *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(HashSet::new());
         for _ in 0..3 {
             mixed_exec.open().unwrap();
             let mut out = Vec::new();
@@ -1269,6 +1275,9 @@ mod tests {
             assert_eq!(out[6].1, Some(1));
             assert_eq!(out[7], (Some("c".to_owned()), None));
         }
+        // Its three short chunks make one run: nothing to merge, no worker hop.
+        let short_recorded = cell.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap();
+        assert_eq!(short_recorded.into_iter().map(|(tid, _)| tid).collect::<Vec<_>>(), [caller_id]);
 
         // 4. Empty input returns 0 rows cleanly.
         let mut empty_exec = SortExec::new(

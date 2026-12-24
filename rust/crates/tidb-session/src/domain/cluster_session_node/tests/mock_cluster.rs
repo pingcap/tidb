@@ -743,7 +743,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
     fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        _keys: Vec<Vec<u8>>,
+        _keys: &[tidb_kv::Key],
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         self.cluster.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());

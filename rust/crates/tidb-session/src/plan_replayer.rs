@@ -561,6 +561,7 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
 }
 
 impl tidb_executor::exec_stmt_observation::PlanReplayerCapture for Session {
+    #[inline(never)]
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>> {
         self.plan_replayer_handle().map(|handle| handle.collector.get_tasks())
     }

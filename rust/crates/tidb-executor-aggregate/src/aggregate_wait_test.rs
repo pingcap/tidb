@@ -12,20 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The fetcher cannot produce its first row until another connection scheduled
+// The fetcher cannot produce its third chunk until another connection scheduled
 // on the very same SQL worker runs. A blocking final receive stalls both.
 #[test]
 fn hash_agg_wait_releases_sql_worker() {
     use std::sync::mpsc;
     use std::time::Duration;
     use tidb_goruntime::proc;
-    struct Gate(Box<dyn Executor>, Option<mpsc::Receiver<()>>);
+    struct Gate(Box<dyn Executor>, Option<mpsc::Receiver<()>>, usize);
     impl Executor for Gate {
         fn open(&mut self) -> Result<(), ExecError> {
             self.0.open()
         }
         fn next(&mut self, chunk: &mut Chunk) -> Result<(), ExecError> {
-            if let Some(rx) = self.1.take() {
+            // The caller fetches the first two chunks. Only then does
+            // the fetcher run on its own and the SQL worker await output.
+            self.2 += 1;
+            if self.2 == 3 {
+                let rx = self.1.take().unwrap();
                 rx.recv_timeout(Duration::from_secs(3))
                     .map_err(|_| ExecError::internal("sibling session could not run"))?;
             }
@@ -54,9 +58,9 @@ fn hash_agg_wait_releases_sql_worker() {
     proc::spawn(2 * 1024 * 1024, move || {
         let memory =
             tidb_variable::mem_quota::StatementMemory::new(-1, tidb_vardef::OomAction::Log, 0);
-        let mut exec = build_hash_agg_executor(KeyValueRows::generate(1, 1, 8), memory);
+        let mut exec = build_hash_agg_executor(KeyValueRows::generate(3, 1, 1), memory);
         let (tx, rx) = mpsc::channel();
-        exec.child = Some(Box::new(Gate(exec.child.take().unwrap(), Some(rx))));
+        exec.child = Some(Box::new(Gate(exec.child.take().unwrap(), Some(rx), 0)));
         exec.open().unwrap();
         let mut chunk = exec.new_chunk();
         let sibling = proc::spawn_local(256 * 1024, move || {

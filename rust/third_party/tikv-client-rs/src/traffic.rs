@@ -95,19 +95,19 @@ pub(crate) fn current_network_traffic_details() -> Option<Arc<NetworkTrafficDeta
         .ok()
 }
 
-pub(crate) struct NetworkCollector {
+pub(crate) struct NetworkCollector<'a> {
     pub(crate) stale_read: bool,
     pub(crate) access_location: crate::kv::AccessLocationType,
     pub(crate) endpoint_type: crate::store::EndpointType,
     /// client-go's `details *util.ExecDetails`: the statement's traffic.
-    pub(crate) exec_details: Option<Arc<crate::util::ExecDetails>>,
+    pub(crate) exec_details: Option<&'a crate::util::ExecDetails>,
     /// The legacy [`with_network_traffic_details`] scope, charged only when
     /// the statement has no `ExecDetails`, so a caller that installs both and
     /// adds them never counts a byte twice.
     pub(crate) details: Option<Arc<NetworkTrafficDetails>>,
 }
 
-impl NetworkCollector {
+impl NetworkCollector<'_> {
     pub(crate) fn observes_traffic(&self) -> bool {
         self.stale_read || self.exec_details.is_some() || self.details.is_some()
     }
@@ -200,7 +200,7 @@ mod tests {
         stale_read: bool,
         access_location: AccessLocationType,
         endpoint_type: EndpointType,
-    ) -> NetworkCollector {
+    ) -> NetworkCollector<'static> {
         NetworkCollector {
             stale_read,
             access_location,

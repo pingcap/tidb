@@ -1427,7 +1427,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     }
 
     fn request_source(&self, context: &dyn tidb_sqlexec::ExecutionContext) -> Option<String> {
-        context_request_source(context).map(|source| source.source_type.clone())
+        context_request_source(context).map(|source| source.source_type.to_string())
     }
 
     fn execute_internal(
@@ -1719,8 +1719,12 @@ impl crate::LatestInfoSchema for NodeLatestInfoSchema {
         self.catalog.get_latest()
     }
 
-    fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
-        self.catalog.latest_index_schema()
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+        self.catalog.version_of_image(image)
+    }
+
+    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
+        self.catalog.read_latest_index_schema(read);
     }
 
     fn table_from_meta(

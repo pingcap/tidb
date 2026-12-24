@@ -154,8 +154,8 @@ fn install_oom_action(
     oom_action: OomAction,
     connection_id: u64,
     config: &mut SessionMemoryConfig,
-) -> Arc<SqlKiller> {
-    let killer = Arc::clone(&session.killer);
+) {
+    let killer = &session.killer;
     killer.reset();
     killer.conn_id.store(connection_id, SeqCst);
     match oom_action {
@@ -166,7 +166,7 @@ fn install_oom_action(
             let reusable = config.cancel_action.as_ref().filter(|action| {
                 Arc::strong_count(action) == 1
                     && action.conn_id == connection_id
-                    && Arc::ptr_eq(&action.killer, &killer)
+                    && Arc::ptr_eq(&action.killer, killer)
                     && match (&action.log_hook, &config.log_hook) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
@@ -181,7 +181,7 @@ fn install_oom_action(
                 None => {
                     let action = Arc::new(CancelOnExceed {
                         base: BaseOomAction::default(),
-                        killer: Arc::clone(&killer),
+                        killer: Arc::clone(killer),
                         conn_id: connection_id,
                         log_hook: config.log_hook.clone(),
                         acted: AtomicBool::new(false),
@@ -203,7 +203,6 @@ fn install_oom_action(
             session.set_action_on_exceed(Some(Arc::new(action)));
         }
     }
-    killer
 }
 
 fn refresh_global_disk_attachment(
@@ -228,17 +227,32 @@ fn refresh_global_disk_attachment(
 /// still charging all open cursors to the same connection quota.
 #[derive(Clone)]
 pub struct SessionMemory {
-    session: Arc<Tracker>,
-    disk_session: Arc<Tracker>,
+    roots: Arc<SessionRoots>,
     config: Arc<Mutex<SessionMemoryConfig>>,
     query_cancellation: tidb_sqlkiller::QueryCancellation,
 }
 
+/// A session's memory and disk roots, one handle for a statement to take.
+/// The memory root's `killer` is the session's SQL killer (Go
+/// `SessionVars.SQLKiller`).
+struct SessionRoots {
+    session: Arc<Tracker>,
+    disk_session: Arc<Tracker>,
+    /// Go `GlobalMemArbitrator()`: the process's, which every statement asks
+    /// about.
+    arbitrator: std::sync::OnceLock<Arc<tidb_memory::MemArbitrator>>,
+}
+
+
+/// The process's spill storage behind the session's own handle: every
+/// statement takes and drops one, and a count of the storage's own would be
+/// one cache line every connection writes.
+type SessionSpillStorage = Arc<Arc<SpillStorage>>;
+
 #[derive(Clone)]
 struct SessionMemoryConfig {
     log_hook: Option<OomLogHook>,
-    spill_storage: Option<Arc<SpillStorage>>,
-    arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
+    spill_storage: Option<SessionSpillStorage>,
     tmp_storage_on_oom: bool,
     oom_action: OomAction,
     /// The `CANCEL` action the last statement installed on the session
@@ -286,12 +300,10 @@ impl SessionMemory {
         disk_session.session_id.store(connection_id, SeqCst);
 
         Self {
-            session,
-            disk_session,
+            roots: Arc::new(SessionRoots { session, disk_session, arbitrator: std::sync::OnceLock::new() }),
             config: Arc::new(Mutex::new(SessionMemoryConfig {
                 log_hook: None,
                 spill_storage: None,
-                arbitrator: None,
                 tmp_storage_on_oom: true,
                 oom_action,
                 cancel_action: None,
@@ -310,13 +322,13 @@ impl SessionMemory {
     /// statement this session runs.
     #[must_use]
     pub fn sql_killer(&self) -> &Arc<SqlKiller> {
-        &self.session.killer
+        &self.roots.session.killer
     }
 
     /// Starts the cancellation lifetime for one wire command.
     #[must_use]
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
-        self.query_cancellation.begin(Arc::clone(&self.session.killer))
+        self.query_cancellation.begin(Arc::clone(&self.roots.session.killer))
     }
 
     /// Sets `@@tidb_enable_tmp_storage_on_oom` for subsequently created
@@ -351,16 +363,16 @@ impl SessionMemory {
     /// the root here would strand a cursor opened by the preceding statement
     /// outside the current connection's accounting tree.
     pub fn configure(&self, quota: i64, oom_action: OomAction, tmp_storage_on_oom: bool) {
-        self.session.set_bytes_limit(quota);
+        self.roots.session.set_bytes_limit(quota);
         let mut config = self.config.lock().unwrap();
         config.oom_action = oom_action;
         let refresh_disk = config.tmp_storage_on_oom != tmp_storage_on_oom;
         config.tmp_storage_on_oom = tmp_storage_on_oom;
-        let storage = config.spill_storage.as_ref().map(Arc::clone);
+        let storage = config.spill_storage.as_deref().filter(|_| refresh_disk).map(Arc::clone);
         drop(config);
         if refresh_disk {
             refresh_global_disk_attachment(
-                &self.disk_session,
+                &self.roots.disk_session,
                 tmp_storage_on_oom,
                 storage.as_ref(),
             );
@@ -371,34 +383,43 @@ impl SessionMemory {
     /// assigned. Existing children are statement-scoped and are never moved
     /// between connection ids.
     pub fn set_connection_id(&self, connection_id: u64) {
-        self.session.session_id.store(connection_id, SeqCst);
-        self.disk_session.session_id.store(connection_id, SeqCst);
+        self.roots.session.session_id.store(connection_id, SeqCst);
+        self.roots.disk_session.session_id.store(connection_id, SeqCst);
     }
 
     /// Installs the server's immutable spill authority without replacing the
     /// session roots that already own open cursor accounting.
     pub fn set_spill_storage(&self, storage: Arc<SpillStorage>) {
         let mut config = self.config.lock().unwrap();
-        config.spill_storage = Some(storage);
+        config.spill_storage = Some(Arc::new(storage));
         let tmp_storage_on_oom = config.tmp_storage_on_oom;
-        let storage = config.spill_storage.as_ref().map(Arc::clone);
+        let storage = config.spill_storage.as_deref().map(Arc::clone);
         drop(config);
-        refresh_global_disk_attachment(&self.disk_session, tmp_storage_on_oom, storage.as_ref());
+        refresh_global_disk_attachment(&self.roots.disk_session, tmp_storage_on_oom, storage.as_ref());
     }
 
-    /// Replaces the global arbitrator used by future statements without
-    /// moving this connection's persistent tracker roots.
+    /// Installs the process's arbitrator (Go `GlobalMemArbitrator()`), once
+    /// for the connection's life.
     pub fn set_mem_arbitrator(&self, arbitrator: Arc<tidb_memory::MemArbitrator>) {
-        self.config.lock().unwrap().arbitrator = Some(arbitrator);
+        let installed = self.roots.arbitrator.set(arbitrator);
+        assert!(installed.is_ok(), "a session's memory arbitrator is installed once");
+    }
+
+    /// The arbitrator statements register with, unless it is disabled.
+    fn active_arbitrator(&self) -> Option<&Arc<tidb_memory::MemArbitrator>> {
+        self.roots
+            .arbitrator
+            .get()
+            .filter(|arbitrator| arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable)
     }
 
     /// Updates only the future-statement spill decision.
     pub fn set_tmp_storage_on_oom(&self, enabled: bool) {
         let mut config = self.config.lock().unwrap();
         config.tmp_storage_on_oom = enabled;
-        let storage = config.spill_storage.as_ref().map(Arc::clone);
+        let storage = config.spill_storage.as_deref().map(Arc::clone);
         drop(config);
-        refresh_global_disk_attachment(&self.disk_session, enabled, storage.as_ref());
+        refresh_global_disk_attachment(&self.roots.disk_session, enabled, storage.as_ref());
     }
 
     /// Starts one statement with fresh OOM action and kill state while
@@ -411,14 +432,7 @@ impl SessionMemory {
     /// Whether statements register with the process memory arbitrator
     /// (Go: `GlobalMemArbitrator() != nil && mode != disable`).
     pub fn arbitrator_enabled(&self) -> bool {
-        self.config
-            .lock()
-            .unwrap()
-            .arbitrator
-            .as_ref()
-            .is_some_and(|arbitrator| {
-                arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable
-            })
+        self.active_arbitrator().is_some()
     }
 
     /// Starts one statement with its session-local global-memory-arbitration
@@ -452,40 +466,33 @@ impl SessionMemory {
         reserve_size: i64,
         digest_key: &str,
     ) -> StatementMemory {
-        let connection_id = self.session.session_id.load(SeqCst);
-        let (tmp_storage_on_oom, spill_storage, arbitrator, killer) = {
+        let connection_id = self.roots.session.session_id.load(SeqCst);
+        let (tmp_storage_on_oom, spill_storage) = {
             let mut config = self.config.lock().unwrap();
-            let killer = install_oom_action(&self.session, config.oom_action, connection_id, &mut config);
-            (
-                config.tmp_storage_on_oom,
-                config.spill_storage.clone(),
-                wait_averse.and_then(|_| config.arbitrator.clone()),
-                killer,
-            )
+            install_oom_action(&self.roots.session, config.oom_action, connection_id, &mut config);
+            (config.tmp_storage_on_oom, config.spill_storage.clone())
         };
         if self.query_cancellation.requested() {
-            killer.send_kill_signal(KillSignal::QueryInterrupted);
+            self.roots.session.killer.send_kill_signal(KillSignal::QueryInterrupted);
         }
 
         stmt.session_id.store(connection_id, SeqCst);
-        stmt.attach_to(&self.session);
+        stmt.attach_to(&self.roots.session);
 
         disk_stmt.session_id.store(connection_id, SeqCst);
-        disk_stmt.attach_to(&self.disk_session);
+        disk_stmt.attach_to(&self.roots.disk_session);
 
-        // The configuration's handle moves into the registration: the
-        // arbitrator's count is shared by every connection.
-        if let (Some(arbitrator), Some(wait_averse)) = (arbitrator, wait_averse) {
-            if arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable {
-                let _ = stmt.init_mem_arbitrator(
-                    arbitrator,
-                    Arc::clone(&self.session.killer),
-                    tidb_memory::ArbitrationPriority::Medium,
-                    wait_averse,
-                    reserve_size.max(0),
-                    digest_key,
-                );
-            }
+        // The arbitrator's count is shared by every connection: it is
+        // written only while statements register with it.
+        if let (Some(arbitrator), Some(wait_averse)) = (self.active_arbitrator(), wait_averse) {
+            let _ = stmt.init_mem_arbitrator(
+                Arc::clone(arbitrator),
+                Arc::clone(&self.roots.session.killer),
+                tidb_memory::ArbitrationPriority::Medium,
+                wait_averse,
+                reserve_size.max(0),
+                digest_key,
+            );
         }
 
         StatementMemory(Arc::new(StatementMemoryParts {
@@ -494,11 +501,9 @@ impl SessionMemory {
                 disk_stmt,
                 finished: AtomicBool::new(false),
             }),
-            session: Arc::clone(&self.session),
-            disk_session: Arc::clone(&self.disk_session),
+            roots: Arc::clone(&self.roots),
             spill_storage,
             tmp_storage_on_oom,
-            killer,
             coprocessor_scope: None,
         }))
     }
@@ -506,19 +511,19 @@ impl SessionMemory {
     /// Bytes retained by every statement and open cursor in this connection.
     #[must_use]
     pub fn bytes_consumed(&self) -> i64 {
-        self.session.bytes_consumed()
+        self.roots.session.bytes_consumed()
     }
 
     /// The persistent memory root stored in `sessmgr.ProcessInfo`.
     #[must_use]
     pub fn session_tracker(&self) -> &Arc<Tracker> {
-        &self.session
+        &self.roots.session
     }
 
     /// The persistent disk root stored in `sessmgr.ProcessInfo`.
     #[must_use]
     pub fn session_disk_tracker(&self) -> &Arc<Tracker> {
-        &self.disk_session
+        &self.roots.disk_session
     }
 }
 
@@ -540,16 +545,12 @@ pub struct StatementMemoryParts {
     /// Shared final-clone cleanup for this statement's tracker children.
     /// Operators clone `StatementMemory`; only the last handle may detach.
     pub lifetime: Arc<StatementLifetime>,
-    session: Arc<Tracker>,
-    pub disk_session: Arc<Tracker>,
-    spill_storage: Option<Arc<SpillStorage>>,
+    roots: Arc<SessionRoots>,
+    spill_storage: Option<SessionSpillStorage>,
     /// `@@tidb_enable_tmp_storage_on_oom` (Go `vardef.EnableTmpStorageOnOOM`,
     /// default ON): whether an operator that can spill is allowed to, instead
     /// of failing the statement with 8175.
     tmp_storage_on_oom: bool,
-    /// The statement's canonical SQL killer, shared by memory cancellation,
-    /// `KILL QUERY`, connection shutdown, and blocking expression waits.
-    killer: Arc<SqlKiller>,
     coprocessor_scope: Option<Arc<CoprocessorScope>>,
 }
 
@@ -575,6 +576,21 @@ impl CoprocessorScope {
             return current.request_child();
         }
         Self::new_generation(self.parent.as_ref())
+    }
+}
+
+impl StatementMemory {
+    /// The handle itself, for a holder that keeps it untyped
+    /// ([`Self::from_parts`] takes it back).
+    #[must_use]
+    pub fn into_parts(self) -> Arc<StatementMemoryParts> {
+        self.0
+    }
+
+    /// The statement memory `parts` is.
+    #[must_use]
+    pub fn from_parts(parts: Arc<StatementMemoryParts>) -> Self {
+        Self(parts)
     }
 }
 
@@ -684,16 +700,16 @@ impl StatementMemory {
 
     /// Changes the spill authority while retaining the statement lifetime.
     pub fn set_spill_storage(&mut self, storage: Arc<SpillStorage>) {
-        self.disk_session.detach();
-        tidb_hack::shared::make_mut(&mut self.0).spill_storage = Some(storage);
+        self.roots.disk_session.detach();
+        tidb_hack::shared::make_mut(&mut self.0).spill_storage = Some(Arc::new(storage));
         self.refresh_global_disk_attachment();
     }
 
     fn refresh_global_disk_attachment(&self) {
         refresh_global_disk_attachment(
-            &self.disk_session,
+            &self.roots.disk_session,
             self.tmp_storage_on_oom,
-            self.spill_storage.as_ref(),
+            self.spill_storage.as_deref(),
         );
     }
 
@@ -707,13 +723,13 @@ impl StatementMemory {
     /// registers a spill action (`MemTracker.FallbackOldAndSetNewAction`).
     #[must_use]
     pub fn session_tracker(&self) -> &Arc<Tracker> {
-        &self.session
+        &self.roots.session
     }
 
     /// The statement's canonical SQL killer.
     #[must_use]
     pub fn sql_killer(&self) -> &Arc<SqlKiller> {
-        &self.killer
+        &self.roots.session.killer
     }
 
     /// The statement tracker an operator attaches its own tracker to (Go
@@ -735,7 +751,7 @@ impl StatementMemory {
     /// [`StatementMemory`] for the cursor's lifetime.
     #[must_use]
     pub fn session_disk_tracker(&self) -> &Arc<Tracker> {
-        &self.disk_session
+        &self.roots.disk_session
     }
 
     /// A fresh operator tracker with no limit of its own, already attached to
@@ -746,7 +762,7 @@ impl StatementMemory {
         let tracker = Tracker::new(label, -1);
         tracker
             .session_id
-            .store(self.session.session_id.load(SeqCst), SeqCst);
+            .store(self.roots.session.session_id.load(SeqCst), SeqCst);
         tracker.attach_to(&self.lifetime.stmt);
         tracker
     }
@@ -779,7 +795,7 @@ impl StatementMemory {
         let tracker = Tracker::new(label, -1);
         tracker
             .session_id
-            .store(self.session.session_id.load(SeqCst), SeqCst);
+            .store(self.roots.session.session_id.load(SeqCst), SeqCst);
         tracker
     }
 
@@ -792,7 +808,7 @@ impl StatementMemory {
     pub fn spill_storage(&self) -> Arc<SpillStorage> {
         self.spill_storage
             .as_ref()
-            .map_or_else(fallback_spill_storage, Arc::clone)
+            .map_or_else(fallback_spill_storage, |storage| Arc::clone(storage))
     }
 
     /// The explicitly installed server authority, without creating the
@@ -800,7 +816,7 @@ impl StatementMemory {
     /// the session's startup policy across quota changes.
     #[must_use]
     pub fn configured_spill_storage(&self) -> Option<Arc<SpillStorage>> {
-        self.spill_storage.as_ref().map(Arc::clone)
+        self.spill_storage.as_deref().map(Arc::clone)
     }
 
     /// Whether the quota has been exceeded and the statement must stop, as
@@ -809,7 +825,7 @@ impl StatementMemory {
     /// An accounting operator calls this immediately after each `Consume`.
     /// Under `LOG` it can never fail, which is exactly the captured behavior.
     pub fn check(&self) -> Result<(), KillStop> {
-        KillStop::from_killer(&self.killer).map_or(Ok(()), Err)
+        KillStop::from_killer(&self.roots.session.killer).map_or(Ok(()), Err)
     }
 
 
@@ -844,13 +860,13 @@ impl StatementMemory {
     /// `SessionVars.MemTracker.BytesConsumed()`).
     #[must_use]
     pub fn bytes_consumed(&self) -> i64 {
-        self.session.bytes_consumed()
+        self.roots.session.bytes_consumed()
     }
 
     /// The quota in force (Go `SessionVars.MemTracker.GetBytesLimit()`).
     #[must_use]
     pub fn quota(&self) -> i64 {
-        self.session.get_bytes_limit()
+        self.roots.session.get_bytes_limit()
     }
 }
 
@@ -969,7 +985,7 @@ mod kill_stop_tests {
     #[test]
     fn a_memory_kill_reports_the_killers_connection() {
         let memory = StatementMemory::new(1, OomAction::Cancel, 9);
-        memory.killer.send_kill_signal(KillSignal::QueryMemoryExceeded);
+        memory.sql_killer().send_kill_signal(KillSignal::QueryMemoryExceeded);
         assert_eq!(
             memory.check(),
             Err(KillStop::MemoryExceedForQuery { conn_id: 9 })

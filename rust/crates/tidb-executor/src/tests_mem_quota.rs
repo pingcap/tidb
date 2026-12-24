@@ -320,7 +320,7 @@ fn statement_disk_usage_reaches_the_one_startup_global_tracker() {
 
     let _ = operator.consume(64);
     assert_eq!(mem.lifetime.disk_stmt.bytes_consumed(), 64);
-    assert_eq!(mem.disk_session.bytes_consumed(), 64);
+    assert_eq!(mem.session_disk_tracker().bytes_consumed(), 64);
     assert_eq!(storage.global_tracker().bytes_consumed(), 64);
 
     let _ = operator.consume(-64);
@@ -342,7 +342,7 @@ fn disabling_tmp_storage_detaches_the_session_from_global_disk_quota() {
 
     let _ = operator.consume(64);
     assert_eq!(mem.lifetime.disk_stmt.bytes_consumed(), 64);
-    assert_eq!(mem.disk_session.bytes_consumed(), 64);
+    assert_eq!(mem.session_disk_tracker().bytes_consumed(), 64);
     assert_eq!(storage.global_tracker().bytes_consumed(), 0);
     let path = storage.path().to_owned();
     drop(operator);

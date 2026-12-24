@@ -73,11 +73,7 @@ vpclmulqdq = []
 
 [lib]
 name = "crc_fast"
-crate-type = [
-    "lib",
-    "cdylib",
-    "staticlib",
-]
+crate-type = ["lib"]
 path = "src/lib.rs"
 bench = true
 

@@ -28,6 +28,7 @@ pub const NULL_MARKER: u8 = 0xfb;
 /// `0xfd`, or `0xfe` forms defined by the MySQL text protocol. The `0xfb`
 /// marker is reserved for `NULL` and is therefore never emitted for an
 /// integer.
+#[inline]
 pub fn append_length_encoded_int(buffer: &mut Vec<u8>, value: u64) {
     match value {
         0..=250 => buffer.push(value as u8),

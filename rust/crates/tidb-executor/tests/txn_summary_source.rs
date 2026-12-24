@@ -67,7 +67,7 @@ fn transaction_summary_recorder_preserves_duration_boundary_and_json_order() {
     use tidb_txninfo::TransactionHistoryRecorder;
     let recorder = TransactionHistoryRecorder::new(2, Duration::from_millis(500));
     let start = 1000 << 18;
-    let values = vec![
+    let values: Vec<String> = vec![
         "begin".into(),
         "update".into(),
         "update".into(),
@@ -93,14 +93,14 @@ fn transaction_summary_recorder_preserves_duration_boundary_and_json_order() {
     recorder.set_min_duration(Duration::ZERO);
     recorder.on_transaction_end_at(
         start,
-        vec!["future".into()],
+        vec!["future"],
         UNIX_EPOCH + Duration::from_millis(999),
     );
     assert_eq!(recorder.rows(), rows);
     for word in ["second", "third"] {
         recorder.on_transaction_end_at(
             start,
-            vec![word.into()],
+            vec![word],
             UNIX_EPOCH + Duration::from_millis(1500),
         );
     }

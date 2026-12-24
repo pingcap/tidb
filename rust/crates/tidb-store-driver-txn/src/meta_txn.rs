@@ -274,7 +274,7 @@ where
                 transaction.set_request_source_internal(internal);
             }
             (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => {
-                transaction.set_request_source_type(source_type);
+                transaction.set_request_source_type(source_type.into());
             }
             (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
                 transaction.set_explicit_request_source_type(source_type);

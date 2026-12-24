@@ -48,7 +48,7 @@ use tidb_session::domain::cluster_session_node;
 pub(crate) use tidb_session::domain::configured_user_store;
 mod client_socket;
 mod buffered_read_conn;
-mod packet_read_loop;
+mod packet_io;
 pub mod binary_params;
 pub mod prepared_statement;
 pub mod error_packet;

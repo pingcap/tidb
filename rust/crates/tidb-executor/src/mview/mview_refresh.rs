@@ -2371,8 +2371,8 @@ pub trait MviewRefreshExec: MvSession {
         if scan_ids.len() != 1 {
             return None;
         }
-        let source = runtime.get::<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>()?;
-        source.cop_runtime_info(scan_ids[0]).map(|info| info.act_rows)
+        let source = runtime.get::<tidb_execdetails::runtime_stats::RuntimeStatsColl>()?;
+        tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource::cop_runtime_info(&*source, scan_ids[0]).map(|info| info.act_rows)
     }
 }
 

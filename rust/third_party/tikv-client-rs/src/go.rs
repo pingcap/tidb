@@ -116,17 +116,21 @@ static RPC_DEADLINE: TaskLocal<std::time::Instant> = TaskLocal::new();
 /// Waits for `future` on the goroutine, ending it with
 /// [`Error::ContextDeadlineExceeded`] at the goroutine's RPC deadline.
 pub(crate) fn block_on_within_deadline<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
-    match rpc_deadline() {
-        None => block_on(future),
-        Some(deadline) => block_on(async move {
-            tokio::select! {
-                biased;
-                result = future => result,
-                () = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                    Err(Error::ContextDeadlineExceeded)
-                }
-            }
-        }),
+    let deadline = rpc_deadline();
+    block_on(async move {
+        tokio::select! {
+            biased;
+            result = future => result,
+            () = until(deadline) => Err(Error::ContextDeadlineExceeded),
+        }
+    })
+}
+
+/// Ends at `deadline`; never, without one.
+async fn until(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(deadline) => transport::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -395,14 +399,6 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let Some(spawner) = spawner else {
-        // Without the embedder's goroutines a tokio task is the task.
-        let handle = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle.spawn(future),
-            Err(_) => task_runtime().spawn(future),
-        };
-        return Task(TaskInner::Tokio(handle));
-    };
     let state = std::sync::Arc::new(TaskState::<F::Output>::default());
     // The future goes straight from the argument into its heap slot.
     let mut slot = Box::<TaskBody<F>>::new_uninit();
@@ -410,12 +406,25 @@ where
     // SAFETY: `body` points at the uninitialized allocation; each field is
     // written once, through a raw pointer, before anything reads it.
     unsafe {
-        std::ptr::addr_of_mut!((*body).future).write(future);
+        std::ptr::addr_of_mut!((*body).future).write(Some(future));
         std::ptr::addr_of_mut!((*body).state).write(std::sync::Arc::clone(&state));
     }
     // SAFETY: both fields were written above.
-    (spawner.spawn)(Box::into_pin(unsafe { slot.assume_init() }));
-    Task(TaskInner::Go(state))
+    start(Box::into_pin(unsafe { slot.assume_init() }), spawner);
+    Task(state)
+}
+
+/// Runs `job` on `spawner`'s goroutines, or, without them, as a tokio task
+/// on the caller's runtime or the task runtime.
+#[inline(never)]
+fn start(job: Job, spawner: Option<&'static Spawner>) {
+    match spawner {
+        Some(spawner) => (spawner.spawn)(job),
+        None => match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn(job)),
+            Err(_) => drop(task_runtime().spawn(job)),
+        },
+    }
 }
 
 /// What a [`Task`] and its body share: one allocation per task, as a tokio
@@ -451,11 +460,12 @@ impl<T> TaskState<T> {
 }
 
 /// A spawned task's body: the future, stopped when aborted, its output or
-/// panic handed to the [`Task`].
-#[pin_project::pin_project]
+/// panic handed to the [`Task`]. The future is gone before the task ends,
+/// and a body dropped unfinished (its runtime shut down) ends as cancelled.
+#[pin_project::pin_project(PinnedDrop)]
 struct TaskBody<F: Future> {
     #[pin]
-    future: F,
+    future: Option<F>,
     state: std::sync::Arc<TaskState<F::Output>>,
 }
 
@@ -463,26 +473,34 @@ impl<F: Future> Future for TaskBody<F> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
-        let this = self.project();
+        let mut this = self.project();
         let state = &**this.state;
-        if state.finished.load(std::sync::atomic::Ordering::Acquire) {
+        let Some(future) = this.future.as_mut().as_pin_mut() else {
             return Poll::Ready(());
-        }
+        };
         state.body.register(cx.waker());
-        if state.aborted.load(std::sync::atomic::Ordering::Acquire) {
-            state.finish(None);
-            return Poll::Ready(());
-        }
-        match poll_catching(this.future, cx) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(output)) => {
-                state.finish(Some(Ok(output)));
-                Poll::Ready(())
+        let outcome = if state.aborted.load(std::sync::atomic::Ordering::Acquire) {
+            None
+        } else {
+            match poll_catching(future, cx) {
+                Ok(Poll::Pending) => return Poll::Pending,
+                Ok(Poll::Ready(output)) => Some(Ok(output)),
+                Err(panic) => Some(Err(panic)),
             }
-            Err(panic) => {
-                state.finish(Some(Err(panic)));
-                Poll::Ready(())
-            }
+        };
+        this.future.set(None);
+        state.finish(outcome);
+        Poll::Ready(())
+    }
+}
+
+#[pin_project::pinned_drop]
+impl<F: Future> PinnedDrop for TaskBody<F> {
+    fn drop(self: Pin<&mut Self>) {
+        let mut this = self.project();
+        if this.future.is_some() {
+            this.future.set(None);
+            this.state.finish(None);
         }
     }
 }
@@ -500,48 +518,26 @@ fn poll_catching<F: Future>(
 
 /// A task [`spawn`] started (tokio's `JoinHandle`): awaiting it gives its
 /// output, or why it has none.
-pub(crate) struct Task<T>(TaskInner<T>);
-
-enum TaskInner<T> {
-    Tokio(tokio::task::JoinHandle<T>),
-    Go(std::sync::Arc<TaskState<T>>),
-}
+pub(crate) struct Task<T>(std::sync::Arc<TaskState<T>>);
 
 impl<T> Task<T> {
     /// Stops the task at its next suspension point.
     pub(crate) fn abort(&self) {
-        match &self.0 {
-            TaskInner::Tokio(handle) => handle.abort(),
-            TaskInner::Go(state) => {
-                state.aborted.store(true, std::sync::atomic::Ordering::Release);
-                state.body.wake();
-            }
-        }
+        self.0.aborted.store(true, std::sync::atomic::Ordering::Release);
+        self.0.body.wake();
     }
 
     /// Whether the task has ended (returned, panicked or been aborted).
     pub(crate) fn is_finished(&self) -> bool {
-        match &self.0 {
-            TaskInner::Tokio(handle) => handle.is_finished(),
-            TaskInner::Go(state) => state.finished.load(std::sync::atomic::Ordering::Acquire),
-        }
+        self.0.finished.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
 impl<T> Future for Task<T> {
     type Output = std::result::Result<T, TaskError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
-        let state = match &mut self.0 {
-            TaskInner::Tokio(handle) => {
-                return Pin::new(handle).poll(cx).map(|joined| {
-                    joined.map_err(|error| {
-                        if error.is_panic() { TaskError::Panicked(error.into_panic()) } else { TaskError::Cancelled }
-                    })
-                });
-            }
-            TaskInner::Go(state) => &**state,
-        };
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let state = &*self.0;
         if !state.finished.load(std::sync::atomic::Ordering::Acquire) {
             state.handle.register(cx.waker());
             if !state.finished.load(std::sync::atomic::Ordering::Acquire) {
@@ -707,13 +703,7 @@ pub(crate) fn go_detached<F>(future: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    match spawner() {
-        Some(spawner) => (spawner.spawn)(boxed_in_place(future)),
-        None => match tokio::runtime::Handle::try_current() {
-            Ok(handle) => drop(handle.spawn(future)),
-            Err(_) => drop(task_runtime().spawn(future)),
-        },
-    }
+    start(boxed_in_place(future), spawner());
 }
 
 /// Go `go f()` for synchronous client-go work started in the background (a
@@ -1093,6 +1083,41 @@ mod tests {
     /// On the embedder's goroutines, a store channel's tasks (its HTTP/2
     /// connection, buffer and body pipes) start as goroutines on the
     /// dialing thread.
+    /// A task whose job is dropped unfinished (its runtime shut down, its
+    /// embedder's worker gone) ends as cancelled, its future already dropped:
+    /// whoever awaits it is woken.
+    #[test]
+    fn a_task_dropped_unfinished_ends_as_cancelled() {
+        struct Dropped(std::sync::Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static KEPT: std::sync::Mutex<Option<Job>> = std::sync::Mutex::new(None);
+        static KEEPING: Spawner = Spawner {
+            applies: || true,
+            spawn: |job| *KEPT.lock().unwrap() = Some(job),
+            spawn_local: |_| {},
+            gosched: || {},
+            sleep: |_| Box::pin(std::future::pending()),
+        };
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let held = Dropped(std::sync::Arc::clone(&drops));
+        let task = spawn_on(
+            async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            },
+            Some(&KEEPING),
+        );
+        assert!(!task.is_finished());
+        drop(KEPT.lock().unwrap().take());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(task.is_finished());
+        assert!(matches!(futures::executor::block_on(task), Err(TaskError::Cancelled)));
+    }
+
     #[tokio::test]
     async fn a_store_channel_task_is_a_local_goroutine() {
         install();

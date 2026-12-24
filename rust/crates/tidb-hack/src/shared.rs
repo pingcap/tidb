@@ -63,7 +63,7 @@ impl<T> Deref for Shared<T> {
 
 impl<T: Clone> DerefMut for Shared<T> {
     fn deref_mut(&mut self) -> &mut T {
-        Arc::make_mut(&mut self.0)
+        make_mut(&mut self.0)
     }
 }
 
@@ -99,7 +99,7 @@ impl<'a, T: Clone> IntoIterator for &'a mut Shared<Vec<T>> {
     type IntoIter = std::slice::IterMut<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
-        Arc::make_mut(&mut self.0).iter_mut()
+        make_mut(&mut self.0).iter_mut()
     }
 }
 
@@ -198,6 +198,14 @@ pub fn make_mut<T: Clone>(arc: &mut Arc<T>) -> &mut T {
         // reference and the `&mut` borrow keeps it so.
         return unsafe { &mut *Arc::as_ptr(arc).cast_mut() };
     }
+    make_mut_shared(arc)
+}
+
+/// [`make_mut`] of a value with another holder. Its own function, so the
+/// copy of `T` is compiled once instead of into every writer.
+#[cold]
+#[inline(never)]
+fn make_mut_shared<T: Clone>(arc: &mut Arc<T>) -> &mut T {
     Arc::make_mut(arc)
 }
 

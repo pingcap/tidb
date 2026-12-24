@@ -657,34 +657,8 @@ impl PreparedPlanCacheEnvironment {
     /// Go `NewPlanCacheKey`'s `statsVerHash`: the sum of every table's
     /// `getLatestVersionFromStatsTable(sctx, t.Meta(), t.Meta().ID)`, zero
     /// when the key omits statistics.
-    pub fn stats_version_hash(
-        &self,
-        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-        keys: &[tidb_infoschema::CatalogTableKey],
-    ) -> u64 {
-        if !self.hashes_fresh_statistics() {
-            return 0;
-        }
-        keys.iter().fold(0, |hash, key| {
-            let version = match catalog.get_by_key(key) {
-                Some(tidb_infoschema::TableEntry::Kv(table)) => {
-                    get_latest_version_from_stats_table(
-                        &self.stats_handle.0,
-                        catalog,
-                        table.table_id(),
-                        self.stats_hash_objective.determinate,
-                    )
-                }
-                _ => 0,
-            };
-            hash.wrapping_add(version)
-        })
-    }
-
-    /// Computes Go `statsVerHash` over already-resolved table IDs without
-    /// repeating catalog lookups.
     #[must_use]
-    pub fn stats_version_hash_for_table_ids(
+    pub fn stats_version_hash(
         &self,
         catalog: &tidb_infoschema::SessionExtendedInfoSchema,
         table_ids: &[i64],
@@ -708,14 +682,14 @@ impl PreparedPlanCacheEnvironment {
 /// plan-cache LRU lookups on hits while keeping `Hash`/`Eq` identical to the
 /// owned key.
 pub trait PhysicalPlanCacheKeyView {
-    /// Statement database + SQL identity.
-    fn statement(&self) -> &str;
+    /// Statement database + SQL identity, shared with the prepared statement.
+    fn statement(&self) -> &std::sync::Arc<str>;
     /// Go `SchemaMetaVersion`.
     fn schema_version(&self) -> u64;
     /// Go `statsVerHash`.
     fn stats_version_hash(&self) -> u64;
-    /// Session environment key.
-    fn environment(&self) -> &PreparedPlanCacheEnvironment;
+    /// Session environment key, shared with the session's memo.
+    fn environment(&self) -> &std::sync::Arc<PreparedPlanCacheEnvironment>;
     /// Go `limitParams`.
     fn limit_values(&self) -> &[u64];
     /// Dirty table IDs in the active transaction.
@@ -743,9 +717,12 @@ impl std::hash::Hash for dyn PhysicalPlanCacheKeyView + '_ {
 impl PartialEq for dyn PhysicalPlanCacheKeyView + '_ {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
+        // A session's next lookup carries the very statement text and
+        // environment its entry was keyed by, so their addresses answer.
         self.schema_version() == other.schema_version()
             && self.stats_version_hash() == other.stats_version_hash()
-            && self.statement() == other.statement()
+            && (std::sync::Arc::ptr_eq(self.statement(), other.statement())
+                || self.statement() == other.statement())
             && self.limit_values() == other.limit_values()
             && self.dirty_tables() == other.dirty_tables()
             && self.relate_version() == other.relate_version()
@@ -761,13 +738,13 @@ impl Eq for dyn PhysicalPlanCacheKeyView + '_ {}
 #[derive(Debug)]
 pub struct PhysicalPlanCacheKeyRef<'a> {
     /// The database and statement text key.
-    pub statement: &'a str,
+    pub statement: &'a std::sync::Arc<str>,
     /// Go `SchemaMetaVersion`.
     pub schema_version: u64,
     /// Go `statsVerHash`.
     pub stats_version_hash: u64,
     /// Borrowed session environment.
-    pub environment: &'a PreparedPlanCacheEnvironment,
+    pub environment: &'a std::sync::Arc<PreparedPlanCacheEnvironment>,
     /// Borrowed `LIMIT` parameter values.
     pub limit_values: &'a [u64],
     /// Borrowed dirty table IDs.
@@ -783,10 +760,10 @@ impl PhysicalPlanCacheKeyRef<'_> {
     #[must_use]
     pub fn to_owned_key(&self) -> PhysicalPlanCacheKey {
         PhysicalPlanCacheKey {
-            statement: self.statement.to_owned(),
+            statement: std::sync::Arc::clone(self.statement),
             schema_version: self.schema_version,
             stats_version_hash: self.stats_version_hash,
-            environment: self.environment.clone(),
+            environment: std::sync::Arc::clone(self.environment),
             limit_values: self.limit_values.to_vec(),
             dirty_tables: self.dirty_tables.to_vec(),
             relate_version: self.relate_version.to_vec(),
@@ -797,13 +774,13 @@ impl PhysicalPlanCacheKeyRef<'_> {
 
 impl PhysicalPlanCacheKeyView for PhysicalPlanCacheKeyRef<'_> {
     #[inline]
-    fn statement(&self) -> &str { self.statement }
+    fn statement(&self) -> &std::sync::Arc<str> { self.statement }
     #[inline]
     fn schema_version(&self) -> u64 { self.schema_version }
     #[inline]
     fn stats_version_hash(&self) -> u64 { self.stats_version_hash }
     #[inline]
-    fn environment(&self) -> &PreparedPlanCacheEnvironment { self.environment }
+    fn environment(&self) -> &std::sync::Arc<PreparedPlanCacheEnvironment> { self.environment }
     #[inline]
     fn limit_values(&self) -> &[u64] { self.limit_values }
     #[inline]
@@ -820,13 +797,13 @@ impl PhysicalPlanCacheKeyView for PhysicalPlanCacheKeyRef<'_> {
 /// transaction's dirty tables and the tables' revisions.
 pub struct PhysicalPlanCacheKey {
     /// The database and the statement's normalized text.
-    pub statement: String,
+    pub statement: std::sync::Arc<str>,
     /// Go `SchemaMetaVersion`.
     pub schema_version: u64,
     /// Go `statsVerHash`.
     pub stats_version_hash: u64,
     /// The session facts the key carries.
-    pub environment: PreparedPlanCacheEnvironment,
+    pub environment: std::sync::Arc<PreparedPlanCacheEnvironment>,
     /// Go `limitParams`.
     pub limit_values: Vec<u64>,
     /// Go `NewPlanCacheKey`'s dirty tables: the statement's tables this
@@ -846,13 +823,13 @@ pub struct PhysicalPlanCacheKey {
 
 impl PhysicalPlanCacheKeyView for PhysicalPlanCacheKey {
     #[inline]
-    fn statement(&self) -> &str { &self.statement }
+    fn statement(&self) -> &std::sync::Arc<str> { &self.statement }
     #[inline]
     fn schema_version(&self) -> u64 { self.schema_version }
     #[inline]
     fn stats_version_hash(&self) -> u64 { self.stats_version_hash }
     #[inline]
-    fn environment(&self) -> &PreparedPlanCacheEnvironment { &self.environment }
+    fn environment(&self) -> &std::sync::Arc<PreparedPlanCacheEnvironment> { &self.environment }
     #[inline]
     fn limit_values(&self) -> &[u64] { &self.limit_values }
     #[inline]
@@ -879,7 +856,7 @@ impl<'a> std::borrow::Borrow<dyn PhysicalPlanCacheKeyView + 'a> for PhysicalPlan
 
 impl crate::plan_cache_lru::PlanCacheKey for PhysicalPlanCacheKey {
     fn memory_usage(&self) -> i64 {
-        (std::mem::size_of::<Self>() + self.statement.capacity() + self.environment.memory_usage()
+        (std::mem::size_of::<Self>() + self.statement.len() + self.environment.memory_usage()
             - std::mem::size_of::<PreparedPlanCacheEnvironment>()
             + self.limit_values.capacity() * std::mem::size_of::<u64>()
             + self.dirty_tables.capacity() * std::mem::size_of::<i64>()
@@ -1214,7 +1191,7 @@ pub fn generate_plan_cache_stmt_with_ast(
         statement: stmt.clone(),
         last_limit_values: tidb_goruntime::sync::Mutex::default(),
         resolved_tables: tidb_goruntime::sync::Mutex::default(),
-        cache_key: crate::plan_cache::statement_key(current_database, &stmt.restore()),
+        cache_key: crate::plan_cache::statement_key(current_database, &stmt.restore()).into(),
         table_names,
         contains_sequence_functions: statement_contains_sequence_functions(stmt),
         read_only: stmt.is_read_only(true),

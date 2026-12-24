@@ -145,7 +145,7 @@ fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
 #[test]
 fn statements_stay_within_their_lock_budgets() {
     tidb_logutil::set_level("info").unwrap();
-    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 10] } else { LOCK_BUDGETS };
+    let budgets = if tidb_config_kerneltype::is_next_gen() { NEXTGEN_LOCK_BUDGETS } else { LOCK_BUDGETS };
     let mut session = Session::new();
     session
         .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
@@ -286,10 +286,13 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.
 ///
-/// Measured 2026-12-21 (181, 470, 523, 332, 346, 391, 1184, 168 and 303
-/// locks), with 2% of room. The NextGen build takes other paths and only
-/// prints.
-const LOCK_BUDGETS: [u64; 10] = [171, 468, 519, 328, 343, 388, 1180, 160, 300, 391];
+/// Measured 2026-12-23 (116, 358, 396, 253, 267, 282, 880, 116, 254 and
+/// 316 locks), with 2% of room.
+const LOCK_BUDGETS: [u64; 10] = [119, 366, 404, 259, 273, 288, 898, 119, 260, 323];
+
+/// [`LOCK_BUDGETS`] on the NextGen kernel (measured 2026-12-23: 120, 374,
+/// 408, 293, 307, 321, 914, 120, 286 and 322 locks).
+const NEXTGEN_LOCK_BUDGETS: [u64; 10] = [123, 382, 417, 299, 314, 328, 933, 123, 292, 329];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):
@@ -408,31 +411,25 @@ fn stack_chain_of_a_statement_on_a_goroutine() {
 /// `statements_stay_within_their_stack_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's use.
 ///
-/// Measured 2026-12-21 on a goroutine, as connections run (the synchronous
-/// client-go stack and request plans: the writes fell from ~120 to ~74-94
-/// KB; the lock attempt's frames are on the stack since the call deadline
-/// became the goroutine's), on aarch64 macOS under the gate profile (45.5,
-/// 137.3, 140.8, 76.3, 76.3, 153.5, 93.7, 44.8 and 73.8 KB), with ~3% of room for the NextGen build (the three that did
-/// not fall keep their earlier budgets). Frame layout is the compiler's for
-/// one target, so other targets only print. The index reads (95.3 and
-/// 140.8 KB, 2026-12-21) fell when a transaction with nothing to roll back
-/// stopped running the committer's rollback future.
+/// Measured 2026-12-23 on a goroutine, as connections run, on aarch64 macOS
+/// under the gate profile (44.5, 92.7, 138.2, 58.8, 58.8, 63.5, 65.9, 43.7
+/// and 56.8 KB), with ~3% of room. Frame layout is the compiler's for one
+/// target, so other targets only print.
 fn stack_budgets() -> [usize; 9] {
     if tidb_config_kerneltype::is_next_gen() { NEXTGEN_STACK_BUDGETS } else { STACK_BUDGETS }
 }
 
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [46_900, 97_300, 143_700, 78_600, 78_600, 158_100, 96_500, 46_100, 76_000]
+    [45_800, 95_500, 142_400, 60_600, 60_600, 65_400, 67_900, 45_000, 58_500]
 } else {
     [usize::MAX; 9]
 };
 
 /// [`STACK_BUDGETS`] on the NextGen kernel, whose autocommit DML is
-/// pessimistic (each update takes its row lock): measured 2026-12-21 with
-/// the synchronous lock attempt (45.0, 100.4, 146.0, 96.8, 96.8, 78.0, 96.7,
-/// 44.0 and 92.1 KB), ~3% of room.
+/// pessimistic (each update takes its row lock): measured 2026-12-23 (42.5,
+/// 94.7, 140.3, 62.0, 62.0, 63.6, 62.1, 41.6 and 59.4 KB), ~3% of room.
 const NEXTGEN_STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [46_900, 151_000, 151_000, 99_700, 99_700, 158_100, 99_700, 46_100, 94_900]
+    [43_800, 97_600, 144_500, 63_900, 63_900, 65_500, 64_000, 42_800, 61_100]
 } else {
     [usize::MAX; 9]
 };
@@ -462,11 +459,11 @@ fn statements_stay_within_their_allocation_budgets() {
     let next_gen = tidb_config_kerneltype::is_next_gen();
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((249, 27_800), (317, 43_400))),
-        ("select * from t where id = 3", budget((302, 44_700), (370, 60_600))),
-        ("select c1 from t where c2 = 3", budget((1010, 220_400), (1086, 246_600))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1631, 368_100), (1738, 398_800))),
-        ("select * from w where id = 1", budget((790, 198_700), (833, 215_800))),
+        ("select c1 from t where id = 3", budget((219, 26_800), (224, 26_800))),
+        ("select * from t where id = 3", budget((272, 42_800), (277, 42_800))),
+        ("select c1 from t where c2 = 3", budget((974, 218_300), (995, 218_800))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1579, 357_500), (1621, 359_300))),
+        ("select * from w where id = 1", budget((745, 187_200), (750, 187_200))),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -483,12 +480,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(3)],
-            budget((118, 11_400), (208, 29_600)),
+            budget((102, 10_100), (107, 10_200)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(4)],
-            budget((426, 64_000), (768, 171_600)),
+            budget((366, 53_800), (483, 65_000)),
         ),
         (
             // A re-executed range read rebuilds its cached plan in place (Go
@@ -496,7 +493,7 @@ fn statements_stay_within_their_allocation_budgets() {
             // kept may share the tree, or the rebuild copies it.
             "select c1 from t where id between ? and ?",
             &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
-            budget((659, 155_100), (725, 200_000)),
+            budget((572, 129_800), (594, 131_000)),
         ),
     ];
     for (sql, values, (budget, byte_budget)) in prepared_cases {
@@ -526,7 +523,7 @@ fn statements_stay_within_their_allocation_budgets() {
         insert(&mut session);
     }
     let (count, bytes) = measure(20, || insert(&mut session));
-    let (budget, byte_budget) = budget((448, 63_900), (620, 104_000));
+    let (budget, byte_budget) = budget((358, 50_600), (487, 62_300));
     check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its allocation budget:\n{report}");
@@ -607,8 +604,9 @@ fn allocation_sites_of_a_statement() {
             .any(|part| frame.contains(part))
     };
     let first_party = |frame: &str| frame.contains("tidb_") || frame.contains("tikv_client");
-    let mut by_site: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for trace in &traces {
+    let mut by_site: std::collections::HashMap<String, std::collections::BTreeMap<usize, usize>> =
+        std::collections::HashMap::new();
+    for (bytes, trace) in &traces {
         let text = trace.to_string();
         let frames: Vec<&str> = text
             .lines()
@@ -630,15 +628,19 @@ fn allocation_sites_of_a_statement() {
                 .take(3)
                 .copied()
                 .collect();
-            eprintln!("CHAIN {}\n    allocates via {}", chain.join("\n    <- "), below.join(" <- "));
+            eprintln!("CHAIN {}\n    allocates {bytes} bytes via {}", chain.join("\n    <- "), below.join(" <- "));
         }
-        *by_site.entry(site.to_owned()).or_default() += 1;
+        *by_site.entry(site.to_owned()).or_default().entry(*bytes).or_default() += 1;
     }
     let mut sites: Vec<_> = by_site.into_iter().collect();
-    sites.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total = |sizes: &std::collections::BTreeMap<usize, usize>| sizes.values().sum::<usize>();
+    sites.sort_by(|a, b| total(&b.1).cmp(&total(&a.1)).then_with(|| a.0.cmp(&b.0)));
     eprintln!("{:.1} allocations per statement: {sql}", traces.len() as f64 / RUNS as f64);
-    for (site, count) in sites {
-        eprintln!("{:6.1} {site}", count as f64 / RUNS as f64);
+    // Each site with what it allocates: `count x bytes` of each size.
+    for (site, sizes) in sites {
+        let per_run = |count: usize| count as f64 / RUNS as f64;
+        let each: Vec<_> = sizes.iter().map(|(bytes, count)| format!("{}x{bytes}", per_run(*count))).collect();
+        eprintln!("{:6.1} {site}  [{}]", per_run(total(&sizes)), each.join(" "));
     }
 }
 
@@ -714,7 +716,7 @@ fn goroutines_parking_in_reads_hold_no_runtime_guard() {
     }
 }
 
-/// Wall time per statement of the sysbench OLTP statement shapes, prepared,
+/// Time, instructions and allocations per statement of the sysbench OLTP statement shapes, prepared,
 /// on a goroutine over the in-process store: the local yardstick for generic
 /// per-statement work (`STMT_LOOPS` iterations, default 20000; run it with
 /// the `bench` profile, which optimizes as a release build does).
@@ -728,6 +730,8 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     use tidb_param::PreparedValue::{SignedLongLong as Int, String as Str};
     tidb_logutil::set_level("info").unwrap();
     let mut session = Session::new();
+    // A connection has a user; without one the statement summary skips it.
+    session.set_user("root@%".to_owned(), "root@%".to_owned());
     session
         .run("create table sbtest1 (id int not null auto_increment, k int not null default 0, c char(120) not null default '', pad char(60) not null default '', primary key (id), key k_1 (k))")
         .unwrap();
@@ -787,31 +791,40 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         for i in 0..loops / 10 {
             run(&mut session, i);
         }
-        let started = std::time::Instant::now();
-        for i in 0..loops {
-            run(&mut session, i);
-        }
-        let us = started.elapsed().as_secs_f64() * 1e6 / loops as f64;
+        let cost = statement_cost(loops, |i| run(&mut session, i));
         let name = if shape == 7 { "delete+insert" } else { name };
-        report.push_str(&format!("{us:>9.2} us  {name}\n"));
+        report.push_str(&format!("{cost}  {name}\n"));
     }
     // sysbench's write transaction: BEGIN, two updates, delete + insert, COMMIT.
     if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == "write")) {
         eprint!("{report}");
         return;
     }
-    let started = std::time::Instant::now();
-    for i in 0..loops / 4 {
+    let cost = statement_cost(loops / 4, |i| {
         session.run("begin").unwrap();
         drop(session.execute_prepared_stmt(&prepared[5], &params(5, i)).unwrap());
         drop(session.execute_prepared_stmt(&prepared[6], &params(6, i)).unwrap());
         drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
         drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
         session.run("commit").unwrap();
-    }
-    let us = started.elapsed().as_secs_f64() * 1e6 / (loops / 4) as f64;
-    report.push_str(&format!("{us:>9.2} us  write transaction\n"));
+    });
+    report.push_str(&format!("{cost}  write transaction\n"));
     eprint!("{report}");
+}
+
+/// Runs `run` `loops` times: its mean time, instructions (the whole
+/// process's, see [`tidb_jemalloc::process_instructions`]) and allocations.
+fn statement_cost(loops: usize, mut run: impl FnMut(usize)) -> String {
+    let (instructions, allocations) = (tidb_jemalloc::process_instructions(), tidb_jemalloc::thread_allocations());
+    let started = std::time::Instant::now();
+    (0..loops).for_each(&mut run);
+    let us = started.elapsed().as_secs_f64() * 1e6 / loops as f64;
+    let each = |after: u64, before: u64| (after - before) as f64 / loops as f64;
+    format!(
+        "{us:>9.2} us {:>9.0} instructions {:>6.1} allocations",
+        each(tidb_jemalloc::process_instructions(), instructions),
+        each(tidb_jemalloc::thread_allocations(), allocations)
+    )
 }
 
 /// The locks two sessions' statements share (not run by default): the

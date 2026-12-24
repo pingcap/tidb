@@ -214,15 +214,15 @@ impl TransactionHistoryRecorder {
     }
 
     /// Records an ended transaction using the physical milliseconds of its TSO.
-    pub fn on_transaction_end(&self, start_ts: u64, digests: Vec<String>) {
+    pub fn on_transaction_end<S: AsRef<str>>(&self, start_ts: u64, digests: Vec<S>) {
         self.on_transaction_end_at(start_ts, digests, std::time::SystemTime::now());
     }
 
     /// Explicit observation time for deterministic source-contract checks.
-    pub fn on_transaction_end_at(
+    pub fn on_transaction_end_at<S: AsRef<str>>(
         &self,
         start_ts: u64,
-        digests: Vec<String>,
+        digests: Vec<S>,
         now: std::time::SystemTime,
     ) {
         let start = tikv_client::oracle::get_time_from_ts(start_ts);
@@ -301,13 +301,13 @@ mod fork_tests {
             .unwrap()
             .as_millis();
         let ts = u64::try_from(millis).unwrap() << 18;
-        a.on_transaction_end(ts, vec!["d1".into()]);
+        a.on_transaction_end(ts, vec!["d1"]);
         assert!(a.rows().is_empty(), "capacity zero records nothing");
         process.resize(8);
         process.set_min_duration(Duration::ZERO);
-        a.on_transaction_end(ts, vec!["d1".into()]);
-        b.on_transaction_end(ts, vec!["d2".into()]);
-        b.on_transaction_end(ts, vec!["d3".into()]);
+        a.on_transaction_end(ts, vec!["d1"]);
+        b.on_transaction_end(ts, vec!["d2"]);
+        b.on_transaction_end(ts, vec!["d3"]);
         assert_eq!(a.rows().len(), 1);
         assert_eq!(b.rows().len(), 2);
         assert!(process.rows().is_empty());

@@ -5274,7 +5274,6 @@ dependencies = [
 name = "tidb-config"
 version = "0.0.0"
 dependencies = [
- "arc-swap",
  "base64",
  "regex",
  "rustix",
@@ -6865,7 +6864,6 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-execdetails",
- "tidb-expr",
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
@@ -14405,7 +14403,6 @@ dependencies = [
 name = "tidb-sessionctx"
 version = "0.0.0"
 dependencies = [
- "arc-swap",
  "chrono",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -14643,6 +14640,7 @@ name = "tidb-sessmgr"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "foldhash 0.2.0",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-datatype",

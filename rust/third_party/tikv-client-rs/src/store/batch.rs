@@ -269,6 +269,7 @@ struct BatchCollectionPolicy {
 }
 
 impl BatchCollectionPolicy {
+    #[inline(never)]
     fn from_config(config: &crate::config::TiKvClient) -> Self {
         let (trigger, _) = TurboBatchTrigger::from_policy(&config.batch_policy);
         Self {
@@ -337,7 +338,6 @@ impl BatchCommandCancellation {
 pub(crate) struct BatchCommandSubmission {
     pub(crate) cancellation: BatchCommandCancellation,
     response: oneshot::Receiver<Result<BatchResponsePayload>>,
-    telemetry: Arc<BatchRequestTelemetry>,
 }
 
 impl BatchCommandSubmission {
@@ -357,11 +357,11 @@ impl BatchCommandSubmission {
     }
 
     pub(crate) fn timeout_reason(&self, timeout: Duration, now: Instant) -> String {
-        self.telemetry.timeout_reason(timeout, now)
+        self.cancellation.0.timeout_reason(timeout, now)
     }
 
     pub(crate) fn complete_with_error(&self, error: &Error) {
-        self.telemetry.complete(Some(error));
+        self.cancellation.0.complete(Some(error));
     }
 }
 
@@ -1116,6 +1116,8 @@ impl PriorityItem for Box<BatchCommandEntry> {
 }
 
 impl BatchCommandEntry {
+    #[cold]
+    #[inline(never)]
     fn fail<F>(self, error: F)
     where
         F: FnOnce() -> Error,
@@ -3083,9 +3085,8 @@ impl BatchCommandsBuilder {
             telemetry: Arc::clone(&telemetry),
         });
         let submission = BatchCommandSubmission {
-            cancellation: BatchCommandCancellation(Arc::clone(&telemetry)),
+            cancellation: BatchCommandCancellation(telemetry),
             response,
-            telemetry,
         };
         (entry, submission)
     }
@@ -3185,6 +3186,8 @@ impl BatchCommandsBuilder {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn cancel<F>(&mut self, mut error: F)
     where
         F: FnMut() -> Error,
@@ -3623,23 +3626,23 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(4);
         let mut source = BatchCommandsBuilder::new();
         let delayed = queued_entry(&mut source, 2);
-        let sent = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_micros(150));
-            sender.blocking_send(delayed).unwrap();
-        });
         let mut collected = BatchCommandsBuilder::new();
         collected.entries.push(queued_entry(&mut source, 1));
         let started = Instant::now();
-        BatchRequestCollector::collect_more(
-            &mut receiver,
-            &mut collected,
-            4,
-            2,
-            Duration::from_micros(900),
-        )
-        .await;
+        // Polled in this order: the collector finds nothing and waits, then
+        // the request arrives.
+        tokio::join!(
+            biased;
+            BatchRequestCollector::collect_more(
+                &mut receiver,
+                &mut collected,
+                4,
+                2,
+                Duration::from_micros(900),
+            ),
+            async { sender.send(delayed).await.unwrap() },
+        );
         assert_eq!(collected.len(), 2, "gave up after {:?}", started.elapsed());
-        sent.join().unwrap();
     }
 
     /// client-go measures a head's arrival interval from the newest request

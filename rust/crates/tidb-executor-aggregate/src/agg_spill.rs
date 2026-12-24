@@ -87,46 +87,18 @@ pub struct AggSpillDiskAction {
 /// their current result maps. Unlike [`AggSpillDiskAction`], this never
 /// changes group admission; the parallel executor drains the in-flight
 /// chunks, partitions the partial states, and then resumes with empty maps.
-pub struct ParallelAggSpillDiskAction {
+pub(crate) struct ParallelAggSpillDiskAction {
     base: BaseOomAction,
-    /// Go `spillHelper`, for the Go-shaped executor.
-    spill_helper: Option<Arc<ParallelHashAggSpillHelper>>,
-    need_spill: Arc<AtomicBool>,
-    spill_times: AtomicU32,
+    spill_helper: Arc<ParallelHashAggSpillHelper>,
     agg_tracker: Arc<Tracker>,
 }
 
 impl ParallelAggSpillDiskAction {
-    /// Builds the action and the flag polled by the pipeline fetcher.
-    #[must_use]
-    pub fn new(agg_tracker: &Arc<Tracker>) -> (Arc<ParallelAggSpillDiskAction>, Arc<AtomicBool>) {
-        let need_spill = Arc::new(AtomicBool::new(false));
-        let action = Arc::new(ParallelAggSpillDiskAction {
-            base: BaseOomAction::default(),
-            spill_helper: None,
-            need_spill: Arc::clone(&need_spill),
-            spill_times: AtomicU32::new(0),
-            agg_tracker: Arc::clone(agg_tracker),
-        });
-        (action, need_spill)
-    }
-
-    /// Number of spill requests raised for diagnostics. Go applies
-    /// `maxSpillTimes` only to the serial action, not this parallel action.
-    #[must_use]
-    pub fn spill_times(&self) -> u32 {
-        self.spill_times.load(SeqCst)
-    }
-}
-
-impl ParallelAggSpillDiskAction {
     /// Go `actionSpillForParallel`: the action over `spill_helper`.
-    pub(crate) fn new_for_helper(agg_tracker: &Arc<Tracker>, spill_helper: Arc<ParallelHashAggSpillHelper>) -> Arc<ParallelAggSpillDiskAction> {
-        Arc::new(ParallelAggSpillDiskAction {
+    pub(crate) fn new(agg_tracker: &Arc<Tracker>, spill_helper: Arc<ParallelHashAggSpillHelper>) -> Arc<Self> {
+        Arc::new(Self {
             base: BaseOomAction::default(),
-            spill_helper: Some(spill_helper),
-            need_spill: Arc::new(AtomicBool::new(false)),
-            spill_times: AtomicU32::new(0),
+            spill_helper,
             agg_tracker: Arc::clone(agg_tracker),
         })
     }
@@ -134,33 +106,9 @@ impl ParallelAggSpillDiskAction {
 
 impl ActionOnExceed for ParallelAggSpillDiskAction {
     fn action(&self, triggered: &Arc<Tracker>) {
-        if let Some(spill_helper) = &self.spill_helper {
-            // Go `actionImpl`.
-            spill_helper.wait_for_the_end_of_spill();
-            if spill_helper.set_need_spill(&self.agg_tracker, triggered) {
-                return;
-            }
-            if let Some(fallback) = self.get_fallback() {
-                fallback.action(triggered);
-            }
-            return;
-        }
-        if self.need_spill.load(SeqCst) {
-            // Go waits for the active spill to finish before trying to set a
-            // new request. The Rust pipeline drains synchronously at the next
-            // epoch boundary, so an already-pending request is successful and
-            // must not fall through to cancellation.
-            return;
-        }
-        if has_enough_data_to_spill(&self.agg_tracker, triggered) {
-            self.spill_times.fetch_add(1, SeqCst);
-            self.need_spill.store(true, SeqCst);
-            tracing::info!(
-                spill_times = self.spill_times.load(SeqCst),
-                consumed = triggered.bytes_consumed(),
-                quota = triggered.get_bytes_limit(),
-                "memory exceeds quota, set parallel aggregate mode to spill-mode"
-            );
+        // Go `actionImpl`.
+        self.spill_helper.wait_for_the_end_of_spill();
+        if self.spill_helper.set_need_spill(&self.agg_tracker, triggered) {
             return;
         }
         if let Some(fallback) = self.get_fallback() {
@@ -349,6 +297,7 @@ mod tests {
 }
 
 use tidb_chunk::chunk::Chunk;
+use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
 use tidb_goruntime::GoString;
 
@@ -367,6 +316,7 @@ pub(crate) const SPILLED_PARTITION_NUM: usize = 256;
 /// Go `parallelHashAggSpillHelper.lock`'s fields.
 struct SpillHelperLock {
     next_partition_idx: isize,
+    /// The files of each partition; no partitions before the first files.
     spilled_chunks_io: Vec<Vec<tidb_chunk::chunk_in_disk::DataInDiskByChunks>>,
     status: SpillStatus,
     memory_consumption: i64,
@@ -391,7 +341,8 @@ pub(crate) struct ParallelHashAggSpillHelper {
     /// spilled.
     agg_funcs_for_restoring: Arc<Vec<Box<dyn tidb_executor_aggfuncs::agg_func::AggFunc>>>,
     final_worker_agg_funcs: Arc<Vec<Box<dyn tidb_executor_aggfuncs::agg_func::AggFunc>>>,
-    pub(crate) spill_chunk_field_types: Vec<tidb_datatype::FieldType>,
+    /// The columns the aggregation returns.
+    ret_type_num: usize,
     init_cap: usize,
     max_chunk_size: usize,
     pub(crate) storage: Arc<tidb_spill_storage::SpillStorage>,
@@ -403,7 +354,7 @@ impl ParallelHashAggSpillHelper {
         tracker: &Arc<Tracker>,
         agg_funcs_for_restoring: Arc<Vec<Box<dyn tidb_executor_aggfuncs::agg_func::AggFunc>>>,
         final_worker_agg_funcs: Arc<Vec<Box<dyn tidb_executor_aggfuncs::agg_func::AggFunc>>>,
-        spill_chunk_field_types: Vec<tidb_datatype::FieldType>,
+        ret_type_num: usize,
         init_cap: usize,
         max_chunk_size: usize,
         storage: Arc<tidb_spill_storage::SpillStorage>,
@@ -414,7 +365,7 @@ impl ParallelHashAggSpillHelper {
         Ok(Self {
             lock: tidb_goruntime::sync::Mutex::new(SpillHelperLock {
                 next_partition_idx: SPILLED_PARTITION_NUM as isize - 1,
-                spilled_chunks_io: (0..SPILLED_PARTITION_NUM).map(|_| Vec::new()).collect(),
+                spilled_chunks_io: Vec::new(),
                 status: SpillStatus::NoSpill,
                 memory_consumption: 0,
                 memory_quota: 0,
@@ -426,7 +377,7 @@ impl ParallelHashAggSpillHelper {
             has_spilled_files: AtomicBool::new(false),
             agg_funcs_for_restoring,
             final_worker_agg_funcs,
-            spill_chunk_field_types,
+            ret_type_num,
             init_cap,
             max_chunk_size,
             storage,
@@ -437,9 +388,17 @@ impl ParallelHashAggSpillHelper {
         self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Go `spillChunkFieldTypes`: the intermediate results, a column for each
+    /// the aggregation returns, and the group key.
+    pub(crate) fn spill_chunk_field_types(&self) -> Vec<FieldType> {
+        let mut types = vec![FieldType::new(FieldTypeCode::VarString); self.ret_type_num];
+        types.push(FieldType::new(FieldTypeCode::String));
+        types
+    }
+
     /// Go `getNewSpillChunkFunc`.
     pub(crate) fn get_new_spill_chunk(&self) -> Chunk {
-        Chunk::new(&self.spill_chunk_field_types, self.init_cap, self.max_chunk_size)
+        Chunk::new(&self.spill_chunk_field_types(), self.init_cap, self.max_chunk_size)
     }
 
     /// Go `close`.
@@ -472,6 +431,7 @@ impl ParallelHashAggSpillHelper {
         let mut lock = self.locked();
         if !data_in_disk.is_empty() {
             self.has_spilled_files.store(true, std::sync::atomic::Ordering::Release);
+            lock.spilled_chunks_io.resize_with(SPILLED_PARTITION_NUM, Vec::new);
         }
         for (i, data) in data_in_disk.into_iter().enumerate() {
             lock.spilled_chunks_io[i].push(data);
@@ -591,7 +551,7 @@ impl ParallelHashAggSpillHelper {
         restored_data: &mut tidb_executor_aggfuncs::agg_func::AggPartialResultMapper,
         partial_results_restored: &mut [Vec<Option<tidb_executor_aggfuncs::agg_func::PartialResult>>],
     ) -> Result<i64, ExecError> {
-        let key = GoString::from(chunk.get_row(row_pos).get_bytes(agg_func_num).to_vec());
+        let key = GoString::from(chunk.get_row(row_pos).get_bytes(agg_func_num).as_ref());
         let mut total_mem_delta = 0;
         if let Some(prs) = restored_data.get_mut(&key) {
             // The key has appeared before: merge.

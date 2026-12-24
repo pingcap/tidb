@@ -351,7 +351,7 @@ fn update_distinct(e: &BaseGroupConcat4String, sctx: &AggFuncUpdateContext, rows
             if p.val_set.get(&joined_val).is_some() {
                 continue;
             }
-            let val_str = GoString::from(p.vals_buf.bytes().to_vec());
+            let val_str = GoString::from(p.vals_buf.bytes());
             let (joined_len, val_len) = (joined_val.len() as i64, val_str.len() as i64);
             mem_delta += p.val_set.insert(joined_val, val_str);
             mem_delta += joined_len;

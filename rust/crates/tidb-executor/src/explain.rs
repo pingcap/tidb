@@ -252,7 +252,7 @@ fn publish_process_info_over(
         catalog,
         ctx.publishes_brief_binary_plan(),
     );
-    ctx.check_runaway_before_executor(&plan.plan_digest)?;
+    ctx.check_runaway_before_executor(&plan.facts().plan_digest)?;
     ctx.finish_physical_process_info(plan, Some(execution_started));
     Ok(())
 }
@@ -283,6 +283,25 @@ pub fn process_plan_info_with_brief(
 /// ends (Go `SetProcessInfo(..., ComSleep, ...)`); over a context without
 /// runtime statistics, the brief plan the process list shows while the
 /// statement runs.
+/// A renderer's copy of the catalog: its own when it renders alone (a binary
+/// EXECUTE, which publishes no brief plan), else shared with the brief
+/// plan's renderer.
+enum CatalogCopy {
+    Own(SessionExtendedInfoSchema),
+    Shared(std::sync::Arc<SessionExtendedInfoSchema>),
+}
+
+impl std::ops::Deref for CatalogCopy {
+    type Target = SessionExtendedInfoSchema;
+
+    fn deref(&self) -> &SessionExtendedInfoSchema {
+        match self {
+            Self::Own(catalog) => catalog,
+            Self::Shared(catalog) => catalog,
+        }
+    }
+}
+
 struct StatementPlanRenderer {
     /// The statement's context, without its process-plan cell and its
     /// handles into the session's observation: the process row keeps a
@@ -290,7 +309,9 @@ struct StatementPlanRenderer {
     /// that observation in place.
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
-    catalog: SessionExtendedInfoSchema,
+    /// The statement's catalog: one copy, shared when the statement has two
+    /// renderers.
+    catalog: CatalogCopy,
     brief: std::sync::OnceLock<std::sync::Arc<str>>,
 }
 
@@ -330,18 +351,22 @@ fn process_plan_info_over(
     // The summary and the slow log render the encodings when they sample or
     // write the plan (Go `LazyInfo`), after the statement ran; the process
     // list renders the brief plan when read. One renderer serves them all.
+    let with_brief_plan = with_brief && !statement_context.reads_masked_column();
+    let shared_catalog = with_brief_plan.then(|| std::sync::Arc::new(catalog.clone()));
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
-        ctx: statement_context.clone().without_process_plan_info().without_statement_handles(),
+        ctx: statement_context.for_deferred_rendering(),
         plan: std::sync::Arc::clone(&stored),
-        catalog: catalog.clone(),
+        catalog: match &shared_catalog {
+            Some(shared) => CatalogCopy::Shared(std::sync::Arc::clone(shared)),
+            None => CatalogCopy::Own(catalog.clone()),
+        },
         brief: std::sync::OnceLock::new(),
     });
-    let plan_source = crate::PlanSource(std::sync::Arc::clone(&renderer));
     let facts = match statement_context.cached_plan_digest() {
         Some(cached) => cached
-            .get_or_init(|| plan_facts(statement_context, physical, catalog))
+            .get_or_init(|| std::sync::Arc::new(plan_facts(statement_context, physical, catalog)))
             .clone(),
-        None => plan_facts(statement_context, physical, catalog),
+        None => std::sync::Arc::new(plan_facts(statement_context, physical, catalog)),
     };
     let fast_candidate = match physical {
         PhysicalPlan::Projection(projection) => {
@@ -351,7 +376,7 @@ fn process_plan_info_over(
     };
     let runtime_stats_coll = statement_context
         .executor_runtime_stats_source()
-        .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source))));
+        .map(|source| crate::StoredPlan::of_any(std::sync::Arc::clone(source) as _));
     let mut info = crate::ProcessPlanInfo {
         // The process list reads the brief binary plan while the statement
         // runs (Go `SetProcessInfo` encodes it before `ExecStmt.Exec`). It
@@ -364,16 +389,14 @@ fn process_plan_info_over(
         // process list keeps this text until the next statement publishes,
         // and a renderer over the statement's own (pooled) context would keep
         // the session from reusing that context.
-        brief_binary_plan: if with_brief && !statement_context.reads_masked_column() {
+        brief_binary_plan: if let Some(shared_catalog) = shared_catalog {
             tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource::new(
                 std::sync::Arc::new(StatementPlanRenderer {
                     ctx: statement_context
-                        .clone()
-                        .without_process_plan_info()
-                        .without_statement_handles()
+                        .for_deferred_rendering()
                         .with_executor_runtime_stats_source(None),
                     plan: std::sync::Arc::clone(&stored),
-                    catalog: catalog.clone(),
+                    catalog: CatalogCopy::Shared(shared_catalog),
                     brief: std::sync::OnceLock::new(),
                 }),
                 false,
@@ -383,10 +406,7 @@ fn process_plan_info_over(
         },
         brief_plan_source: with_brief
             .then(|| tidb_stmtctx::BriefPlanSource::new(std::sync::Arc::clone(&renderer), true)),
-        normalized_plan: facts.normalized_plan,
-        plan_digest: facts.plan_digest,
-        table_ids: facts.table_ids,
-        index_names: facts.index_names,
+        plan_facts: Some(facts),
         is_fast_plan: matches!(
             fast_candidate,
             PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
@@ -397,10 +417,10 @@ fn process_plan_info_over(
         plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
         // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`: the
         // one collection, stored once and shared by both readers.
-        runtime_stats_coll: runtime_stats_coll.clone().filter(|_| with_brief),
+        runtime_stats_coll: if with_brief { runtime_stats_coll.clone() } else { None },
         stmt_runtime_stats_coll: runtime_stats_coll,
-        statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
-        plan_source: Some(plan_source),
+        statement_memory: Some(crate::StoredPlan::new(statement_context.statement_memory().into_parts())),
+        plan_source: Some(crate::PlanSource(renderer)),
         in_execute: statement_context.in_execute(),
         ..crate::ProcessPlanInfo::default()
     };
@@ -1113,7 +1133,7 @@ pub fn explain_insert_stmt(
 /// committed it (`IsExplainAnalyzeDML`).
 pub struct AnalyzedWrite {
     ctx: crate::StmtContext,
-    physical: PhysicalPlan,
+    physical: std::sync::Arc<PhysicalPlan>,
     catalog: SessionExtendedInfoSchema,
     format: ExplainFormat,
     /// Go `SessionVars.MapScalarSubQ`: what the write's read evaluated.
@@ -1171,8 +1191,9 @@ pub fn explain_analyze_insert_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, planned) =
+    let (physical, planned) =
         crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
+    let mut physical = std::sync::Arc::new(physical);
     let scalar_subqueries = planned.scalar_subqueries.clone();
     // The executor consumes the expressions this builder already planned.
     run_insert_stmt_with_physical_and_visits(
@@ -1275,7 +1296,7 @@ pub fn explain_analyze_update_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
+    let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
         catalog,
         current_db,
         ctx,
@@ -1295,6 +1316,7 @@ pub fn explain_analyze_update_stmt(
             )?
         }
     };
+    let mut physical = std::sync::Arc::new(physical);
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
     run_update_stmt_with_physical(
         update,
@@ -1324,7 +1346,7 @@ pub fn explain_analyze_delete_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
+    let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
         catalog,
         current_db,
         ctx,
@@ -1344,6 +1366,7 @@ pub fn explain_analyze_delete_stmt(
             )?
         }
     };
+    let mut physical = std::sync::Arc::new(physical);
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
     run_delete_stmt_with_physical(
         delete,

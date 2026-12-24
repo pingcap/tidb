@@ -19,6 +19,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use tidb_hack::published::Published;
+
 /// Go `expression.DefaultExprPushDownBlacklist`'s map: a lowercased name to
 /// its store-type mask (`tidb_expr::infer_pushdown::ExprPushDownBlacklist`).
 type ExprPushDownBlacklist = HashMap<String, u32>;
@@ -38,8 +40,8 @@ type ExprPushDownBlacklist = HashMap<String, u32>;
 /// old map keeps planning against it, and no reader ever sees a half-built
 /// one.
 /// The two maps as one publication: a statement reads both with one load.
-#[derive(Debug, Default)]
-struct Published {
+#[derive(Debug, Default, PartialEq)]
+struct Lists {
     expressions: Arc<ExprPushDownBlacklist>,
     rules: Arc<HashSet<String>>,
 }
@@ -48,7 +50,7 @@ struct Published {
 /// both `atomic.Value`s: read by every statement without a lock.
 #[derive(Clone, Debug, Default)]
 pub struct PushdownBlacklists {
-    published: Arc<arc_swap::ArcSwap<Published>>,
+    published: Arc<Published<Lists>>,
     /// Go `ExprPushDownBlackListReloadTimeStamp`, as a counter rather than a
     /// wall clock: bumped by every publish, and mixed into the prepared plan
     /// cache's key (`plan_cache_utils.go:443`) so a reload invalidates every
@@ -80,10 +82,8 @@ impl PushdownBlacklists {
     /// Publishes a reload of `mysql.expr_pushdown_blacklist`.
     pub fn publish_expressions(&self, loaded: ExprPushDownBlacklist) {
         let loaded = Arc::new(loaded);
-        self.published.rcu(|current| Published {
-            expressions: Arc::clone(&loaded),
-            rules: Arc::clone(&current.rules),
-        });
+        self.published
+            .replace(|current| Arc::new(Lists { expressions: loaded, rules: Arc::clone(&current.rules) }));
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -96,10 +96,8 @@ impl PushdownBlacklists {
     /// Publishes a reload of `mysql.opt_rule_blacklist`.
     pub fn publish_rules(&self, loaded: HashSet<String>) {
         let loaded = Arc::new(loaded);
-        self.published.rcu(|current| Published {
-            expressions: Arc::clone(&current.expressions),
-            rules: Arc::clone(&loaded),
-        });
+        self.published
+            .replace(|current| Arc::new(Lists { expressions: Arc::clone(&current.expressions), rules: loaded }));
     }
 }
 

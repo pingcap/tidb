@@ -94,6 +94,7 @@ pub mod set_config;
 pub mod distribute;
 pub mod cluster_diagnostics;
 pub mod builder_utils;
+mod pushdown_dag;
 pub mod calibrate_resource;
 pub mod cluster_peer;
 pub mod coprocessor;
@@ -231,7 +232,7 @@ pub use driver::{
     run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
     run_query_meta_stmt_with_physical, run_select, run_select_meta_in, run_select_meta_on,
     run_select_meta_stmt, run_select_meta_stmt_with_physical, run_select_on, run_set_opr_stmt,
-    run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical, run_update_stmt_with_shared_physical,
+    run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
     ImportSelectSource, SelectMeta,
 };
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef};

@@ -619,3 +619,75 @@ fn a_text_statements_kept_brief_plan_holds_no_statement_observation() {
         assert_eq!(std::sync::Arc::strong_count(&spent.cop_stats), 1, "{sql}: cop stats");
     }
 }
+
+/// Go resets one `StatementContext` per session in place
+/// (`ResetContextOfStmt`): a write's transaction decision, kept for the next
+/// statement, must not hold the ended statement's phases, or every write
+/// allocates its own.
+#[test]
+fn a_prepared_write_resets_the_previous_statements_phases_in_place() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE kept_phases (id INT PRIMARY KEY, c1 INT)").unwrap();
+    session.run("INSERT INTO kept_phases VALUES (1, 1)").unwrap();
+    let prepared = session.prepare_stmt("UPDATE kept_phases SET c1 = c1 + 1 WHERE id = ?").unwrap();
+    session.run("BEGIN PESSIMISTIC").unwrap();
+    for _ in 0..2 {
+        session.execute_prepared_stmt(&prepared, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+        let spent = session.statement_handles.spent_observation.as_mut().unwrap();
+        assert!(tidb_hack::shared::unique_mut(&mut spent.phases).is_some());
+    }
+    session.run("COMMIT").unwrap();
+}
+
+/// The next statement on the same table takes the names the last one
+/// observed: the room is one string's, whatever ran between them.
+#[test]
+fn a_statement_on_the_last_ones_table_copies_no_name() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE kept_names (id INT PRIMARY KEY, c1 INT)").unwrap();
+    session.run("INSERT INTO kept_names VALUES (1, 1)").unwrap();
+    let prepared = session.prepare_stmt("UPDATE kept_names SET c1 = c1 + 1 WHERE id = ?").unwrap();
+    let mut names = Vec::new();
+    session.run("BEGIN PESSIMISTIC").unwrap();
+    for _ in 0..3 {
+        session.execute_prepared_stmt(&prepared, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+        let spent = session.statement_handles.spent_observation.as_ref().unwrap();
+        let phases = spent.phases.lock().unwrap();
+        let [entry] = phases.tables.as_slice() else { panic!("one table: {:?}", phases.tables) };
+        assert_eq!((entry.db.as_str(), entry.table.as_str()), ("test", "kept_names"));
+        names.push((entry.db.as_ptr(), entry.table.as_ptr()));
+    }
+    assert_eq!(names[1], names[0]);
+    assert_eq!(names[2], names[0]);
+    // A statement that names no table reports none.
+    session.run("COMMIT").unwrap();
+    let spent = session.statement_handles.spent_observation.as_ref().unwrap();
+    assert!(spent.phases.lock().unwrap().tables.is_empty());
+}
+
+/// Go has one `SessionVars` whatever the statement: a write plans its reads
+/// under the session's `tidb_opt_enable_mpp_shared_cte_execution`
+/// (`buildWith`), and a read-shaped context (`EXPLAIN` of a write, DDL)
+/// carries the session's write settings.
+#[test]
+fn reads_and_writes_take_the_same_session_settings() {
+    let mut session = Session::new();
+    for sql in [
+        "SET tidb_opt_enable_mpp_shared_cte_execution = ON",
+        "SET foreign_key_checks = OFF",
+        "SET auto_increment_increment = 7",
+        "SET auto_increment_offset = 3",
+        "SET tidb_constraint_check_in_place = ON",
+        "SET tidb_enable_mutation_checker = ON",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for is_dml in [false, true] {
+        let ctx = session.statement_context(is_dml);
+        assert!(ctx.enable_mpp_shared_cte_execution(), "is_dml={is_dml}");
+        assert!(!ctx.foreign_key_checks(), "is_dml={is_dml}");
+        assert_eq!(ctx.auto_increment_step(), (7, 3), "is_dml={is_dml}");
+        assert!(ctx.constraint_check_in_place(), "is_dml={is_dml}");
+        assert!(tidb_tblctx::MutateContext::enable_mutation_checker(&ctx), "is_dml={is_dml}");
+    }
+}

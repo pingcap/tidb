@@ -352,6 +352,10 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
         self.snap.set_snapshot_read_options(options);
     }
 
+    fn clear_snapshot_runtime_stats(&self) {
+        self.snap.clear_snapshot_runtime_stats();
+    }
+
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
         self.snap.set_check_ts_in_write_stmt(check_ts);
     }

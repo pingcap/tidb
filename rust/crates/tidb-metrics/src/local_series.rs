@@ -66,6 +66,8 @@ struct Entry {
     /// instead of following a pointer per label.
     labels: Box<[u8]>,
     series: Box<dyn Any>,
+    /// The next entry with the same key.
+    next: Option<u32>,
 }
 
 fn pack_labels(labels: &[&str]) -> Box<[u8]> {
@@ -94,8 +96,41 @@ fn labels_match(packed: &[u8], labels: &[&str]) -> bool {
 
 #[derive(Default)]
 struct Series {
-    len: usize,
-    by_key: HashMap<u64, Vec<Entry>, BuildHasherDefault<KeyHasher>>,
+    entries: Vec<Entry>,
+    /// The latest entry of each key; [`Entry::next`] leads to the others.
+    by_key: HashMap<u64, u32, BuildHasherDefault<KeyHasher>>,
+}
+
+impl Series {
+    /// The child of `labels` in the vector at `vec`, made by `make` on its
+    /// first use. One function for every vector type.
+    #[inline(never)]
+    fn resolve(&mut self, vec: usize, labels: &[&str], make: &dyn Fn() -> Box<dyn Any>) -> &dyn Any {
+        let key = key_of(vec, labels);
+        let mut at = self.by_key.get(&key).copied();
+        let found = loop {
+            let Some(index) = at else { break self.add(key, vec, labels, make()) };
+            let entry = &self.entries[index as usize];
+            if entry.vec == vec && labels_match(&entry.labels, labels) {
+                break index;
+            }
+            at = entry.next;
+        };
+        &*self.entries[found as usize].series
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add(&mut self, key: u64, vec: usize, labels: &[&str], series: Box<dyn Any>) -> u32 {
+        if self.entries.len() >= MAX_SERIES {
+            self.by_key.clear();
+            self.entries.clear();
+        }
+        let index = self.entries.len() as u32;
+        let next = self.by_key.insert(key, index);
+        self.entries.push(Entry { vec, labels: pack_labels(labels), series, next });
+        index
+    }
 }
 
 thread_local! {
@@ -121,112 +156,61 @@ fn key_of(vec: usize, labels: &[&str]) -> u64 {
     hash
 }
 
-/// Runs `f` on `vec`'s child for `labels` (`with_label_values`), resolved
-/// once per thread.
-///
-/// # Panics
-///
-/// As `with_label_values`, when `labels` does not match the vector's label
-/// names.
-pub fn with_series<T, R>(vec: &'static MetricVec<T>, labels: &[&str], f: impl FnOnce(&T::M) -> R) -> R
-where
-    T: MetricVecBuilder,
-    T::M: 'static,
-{
-    let addr = std::ptr::from_ref(vec) as usize;
-    let key = key_of(addr, labels);
-    SERIES.with(|cell| {
-        // A metric update never reenters; if one did, it resolves directly.
-        let Ok(mut series) = cell.try_borrow_mut() else {
-            return f(&vec.with_label_values(labels));
-        };
-        let found = series.by_key.get(&key).and_then(|bucket| {
-            bucket
-                .iter()
-                .find(|entry| entry.vec == addr && labels_match(&entry.labels, labels))
-        });
-        if let Some(child) = found.and_then(|entry| entry.series.downcast_ref::<T::M>()) {
-            return f(child);
-        }
-        if series.len >= MAX_SERIES {
-            series.by_key.clear();
-            series.len = 0;
-        }
-        let child = vec.with_label_values(labels);
-        let out = f(&child);
-        series.by_key.entry(key).or_default().push(Entry {
-            vec: addr,
-            labels: pack_labels(labels),
-            series: Box::new(child),
-        });
-        series.len += 1;
-        out
-    })
-}
-
-/// A sharded metric vector (`tikv_client::metrics::ShardedHistogramVec`,
-/// `ShardedCounterVec`) whose children [`with_sharded_series`] keeps per thread.
-pub trait ShardedVec: Sync + 'static {
+/// A metric vector whose children [`with_series`] keeps per thread.
+pub trait SeriesVec: Sync + 'static {
     /// The vector's child series.
     type Child: 'static;
     /// The child of `labels`.
     fn child(&self, labels: &[&str]) -> Self::Child;
 }
 
-impl ShardedVec for tikv_client::metrics::ShardedHistogramVec {
+impl SeriesVec for tikv_client::metrics::ShardedHistogramVec {
     type Child = tikv_client::metrics::ShardedHistogram;
     fn child(&self, labels: &[&str]) -> Self::Child {
         self.with_label_values(labels)
     }
 }
 
-/// A metric static (`LazyLock`) is its vector.
-impl<V: ShardedVec + Send> ShardedVec for std::sync::LazyLock<V> {
-    type Child = V::Child;
-    fn child(&self, labels: &[&str]) -> Self::Child {
-        (**self).child(labels)
-    }
-}
-
-impl ShardedVec for tikv_client::metrics::ShardedCounterVec {
+impl SeriesVec for tikv_client::metrics::ShardedCounterVec {
     type Child = tikv_client::metrics::ShardedCounter;
     fn child(&self, labels: &[&str]) -> Self::Child {
         self.with_label_values(labels)
     }
 }
 
-/// [`with_series`] for a per-thread sharded metric vector: its children are
-/// resolved once per thread too, so a statement neither takes the vector's
-/// lock nor writes a shared reference count, and its update writes its
-/// CPU's shard.
-pub fn with_sharded_series<V: ShardedVec, R>(vec: &'static V, labels: &[&str], f: impl FnOnce(&V::Child) -> R) -> R {
+impl<T: MetricVecBuilder + 'static> SeriesVec for MetricVec<T>
+where
+    T::M: 'static,
+{
+    type Child = T::M;
+    fn child(&self, labels: &[&str]) -> Self::Child {
+        self.with_label_values(labels)
+    }
+}
+
+/// A metric static (`LazyLock`) is its vector.
+impl<V: SeriesVec + Send> SeriesVec for std::sync::LazyLock<V> {
+    type Child = V::Child;
+    fn child(&self, labels: &[&str]) -> Self::Child {
+        (**self).child(labels)
+    }
+}
+
+/// Runs `f` on `vec`'s child for `labels` (`with_label_values`), resolved
+/// once per thread: a statement neither takes the vector's lock nor writes a
+/// shared reference count, and a sharded vector's update writes its CPU's
+/// shard.
+///
+/// # Panics
+///
+/// As `with_label_values`, when `labels` does not match the vector's label
+/// names.
+pub fn with_series<V: SeriesVec, R>(vec: &'static V, labels: &[&str], f: impl FnOnce(&V::Child) -> R) -> R {
     let addr = std::ptr::from_ref(vec) as usize;
-    let key = key_of(addr, labels);
     SERIES.with(|cell| {
-        let Ok(mut series) = cell.try_borrow_mut() else {
-            return f(&vec.child(labels));
-        };
-        let found = series.by_key.get(&key).and_then(|bucket| {
-            bucket
-                .iter()
-                .find(|entry| entry.vec == addr && labels_match(&entry.labels, labels))
-        });
-        if let Some(child) = found.and_then(|entry| entry.series.downcast_ref::<V::Child>()) {
-            return f(child);
-        }
-        if series.len >= MAX_SERIES {
-            series.by_key.clear();
-            series.len = 0;
-        }
-        let child = vec.child(labels);
-        let out = f(&child);
-        series.by_key.entry(key).or_default().push(Entry {
-            vec: addr,
-            labels: pack_labels(labels),
-            series: Box::new(child),
-        });
-        series.len += 1;
-        out
+        let mut series = cell.borrow_mut();
+        let child = series.resolve(addr, labels, &|| Box::new(vec.child(labels)));
+        f(child.downcast_ref().expect("one vector has one child type"))
     })
 }
 
@@ -283,6 +267,6 @@ mod tests {
             }
             assert_eq!(WIDE.with_label_values(&["0"]).get(), f64::from(round + 1));
         }
-        super::SERIES.with(|series| assert!(series.borrow().len <= super::MAX_SERIES));
+        super::SERIES.with(|series| assert!(series.borrow().entries.len() <= super::MAX_SERIES));
     }
 }

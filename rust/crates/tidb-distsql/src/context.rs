@@ -42,6 +42,13 @@ impl Default for PagingConfig {
     }
 }
 
+impl From<PagingConfig> for tidb_kv::Paging {
+    fn from(paging: PagingConfig) -> Self {
+        let PagingConfig { enabled, min_size, max_size, size_bytes } = paging;
+        Self { enabled, min_size, max_size, size_bytes }
+    }
+}
+
 impl PagingConfig {
     /// Returns the defaults from `pkg/distsql/context_test.go` and
     /// `pkg/util/paging/paging.go`.
@@ -55,6 +62,20 @@ impl PagingConfig {
             max_size: MIN_ALLOWED_MAX_PAGING_SIZE,
             size_bytes: 0,
         }
+    }
+
+    /// These settings for an index worker that hands on `batch_size` handles
+    /// at first: the first page holds a whole batch, so the batch takes one
+    /// request (<https://github.com/pingcap/tidb/issues/53827>).
+    #[must_use]
+    pub const fn holding_first_batch(mut self, batch_size: u64) -> Self {
+        if self.enabled && self.min_size < batch_size {
+            self.min_size = batch_size;
+            if self.max_size < batch_size {
+                self.max_size = batch_size;
+            }
+        }
+        self
     }
 }
 

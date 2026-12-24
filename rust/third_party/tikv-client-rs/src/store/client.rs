@@ -2289,7 +2289,7 @@ impl KvRpcClient {
                 let region_id = request
                     .tikv_context()
                     .map_or(0, |context| context.region_id);
-                let command = crate::store::CommandType::from_request_label(request.label())
+                let command = request.command()
                     .map_or("Unknown", crate::store::CommandType::name);
                 // client-go's callback path goes through `SendRequestAsync`.
                 let method = if crate::trace::rpc_send_async() {
@@ -2896,6 +2896,7 @@ impl KvClient for KvRpcClient {
 
 /// Waits on the caller's goroutine for `send` or the end of `ctx`
 /// (`ContextCanceled` / `ContextDeadlineExceeded`).
+#[inline(never)]
 fn wait_for<T>(
     ctx: &crate::context::Context,
     send: impl std::future::Future<Output = Result<T>>,

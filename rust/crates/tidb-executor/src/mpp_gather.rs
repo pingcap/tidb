@@ -83,6 +83,32 @@ pub(crate) fn get_table_scans<'p>(plan: &'p PhysicalPlan, scans: &mut Vec<&'p ti
     }
 }
 
+/// Go `PhysicalTableReader.GetTableScan`: the one table scan of a table reader's
+/// plan.
+///
+/// # Errors
+/// The plan has none, or more than one.
+pub(crate) fn only_table_scan(
+    plan: &PhysicalPlan,
+) -> Result<&tidb_planner_core_operator_physicalop::PhysicalTableScan, ExecError> {
+    fn visit<'p>(
+        plan: &'p PhysicalPlan,
+        found: &mut Option<&'p tidb_planner_core_operator_physicalop::PhysicalTableScan>,
+    ) -> bool {
+        if let PhysicalPlan::TableScan(scan) = plan {
+            if found.replace(scan).is_some() {
+                return false;
+            }
+        }
+        plan.children().iter().all(|child| visit(child, found))
+    }
+    let mut found = None;
+    match (visit(plan, &mut found), found) {
+        (true, Some(scan)) => Ok(scan),
+        _ => Err(ExecError::Internal("TableReader should only contain 1 table scan".into())),
+    }
+}
+
 /// Go `buildVirtualColumnInfo`: the schema's virtual columns ordered by their
 /// column offsets, and their types.
 pub(crate) fn build_virtual_column_info(
@@ -354,7 +380,7 @@ impl Executor for MppGather {
             self.meta.ret_field_types().to_vec(),
             Vec::new(),
             statement.time_zone.clone(),
-            statement.warnings.clone(),
+            statement.request.warning_handler.clone(),
             mpp_result_metadata(
                 self.meta.ret_field_types().len(),
                 plan_ids,

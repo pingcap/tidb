@@ -22,13 +22,14 @@
 //! an MPP gather (a tree-based request, sent as a batch coprocessor request,
 //! `batchCop`, or region by region, `cop`).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_distsql::{
-    DistSqlContext, ExecutorKind, ExecutorShape,
+    ExecutorKind, ExecutorShape,
     RequestEnvelope,
 };
 use tidb_driver_error::ExecError;
@@ -38,28 +39,9 @@ use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader};
 use tidb_proto::tipb;
 
+use crate::cop_reader::TableReadDag;
+use crate::pushdown_dag::{DagMemo, ReaderDag, ReaderShape};
 use crate::range_group_merge::ReaderResult;
-
-/// Go `SessionVars.GetDistSQLCtx()`, the part `RequestBuilder.SetFromSessionVars`
-/// reads.
-pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSqlContext {
-    let mut context = DistSqlContext::new();
-    context.request.dist_sql_concurrency = ctx.dist_sql_scan_concurrency();
-    context.request.store_batch_size = ctx.store_batch_size();
-    context.request.resource_group_name = ctx.resource_group_name().to_owned();
-    context.request.in_restricted_sql = ctx.request_source().internal;
-    context.request.request_source_type = ctx.request_source().source_type.clone();
-    context.request.explicit_request_source_type =
-        ctx.request_source().explicit_source_type.clone();
-    context.request.replica_read = ctx.replica_read();
-    context.request.max_execution_time_ms = ctx.max_execution_time_ms();
-    context.request.priority = crate::remote_scan::get_kv_priority(ctx.statement_priority());
-    context.request.not_fill_cache = ctx.not_fill_cache();
-    // Go master 72f98c5258b / 10292a4f869: the statement's captured budget,
-    // gated by resource control and its resource group.
-    context.request.paging.size_bytes = paging_size_bytes(ctx);
-    context
-}
 
 /// Go `GetDistSQLCtx`'s `PagingSizeBytes` (10292a4f869): "Capture the
 /// latest global budget for this context; existing requests keep their
@@ -141,7 +123,7 @@ mod paging_size_bytes_tests {
             )
             .with_resource_group_runtime_state(Some(Arc::clone(&controller)))
         };
-        let bytes = |ctx: &crate::StmtContext| super::dist_sql_context(ctx).request.paging.size_bytes;
+        let bytes = |ctx: &crate::StmtContext| crate::remote_scan::dist_sql_context(ctx).paging.size_bytes;
         let allowed = bytes(&ctx(true));
         let denied = bytes(&ctx(false));
         let captured = ctx(true);
@@ -259,12 +241,12 @@ pub struct TableReaderExecutor {
     /// Go `tablePlan`.
     table_plan: PhysicalPlan,
     /// Go `getPhysicalPlanIDs(e.plans)`.
-    plan_ids: Vec<isize>,
+    plan_ids: Arc<[isize]>,
     /// Go `table.GetPhysicalID()`.
     physical_table_id: i64,
     is_common_handle: bool,
-    /// Go `ranges`.
-    ranges: Vec<tidb_ranger::types::Range>,
+    /// Go `ranges`: the plan's own, not a copy.
+    ranges: tidb_ranger::types::SharedRanges,
     /// Go `corColInAccess`: the ranges rebuilt over the outer row
     /// (`ts.ResolveCorrelatedColumns`).
     range_rebuild: Option<crate::access_path::RangeRebuilder>,
@@ -280,7 +262,7 @@ pub struct TableReaderExecutor {
     /// Go `SetFromInfoSchema`'s schema version.
     schema_version: i64,
     /// Go `columns`.
-    columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    columns: Arc<[tidb_model::GoShared<tidb_model::ColumnInfo>]>,
     /// Go `virtualColumnIndex` / `virtualColumnRetFieldTypes`.
     virtual_column_index: Vec<usize>,
     virtual_column_ret_field_types: Vec<FieldType>,
@@ -306,6 +288,8 @@ pub struct TableReaderExecutor {
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
     /// Go `dagPB.Size()` of the reader's request.
     dag_size: usize,
+    /// What the plan alone decides, kept with a cached plan.
+    plan_memo: Arc<ReaderPlanMemo>,
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
@@ -358,13 +342,13 @@ pub(crate) struct TableReaderForHandles<'a> {
     /// Go `tblPlans`' root.
     pub table_plan: &'a PhysicalPlan,
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
-    pub plan_ids: Vec<isize>,
+    pub plan_ids: Arc<[isize]>,
     /// Go `tableRequest`.
     pub dag: tipb::DagRequest,
     /// Go `getPhysicalTableID(table)`.
     pub physical_table_id: i64,
     pub is_common_handle: bool,
-    pub columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    pub columns: Arc<[tidb_model::GoShared<tidb_model::ColumnInfo>]>,
     pub start_ts: u64,
     /// Go `avgRowSize * len(task.handles)`.
     pub net_data_size: f64,
@@ -396,7 +380,7 @@ impl TableReaderExecutor {
             plan_ids: e.plan_ids,
             physical_table_id: e.physical_table_id,
             is_common_handle: e.is_common_handle,
-            ranges: Vec::new(),
+            ranges: Vec::new().into(),
             range_rebuild: None,
             partitions: None,
             keep_order: false,
@@ -416,14 +400,14 @@ impl TableReaderExecutor {
             paging: false,
             mem_tracker: None,
             dag_size: prost::Message::encoded_len(&e.dag),
+            plan_memo: Arc::default(),
             dummy: false,
             meta: e.meta,
         };
-        let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx)
-            .with_estimated_net_bytes(reader.net_data_size);
+        let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx);
         let result = reader.select_result(
             &statement,
-            KvReq { dag: std::borrow::Cow::Owned(e.dag), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
+            KvReq { dag: e.dag.into(), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
             true,
         )?;
         reader.results.push(ReaderResult::One(result));
@@ -492,8 +476,7 @@ impl TableReaderExecutor {
             .table_plan
             .as_deref()
             .ok_or_else(|| ExecError::Internal("the table reader has no plan".into()))?;
-        let net_data_size = ReaderPlanMemo::of(v).net_data_size(table_plan, crate::builder_utils::enable_chunk_rpc(ctx));
-        let mut reader = Self::over_plan_sized(
+        let mut reader = Self::over_plan_with_memo(
             meta,
             ctx,
             is,
@@ -501,13 +484,19 @@ impl TableReaderExecutor {
             v.store_type,
             v.read_req_type == ReadReqType::BatchCop,
             None,
-            Some(net_data_size),
+            ReaderPlanMemo::of(v),
         )?;
-        let table = reader.table_info()?;
+        // The scan's table: its ID and partition info, read in place (its
+        // metadata is not copied, nor locked while partitions are pruned).
+        let (table_id, partition_info) = {
+            let table = reader.scanned_table_info()?;
+            let table = table.read();
+            (table.id, table.get_partition_info())
+        };
         // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
-        let is_partition = reader.physical_table_id != table.id;
+        let is_partition = reader.physical_table_id != table_id;
         if !ctx.static_partition_prune() && !is_partition {
-            if let Some(pi) = table.get_partition_info() {
+            if let Some(pi) = partition_info {
                 let info = v.plan_part_info.as_ref().ok_or_else(|| {
                     ExecError::Internal("a partitioned table reader has no partition info".into())
                 })?;
@@ -515,7 +504,7 @@ impl TableReaderExecutor {
                     info.partition_names.iter().map(|name| name.original.to_string()).collect();
                 let idx_arr = crate::driver::planner_bridge::partition_pruning(
                     is,
-                    table.id,
+                    table_id,
                     &info.pruning_conds,
                     &partition_names,
                     &info.columns,
@@ -536,19 +525,12 @@ impl TableReaderExecutor {
         Ok(Some(reader))
     }
 
-    /// The scan's table metadata.
-    fn table_info(&self) -> Result<tidb_model::TableInfo, ExecError> {
-        let mut table_scans = Vec::new();
-        crate::mpp_gather::get_table_scans(&self.table_plan, &mut table_scans);
-        let [ts] = table_scans[..] else {
-            return Err(ExecError::Internal("TableReader should only contain 1 table scan".into()));
-        };
-        Ok(ts
+    /// The scan's table metadata (shared, not copied).
+    fn scanned_table_info(&self) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, ExecError> {
+        crate::mpp_gather::only_table_scan(&self.table_plan)?
             .table
-            .as_ref()
-            .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))?
-            .read()
-            .clone())
+            .clone()
+            .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))
     }
 
     /// Go's `TableReaderExecutor` over `table_plan` (a reader's
@@ -584,13 +566,13 @@ impl TableReaderExecutor {
         batch_cop: bool,
         client: Option<Arc<dyn tidb_kv::Client>>,
     ) -> Result<Self, ExecError> {
-        Self::over_plan_sized(meta, ctx, is, table_plan, store_type, batch_cop, client, None)
+        Self::over_plan_with_memo(meta, ctx, is, table_plan, store_type, batch_cop, client, Arc::default())
     }
 
-    /// [`Self::over_plan_with_client`] with the plan's network-size estimate
-    /// already known (a cached plan's, [`ReaderPlanMemo`]).
+    /// [`Self::over_plan_with_client`] with what earlier executions of the
+    /// plan already derived from it.
     #[allow(clippy::too_many_arguments)]
-    fn over_plan_sized(
+    fn over_plan_with_memo(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
@@ -598,13 +580,9 @@ impl TableReaderExecutor {
         store_type: tidb_kv::store_type::StoreType,
         batch_cop: bool,
         client: Option<Arc<dyn tidb_kv::Client>>,
-        net_data_size: Option<f64>,
+        plan_memo: Arc<ReaderPlanMemo>,
     ) -> Result<Self, ExecError> {
-        let mut table_scans = Vec::new();
-        crate::mpp_gather::get_table_scans(table_plan, &mut table_scans);
-        let [ts] = table_scans[..] else {
-            return Err(ExecError::Internal("TableReader should only contain 1 table scan".into()));
-        };
+        let ts = crate::mpp_gather::only_table_scan(table_plan)?;
         // Two facts of the table, read in place (not a copy of its metadata).
         let (is_common_handle, temporary) = {
             let table = ts
@@ -623,33 +601,20 @@ impl TableReaderExecutor {
                 .client()
                 .ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))?,
         };
-        // Go `getPhysicalPlanIDs(e.plans)`: a list request's summaries come
-        // in `v.TablePlans` order, the scan first.
-        let mut plan_ids = Vec::new();
-        if store_type == tidb_kv::store_type::StoreType::TiFlash {
-            crate::mpp_gather::collect_plan_ids(table_plan, &mut plan_ids);
-        } else {
-            plan_ids = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan)
-                .into_iter()
-                .map(|plan| plan.id() as isize)
-                .collect();
-        }
         let (virtual_column_index, virtual_column_ret_field_types) =
             crate::mpp_gather::build_virtual_column_info(meta.schema(), &ts.columns);
         Ok(Self {
             meta,
             ctx: ctx.clone(),
             store_type,
-            net_data_size: net_data_size.unwrap_or_else(|| {
-                table_plan.cop_net_data_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
-            }),
+            net_data_size: plan_memo.net_data_size(table_plan, crate::builder_utils::enable_chunk_rpc(ctx)),
             client,
             tidb_store: None,
             table_plan: table_plan.clone(),
-            plan_ids,
+            plan_ids: plan_memo.plan_ids(table_plan, store_type),
             physical_table_id: ts.physical_table_id,
             is_common_handle,
-            ranges: ts.ranges.to_vec(),
+            ranges: ts.ranges.clone(),
             range_rebuild: crate::driver::physical_builder::correlated_table_range_rebuilder(ts, ctx),
             partitions: None,
             keep_order: ts.keep_order,
@@ -657,7 +622,7 @@ impl TableReaderExecutor {
             batch_cop,
             start_ts: store.start_ts(),
             schema_version: is.metadata_version() as i64,
-            columns: ts.columns.clone(),
+            columns: plan_memo.columns(&ts.columns),
             virtual_column_index,
             virtual_column_ret_field_types,
             group_by_col_idxs: Vec::new(),
@@ -669,6 +634,7 @@ impl TableReaderExecutor {
             paging: crate::remote_scan::statement_paging(ctx),
             mem_tracker: None,
             dag_size: 0,
+            plan_memo,
             // Go: a temporary table's reader is a dummy; its rows are the
             // union scan's.
             dummy: temporary,
@@ -700,9 +666,7 @@ impl TableReaderExecutor {
     /// `groupedRanges` and `groupByColIdxs`: the scan's.
     #[must_use]
     pub(crate) fn with_scan_grouped_ranges(mut self) -> Self {
-        let mut table_scans = Vec::new();
-        crate::mpp_gather::get_table_scans(&self.table_plan, &mut table_scans);
-        if let [ts] = table_scans[..] {
+        if let Ok(ts) = crate::mpp_gather::only_table_scan(&self.table_plan) {
             self.group_by_col_idxs = ts.group_by_col_idxs.clone();
             self.grouped_ranges = ts.grouped_ranges.clone();
         }
@@ -729,25 +693,54 @@ impl TableReaderExecutor {
         kv_ranges: Vec<tidb_kv::KeyRange>,
         key_range_hints: Vec<usize>,
     ) -> Result<(), ExecError> {
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
-            .with_estimated_net_bytes(self.net_data_size);
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan);
-        let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
-            .map_err(crate::builder_utils::plan_exec_error)?;
-        dag.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
-        if let Some(tidb_store) = &self.tidb_store {
-            dag.user = tidb_store.user.clone();
-        }
-        self.dag_size = prost::Message::encoded_len(&dag);
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
+        let dag = self.reader_dag(&statement)?;
+        self.dag_size = dag.encoded.len();
         self.results.clear();
         self.cur = 0;
         let result = self.select_result(
             &statement,
-            KvReq { dag: std::borrow::Cow::Owned(dag), key_ranges: kv_ranges, key_range_hints, partition_id_and_ranges: Vec::new() },
+            KvReq { dag: TableReadDag::Prepared(&dag.encoded), key_ranges: kv_ranges, key_range_hints, partition_id_and_ranges: Vec::new() },
             true,
         )?;
         self.results.push(ReaderResult::One(result));
         Ok(())
+    }
+
+    /// Go `buildNoRangeTableReader`'s `ConstructDAGReq` over `v.TablePlans`
+    /// (the table plan itself for `kv.TiFlash`), built when the reader
+    /// opens, so a correlated filter reads the outer row as `corColInFilter`
+    /// does; a cached plan's is kept with it ([`DagMemo`]).
+    fn reader_dag(
+        &self,
+        statement: &tidb_distsql::remote_scan::PushdownStatementContext,
+    ) -> Result<Arc<ReaderDag>, ExecError> {
+        let plans = || {
+            if self.store_type == tidb_kv::store_type::StoreType::TiFlash {
+                vec![&self.table_plan]
+            } else {
+                tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan)
+            }
+        };
+        let output_columns = self.meta.schema().columns.len();
+        let build = |plans: &[&PhysicalPlan]| {
+            let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, statement, plans, self.store_type)
+                .map_err(crate::builder_utils::plan_exec_error)?;
+            dag.output_offsets = (0..output_columns as u32).collect();
+            if let Some(tidb_store) = &self.tidb_store {
+                dag.user = tidb_store.user.clone();
+            }
+            ReaderDag::new(dag)
+        };
+        if self.store_type != tidb_kv::store_type::StoreType::TiKv || self.tidb_store.is_some() {
+            return build(&plans()).map(Arc::new);
+        }
+        let shape = ReaderShape {
+            schema_version: self.schema_version,
+            physical_table_id: self.physical_table_id,
+            output_columns,
+        };
+        self.plan_memo.dag.get_or_build(&self.ctx, statement, shape, plans, build)
     }
 
     /// Go `setDummy`.
@@ -823,25 +816,19 @@ impl TableReaderExecutor {
             statement,
             crate::cop_reader::TableRead {
                 store_type: self.store_type,
-                dag,
-                key_ranges,
                 partition_id_and_ranges,
                 batch_cop: self.batch_cop,
                 schema_version: self.schema_version,
-                connection_id: tidb_exprctx::Columns::connection_id(&self.ctx).unwrap_or_default(),
-                connection_alias: self.ctx.ddl_session_alias().to_owned(),
-                start_ts: self.start_ts,
                 keep_order: self.keep_order,
                 desc: self.desc,
-                // Go `paging`: the session's `EnablePaging`.
-                paging: self.paging,
-                field_types: self.meta.ret_field_types().to_vec(),
+                paging: tidb_distsql::PagingConfig { enabled: self.paging, ..statement.request.paging },
+                net_data_size: self.net_data_size,
                 cop_plan_ids: self.plan_ids.clone(),
                 root_plan_id: isize::try_from(self.meta.id()).unwrap_or(0),
                 // Go `memTracker`, `NewTracker(e.ID(), -1)` under the statement's.
                 mem_tracker: self.mem_tracker.clone(),
-                intermediate_output_types: Vec::new(),
                 tidb_server_id,
+                ..crate::cop_reader::TableRead::new(statement, dag, key_ranges, self.start_ts, self.meta.ret_field_types().to_vec())
             },
         )
         .map_err(|error| ExecError::Internal(error.into()))
@@ -853,8 +840,8 @@ impl TableReaderExecutor {
     fn build_resp_for_grouped_ranges(
         &mut self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &tipb::DagRequest,
-        grouped_ranges: &[Vec<tidb_ranger::types::Range>],
+        dag: &ReaderDag,
+        grouped_ranges: &[Cow<'_, [tidb_ranger::types::Range]>],
     ) -> Result<Vec<ReaderResult>, ExecError> {
         // Accessing partitioned table on TiFlash is slightly different right
         // now, we use a different code path for it.
@@ -922,10 +909,10 @@ impl TableReaderExecutor {
     fn build_kv_req_separately_for_grouped_ranges<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &'d tipb::DagRequest,
-        grouped_ranges: &[Vec<tidb_ranger::types::Range>],
+        dag: &'d ReaderDag,
+        grouped_ranges: &[Cow<'_, [tidb_ranger::types::Range]>],
     ) -> Result<Vec<KvReq<'d>>, ExecError> {
-        let mut kv_reqs = Vec::new();
+        let mut kv_reqs = Vec::with_capacity(grouped_ranges.len());
         for ranges in grouped_ranges {
             if self.partitions.is_some() && !self.by_items.is_empty() {
                 kv_reqs.extend(self.build_kv_req_separately(statement, dag, ranges)?);
@@ -941,7 +928,7 @@ impl TableReaderExecutor {
     fn build_kv_req_separately<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &'d tipb::DagRequest,
+        dag: &'d ReaderDag,
         ranges: &[tidb_ranger::types::Range],
     ) -> Result<Vec<KvReq<'d>>, ExecError> {
         let zone = &statement.time_zone;
@@ -949,9 +936,9 @@ impl TableReaderExecutor {
         let mut kv_reqs = Vec::with_capacity(partitions.len());
         for &pid in partitions {
             let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
-            let mut dag = dag.clone();
+            let mut dag = dag.request.clone();
             update_executor_table_id(&mut dag, &[pid])?;
-            kv_reqs.push(KvReq { dag: std::borrow::Cow::Owned(dag), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() });
+            kv_reqs.push(KvReq { dag: dag.into(), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() });
         }
         Ok(kv_reqs)
     }
@@ -961,7 +948,7 @@ impl TableReaderExecutor {
     fn build_kv_req_for_partition_table_scan<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &'d tipb::DagRequest,
+        dag: &'d ReaderDag,
         ranges: &[tidb_ranger::types::Range],
     ) -> Result<KvReq<'d>, ExecError> {
         let zone = &statement.time_zone;
@@ -971,9 +958,9 @@ impl TableReaderExecutor {
             let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
             partition_id_and_ranges.push(tidb_kv::PartitionIdAndRanges { id: pid, key_ranges });
         }
-        let mut dag = dag.clone();
+        let mut dag = dag.request.clone();
         update_executor_table_id(&mut dag, &pids)?;
-        Ok(KvReq { dag: std::borrow::Cow::Owned(dag), key_ranges: Vec::new(), key_range_hints: Vec::new(), partition_id_and_ranges })
+        Ok(KvReq { dag: dag.into(), key_ranges: Vec::new(), key_range_hints: Vec::new(), partition_id_and_ranges })
     }
 
     /// Go `buildKVReq`: one request over the ranges, of every partition
@@ -981,7 +968,7 @@ impl TableReaderExecutor {
     fn build_kv_req<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &'d tipb::DagRequest,
+        dag: &'d ReaderDag,
         ranges: &[tidb_ranger::types::Range],
     ) -> Result<KvReq<'d>, ExecError> {
         let zone = &statement.time_zone;
@@ -989,16 +976,15 @@ impl TableReaderExecutor {
         for &pid in self.partitions.as_deref().unwrap_or(std::slice::from_ref(&self.physical_table_id)) {
             key_ranges.extend(table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?);
         }
-        Ok(KvReq { dag: std::borrow::Cow::Borrowed(dag), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() })
+        Ok(KvReq { dag: TableReadDag::Prepared(&dag.encoded), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() })
     }
 }
 
 /// Go `kv.Request` as the reader builds it: its DAG over its ranges (with
 /// `SetTableHandles`' hints), or a batch request's partitions.
 struct KvReq<'a> {
-    /// The reader's DAG, borrowed when the request sends it unchanged (Go
-    /// encodes `dagPB` into each request; nothing is copied before that).
-    dag: std::borrow::Cow<'a, tipb::DagRequest>,
+    /// The reader's encoded DAG, or a copy the request rewrote.
+    dag: TableReadDag<'a>,
     key_ranges: Vec<tidb_kv::KeyRange>,
     key_range_hints: Vec<usize>,
     partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
@@ -1059,23 +1045,9 @@ impl Executor for TableReaderExecutor {
 
     /// Go `TableReaderExecutor.Open`.
     fn open(&mut self) -> Result<(), ExecError> {
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
-            .with_estimated_net_bytes(self.net_data_size);
-        // Go `buildNoRangeTableReader`'s `ConstructDAGReq` over `v.TablePlans`
-        // (the table plan itself for `kv.TiFlash`), rebuilt here, so a
-        // correlated filter reads the outer row as `corColInFilter` does.
-        let plans = if self.store_type == tidb_kv::store_type::StoreType::TiFlash {
-            vec![&self.table_plan]
-        } else {
-            tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan)
-        };
-        let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
-            .map_err(crate::builder_utils::plan_exec_error)?;
-        dag.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
-        if let Some(tidb_store) = &self.tidb_store {
-            dag.user = tidb_store.user.clone();
-        }
-        self.dag_size = prost::Message::encoded_len(&dag);
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
+        let dag = self.reader_dag(&statement)?;
+        self.dag_size = dag.encoded.len();
         // Go `Open`: `memTracker` reset, or made, and attached to the
         // statement's.
         let tracker = match self.mem_tracker.take() {
@@ -1098,17 +1070,17 @@ impl Executor for TableReaderExecutor {
                 self.grouped_ranges = tidb_planner::find_best_task::dispatch::group_ranges_by_cols(&ranges, &self.group_by_col_idxs)
                     .map_err(|error| ExecError::Internal(error.into()))?;
             }
-            self.ranges = ranges;
+            self.ranges = ranges.into();
         }
         // To make the code more clean, we use a unified `groupedRanges` to
         // represent the ranges to be read, no matter whether they are from
         // `e.ranges` or `e.groupedRanges`.
-        let grouped_ranges = if !self.grouped_ranges.is_empty() {
-            self.grouped_ranges.clone()
-        } else if !self.ranges.is_empty() {
-            vec![self.ranges.clone()]
+        let (ranges, groups) = (self.ranges.clone(), self.grouped_ranges.clone());
+        let one_group = [&ranges[..]];
+        let grouped_ranges: &mut dyn Iterator<Item = &[tidb_ranger::types::Range]> = if !groups.is_empty() {
+            &mut groups.iter().map(Vec::as_slice)
         } else {
-            Vec::new()
+            &mut one_group.into_iter().filter(|ranges| !ranges.is_empty())
         };
         let (mut first_part_grouped_ranges, mut second_part_grouped_ranges) = (Vec::new(), Vec::new());
         for ranges in grouped_ranges {
@@ -1122,7 +1094,7 @@ impl Executor for TableReaderExecutor {
                 first_part_grouped_ranges.push(signed_ranges);
             }
             if !unsigned_ranges.is_empty() {
-                second_part_grouped_ranges.push(unsigned_ranges);
+                second_part_grouped_ranges.push(unsigned_ranges.into());
             }
         }
         // Treat temporary table as dummy table, avoid sending distsql request
@@ -1144,8 +1116,7 @@ impl Executor for TableReaderExecutor {
             self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
             return Ok(());
         }
-        let first_result = self.build_resp_for_grouped_ranges(&statement, &dag, &first_part_grouped_ranges)?;
-        self.results.extend(first_result);
+        self.results = self.build_resp_for_grouped_ranges(&statement, &dag, &first_part_grouped_ranges)?;
         if second_part_grouped_ranges.is_empty() {
             return Ok(());
         }
@@ -1224,11 +1195,14 @@ impl Executor for TableReaderExecutor {
 }
 
 /// What a table reader derives from its plan alone, kept in the plan's
-/// memo: Go `GetNetDataSize` (the scan's row count times its average row
-/// size from the plan's statistics), per `tidb_enable_chunk_rpc` value.
+/// memo and computed on first use.
 #[derive(Default)]
 struct ReaderPlanMemo {
     net_data_size: [std::sync::OnceLock<f64>; 2],
+    plan_ids: std::sync::OnceLock<Arc<[isize]>>,
+    columns: std::sync::OnceLock<Arc<[tidb_model::GoShared<tidb_model::ColumnInfo>]>>,
+    /// The DAG the plan pushes down.
+    dag: DagMemo,
 }
 
 impl ReaderPlanMemo {
@@ -1241,6 +1215,32 @@ impl ReaderPlanMemo {
         memo
     }
 
+    /// Go `getPhysicalPlanIDs(e.plans)`: a list request's summaries come in
+    /// `v.TablePlans` order, the scan first.
+    fn plan_ids(&self, table_plan: &PhysicalPlan, store_type: tidb_kv::store_type::StoreType) -> Arc<[isize]> {
+        let ids = self.plan_ids.get_or_init(|| {
+            if store_type == tidb_kv::store_type::StoreType::TiFlash {
+                let mut ids = Vec::new();
+                crate::mpp_gather::collect_plan_ids(table_plan, &mut ids);
+                return ids.into();
+            }
+            let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan);
+            plans.into_iter().map(|plan| plan.id() as isize).collect()
+        });
+        Arc::clone(ids)
+    }
+
+    /// Go `ts.Columns`, one list the plan's executions share: a copy would
+    /// count a reference on each column's metadata, which every session has.
+    fn columns(
+        &self,
+        columns: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
+    ) -> Arc<[tidb_model::GoShared<tidb_model::ColumnInfo>]> {
+        Arc::clone(self.columns.get_or_init(|| columns.into()))
+    }
+
+    /// Go `GetNetDataSize` (the scan's row count times its average row size
+    /// from the plan's statistics), per `tidb_enable_chunk_rpc` value.
     fn net_data_size(&self, table_plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
         *self.net_data_size[usize::from(enable_chunk_rpc)]
             .get_or_init(|| table_plan.cop_net_data_size(false, enable_chunk_rpc))
@@ -1265,5 +1265,24 @@ mod reader_plan_memo_tests {
         }
         let fresh = PhysicalTableReader { table_plan: Some(Box::new(scan)), ..Default::default() };
         assert!(!std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&fresh)));
+    }
+
+    /// The plan IDs and the columns are listed once: every execution of the
+    /// plan gets the same list, the scan first.
+    #[test]
+    fn a_reader_plan_lists_its_ids_and_columns_once() {
+        use std::sync::Arc;
+        use tidb_kv::store_type::StoreType;
+        let mut scan = PhysicalTableScan::default();
+        scan.columns = vec![tidb_model::GoShared::new(tidb_model::ColumnInfo::default())];
+        let columns = scan.columns.clone();
+        let plan = PhysicalPlan::TableScan(PlanBox::new(scan));
+        let memo = ReaderPlanMemo::default();
+        let ids = memo.plan_ids(&plan, StoreType::TiKv);
+        assert_eq!(*ids, [plan.id() as isize]);
+        assert!(Arc::ptr_eq(&ids, &memo.plan_ids(&plan, StoreType::TiKv)));
+        let listed = memo.columns(&columns);
+        assert!(listed.len() == 1 && listed[0].ptr_eq(&columns[0]));
+        assert!(Arc::ptr_eq(&listed, &memo.columns(&columns)));
     }
 }

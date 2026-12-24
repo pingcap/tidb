@@ -966,6 +966,7 @@ impl Session {
     /// statement's `PlanBuilder` visit infos
     /// ([`tidb_executor::table_privilege::check_plan_privilege`]), and filing
     /// the tables it checked with the statement's observation.
+    #[inline(never)]
     pub(crate) fn plan_privilege_check(&self) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
         let account = self.privilege_context().map(|(registry, user, host)| {
             (
@@ -1356,7 +1357,7 @@ impl Session {
     pub fn retain_process_statement_with_digest(
         &self,
         sql: &str,
-        digest: &str,
+        digest: &Arc<str>,
     ) -> Option<process::ProcessStatementGuard> {
         let text = self.statement_text(sql);
         self.process.as_ref().map(|guard| {

@@ -313,30 +313,35 @@ impl Logger {
     }
 
     /// Logs at debug level.
+    #[cold]
     #[track_caller]
     pub fn debug(&self, message: &str, fields: &[Field]) {
         self.log_at(Level::Debug, message, fields);
     }
 
     /// Logs at info level.
+    #[cold]
     #[track_caller]
     pub fn info(&self, message: &str, fields: &[Field]) {
         self.log_at(Level::Info, message, fields);
     }
 
     /// Logs at warn level.
+    #[cold]
     #[track_caller]
     pub fn warn(&self, message: &str, fields: &[Field]) {
         self.log_at(Level::Warn, message, fields);
     }
 
     /// Logs at error level.
+    #[cold]
     #[track_caller]
     pub fn error(&self, message: &str, fields: &[Field]) {
         self.log_at(Level::Error, message, fields);
     }
 
     /// Logs and panics with `message`.
+    #[cold]
     #[track_caller]
     pub fn panic(&self, message: &str, fields: &[Field]) -> ! {
         self.log_at(Level::Panic, message, fields);

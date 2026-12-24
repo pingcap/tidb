@@ -95,9 +95,6 @@ struct KvSnapshotMu {
     read_replica_scope: std::borrow::Cow<'static, str>,
     read_lock_context: ReadLockContext,
     request_source: RequestSource,
-    /// `request_source`'s context value, encoded on the first read after a
-    /// change (a transaction sets its source several times before it reads).
-    cached_request_source: std::sync::OnceLock<String>,
     enable_async_batch_get: bool,
     sample_step: u32,
     key_only: bool,
@@ -131,13 +128,6 @@ impl KvSnapshotMu {
             .scan
             .get_or_init(|| read_chain(self.rpc_interceptor.clone(), None))
             .clone()
-    }
-
-    /// client-go `RequestSource.GetRequestSource()` of the snapshot's source,
-    /// encoded once per change.
-    fn request_source_value(&self) -> &str {
-        self.cached_request_source
-            .get_or_init(|| self.request_source.context_value())
     }
 }
 
@@ -341,7 +331,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 read_replica_scope: std::borrow::Cow::Borrowed(""),
                 read_lock_context: ReadLockContext::default(),
                 request_source: RequestSource::default(),
-                cached_request_source: std::sync::OnceLock::new(),
                 enable_async_batch_get: false,
                 sample_step: 0,
                 key_only: false,
@@ -414,7 +403,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 read_replica_scope: std::borrow::Cow::Borrowed(""),
                 read_lock_context,
                 request_source: RequestSource::default(),
-                cached_request_source: std::sync::OnceLock::new(),
                 enable_async_batch_get,
                 sample_step: 0,
                 key_only: false,
@@ -522,7 +510,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         &mu.read_replica_scope,
                         mu.replica_read_config.clone(),
                         &mu.read_lock_context,
-                        mu.request_source_value(),
+                        mu.request_source.get_request_source(),
                         request_key,
                         return_commit_ts,
                     )
@@ -673,7 +661,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         replica_read_config,
                         &mu.read_lock_context,
                         self.lock_resolver_context(&mu),
-                        mu.request_source_value(),
+                        mu.request_source.get_request_source(),
                         key,
                         return_commit_ts,
                     )
@@ -1029,7 +1017,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             replica_read_config: mu.replica_read_config.clone(),
             read_lock_context: mu.read_lock_context.clone(),
             lock_resolver_context: self.lock_resolver_context(mu).clone(),
-            request_source: mu.request_source_value().to_owned(),
+            request_source: mu.request_source.get_request_source(),
         }
     }
 
@@ -1059,7 +1047,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     pub fn set_request_source(&self, source: RequestSource) {
         let mut mu = self.write_mu();
         mu.request_source = source;
-        mu.cached_request_source = std::sync::OnceLock::new();
     }
 
     /// The owning transaction's RPC interceptor chain.
@@ -1309,24 +1296,21 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     }
 
     /// See [`crate::Transaction::set_request_source_type`].
-    pub fn set_request_source_type(&self, source_type: impl Into<String>) {
+    pub fn set_request_source_type(&self, source_type: impl Into<std::borrow::Cow<'static, str>>) {
         let mut mu = self.write_mu();
         mu.request_source.source_type = source_type.into();
-        mu.cached_request_source = std::sync::OnceLock::new();
     }
 
     /// See [`crate::Transaction::set_explicit_request_source_type`].
     pub fn set_explicit_request_source_type(&self, source_type: impl Into<String>) {
         let mut mu = self.write_mu();
         mu.request_source.explicit_source_type = source_type.into();
-        mu.cached_request_source = std::sync::OnceLock::new();
     }
 
     /// See [`crate::Transaction::set_request_source_internal`].
     pub fn set_request_source_internal(&self, internal: bool) {
         let mut mu = self.write_mu();
         mu.request_source.internal = internal;
-        mu.cached_request_source = std::sync::OnceLock::new();
     }
 
     /// See [`crate::Transaction::add_rpc_interceptor`].

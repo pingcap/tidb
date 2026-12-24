@@ -69,16 +69,8 @@ pub fn new_lock_ctx(
         lock_ctx.lock_expired = kv.lock_expired.clone();
         lock_ctx.allow_shared_lock_upgrade = kv.allow_shared_lock_upgrade;
         lock_ctx.max_execution_deadline = kv.max_execution_deadline;
-        if let Some(tagger) = kv.pessimistic_lock_resource_group_tagger.clone() {
-            lock_ctx.resource_group_tagger = Some(Arc::new(
-                move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
-                    request
-                        .mutations
-                        .first()
-                        .map_or_else(Vec::new, |mutation| tagger.pessimistic_lock_tag(&mutation.key))
-                },
-            ));
-        }
+        lock_ctx.resource_group_tagger =
+            kv.pessimistic_lock_resource_group_tagger.as_ref().map(|tagger| tagger.for_locks());
     };
     match kv_context {
         Some(cell) => cell.with(&mut fill),
@@ -127,15 +119,11 @@ impl StatementLocker {
         // Go `doLockKeys`: "Skip the temporary table keys."
         let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
             self.ctx.txn_temporary_tables(),
-            keys.iter().collect::<Vec<_>>(),
+            keys.iter().map(|key| tidb_kv::Key::from_bytes(key.clone())).collect::<Vec<_>>(),
         );
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Vec<tidb_kv::Key> = keys
-            .into_iter()
-            .map(|key| tidb_kv::Key::from_bytes(key.clone()))
-            .collect();
         if let Some(state) = &self.lock_state {
             state.set(true);
         }

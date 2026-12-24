@@ -1125,28 +1125,18 @@ impl RuntimeStatsCollInner {
             || (!self.root_stats.is_empty() && self.root_stats.contains_key(&plan_id))
     }
 
-    fn get_or_insert_root(&mut self, plan_id: i64) -> Arc<Mutex<RootRuntimeStats>> {
-        for (id, stats) in &self.fast_roots {
-            if *id == plan_id {
-                return Arc::clone(stats);
-            }
+    fn get_or_insert_root(&mut self, plan_id: i64) -> &Arc<Mutex<RootRuntimeStats>> {
+        if let Some(index) = self.fast_roots.iter().position(|(id, _)| *id == plan_id) {
+            return &self.fast_roots[index].1;
         }
+        let spare_roots = &mut self.spare_roots;
+        let mut new_root =
+            || spare_roots.pop().unwrap_or_else(|| Arc::new(Mutex::new(RootRuntimeStats::default())));
         if self.fast_roots.len() < Self::INLINE_ROOT_LIMIT && self.root_stats.is_empty() {
-            let entry = self
-                .spare_roots
-                .pop()
-                .unwrap_or_else(|| Arc::new(Mutex::new(RootRuntimeStats::default())));
-            self.fast_roots.push((plan_id, Arc::clone(&entry)));
-            return entry;
+            self.fast_roots.push((plan_id, new_root()));
+            return &self.fast_roots[self.fast_roots.len() - 1].1;
         }
-        self.root_stats
-            .entry(plan_id)
-            .or_insert_with(|| {
-                self.spare_roots
-                    .pop()
-                    .unwrap_or_else(|| Arc::new(Mutex::new(RootRuntimeStats::default())))
-            })
-            .clone()
+        self.root_stats.entry(plan_id).or_insert_with(new_root)
     }
 
     fn recycle_root(
@@ -1392,11 +1382,9 @@ impl RuntimeStatsColl {
     /// Go `RuntimeStatsColl.RegisterStats`: registers a group stat for an
     /// executor, merging into an existing group of the same tp.
     pub fn register_stats(&self, plan_id: i64, info: Box<dyn RuntimeStats>) {
-        let stats = {
-            let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-            inner.get_or_insert_root(plan_id)
-        };
-        let mut stats = stats.lock().expect("RootRuntimeStats mutex poisoned");
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        let mut stats =
+            inner.get_or_insert_root(plan_id).lock().expect("RootRuntimeStats mutex poisoned");
         let tp = info.tp();
         for rss in &mut stats.group_rss {
             if rss.tp() == tp {
@@ -1416,36 +1404,27 @@ impl RuntimeStatsColl {
         plan_id: i64,
         init_new_executor_stats: bool,
     ) -> Option<Arc<BasicRuntimeStats>> {
-        let (stats, mut spare_basic) = {
-            let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-            if init_new_executor_stats {
-                let root = inner.get_or_insert_root(plan_id);
-                let spare = inner.spare_basics.pop();
-                (root, spare)
-            } else {
-                (inner.get_root(plan_id)?.clone(), None)
-            }
-        };
-        let mut stats = stats.lock().expect("RootRuntimeStats mutex poisoned");
-        let result = if init_new_executor_stats {
-            let basic = stats.basic.get_or_insert_with(|| {
-                spare_basic
-                    .take()
-                    .unwrap_or_else(|| Arc::new(BasicRuntimeStats::default()))
-            });
-            basic.executor_count.fetch_add(1, Ordering::SeqCst);
-            Some(Arc::clone(basic))
-        } else {
-            stats.basic.clone()
-        };
-        drop(stats);
-        if let Some(unused) = spare_basic {
-            let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-            if inner.spare_basics.len() < RuntimeStatsCollInner::INLINE_ROOT_LIMIT {
-                inner.spare_basics.push(unused);
-            }
+        // The root is locked under the collector, as every reader of both does.
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        let inner = &mut *inner;
+        if !init_new_executor_stats {
+            let root = inner.get_root(plan_id)?.lock().expect("RootRuntimeStats mutex poisoned");
+            return root.basic.clone();
         }
-        result
+        let spare = inner.spare_basics.pop();
+        let mut root =
+            inner.get_or_insert_root(plan_id).lock().expect("RootRuntimeStats mutex poisoned");
+        let kept = root.basic.is_some();
+        let (basic, unused) = if kept {
+            (root.basic.as_ref().expect("checked above"), spare)
+        } else {
+            (&*root.basic.insert(spare.unwrap_or_default()), None)
+        };
+        basic.executor_count.fetch_add(1, Ordering::SeqCst);
+        let basic = Arc::clone(basic);
+        drop(root);
+        inner.spare_basics.extend(unused);
+        Some(basic)
     }
 
     /// Go `RuntimeStatsColl.GetStmtCopRuntimeStats`: gets execStat for a
@@ -1466,6 +1445,7 @@ impl RuntimeStatsColl {
             .lock()
             .expect("RuntimeStatsColl mutex poisoned")
             .get_or_insert_root(plan_id)
+            .clone()
     }
 
     /// Go `RuntimeStatsColl.GetRootStatsIfExists`: the existing root stats,
@@ -2905,7 +2885,7 @@ pub struct RootRuntimeStatsParts {
 
 /// Creates the shared runtime-stat handle for one constructed physical
 /// executor, matching Go `RuntimeStatsColl.GetBasicRuntimeStats(id, true)`.
-pub trait ExecutorRuntimeStatsSource: Send + Sync {
+pub trait ExecutorRuntimeStatsSource: std::any::Any + Send + Sync {
     /// Registers one executor for `plan_id` and returns its shared counters.
     fn for_executor(&self, plan_id: i64) -> Option<Arc<dyn ExecutorRuntimeStats>>;
 

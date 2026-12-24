@@ -256,6 +256,38 @@ pub struct SnapshotReadOptions {
     pub runtime_stats: Option<SnapshotRuntimeStatsHandle>,
 }
 
+impl SnapshotReadOptions {
+    /// Whether both read by the same rules. The handles a statement brings
+    /// of its own (its interceptor, KV context and reader's statistics) are
+    /// not rules: they differ between statements that read alike.
+    #[must_use]
+    pub fn same_rules(&self, other: &Self) -> bool {
+        let Self {
+            rpc_interceptor: _,
+            is_staleness,
+            rc_check_ts,
+            weak_consistency,
+            replica_read,
+            read_replica_scope,
+            read_timeout_ms,
+            resource_group_name,
+            busy_threshold_ns,
+            adaptive,
+            kv_context: _,
+            runtime_stats: _,
+        } = self;
+        *is_staleness == other.is_staleness
+            && *rc_check_ts == other.rc_check_ts
+            && *weak_consistency == other.weak_consistency
+            && *replica_read == other.replica_read
+            && *read_replica_scope == other.read_replica_scope
+            && *read_timeout_ms == other.read_timeout_ms
+            && *resource_group_name == other.resource_group_name
+            && *busy_threshold_ns == other.busy_threshold_ns
+            && *adaptive == other.adaptive
+    }
+}
+
 /// A shared client-go `txnsnapshot.SnapshotRuntimeStats`, compared by
 /// identity as Go compares the option's pointer.
 #[derive(Clone)]
@@ -325,12 +357,64 @@ impl StatementTagger for KeyspaceSqlDigestTagger {
     }
 }
 
+/// A statement's tagger with the two forms the client calls it in, built
+/// once where the tagger is: a lock, a read or a commit takes a reference to
+/// its form instead of wrapping the tagger again.
+pub struct StatementTaggers {
+    tagger: std::sync::Arc<dyn StatementTagger>,
+    /// Go `KVTxn.SetResourceGroupTagger` / `KVSnapshot.SetResourceGroupTagger`.
+    request: tikv_client::TransactionResourceGroupTagger,
+    /// Go `lockCtx.ResourceGroupTagger`.
+    lock: tikv_client::kv::ResourceGroupTagger,
+}
+
+impl StatementTaggers {
+    /// `tagger` and its client forms.
+    #[must_use]
+    pub fn shared(tagger: std::sync::Arc<dyn StatementTagger>) -> std::sync::Arc<Self> {
+        let request = {
+            let tagger = std::sync::Arc::clone(&tagger);
+            std::sync::Arc::new(move |request: &mut dyn tikv_client::tikv::Request| {
+                tagger.tag_builder().build(Some(&mut crate::ClientRequest(request)));
+            })
+        };
+        let lock = {
+            let tagger = std::sync::Arc::clone(&tagger);
+            std::sync::Arc::new(move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
+                request
+                    .mutations
+                    .first()
+                    .map_or_else(Vec::new, |mutation| tagger.pessimistic_lock_tag(&mutation.key))
+            })
+        };
+        std::sync::Arc::new(Self { tagger, request, lock })
+    }
+
+    /// Go `StatementContext.GetResourceGroupTagger`'s builder.
+    #[must_use]
+    pub fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+        self.tagger.tag_builder()
+    }
+
+    /// The tagger as a transaction's or snapshot's requests take it.
+    #[must_use]
+    pub fn for_requests(&self) -> tikv_client::TransactionResourceGroupTagger {
+        std::sync::Arc::clone(&self.request)
+    }
+
+    /// The tagger as a pessimistic lock takes it.
+    #[must_use]
+    pub fn for_locks(&self) -> tikv_client::kv::ResourceGroupTagger {
+        std::sync::Arc::clone(&self.lock)
+    }
+}
+
 /// Go `StatementContext.GetResourceGroupTagger` ([`StatementTagger`]).
-pub type StatementResourceGroupTagger = std::sync::Arc<dyn StatementTagger>;
+pub type StatementResourceGroupTagger = std::sync::Arc<StatementTaggers>;
 
 /// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`
 /// ([`StatementTagger::pessimistic_lock_tag`]).
-pub type PessimisticLockResourceGroupTagger = std::sync::Arc<dyn StatementTagger>;
+pub type PessimisticLockResourceGroupTagger = std::sync::Arc<StatementTaggers>;
 
 /// The per-statement values Go reaches a transaction or snapshot call
 /// through: the statement ctx's `util.RUDetailsCtxKey` and

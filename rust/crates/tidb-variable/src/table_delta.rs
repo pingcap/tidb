@@ -17,6 +17,7 @@
 //! accumulates the same map per session.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A transaction's deltas by table, updated on every row write: foldhash.
 pub type TableDeltas = HashMap<i64, TableDelta, foldhash::fast::RandomState>;
@@ -49,10 +50,14 @@ impl TableDelta {
     }
 }
 
+/// The deltas at one savepoint, shared until either side writes: a statement
+/// that writes no row, or never rolls back, copies nothing.
+pub type TableDeltaSavepoint = Arc<TableDeltas>;
+
 /// Go `TableDeltaMap`.
 #[derive(Default)]
 pub struct TableDeltaMap {
-    delta: Mutex<TableDeltas>,
+    delta: Mutex<Arc<TableDeltas>>,
 }
 
 impl TableDeltaMap {
@@ -63,22 +68,27 @@ impl TableDeltaMap {
 
     /// Go `TableDeltaMap.Reset`.
     pub fn reset(&self) {
-        self.delta
-            .lock()
-            .expect("table delta lock poisoned")
-            .clear();
+        let mut delta = self.delta.lock().expect("table delta lock poisoned");
+        match Arc::get_mut(&mut delta) {
+            Some(delta) => delta.clear(),
+            None => *delta = Arc::default(),
+        }
     }
 
     /// Go `TableDeltaMap.GetDeltaAndReset`.
     pub fn get_delta_and_reset(&self) -> TableDeltas {
-        std::mem::take(&mut *self.delta.lock().expect("table delta lock poisoned"))
+        let mut delta = self.delta.lock().expect("table delta lock poisoned");
+        match Arc::get_mut(&mut delta) {
+            Some(delta) => std::mem::take(delta),
+            None => Arc::unwrap_or_clone(std::mem::take(&mut *delta)),
+        }
     }
 
     /// Go `TableDeltaMap.Update`.
     pub fn update(&self, id: i64, delta: i64, count: i64) {
         debug_assert!(id > 0, "table ID should be greater than 0");
         let mut values = self.delta.lock().expect("table delta lock poisoned");
-        let item = values.entry(id).or_default();
+        let item = Arc::make_mut(&mut values).entry(id).or_default();
         item.delta = item.delta.wrapping_add(delta);
         item.count = item.count.wrapping_add(count);
     }
@@ -89,21 +99,19 @@ impl TableDeltaMap {
             return;
         }
         let mut values = self.delta.lock().expect("table delta lock poisoned");
+        let values = Arc::make_mut(&mut values);
         for (id, incoming) in incoming {
             values.entry(id).or_default().merge_from(incoming);
         }
     }
 
     /// Go `TransactionContext.GetCurrentSavepoint`'s table-delta clone.
-    pub fn snapshot(&self) -> TableDeltas {
-        self.delta
-            .lock()
-            .expect("table delta lock poisoned")
-            .clone()
+    pub fn snapshot(&self) -> TableDeltaSavepoint {
+        Arc::clone(&self.delta.lock().expect("table delta lock poisoned"))
     }
 
     /// Go `TransactionContext.RestoreBySavepoint`'s table-delta restore.
-    pub fn restore(&self, snapshot: TableDeltas) {
+    pub fn restore(&self, snapshot: TableDeltaSavepoint) {
         *self.delta.lock().expect("table delta lock poisoned") = snapshot;
     }
 }

@@ -93,7 +93,7 @@ pub struct SelectResultMetadata {
     /// Effective DistSQL concurrency.
     pub dist_sql_concurrency: u64,
     /// Coprocessor plan IDs used for runtime-stat collection.
-    pub cop_plan_ids: Vec<isize>,
+    pub cop_plan_ids: std::sync::Arc<[isize]>,
     /// Root plan ID used for runtime-stat collection.
     pub root_plan_id: Option<isize>,
 }
@@ -166,7 +166,7 @@ mod tests {
         assert_eq!(metadata.label, MPP_RESULT_LABEL);
         assert_eq!(metadata.sql_type, None);
         assert_eq!(metadata.store_type, StoreType::TiFlash);
-        assert_eq!(metadata.cop_plan_ids, vec![7]);
+        assert_eq!(*metadata.cop_plan_ids, [7]);
         assert_eq!(metadata.root_plan_id, Some(8));
     }
 
@@ -209,7 +209,7 @@ pub fn select_result_metadata(input: SelectInput) -> SelectResultMetadata {
         mem_tracker_bound: input.mem_tracker_bound,
         paging: input.paging_enabled || input.paging_size_bytes > 0,
         dist_sql_concurrency: input.dist_sql_concurrency,
-        cop_plan_ids: Vec::new(),
+        cop_plan_ids: std::sync::Arc::default(),
         root_plan_id: None,
     }
 }
@@ -218,7 +218,7 @@ pub fn select_result_metadata(input: SelectInput) -> SelectResultMetadata {
 #[must_use]
 pub fn mpp_result_metadata(
     row_len: usize,
-    cop_plan_ids: Vec<isize>,
+    cop_plan_ids: impl Into<std::sync::Arc<[isize]>>,
     root_plan_id: isize,
 ) -> SelectResultMetadata {
     SelectResultMetadata {
@@ -229,7 +229,7 @@ pub fn mpp_result_metadata(
         mem_tracker_bound: false,
         paging: false,
         dist_sql_concurrency: 0,
-        cop_plan_ids,
+        cop_plan_ids: cop_plan_ids.into(),
         root_plan_id: Some(root_plan_id),
     }
 }
@@ -238,11 +238,11 @@ pub fn mpp_result_metadata(
 #[must_use]
 pub fn select_with_runtime_stats(
     input: SelectInput,
-    cop_plan_ids: Vec<isize>,
+    cop_plan_ids: impl Into<std::sync::Arc<[isize]>>,
     root_plan_id: isize,
 ) -> SelectResultMetadata {
     let mut metadata = select_result_metadata(input);
-    metadata.cop_plan_ids = cop_plan_ids;
+    metadata.cop_plan_ids = cop_plan_ids.into();
     metadata.root_plan_id = Some(root_plan_id);
     metadata
 }
@@ -265,7 +265,7 @@ pub fn analyze_result_metadata(
         mem_tracker_bound: false,
         paging: false,
         dist_sql_concurrency: 0,
-        cop_plan_ids: Vec::new(),
+        cop_plan_ids: std::sync::Arc::default(),
         root_plan_id: None,
     }
 }
@@ -291,7 +291,7 @@ pub fn checksum_result_metadata(store_type: StoreType) -> SelectResultMetadata {
         mem_tracker_bound: false,
         paging: false,
         dist_sql_concurrency: 0,
-        cop_plan_ids: Vec::new(),
+        cop_plan_ids: std::sync::Arc::default(),
         root_plan_id: None,
     }
 }

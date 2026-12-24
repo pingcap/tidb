@@ -161,8 +161,11 @@ where
     let last_dispatch_err = Mutex::new(first_err.to_string());
     let on_dispatch = || {
         let count = redispatches.fetch_add(1, Ordering::AcqRel) + 1;
-        let last = last_dispatch_err.lock().unwrap_or_else(|e| e.into_inner());
-        log::debug!("retry-count" = count, error:% = last.as_str(); "[pd] retry async tso request");
+        if log::log_enabled!(log::Level::Debug) {
+            // Copied out: an embedder's logger may park under the lock.
+            let last = last_dispatch_err.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            log::debug!("retry-count" = count, error:% = last.as_str(); "[pd] retry async tso request");
+        }
     };
     let mut delay = UPDATE_MEMBER_BACK_OFF_BASE_TIME;
     let outcome = retry_tso(

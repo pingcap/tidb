@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
 use crate::client_socket::ClientSocket;
-use crate::packet_read_loop::PacketIo;
+use crate::packet_io::PacketIo;
 use tidb_session::domain::peer_address::PeerAddress;
 use std::sync::Arc;
 use tidb_goruntime::time::Instant;
@@ -92,6 +92,7 @@ enum PreparedCursorOpenError {
     Transport(MysqlConnectionError),
 }
 
+#[inline(never)]
 fn open_prepared_cursor<O: ConnectionPacketOutput + ?Sized>(
     result: &mut QueryResult<'_>,
     output: &mut O,
@@ -121,6 +122,7 @@ fn open_prepared_cursor<O: ConnectionPacketOutput + ?Sized>(
 /// column info, leaving every row to FETCH. `status` and `warnings` are
 /// `cc.ctx.Status()` and `cc.ctx.WarningCount()` read after the detach
 /// finished the statement.
+#[inline(never)]
 fn open_lazy_cursor<O: ConnectionPacketOutput + ?Sized>(
     source: Box<dyn tidb_session::domain::resultset_source::ResultSetSource>,
     (capacity, max_chunk_size): (usize, usize),
@@ -318,12 +320,26 @@ impl PreparedStatementRegistry {
         engine: &mut S,
         stmt: &Stmt,
     ) -> Result<(), SqlQueryError> {
-        use tidb_session::session_states::ProtocolSessionStates;
-        use tidb_sessionstates::PreparedStmtInfo;
         let effective = engine
             .migration_session()
             .and_then(|session| session.session_migration_statement(stmt).cloned());
         let stmt = effective.as_ref().unwrap_or(stmt);
+        if !matches!(stmt, Stmt::Session(_) | Stmt::Admin(_)) {
+            return Ok(());
+        }
+        self.migrate_session_states(engine, stmt)
+    }
+
+    /// [`Self::session_states_handler`] of a statement that may be `SHOW` or
+    /// `SET SESSION_STATES`.
+    #[inline(never)]
+    fn migrate_session_states<S: QuerySession>(
+        &mut self,
+        engine: &mut S,
+        stmt: &Stmt,
+    ) -> Result<(), SqlQueryError> {
+        use tidb_session::session_states::ProtocolSessionStates;
+        use tidb_sessionstates::PreparedStmtInfo;
         let is_show = matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Show(show) if show.tp == tidb_ast::ShowStmtType::SessionStates));
         if is_show {
             let mut state = ProtocolSessionStates::default();
@@ -2129,10 +2145,9 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // has been flushed does Go activate the negotiated command codec. Keep
     // that one transition here, where both read and write directions are
     // still owned together.
-    // Go `onConn`: the handshake is complete, so the connection's reader
-    // starts (`pkt.StartReadLoop`) before the connection is published: it
-    // owns the buffered command stream (below compression, after TLS can no
-    // longer consume raw bytes) and observes the client's end throughout.
+    // Go `onConn`: the handshake is complete, so the buffered command stream
+    // starts (`pkt.StartReadLoop`), below compression and after TLS can no
+    // longer consume raw bytes.
     let mut reader = PacketIo::start(reader.into_inner(), compression).map_err(MysqlConnectionError::Io)?;
     reader.set_max_allowed_packet(runtime.max_allowed_packet);
     let mut output = PacketIoWriter::new(output, compression)?;
@@ -2175,21 +2190,9 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     })
 }
 
-/// Go `BufferedReadConn.IsAlive`: what the connection's reader has seen,
-/// read from SQLKiller checkpoints on any thread. Go's `isAlive` kills only
-/// on a known-gone peer (`IsAlive() != 0` is alive).
-/// The connection's liveness callback (Go `clientConn.isConnectionAlive`).
+/// The connection's liveness callback (Go `clientConn.isConnectionAlive`),
+/// called from SQLKiller checkpoints on any thread.
 type ConnectionAliveFn = Arc<dyn Fn() -> bool + Send + Sync>;
-
-struct ConnectionAliveProbe {
-    state: Arc<crate::buffered_read_conn::ReadConnState>,
-}
-
-impl ConnectionAliveProbe {
-    fn is_alive(&self) -> bool {
-        self.state.is_alive() != 0
-    }
-}
 
 /// Clears the statement's liveness probe when the statement ends (Go's
 /// `clearConnectionAlive`).
@@ -2206,10 +2209,6 @@ impl Drop for ConnectionAliveGuard {
     }
 }
 
-/// Go `clientConn.setSQLKillerConnectionAlive`: installs the probe on the
-/// session's SQL killer, which checks it at its own execution checkpoints
-/// (`HandleSignal`, at most once a second) -- no background monitor, so a
-/// short statement pays nothing.
 /// Go `clientConn.logConnectionEvent`: the connection's login and logout,
 /// under `tidb_enable_connection_event_log`.
 fn log_connection_event<S: QuerySession>(engine: &S, connection_id: u64, remote_addr: &str, event: &str) {
@@ -2226,6 +2225,10 @@ fn log_connection_event<S: QuerySession>(engine: &S, connection_id: u64, remote_
     );
 }
 
+/// Go `clientConn.setSQLKillerConnectionAlive`: installs the probe on the
+/// session's SQL killer, which checks it at its own execution checkpoints
+/// (`HandleSignal`, at most once a second) -- no background monitor, so a
+/// short statement pays nothing.
 fn set_sql_killer_connection_alive<S: QuerySession>(
     engine: &S,
     probe: &ConnectionAliveFn,
@@ -2322,6 +2325,7 @@ fn attach_dispatch_labels<S: QuerySession>(
 
 /// Go `getLastStmtInConn.PProfLabel`. A session-less engine (the protocol
 /// tests' fakes) labels nothing.
+#[inline(never)]
 fn pprof_label<S: QuerySession>(engine: &mut S, payload: &[u8], prepared: &PreparedStatementRegistry) -> String {
     let Some((&command, data)) = payload.split_first() else {
         return String::new();
@@ -2355,6 +2359,8 @@ fn pprof_label<S: QuerySession>(engine: &mut S, payload: &[u8], prepared: &Prepa
 /// MySQL client's `select $$` probe at debug level, every other failure as a
 /// `command dispatched failed` warning carrying `errStrForLog(err)` -- the
 /// error's `Error()` text, class prefix included.
+#[cold]
+#[inline(never)]
 fn log_dispatch_failure<S: QuerySession>(
     engine: &mut S,
     connection_id: u64,
@@ -2573,8 +2579,8 @@ fn run_connection_commands<S: QuerySession>(
     // Go's `clientConn.isConnectionAlive`: one callback for the
     // connection, which each statement's probe installs.
     let connection_alive: ConnectionAliveFn = {
-        let probe = ConnectionAliveProbe { state: Arc::clone(reader.state()) };
-        Arc::new(move || probe.is_alive())
+        let liveness = reader.liveness();
+        Arc::new(move || liveness.is_alive())
     };
     let mut queries = 0_u64;
     let mut last_metrics_sql_type = "general";

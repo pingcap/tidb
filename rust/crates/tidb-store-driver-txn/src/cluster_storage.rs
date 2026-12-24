@@ -881,6 +881,10 @@ impl MutationBuffer {
     pub fn len(&self) -> usize {
         self.read_state().memdb.len()
     }
+    /// Its number of entries and the memory it retains, for the process list.
+    pub fn len_and_footprint(&self) -> (usize, u64) {
+        self.read_state().memdb.read(|buffer| (buffer.len(), buffer.memory_footprint()))
+    }
     /// Whether the authoritative native buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.read_state().memdb.is_empty()
@@ -1140,6 +1144,9 @@ pub struct SwappableSnapshot {
     /// statement that reads at two timestamps (Go
     /// `GetSnapshotWithStmtReadTS` for its non-locking readers).
     read_view: Option<Arc<SwappableSnapshot>>,
+    /// Whether this statement bound the read view: most read at one
+    /// timestamp, and their unbind leaves that slot alone.
+    read_view_bound: std::sync::atomic::AtomicBool,
 }
 
 impl SwappableSnapshot {
@@ -1153,7 +1160,7 @@ impl SwappableSnapshot {
     /// into `read_view` ([`Self::bind_read_view`]).
     #[must_use]
     pub fn with_read_view(read_view: Arc<SwappableSnapshot>) -> Self {
-        SwappableSnapshot { bound: Default::default(), read_view: Some(read_view) }
+        SwappableSnapshot { read_view: Some(read_view), ..Default::default() }
     }
 
     /// Binds the statement's read-timestamp snapshot into the read view (a
@@ -1162,6 +1169,7 @@ impl SwappableSnapshot {
     pub fn bind_read_view(&self, snapshot: Box<dyn ClusterSnapshot>) {
         if let Some(read_view) = &self.read_view {
             drop(read_view.bind(snapshot));
+            self.read_view_bound.store(true, Ordering::Release);
         }
     }
 
@@ -1187,8 +1195,11 @@ impl SwappableSnapshot {
     /// Takes the bound snapshot back, leaving the slot unbound; the read view
     /// is released with it.
     pub fn unbind(&self) -> Option<Arc<dyn ClusterSnapshot>> {
-        if let Some(read_view) = &self.read_view {
-            drop(read_view.unbind());
+        if self.read_view_bound.load(Ordering::Acquire) {
+            self.read_view_bound.store(false, Ordering::Release);
+            if let Some(read_view) = &self.read_view {
+                drop(read_view.unbind());
+            }
         }
         self.bound
             .write()
@@ -1236,6 +1247,10 @@ impl SwappableSnapshot {
 impl ClusterSnapshot for SwappableSnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.with_bound(|snapshot| snapshot.set_snapshot_read_options(options));
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.with_bound(|snapshot| snapshot.clear_snapshot_runtime_stats());
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
@@ -1330,6 +1345,10 @@ impl CommittedOnlySnapshot {
 impl ClusterSnapshot for CommittedOnlySnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.inner().set_snapshot_read_options(options);
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.inner().clear_snapshot_runtime_stats();
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
@@ -1427,6 +1446,10 @@ impl CacheTableSnapshot {
 impl ClusterSnapshot for CacheTableSnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snapshot.set_snapshot_read_options(options);
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.snapshot.clear_snapshot_runtime_stats();
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
@@ -1655,9 +1678,11 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        self.shared.snapshot
+        self.shared.snapshot.set_snapshot_read_options(options);
+    }
 
-            .set_snapshot_read_options(options);
+    fn clear_snapshot_runtime_stats(&self) {
+        self.shared.snapshot.clear_snapshot_runtime_stats();
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {

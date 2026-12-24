@@ -1532,6 +1532,15 @@ pub fn add(stmt_exec_info: &StmtExecInfo) {
     }
 }
 
+/// [`add`] for a statement whose digest the summary already has, from
+/// borrowed values. Returns `false`, with nothing recorded, when the statement
+/// needs [`add`] and its full record: a new digest or interval, or the
+/// persistent summary.
+#[must_use]
+pub fn update(fast: &crate::statement_summary::StmtExecFastUpdate<'_>) -> bool {
+    !enable_persistent() && STMT_SUMMARY_BY_DIGEST_MAP.update_statement(fast)
+}
+
 /// Go `Enabled`.
 pub fn enabled() -> bool {
     if enable_persistent() {

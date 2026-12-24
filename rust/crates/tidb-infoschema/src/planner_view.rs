@@ -325,7 +325,7 @@ struct LazyEntry {
 #[derive(Debug)]
 pub(crate) struct LazyPlannerSchema {
     source: infoschema_v2::InfoSchemaV2,
-    entries: infoschema_v2::BorrowCache<LazyEntry>,
+    entries: infoschema_v2::BorrowCache<CatalogTableKey, LazyEntry>,
     /// How many tables `entries` has converted.
     pub(crate) converted: std::sync::atomic::AtomicUsize,
 }
@@ -951,8 +951,8 @@ impl SessionExtendedInfoSchema {
     /// Snapshots the latest-domain metadata read by Go
     /// `planner/util/domainmisc.GetLatestIndexInfo`.
     #[must_use]
-    pub fn latest_index_schema(&self) -> Arc<crate::table_source::LatestIndexSchema> {
-        Arc::clone(self.schema.latest_index_schema.get_or_init(|| {
+    pub fn latest_index_schema(&self) -> &Arc<crate::table_source::LatestIndexSchema> {
+        self.schema.latest_index_schema.get_or_init(|| {
             let mut table_indexes = std::collections::BTreeMap::new();
             for database in self.schema.databases.values() {
                 for entry in database.tables.values() {
@@ -978,7 +978,7 @@ impl SessionExtendedInfoSchema {
                     })
                     .collect(),
             })
-        }))
+        })
     }
 }
 

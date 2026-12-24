@@ -26,6 +26,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_codec::{COMPACT_BYTES_FLAG, NIL_FLAG, VARINT_FLAG};
 use tidb_datatype::{EvalType, FieldTypeCode, RuntimeCollator};
 use tidb_driver_error::ExecError;
+use tidb_executor_aggfuncs::agg_func::AggPartialResultMapper;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::go_runtime::{go_64_next_slice_capacity_for_element, GoSliceElementLayout};
@@ -56,31 +57,134 @@ pub(crate) fn recover_hash_agg(output: &tidb_goruntime::chan::Sender<AfFinalResu
     }
 }
 
-/// Go's `[][]byte` group keys, with the capacities Go's appends leave.
+/// Go `partialOutputChs`: the mappers the partial workers hand to the final
+/// ones. The final workers start when every partial worker has ended, so
+/// nobody waits for a mapper: a list for all of them, not a channel each.
+#[derive(Default)]
+pub(crate) struct ShuffledMappers(std::sync::Mutex<Vec<Vec<AggPartialResultMapper>>>);
+
+impl ShuffledMappers {
+    /// One partial worker's mappers, one for each final worker.
+    pub(crate) fn push(&self, mappers: Vec<AggPartialResultMapper>) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(mappers);
+    }
+
+    /// Each final worker's mappers in turn, in the order they were pushed.
+    pub(crate) fn take(&self) -> impl Iterator<Item = Vec<AggPartialResultMapper>> {
+        let pushed = std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut pushed: Vec<_> = pushed.into_iter().map(Vec::into_iter).collect();
+        std::iter::repeat_with(move || pushed.iter_mut().filter_map(Iterator::next).collect())
+    }
+}
+
+/// Go's `[][]byte` group keys, with the capacities Go's appends leave. The
+/// keys of a chunk are one buffer, not one allocation a row: a group that is
+/// kept copies its key.
 #[derive(Clone, Debug)]
 pub(crate) struct GroupKeys {
-    keys: Vec<Vec<u8>>,
+    encoded: KeyBuffer,
+    /// The keys as they were before the item being encoded.
+    prefixes: KeyBuffer,
+    /// Go `cap(groupKey[i])`, kept from chunk to chunk.
     key_caps: Vec<usize>,
-    /// Go `len(groupKey)`.
-    len: usize,
     /// Go `cap(groupKey)`.
     cap: usize,
+}
+
+/// Byte strings back to back.
+#[derive(Clone, Debug, Default)]
+struct KeyBuffer {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl KeyBuffer {
+    fn start(&self, i: usize) -> usize {
+        i.checked_sub(1).map_or(0, |previous| self.ends[previous])
+    }
+
+    fn get(&self, i: usize) -> &[u8] {
+        &self.bytes[self.start(i)..self.ends[i]]
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
 }
 
 impl GroupKeys {
     /// Go `getBuffer`'s `make([][]byte, 0, defaultGroupKeyCap)`.
     pub(crate) fn new() -> Self {
-        Self { keys: Vec::new(), key_caps: Vec::new(), len: 0, cap: DEFAULT_GROUP_KEY_CAP }
+        Self {
+            encoded: KeyBuffer::default(),
+            prefixes: KeyBuffer::default(),
+            key_caps: Vec::new(),
+            cap: DEFAULT_GROUP_KEY_CAP,
+        }
     }
 
     /// The `i`th key.
     pub(crate) fn key(&self, i: usize) -> &[u8] {
-        &self.keys[i]
+        self.encoded.get(i)
     }
 
     /// Go `len(groupKey)`.
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.key_caps.len()
+    }
+
+    /// Empty keys for `num_rows` rows: Go's truncation of the buffers it has
+    /// and `append(groupKey, make([]byte, 0, 10*len(groupByItems)))` for the
+    /// others.
+    fn reset(&mut self, num_rows: usize, key_cap: usize) {
+        self.key_caps.truncate(num_rows);
+        for len in self.key_caps.len()..num_rows {
+            if len + 1 > self.cap {
+                self.cap = go_64_next_slice_capacity_for_element(len + 1, self.cap, 24, GoSliceElementLayout::PointerBearing);
+            }
+        }
+        self.key_caps.resize(num_rows, key_cap);
+        self.encoded.clear();
+        self.encoded.ends.resize(num_rows, 0);
+    }
+
+    /// Appends one item's bytes to every row's key: `append` is called for
+    /// each row in turn.
+    fn append_item(&mut self, mut append: impl FnMut(usize, &mut KeyWriter<'_>) -> Result<(), ExecError>) -> Result<(), ExecError> {
+        std::mem::swap(&mut self.encoded, &mut self.prefixes);
+        self.encoded.clear();
+        for (row, cap) in self.key_caps.iter_mut().enumerate() {
+            let start = self.encoded.bytes.len();
+            self.encoded.bytes.extend_from_slice(self.prefixes.get(row));
+            append(row, &mut KeyWriter { bytes: &mut self.encoded.bytes, start, cap })?;
+            self.encoded.ends.push(self.encoded.bytes.len());
+        }
+        Ok(())
+    }
+}
+
+/// One key being appended to, at the end of its buffer.
+struct KeyWriter<'a> {
+    bytes: &'a mut Vec<u8>,
+    start: usize,
+    /// Go `cap` of the key's own slice.
+    cap: &'a mut usize,
+}
+
+impl KeyWriter<'_> {
+    /// Go `append(b, bytes...)`.
+    fn append(&mut self, bytes: &[u8]) {
+        let new_len = self.bytes.len() - self.start + bytes.len();
+        if new_len > *self.cap {
+            *self.cap = go_64_next_slice_capacity_for_element(new_len, *self.cap, 1, GoSliceElementLayout::NoPointers);
+        }
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Go `codec.reallocBytes(b, n)`: room for `n` more bytes, exactly.
+    fn realloc(&mut self, n: usize) {
+        *self.cap = (*self.cap).max(self.bytes.len() - self.start + n);
     }
 }
 
@@ -102,7 +206,7 @@ pub(crate) fn failpoint_error() -> Result<(), ExecError> {
 
 /// Go `getGroupKeyMemUsage`.
 pub(crate) fn get_group_key_mem_usage(group_key: &GroupKeys) -> i64 {
-    let keys: usize = group_key.key_caps[..group_key.len].iter().sum();
+    let keys: usize = group_key.key_caps.iter().sum();
     keys as i64 + DEF_SLICE_SIZE * group_key.cap as i64
 }
 
@@ -121,27 +225,10 @@ fn encode_varint_stack(buf: &mut [u8; 10], value: i64) -> usize {
     i + 1
 }
 
-/// Go `append(b, bytes...)`.
-fn go_append(key: &mut Vec<u8>, cap: &mut usize, bytes: &[u8]) {
-    let new_len = key.len() + bytes.len();
-    if new_len > *cap {
-        *cap = go_64_next_slice_capacity_for_element(new_len, *cap, 1, GoSliceElementLayout::NoPointers);
-    }
-    key.extend_from_slice(bytes);
-}
-
-/// Go `codec.reallocBytes(b, n)`: room for `n` more bytes, exactly.
-fn go_realloc(key: &[u8], cap: &mut usize, n: usize) {
-    let new_size = key.len() + n;
-    if *cap < new_size {
-        *cap = new_size;
-    }
-}
-
 /// Appends one item's `HashGroupKey` bytes in Go's append pieces.
-fn append_hash_group_key_pieces(key: &mut Vec<u8>, cap: &mut usize, eval_type: EvalType, encoded: &[u8]) -> Result<(), ExecError> {
+fn append_hash_group_key_pieces(key: &mut KeyWriter<'_>, eval_type: EvalType, encoded: &[u8]) -> Result<(), ExecError> {
     let (flag, rest) = encoded.split_first().ok_or_else(|| ExecError::internal("an empty group key"))?;
-    go_append(key, cap, std::slice::from_ref(flag));
+    key.append(std::slice::from_ref(flag));
     if *flag == NIL_FLAG {
         return Ok(());
     }
@@ -149,22 +236,22 @@ fn append_hash_group_key_pieces(key: &mut Vec<u8>, cap: &mut usize, eval_type: E
         // `EncodeDecimal`: precision and frac, then `WriteBin`'s bytes.
         EvalType::Decimal => {
             let (head, bin) = rest.split_at(2.min(rest.len()));
-            go_append(key, cap, head);
-            go_append(key, cap, bin);
+            key.append(head);
+            key.append(bin);
         }
         // `EncodeCompactBytes`: `reallocBytes(b, MaxVarintLen64+len(data))`,
         // then the varint length and the data.
         EvalType::String => {
             let (data_after, len) = tidb_codec::decode_varint(rest).map_err(|error| ExecError::internal(error.to_string()))?;
             let varint_len = rest.len() - data_after.len();
-            go_realloc(key, cap, 10 + len as usize);
-            go_append(key, cap, &rest[..varint_len]);
-            go_append(key, cap, data_after);
+            key.realloc(10 + len as usize);
+            key.append(&rest[..varint_len]);
+            key.append(data_after);
         }
         // `EncodeVarint` / `EncodeFloat` / `EncodeInt` / `EncodeMySQLTime`
         // append once; a JSON document's `HashValue` is appended as one
         // piece.
-        _ => go_append(key, cap, rest),
+        _ => key.append(rest),
     }
     Ok(())
 }
@@ -173,31 +260,7 @@ fn append_hash_group_key_pieces(key: &mut Vec<u8>, cap: &mut usize, eval_type: E
 /// encoded one item (one column) at a time.
 pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut GroupKeys, group_by_items: &[Expression]) -> Result<(), ExecError> {
     let num_rows = input.num_rows();
-    let avl_group_key_len = group_key.len.min(num_rows);
-    for i in 0..avl_group_key_len {
-        group_key.keys[i].clear();
-    }
-    if num_rows > group_key.keys.len() {
-        let add = num_rows - group_key.keys.len();
-        group_key.keys.reserve(add);
-        group_key.key_caps.reserve(add);
-    }
-    for i in avl_group_key_len..num_rows {
-        // Go `append(groupKey, make([]byte, 0, 10*len(groupByItems)))`.
-        if group_key.len + 1 > group_key.cap {
-            group_key.cap = go_64_next_slice_capacity_for_element(group_key.len + 1, group_key.cap, 24, GoSliceElementLayout::PointerBearing);
-        }
-        let key_cap = 10 * group_by_items.len();
-        if i < group_key.keys.len() {
-            group_key.keys[i].clear();
-            group_key.key_caps[i] = key_cap;
-        } else {
-            group_key.keys.push(Vec::new());
-            group_key.key_caps.push(key_cap);
-        }
-        group_key.len += 1;
-    }
-    group_key.len = num_rows;
+    group_key.reset(num_rows, 10 * group_by_items.len());
 
     let timezone = ctx.time_zone();
     let mut encoded = Vec::new();
@@ -230,12 +293,11 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         let has_nulls = col_read.null_count() > 0;
                         let borrowed_data = col_read.borrow_var_data();
                         let sel = input.sel();
-                        for row in 0..num_rows {
+                        group_key.append_item(|row, key| {
                             let phys = sel.map_or(row, |s| s[row]);
-                            let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
                             if has_nulls && col_read.is_null(phys) {
-                                go_append(key, cap, &[NIL_FLAG]);
-                                continue;
+                                key.append(&[NIL_FLAG]);
+                                return Ok(());
                             }
                             let cell_guard;
                             let cell_bytes: &[u8] = if let Some(data) = borrowed_data {
@@ -247,15 +309,12 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                             let sort_key = collator.immutable_key(cell_bytes);
                             let mut varint_buf = [0u8; 10];
                             let varint_len = encode_varint_stack(&mut varint_buf, sort_key.len() as i64);
-                            let needed = 1 + varint_len + sort_key.len();
-                            if key.capacity() - key.len() < needed {
-                                key.reserve_exact(needed);
-                            }
-                            go_append(key, cap, &[COMPACT_BYTES_FLAG]);
-                            go_realloc(key, cap, 10 + sort_key.len());
-                            go_append(key, cap, &varint_buf[..varint_len]);
-                            go_append(key, cap, &sort_key);
-                        }
+                            key.append(&[COMPACT_BYTES_FLAG]);
+                            key.realloc(10 + sort_key.len());
+                            key.append(&varint_buf[..varint_len]);
+                            key.append(&sort_key);
+                            Ok(())
+                        })?;
                         continue;
                     }
                     if eval_type == EvalType::Int
@@ -273,12 +332,11 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         let has_nulls = col_read.null_count() > 0;
                         let is_unsigned = field_type.is_unsigned() && col_code != FieldTypeCode::Year;
                         let sel = input.sel();
-                        for row in 0..num_rows {
+                        group_key.append_item(|row, key| {
                             let phys = sel.map_or(row, |s| s[row]);
-                            let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
                             if has_nulls && col_read.is_null(phys) {
-                                go_append(key, cap, &[NIL_FLAG]);
-                                continue;
+                                key.append(&[NIL_FLAG]);
+                                return Ok(());
                             }
                             let int_val = if is_unsigned {
                                 col_read.get_uint64(phys) as i64
@@ -287,27 +345,23 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                             };
                             let mut varint_buf = [0u8; 10];
                             let varint_len = encode_varint_stack(&mut varint_buf, int_val);
-                            let needed = 1 + varint_len;
-                            if key.capacity() - key.len() < needed {
-                                key.reserve_exact(needed);
-                            }
-                            go_append(key, cap, &[VARINT_FLAG]);
-                            go_append(key, cap, &varint_buf[..varint_len]);
-                        }
+                            key.append(&[VARINT_FLAG]);
+                            key.append(&varint_buf[..varint_len]);
+                            Ok(())
+                        })?;
                         continue;
                     }
                 }
             }
         }
 
-        for row in 0..num_rows {
+        group_key.append_item(|row, key| {
             let value = item.eval(ctx, input.get_row(row)).map_err(ExecError::Eval)?;
             encoded.clear();
             tidb_codec::append_hash_group_key_in_timezone(&timezone, &value, &key_type, &mut encoded)
                 .map_err(|error| ExecError::internal(error.to_string()))?;
-            let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
-            append_hash_group_key_pieces(key, cap, eval_type, &encoded)?;
-        }
+            append_hash_group_key_pieces(key, eval_type, &encoded)
+        })?;
     }
     Ok(())
 }
@@ -344,6 +398,25 @@ impl WaitGroup {
         let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while *count > 0 {
             count = self.done.wait(count).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// What follows a stage of workers: every worker of the stage holds it, and
+/// the last one to let go of it runs it. Go parks a goroutine on the stage's
+/// `sync.WaitGroup` for that.
+pub(crate) struct AfterStage(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AfterStage {
+    pub(crate) fn new(next: impl FnOnce() + Send + 'static) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(std::sync::Mutex::new(Some(Box::new(next)))))
+    }
+}
+
+impl Drop for AfterStage {
+    fn drop(&mut self) {
+        if let Some(next) = self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            next();
         }
     }
 }
@@ -386,6 +459,45 @@ mod sel_fast_path_tests {
             tidb_codec::append_hash_group_key_in_timezone(&tz, &v0, &int_kt, &mut expected).unwrap();
             tidb_codec::append_hash_group_key_in_timezone(&tz, &v1, &str_kt, &mut expected).unwrap();
             assert_eq!(fast_keys.key(logical), expected.as_slice(), "mismatch at logical row {logical}");
+        }
+    }
+
+    /// The buffers of one worker, chunk after chunk: each key is its own
+    /// row's, and the capacities are the ones Go's appends leave.
+    #[test]
+    fn group_keys_are_reused_across_chunks() {
+        let int_ft = FieldType::new(FieldTypeCode::LongLong);
+        let str_ft = FieldType::new(FieldTypeCode::Varchar);
+        let items: Vec<_> = [&int_ft, &str_ft]
+            .into_iter()
+            .enumerate()
+            .map(|(index, ft)| {
+                let mut column = Column::new(index as i64 + 1, ft.clone());
+                column.index = index as _;
+                Expression::Column(column)
+            })
+            .collect();
+        let long = [b'x'; 40];
+        let mut keys = GroupKeys::new();
+        // Two items: a key starts at 20 bytes; the string piece, after three of
+        // the integer and its own flag, reserves ten
+        // bytes past its own length, exactly.
+        for (rows, caps, slices) in [(3, vec![20, 53, 20], 8), (1, vec![20], 8), (9, vec![20, 53, 20, 20, 53, 20, 20, 53, 20], 16)] {
+            let mut chk = Chunk::new(&[int_ft.clone(), str_ft.clone()], rows, rows);
+            for row in 0..rows {
+                chk.append_int64(0, row as i64);
+                chk.append_bytes(1, if row % 3 == 1 { &long } else { b"ab" });
+            }
+            get_group_key(&NoColumns, &chk, &mut keys, &items).unwrap();
+            assert_eq!(keys.len(), rows);
+            for row in 0..rows {
+                let text: &[u8] = if row % 3 == 1 { &long } else { b"ab" };
+                let mut expected = vec![VARINT_FLAG, (row * 2) as u8, COMPACT_BYTES_FLAG, (text.len() * 2) as u8];
+                expected.extend_from_slice(text);
+                assert_eq!(keys.key(row), expected, "row {row} of {rows}");
+            }
+            assert_eq!(keys.key_caps, caps);
+            assert_eq!(get_group_key_mem_usage(&keys), (caps.iter().sum::<usize>() + 24 * slices) as i64);
         }
     }
 }

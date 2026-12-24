@@ -30,11 +30,9 @@ use tidb_executor::exec_stmt_observation::{
 /// for the statement the session is about to run, with the digest it
 /// computed for them.
 pub(crate) struct PendingStatementExecDetails {
-    sql: Arc<str>,
+    source: Arc<tidb_sessionctx::StatementSource>,
     ru_details: Arc<tikv_client::RuDetails>,
     exec_details: Arc<tikv_client::util::ExecDetails>,
-    normalized: Arc<str>,
-    digest: tidb_parser::Digest,
 }
 
 
@@ -70,36 +68,7 @@ pub(crate) fn observe_statement_tables_in<'a>(
     phases: &tidb_goruntime::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
-    // Written over the previous statement's list in place: a statement on
-    // the same tables as the last one allocates nothing.
-    let mut phases = phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tables = &mut phases.tables;
-    let mut kept = 0;
-    for (db, table) in names {
-        if db.is_empty() && table.is_empty() {
-            continue;
-        }
-        // Go `GetDBTableInfo` makes an entry for a pair its map has not seen.
-        if tables[..kept].iter().any(|entry| entry.db == db && entry.table == table) {
-            continue;
-        }
-        match tables.get_mut(kept) {
-            Some(entry) => {
-                if entry.db != db {
-                    db.clone_into(&mut entry.db);
-                }
-                if entry.table != table {
-                    table.clone_into(&mut entry.table);
-                }
-            }
-            None => tables.push(tidb_stmtsummary::statement_summary::TableEntry {
-                db: db.to_owned(),
-                table: table.to_owned(),
-            }),
-        }
-        kept += 1;
-    }
-    tables.truncate(kept);
+    phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_tables(names);
 }
 
 impl Session {
@@ -124,7 +93,7 @@ impl Session {
     }
 
     pub(crate) fn record_observation_parse(&mut self, sql: &str, duration: Duration) {
-        if let Some(observation) = self.statement_observation.as_ref().filter(|o| &*o.sql == sql) {
+        if let Some(observation) = self.statement_observation.as_ref().filter(|o| &*o.source.sql == sql) {
             // run() opened the clock before parsing; do not add it twice.
             observation
                 .phases
@@ -213,11 +182,10 @@ impl Session {
 
 
 
-    /// The session's observation of the running statement: one object
-    /// for its phase boundaries and its Top SQL registration.
     /// The kept hooks let go of the ended statement's phases, so the session
     /// alone holds them and the next statement resets them in place.
     fn release_statement_hooks_phases(&mut self) {
+        self.statement_handles.release_decision_phases();
         let slot = self.statement_handles.statement_hooks.get_mut();
         match slot.as_mut().map(Arc::get_mut) {
             Some(Some(hooks)) => hooks.phases = None,
@@ -244,10 +212,7 @@ impl Session {
             if !std::ptr::eq(hooks.plan.as_ptr(), Arc::as_ptr(&self.process_plan_info)) {
                 hooks.plan = Arc::downgrade(&self.process_plan_info);
             }
-            if hooks.digest != observation.digest {
-                hooks.digest = observation.digest.clone();
-            }
-            keep_arc(&mut hooks.normalized, &observation.normalized);
+            keep_arc(&mut hooks.source, &observation.source);
             hooks.restricted_sql = self.vars.restricted_sql;
             hooks.ru_version = self.domain_ru_version();
             hooks.statement_started = observation.started;
@@ -274,8 +239,7 @@ impl Session {
                 // statement (a plan context kept for deferred rendering) must
                 // not keep it.
                 plan: Arc::downgrade(&self.process_plan_info),
-                digest: observation.digest.clone(),
-                normalized: observation.normalized.clone(),
+                source: Arc::clone(&observation.source),
                 restricted_sql: self.vars.restricted_sql,
                 statement_started: observation.started,
                 ru_details: Arc::clone(&observation.ru_details),
@@ -301,8 +265,8 @@ impl Session {
     ) -> Option<(&str, &tidb_parser::Digest)> {
         self.statement_observation
             .as_ref()
-            .filter(|observation| &*observation.sql == sql)
-            .map(|observation| (&*observation.normalized, &observation.digest))
+            .filter(|observation| &*observation.source.sql == sql)
+            .map(|observation| (&*observation.source.normalized, &observation.source.digest))
     }
 
     /// Go `vardef.EnableResourceControl.Load() && rm != nil`: the deriver of
@@ -310,7 +274,6 @@ impl Session {
     /// start time.
     fn runaway_deriver(
         &self,
-        original_sql: &Arc<str>,
         start_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<tidb_sessionctx::RunawayDeriver> {
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
@@ -327,7 +290,6 @@ impl Session {
         };
         Some(tidb_sessionctx::RunawayDeriver {
             manager,
-            original_sql: Arc::clone(original_sql),
             start_time: start_time.into(),
         })
     }
@@ -336,37 +298,19 @@ impl Session {
         if self.routed_statement_observation_depth != 0 {
             return;
         }
-        // One shared copy of the statement's text: the observation's SQL and
-        // its client-decoded text are the same string unless decoding changed
-        // it.
+        // The source and details the server's door initialized for this
+        // statement, or Go `execdetails.ContextWithInitializedExecDetails`'s
+        // fresh ones.
         let pending = self
             .pending_statement_exec_details
             .take()
-            .filter(|pending| &*pending.sql == sql);
-        let shared_sql: Arc<str> = pending.as_ref().map_or_else(|| sql.into(), |pending| Arc::clone(&pending.sql));
-        let text: Arc<str> = match self.statement_text(sql) {
-            std::borrow::Cow::Borrowed(_) => Arc::clone(&shared_sql),
-            std::borrow::Cow::Owned(decoded) => decoded.into(),
-        };
-        // The details the server's door initialized for this statement, or
-        // Go `execdetails.ContextWithInitializedExecDetails`'s fresh ones.
-        let (normalized, digest, ru_details, exec_details) = match pending {
-            Some(pending) => (
-                pending.normalized,
-                pending.digest,
-                pending.ru_details,
-                pending.exec_details,
-            ),
-            None => {
-                let (normalized, digest) = self.statement_handles.recent_digests.borrow_mut().digest(&text);
-                (
-                    normalized,
-                    digest,
-                    Arc::new(tikv_client::RuDetails::new()),
-                    Arc::default(),
-                )
-            }
-        };
+            .filter(|pending| &*pending.source.sql == sql);
+        let PendingStatementExecDetails { source, ru_details, exec_details } =
+            pending.unwrap_or_else(|| PendingStatementExecDetails {
+                source: self.statement_source(sql.into()),
+                ru_details: Arc::new(tikv_client::RuDetails::new()),
+                exec_details: Arc::default(),
+            });
         let parse = self
             .pending_observation_parse
             .take()
@@ -400,9 +344,8 @@ impl Session {
         // Go `SessionVars.StartTime`, which `DeriveChecker` receives too.
         let start_time = chrono::Utc::now();
         let runaway = tidb_sessionctx::StatementRunaway::new(
-            Arc::clone(&normalized),
-            digest.shared_str(),
-            self.runaway_deriver(&text, start_time),
+            Arc::clone(&source),
+            self.runaway_deriver(start_time),
         );
         match tidb_hack::shared::unique_mut(&mut self.statement_runaway) {
             Some(slot) => *slot = runaway,
@@ -413,11 +356,8 @@ impl Session {
         self.release_statement_hooks_phases();
         let mut spent = self.statement_handles.spent_observation.take();
         self.statement_observation = Some(StatementObservation {
-            sql: shared_sql,
-            text,
+            source,
             secure_text: None,
-            normalized,
-            digest,
             started: tidb_goruntime::time::Instant::now(),
             start_time,
             label: std::borrow::Cow::Borrowed(""),
@@ -437,14 +377,18 @@ impl Session {
             record_last_query: false,
             crucial: false,
             select_kind_select: false,
-            phases: reset_or_new(
-                spent.as_mut().map(|spent| &mut spent.phases),
-                Mutex::new(StatementPhases {
-                    parse,
-                    parse_before_start: parse,
-                    ..StatementPhases::default()
-                }),
-            ),
+            phases: {
+                let mut phases = spent.map(|spent| spent.phases).unwrap_or_default();
+                match tidb_hack::shared::unique_mut(&mut phases) {
+                    Some(slot) => slot.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).reset(parse),
+                    None => {
+                        let mut fresh = StatementPhases::default();
+                        fresh.reset(parse);
+                        phases = Arc::new(Mutex::new(fresh));
+                    }
+                }
+                phases
+            },
         });
         self.publish_statement_kv_context();
         self.attach_and_register_top_sql_info();
@@ -460,8 +404,8 @@ impl Session {
         observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sql_registered = true;
         tidb_topsql::attach_and_register_sql_info(
             tidb_cpuprofile::labels::goroutine_labels(),
-            &observation.normalized,
-            Some(&observation.digest),
+            &observation.source.normalized,
+            Some(&observation.source.digest),
             self.vars.restricted_sql,
         );
     }
@@ -479,8 +423,8 @@ impl Session {
         self.publish_kv_context(
             &observation.ru_details,
             &observation.exec_details,
-            &observation.normalized,
-            &observation.digest,
+            &observation.source.normalized,
+            &observation.source.digest,
             Some(&self.process_plan_info),
         );
     }
@@ -501,7 +445,10 @@ impl Session {
         // no SQL digest.
         // Shared: the digest is one reference, not a copy per tagger.
         let sql_digest = (!normalized.is_empty()).then_some(digest);
-        let keyspace = self.keyspace_context();
+        // A bound session keeps its domain's Arc. An unbound session reads
+        // the settings each time: wrapping them in a fresh Arc here would
+        // make every tagger lookup miss, even for identical settings.
+        let unbound = self.keyspace.is_none().then(tidb_keyspace::KeyspaceContext::unbound);
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
@@ -511,8 +458,10 @@ impl Session {
         // The ring keeps each tagger also as the KV context's handle type,
         // which the context borrows: no count is taken unless it changes.
         let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
-        let tagger: &Arc<dyn tidb_kv::StatementTagger> = {
-            const KEPT: usize = 8;
+        let (tagger, keyspace) = {
+            // More than the distinct statements an application's
+            // transaction cycles through.
+            const KEPT: usize = 16;
             let kept = &mut taggers[usize::from(plan.is_some())];
             // Each kept tagger is filed under its digest's leading bytes, so
             // a miss is decided without following the tagger's pointer.
@@ -525,26 +474,32 @@ impl Session {
             });
             let index = match kept.iter().rposition(|(kept_prefix, tagger, _)| {
                 *kept_prefix == prefix
-                    && Arc::ptr_eq(&tagger.keyspace, &keyspace)
+                    && match &self.keyspace {
+                        Some(bound) => Arc::ptr_eq(&tagger.keyspace, bound),
+                        None => Some(tagger.keyspace.as_ref()) == unbound.as_ref(),
+                    }
                     && tagger.sql_digest.as_ref() == sql_digest
                     && tagger.plan.as_ref().map(std::sync::Weak::as_ptr) == plan.map(Arc::as_ptr)
             }) {
                 Some(index) => index,
                 None => {
                     let tagger = Arc::new(SessionStatementTagger {
-                        keyspace: Arc::clone(&keyspace),
+                        keyspace: match &self.keyspace {
+                            Some(bound) => Arc::clone(bound),
+                            None => Arc::new(unbound.expect("unbound session read its keyspace settings")),
+                        },
                         sql_digest: sql_digest.cloned(),
                         plan: plan.map(Arc::downgrade),
                     });
                     if kept.len() == KEPT {
                         kept.remove(0);
                     }
-                    let shared = Arc::clone(&tagger) as Arc<dyn tidb_kv::StatementTagger>;
+                    let shared = tidb_kv::StatementTaggers::shared(Arc::clone(&tagger) as Arc<dyn tidb_kv::StatementTagger>);
                     kept.push((prefix, tagger, shared));
                     kept.len() - 1
                 }
             };
-            &kept[index].2
+            (&kept[index].2, &kept[index].1.keyspace)
         };
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
@@ -630,26 +585,33 @@ impl Session {
     /// tagged as the statement's own. The statement's observation adopts
     /// these details when it starts.
     pub fn context_with_initialized_exec_details(&mut self, sql: &str) {
-        self.context_with_initialized_exec_details_inner(&Arc::from(sql), None);
+        self.context_with_initialized_exec_details_of(self.statement_source(sql.into()));
     }
 
-    /// Like [`Self::context_with_initialized_exec_details`], reusing the
-    /// `PREPARE`-time `(NormalizedSQL, SQLDigest)` when client-charset text
-    /// matches `sql` verbatim (Go `PlanCacheStmt` / `InitSQLDigest`).
-    pub fn context_with_initialized_exec_details_with_digest(
-        &mut self,
-        sql: &Arc<str>,
-        normalized: &Arc<str>,
-        digest: &tidb_parser::Digest,
-    ) {
-        self.context_with_initialized_exec_details_inner(sql, Some((normalized, digest)));
+    /// Like [`Self::context_with_initialized_exec_details`], for a prepared
+    /// statement's PREPARE-time source (Go `PlanCacheStmt.NormalizedSQL` /
+    /// `SQLDigest`), which serves as long as this client's encoding reads the
+    /// text as it was sent.
+    pub fn context_with_initialized_exec_details_with_source(&mut self, prepared: &Arc<tidb_sessionctx::StatementSource>) {
+        let source = if *self.statement_text(&prepared.sql) == *prepared.text {
+            Arc::clone(prepared)
+        } else {
+            self.statement_source(Arc::clone(&prepared.sql))
+        };
+        self.context_with_initialized_exec_details_of(source);
     }
 
-    fn context_with_initialized_exec_details_inner(
-        &mut self,
-        sql: &Arc<str>,
-        prepared: Option<(&Arc<str>, &tidb_parser::Digest)>,
-    ) {
+    /// The source of `sql` as this session's client sent it.
+    fn statement_source(&self, sql: Arc<str>) -> Arc<tidb_sessionctx::StatementSource> {
+        let text: Arc<str> = match self.statement_text(&sql) {
+            std::borrow::Cow::Borrowed(_) => Arc::clone(&sql),
+            std::borrow::Cow::Owned(decoded) => decoded.into(),
+        };
+        let (normalized, digest) = self.statement_handles.recent_digests.borrow_mut().digest(&text);
+        Arc::new(tidb_sessionctx::StatementSource { sql, text, normalized, digest })
+    }
+
+    fn context_with_initialized_exec_details_of(&mut self, source: Arc<tidb_sessionctx::StatementSource>) {
         if self.routed_statement_observation_depth != 0 {
             return;
         }
@@ -658,21 +620,9 @@ impl Session {
         // on the test's ctx, past no server door: that ctx's
         // `util.ExecDetailsKey` value is the statement's.
         let exec_details = self.ctx_exec_details.take().unwrap_or_default();
-        let text = self.statement_text(sql);
-        let (normalized, digest) = match prepared {
-            Some((norm, dig)) if text.as_ref() == &**sql => (Arc::clone(norm), dig.clone()),
-            _ => {
-                self.statement_handles.recent_digests.borrow_mut().digest(&text)
-            }
-        };
-        self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);
-        self.pending_statement_exec_details = Some(PendingStatementExecDetails {
-            sql: Arc::clone(sql),
-            ru_details,
-            exec_details,
-            normalized,
-            digest,
-        });
+        self.publish_kv_context(&ru_details, &exec_details, &source.normalized, &source.digest, None);
+        self.pending_statement_exec_details =
+            Some(PendingStatementExecDetails { source, ru_details, exec_details });
     }
 
     /// Go testkit `context.WithValue(ctx, util.ExecDetailsKey, details)` for
@@ -684,11 +634,11 @@ impl Session {
 
     /// The digest [`Self::context_with_initialized_exec_details`] computed for
     /// the statement about to run, so its process info reuses it.
-    pub(crate) fn pending_statement_digest(&self, sql: &str) -> Option<String> {
+    pub(crate) fn pending_statement_digest(&self, sql: &str) -> Option<Arc<str>> {
         self.pending_statement_exec_details
             .as_ref()
-            .filter(|pending| &*pending.sql == sql)
-            .map(|pending| pending.digest.to_string())
+            .filter(|pending| &*pending.source.sql == sql)
+            .map(|pending| Arc::clone(pending.source.digest.shared_str()))
     }
 
     /// Go `vars.User.String()` for Top RU: `user@host`, empty with no user.
@@ -738,14 +688,16 @@ impl Session {
             if self.statement_normalized_sql.is_some() {
                 self.statement_normalized_sql = Some(normalized.clone());
             }
-            observation.sql = sql.into();
-            observation.text = text.into();
-            observation.normalized = normalized.into();
-            observation.digest = digest;
+            observation.source = Arc::new(tidb_sessionctx::StatementSource {
+                sql: sql.into(),
+                text: text.into(),
+                normalized: normalized.into(),
+                digest,
+            });
             observation.label = std::borrow::Cow::Borrowed("");
             observation.prepared = true;
             if let Some(guard) = &self.process {
-                guard.retarget_statement_digest(observation.digest.as_str());
+                guard.retarget_statement_digest(observation.source.digest.shared_str());
             }
         }
         self.publish_statement_kv_context();
@@ -781,56 +733,30 @@ impl Session {
                 && stmt.label() != "Execute"
                 && !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_))
             {
-                // SET is the administrative fast plan in Go's IsFastPlan.
-                let fast = matches!(stmt, Stmt::Session(session_stmt) if matches!(
-                    &**session_stmt,
-                    tidb_ast::SessionStmt::Set(_)
-                ));
-                let mut phases = observation
-                    .phases
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Go `observeStmtBeginForTopProfiling` over a plan with no
-                // digest or normalized text.
-                tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
-                    tidb_topsql_state::top_profiling_enabled(),
+                observe_control_statement_begin(
+                    observation,
+                    stmt,
                     &self.statement_stats,
-                    &observation.kv_exec_counter,
-                    &observation.normalized,
-                    &observation.digest,
                     self.vars.restricted_sql,
-                    phases.sql_registered,
-                    &tidb_executor::exec_stmt_observation::TopProfilingPlan {
-                        is_fast_plan: fast,
-                        normalized_plan: Arc::default(),
-                        plan_digest: Arc::default(),
-                    },
-                    &observation.ru_details,
                     user.as_deref().unwrap_or_default(),
                     ru_version,
                 );
-                phases.execution_started = true;
             }
             observation.label = std::borrow::Cow::Borrowed(stmt.label());
             if tidb_stmtsummary::v2::stmtsummary::enabled() {
                 // Go reads these off the statement node when it records the
                 // summary, after the node has been consumed.
                 if !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty() {
-                    let mut handled = stmt.clone();
-                    let _ = tidb_hint::QBHintHandler::build(&mut handled);
-                    observation.original_table_hints =
-                        tidb_hint::extract_table_hints_from_stmt_node(&handled).0;
+                    observation.original_table_hints = handled_table_hints(stmt);
                 }
-                observation.binding = match retained {
-                    Some(retained) if std::ptr::eq(retained.as_ref(), stmt) => {
-                        tidb_executor::exec_stmt_observation::StatementBinding::Deferred { stmt: Arc::clone(retained) }
-                    }
-                    _ => {
-                        let (sql, digest) =
-                            tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, &self.vars.current_db);
-                        tidb_executor::exec_stmt_observation::StatementBinding::Normalized { sql, digest }
-                    }
+                // Go normalizes through `LazyInfo` only when the summary
+                // starts a record for the digest, against the database
+                // current then: a statement not retained is kept for it.
+                let stmt = match retained {
+                    Some(retained) if std::ptr::eq(retained.as_ref(), stmt) => Arc::clone(retained),
+                    _ => Arc::new(stmt.clone()),
                 };
+                observation.binding = tidb_executor::exec_stmt_observation::StatementBinding::Deferred { stmt };
             }
             observation.prepared |= prepared;
             observation.plan_replayer_continues_capture_valid = observation.prepared
@@ -852,7 +778,7 @@ impl Session {
             observation.routed = !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_));
             // Go `getSQLForProcessInfo`: the process list shows a sensitive
             // statement's secure text once its node is known.
-            observation.secure_text = statement_secure_text(stmt, &observation.text);
+            observation.secure_text = statement_secure_text(stmt, &observation.source.text);
             if let (Some(text), Some(process)) = (&observation.secure_text, &self.process) {
                 process.redact_statement_info(text);
             }
@@ -901,10 +827,10 @@ impl Session {
                 let digest = self
                     .statement_observation
                     .as_ref()
-                    .map(|o| o.digest.to_string());
+                    .map(|o| o.source.digest.shared_str());
                 guard.record_statement_started_with_digest(
                     &self.statement_text(sql),
-                    digest.as_deref(),
+                    digest,
                     self.server_status_2_str_static(),
                 );
             }
@@ -927,18 +853,16 @@ impl Session {
         }
     }
 
-    /// Starts the outer durable scope for a binary prepared write, reusing the
-    /// `PREPARE`-time `(NormalizedSQL, SQLDigest)` without re-normalizing.
-    pub fn begin_prepared_routed_statement_observation_with_digest(
+    /// Starts the outer durable scope for a binary prepared write, with its
+    /// PREPARE-time source.
+    pub fn begin_prepared_routed_statement_observation_with_source(
         &mut self,
-        sql: &Arc<str>,
+        source: &Arc<tidb_sessionctx::StatementSource>,
         stmt: &Stmt,
         retained: Option<&Arc<Stmt>>,
-        normalized: &Arc<str>,
-        digest: &tidb_parser::Digest,
     ) {
-        self.context_with_initialized_exec_details_with_digest(sql, normalized, digest);
-        self.begin_prepared_routed_statement_observation_retained(sql, stmt, retained);
+        self.context_with_initialized_exec_details_with_source(source);
+        self.begin_prepared_routed_statement_observation_retained(&source.sql, stmt, retained);
     }
 
     /// Publishes one routed completion through the same summary/counter owner.
@@ -1218,8 +1142,8 @@ impl Session {
     /// as `CRUCIAL OPERATION`; any other goes to the general log
     /// (`logGeneralQuery`) while `tidb_general_log` is on.
     fn log_stmt(&self, observation: &StatementObservation) {
-        let schema_version = self.cluster_schema_version_now();
         if observation.crucial {
+            let schema_version = self.cluster_schema_version_now();
             let mut fields = vec![
                 tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
                 tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
@@ -1237,23 +1161,24 @@ impl Session {
                 // Go `logStmt`: `zap.String("sql", stmt.Text())`.
                 fields.push(tidb_log::Field::new(
                     "sql",
-                    tidb_log::Value::Str(observation.text.to_string()),
+                    tidb_log::Value::Str(observation.source.text.to_string()),
                 ));
             }
             fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.vars.current_user.as_deref().unwrap_or_default().to_owned())));
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
             return;
         }
-        self.log_general_query(observation, schema_version);
+        self.log_general_query(observation);
     }
 
     /// Go `logGeneralQuery`: one `GENERAL_LOG` entry per user statement.
-    fn log_general_query(&self, observation: &StatementObservation, schema_version: i64) {
+    fn log_general_query(&self, observation: &StatementObservation) {
         // Go `vardef.ProcessGeneralLog.Load()`.
         if !tidb_vardef::PROCESS_GENERAL_LOG.load(std::sync::atomic::Ordering::SeqCst) || self.vars.restricted_sql
         {
             return;
         }
+        let schema_version = self.cluster_schema_version_now();
         let mut query = tidb_variable::slow_log::query_replacer(&self.text_to_log(observation, false));
         let mode = self.redact_log_mode();
         if mode != "ON" {
@@ -1303,8 +1228,8 @@ impl Session {
         // differ from its `Text()` (a literal spelled in hex, a decoded
         // client charset).
         let mut fields = fields.to_vec();
-        let origin = tidb_hack::raw_bytes::str_to_bytes(&observation.sql);
-        if *origin != *observation.text.as_bytes() {
+        let origin = tidb_hack::raw_bytes::str_to_bytes(&observation.source.sql);
+        if *origin != *observation.source.text.as_bytes() {
             fields.push(tidb_log::Field::new(
                 "originText",
                 tidb_log::Value::Str(tidb_mysql::errors::go_quote_bytes(&origin)),
@@ -1314,6 +1239,53 @@ impl Session {
     }
 }
 
+
+/// Go `observeStmtBeginForTopProfiling` for a statement that plans nothing
+/// (`BEGIN`, `COMMIT`, `SET`): a plan with no digest or normalized text.
+#[inline(never)]
+fn observe_control_statement_begin(
+    observation: &StatementObservation,
+    stmt: &Stmt,
+    stats: &Arc<tidb_topsql_stmtstats::StatementStats>,
+    restricted_sql: bool,
+    user: &str,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
+) {
+    let mut phases = observation
+        .phases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+        tidb_topsql_state::top_profiling_enabled(),
+        stats,
+        &observation.kv_exec_counter,
+        &observation.source.normalized,
+        &observation.source.digest,
+        restricted_sql,
+        phases.sql_registered,
+        &tidb_executor::exec_stmt_observation::TopProfilingPlan {
+            // SET is the administrative fast plan in Go's IsFastPlan.
+            is_fast_plan: matches!(stmt, Stmt::Session(session)
+                if matches!(&**session, tidb_ast::SessionStmt::Set(_))),
+            normalized_plan: Arc::default(),
+            plan_digest: Arc::default(),
+        },
+        &observation.ru_details,
+        user,
+        ru_version,
+    );
+    phases.execution_started = true;
+}
+
+/// The table hints of a statement that has some, after Go `QBHintHandler`
+/// handled its query blocks'.
+#[cold]
+#[inline(never)]
+fn handled_table_hints(stmt: &Stmt) -> Vec<tidb_ast::Hint> {
+    let mut handled = stmt.clone();
+    let _ = tidb_hint::QBHintHandler::build(&mut handled);
+    tidb_hint::extract_table_hints_from_stmt_node(&handled).0
+}
 
 /// Go `recordLastQueryInfo`'s node test: `*ast.ShowStmt` other than `SHOW
 /// SESSION_STATES`, `*ast.ExecuteStmt`, or an `ast.DMLNode` (SELECT, set
@@ -1458,8 +1430,11 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         }
     }
 
-    fn observed_keyspace_name(&self) -> String {
-        self.keyspace_context().name().to_owned()
+    fn observed_keyspace_name(&self) -> std::borrow::Cow<'_, str> {
+        match &self.keyspace {
+            Some(keyspace) => std::borrow::Cow::Borrowed(keyspace.name()),
+            None => std::borrow::Cow::Owned(self.keyspace_context().name().to_owned()),
+        }
     }
 
     fn observed_connection_id(&self) -> u64 {
@@ -1566,7 +1541,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
 
     fn previous_summary_statement(
         &mut self,
-    ) -> &mut Option<(Arc<dyn tidb_variable::vars::StatementText>, tidb_parser::Digest)> {
+    ) -> &mut Option<Arc<tidb_executor::exec_stmt_observation::StatementLogText>> {
         &mut self.previous_summary_statement
     }
 
@@ -1643,8 +1618,7 @@ pub(crate) struct SessionStatementHooks {
     stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     plan: std::sync::Weak<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
-    digest: tidb_parser::Digest,
-    normalized: Arc<str>,
+    source: Arc<tidb_sessionctx::StatementSource>,
     restricted_sql: bool,
     statement_started: tidb_goruntime::time::Instant,
     ru_details: Arc<tikv_client::RuDetails>,
@@ -1715,16 +1689,16 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             }
             tidb_executor::exec_stmt_observation::TopProfilingPlan {
                 is_fast_plan: plan.is_fast_plan,
-                normalized_plan: if top_profiling { Arc::clone(&plan.normalized_plan) } else { tidb_hack::shared::empty_str() },
-                plan_digest: Arc::clone(&plan.plan_digest),
+                normalized_plan: if top_profiling { Arc::clone(&plan.facts().normalized_plan) } else { tidb_hack::shared::empty_str() },
+                plan_digest: Arc::clone(&plan.facts().plan_digest),
             }
         };
         tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
             top_profiling,
             &self.stats,
             &self.kv_exec_counter,
-            &self.normalized,
-            &self.digest,
+            &self.source.normalized,
+            &self.source.digest,
             self.restricted_sql,
             phases.sql_registered,
             &plan,
@@ -1747,8 +1721,8 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             return;
         }
         tidb_topsql::register_sql(
-            &self.normalized,
-            (!self.normalized.is_empty()).then_some(&self.digest),
+            &self.source.normalized,
+            (!self.source.normalized.is_empty()).then_some(&self.source.digest),
             self.restricted_sql,
         );
         let Some(plan) = self.plan.upgrade() else {
@@ -1756,7 +1730,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
         };
         let (normalized_plan, plan_digest) = {
             let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (plan.normalized_plan.clone(), plan.plan_digest.clone())
+            (plan.facts().normalized_plan.clone(), plan.facts().plan_digest.clone())
         };
         if !normalized_plan.is_empty() {
             tidb_topsql::register_plan(
@@ -1789,7 +1763,7 @@ impl SessionStatementTagger {
     fn plan_digest(&self, buf: &mut [u8; 64]) -> usize {
         self.plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
             let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.plan_digest, buf)
+            tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.facts().plan_digest, buf)
         })
     }
 }

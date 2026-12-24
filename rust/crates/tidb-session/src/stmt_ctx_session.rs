@@ -111,12 +111,13 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::is_isolation(self, isolation)
     }
 
-    fn domain_latest_index_schema(
+    fn read_domain_latest_index_schema(
         &self,
-    ) -> Option<std::sync::Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
+        read: &mut dyn FnMut(Option<&std::sync::Arc<tidb_infoschema::table_source::LatestIndexSchema>>),
+    ) {
         match &self.latest_info_schema {
-            Some(source) => Some(source.latest_index_schema()),
-            None => Some(self.catalog.inner().lock().ok()?.latest_index_schema()),
+            Some(source) => source.read_latest_index_schema(&mut |schema| read(Some(schema))),
+            None => read(self.catalog.inner().lock().ok().as_ref().map(|catalog| catalog.latest_index_schema())),
         }
     }
 

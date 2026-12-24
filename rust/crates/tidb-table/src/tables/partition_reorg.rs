@@ -97,10 +97,25 @@ impl TableCommon {
     pub(crate) fn partition_index_sets(
         &self,
         physical_id: i64,
-    ) -> (Vec<Index>, Vec<NonPublicIndex>) {
+    ) -> (std::borrow::Cow<'_, [Index]>, std::borrow::Cow<'_, [NonPublicIndex]>) {
+        use std::borrow::Cow;
         // Go's write loops (`addIndices`, `rebuildUpdateRecordIndices`,
         // `removeRowIndices`) skip `IsColumnarIndex`: the columnar replica
         // builds it, no entry is filed under the table.
+        if self.partition_reorg.is_none()
+            && !self.indexes.iter().any(|index| index.read().is_columnar_index())
+            && !self.nonpublic_indexes.iter().any(|index| index.index.read().is_columnar_index())
+        {
+            return (Cow::Borrowed(&self.indexes), Cow::Borrowed(&self.nonpublic_indexes));
+        }
+        let (indexes, nonpublic) = self.selected_index_sets(physical_id);
+        (Cow::Owned(indexes), Cow::Owned(nonpublic))
+    }
+
+    /// [`Self::partition_index_sets`] when some index is left out.
+    #[cold]
+    #[inline(never)]
+    fn selected_index_sets(&self, physical_id: i64) -> (Vec<Index>, Vec<NonPublicIndex>) {
         let indexes = self.indexes.iter().filter(|index| !index.read().is_columnar_index());
         let nonpublic = self
             .nonpublic_indexes

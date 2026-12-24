@@ -2662,6 +2662,7 @@ fn test_inverted_index() {
             .process_plan_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .facts()
             .normalized_plan
             .clone();
         let decoded = String::from_utf8(tidb_plancodec::decode_normalized_plan(normalized.as_bytes()).unwrap()).unwrap();

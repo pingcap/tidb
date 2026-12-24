@@ -60,6 +60,7 @@ pub struct MysqlError {
     pub(crate) annotation: Option<String>,
 }
 
+// Cold constructors, as `TerrorError`'s generators are.
 impl MysqlError {
     /// Go `ErrX.Equal(err)` / `terror.ErrorEqual(err, ErrX)`: whether this
     /// failure was raised as Go's `proto` (same class and code).
@@ -70,11 +71,13 @@ impl MysqlError {
 
     /// Converts a Go terror error using its registered wire code, SQLSTATE,
     /// message, and class identity.
+    #[cold]
     pub fn from_terror(error: &TerrorError) -> Self {
         Self::from_sql_error(error.to_sql_error())
     }
 
     /// Converts a generated terror error, reusing its owned message.
+    #[cold]
     pub fn from_owned_terror(error: TerrorError) -> Self {
         Self::from_sql_error(error.into_sql_error())
     }
@@ -85,6 +88,7 @@ impl MysqlError {
     /// still the code's own (`NewErr`'s `MySQLState` lookup). Everything Go
     /// raises through a `terror.Error` must name its definition with
     /// [`Self::from_terror`] instead.
+    #[cold]
     pub fn sql_error(code: u16, message: impl Into<String>) -> Self {
         let mut state = [0u8; 5];
         state.copy_from_slice(tidb_mysql::errors::mysql_state(code).as_bytes());
@@ -94,6 +98,7 @@ impl MysqlError {
     /// A wire triple that remembers its Go identity: the form
     /// `ExecError::Killed`, statistics, transaction and variable failures
     /// carry between layers where Go passes the `error` value itself.
+    #[cold]
     pub fn from_sql_error(error: tidb_mysql::errors::SqlError) -> Self {
         let mut state = [0u8; 5];
         state.copy_from_slice(error.state.as_bytes());
@@ -126,6 +131,7 @@ impl MysqlError {
     /// outside this crate — the stored-wire-error case [`Self::with_state`]
     /// serves internally, which struct literals outside the crate cannot
     /// spell (the evaluation-origin field is crate-private by design).
+    #[cold]
     pub fn from_parts(code: u16, state: [u8; 5], message: impl Into<String>) -> Self {
         Self::with_state(code, state, message)
     }

@@ -2712,6 +2712,9 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
             self.inner.set_snapshot_read_options(options);
         }
+        fn clear_snapshot_runtime_stats(&self) {
+            self.inner.clear_snapshot_runtime_stats();
+        }
         fn point_rpc_counts(&self) -> (u64, u64) {
             self.inner.point_rpc_counts()
         }

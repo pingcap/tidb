@@ -54,7 +54,7 @@ mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
 mod dml;
 #[cfg(any(test, feature = "test-util"))]
-pub use dml::update_table_meta_builds;
+pub use dml::{insert_target_layout_builds, update_table_meta_builds};
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
 pub mod mview_delta_apply;
@@ -829,7 +829,6 @@ pub(crate) fn log_no_delay_close(close: Result<(), DriverError>) {
 /// their values, so the chunk is reused.
 fn visit_executor_rows_writing<C: ?Sized>(
     mut exec: Box<dyn Executor>,
-    types: &[FieldType],
     ctx: &crate::StmtContext,
     memory: &crate::StatementMemory,
     dml: &physical_builder::DmlExec,
@@ -841,7 +840,7 @@ fn visit_executor_rows_writing<C: ?Sized>(
         dml.next(|| {
             let max_chunk_size = dml.max_chunk_size;
             let mut req =
-                new_dml_child_chunk(dml.alloc_pool.as_ref(), types, max_chunk_size, exec.init_cap());
+                new_dml_child_chunk(dml.alloc_pool.as_ref(), exec.ret_field_types(), max_chunk_size, exec.init_cap());
             let mut mem_usage_of_chk = 0;
             loop {
                 dml.mem_tracker.consume_checked(-mem_usage_of_chk)?;
@@ -851,6 +850,7 @@ fn visit_executor_rows_writing<C: ?Sized>(
                 }
                 mem_usage_of_chk = req.memory_usage();
                 dml.mem_tracker.consume_checked(mem_usage_of_chk)?;
+                let types = exec.ret_field_types();
                 for r in 0..req.num_rows() {
                     // The row as datums and as the child's chunk row, which
                     // Go's write executors evaluate their expressions over.

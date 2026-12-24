@@ -3471,7 +3471,7 @@ pub fn normalize_flat_plan(
     if walk.output.is_empty() {
         return (std::sync::Arc::from(""), std::sync::Arc::from(""));
     }
-    let digest = tidb_parser::digest_normalized(&walk.output).shared_str();
+    let digest = tidb_parser::digest_normalized(&walk.output).shared_str().clone();
     (walk.output.into(), digest)
 }
 

@@ -89,6 +89,29 @@ pub(crate) fn materialize_generated_for_write_selected(
     if row.len() < columns.len() {
         *row = table.stored_row(std::mem::take(row));
     }
+    use tidb_table::generated_column::GeneratedColumnSlot as _;
+    let nothing_to_generate = match (planned, listed) {
+        (None, Some(listed)) => listed.is_empty(),
+        _ => !columns.iter().any(|column| column.generation().is_some()),
+    };
+    if nothing_to_generate {
+        return Ok(());
+    }
+    generate_columns(table, row, ctx, policy, planned, listed)
+}
+
+/// [`materialize_generated_for_write_selected`] of a table with generated
+/// columns to compute; most writes have none.
+#[inline(never)]
+fn generate_columns(
+    table: &tidb_table::tables::TableCommon,
+    row: &mut Vec<Datum>,
+    ctx: &crate::StmtContext,
+    policy: GeneratedWrite,
+    planned: Option<&[Option<Expression>]>,
+    listed: Option<&[usize]>,
+) -> Result<(), DriverError> {
+    let columns = table.columns();
     let convert = |column: &tidb_table::column::Column, value| {
         let mut value = match policy {
             GeneratedWrite::Insert { row_index, .. } => cast_value_for_column(

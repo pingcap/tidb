@@ -972,6 +972,38 @@ fn a_cached_update_shares_its_plan_with_the_process_list() {
     tk.must_query("select id, k from t order by id").check(["1 3", "2 3"]);
 }
 
+/// As a cached UPDATE: a repeated INSERT or DELETE hands the process list a
+/// reference to its prepared plan, not a copy of the plan tree.
+#[test]
+fn a_cached_insert_and_delete_share_their_plans_with_the_process_list() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    let (insert, _, _, err) = tk.prepare_stmt("insert into t values (?, ?)");
+    assert!(err.is_none());
+    let (delete, _, _, err) = tk.prepare_stmt("delete from t where id=?");
+    assert!(err.is_none());
+    for key in 1..3 {
+        let (_, err) = tk.execute_prepared_stmt(insert, &[SignedLongLong(key), SignedLongLong(key)]);
+        assert!(err.is_none());
+        let (_, err) = tk.execute_prepared_stmt(delete, &[SignedLongLong(key)]);
+        assert!(err.is_none());
+    }
+    let copies = tidb_planner_core_operator_physicalop::PhysicalPlan::deep_clone_count();
+    let (_, err) = tk.execute_prepared_stmt(insert, &[SignedLongLong(3), SignedLongLong(30)]);
+    assert!(err.is_none());
+    let inserted = tidb_planner_core_operator_physicalop::PhysicalPlan::deep_clone_count();
+    assert_eq!(inserted - copies, 0, "plan trees copied by one cached INSERT");
+    tk.must_query("select id, k from t").check(["3 30"]);
+    let copies = tidb_planner_core_operator_physicalop::PhysicalPlan::deep_clone_count();
+    let (_, err) = tk.execute_prepared_stmt(delete, &[SignedLongLong(3)]);
+    assert!(err.is_none());
+    let deleted = tidb_planner_core_operator_physicalop::PhysicalPlan::deep_clone_count();
+    assert_eq!(deleted - copies, 0, "plan trees copied by one cached DELETE");
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    tk.must_query("select id, k from t").check(Vec::<&str>::new());
+}
+
 /// Go's UPDATE reads its table's columns in place; a cached UPDATE keeps
 /// what it derives from them with the plan, rebuilt when the table changes.
 #[test]
@@ -997,6 +1029,48 @@ fn a_cached_update_derives_its_table_metadata_once() {
     assert!(err.is_none());
     assert!(tidb_executor::driver::update_table_meta_builds() > builds, "a changed table rebuilds it");
     tk.must_query("select id, k, c from t order by id").check(["1 4 7", "2 4 7"]);
+}
+
+/// Go's cached `Insert` plan keeps the columns it writes; a cached INSERT
+/// resolves its target once, and again when the table changes. The
+/// `_tidb_rowid` switch is the session's, checked every time.
+#[test]
+fn a_cached_insert_resolves_its_target_once() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    let (id, _, _, err) = tk.prepare_stmt("insert into t (k, id) values (?, ?)");
+    assert!(err.is_none());
+    for key in 1..3 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(key * 10), SignedLongLong(key)]);
+        assert!(err.is_none());
+    }
+    let builds = tidb_executor::driver::insert_target_layout_builds();
+    for key in 3..6 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(key * 10), SignedLongLong(key)]);
+        assert!(err.is_none());
+    }
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    assert_eq!(tidb_executor::driver::insert_target_layout_builds() - builds, 0, "resolved by cached INSERTs");
+    tk.must_exec("alter table t add column c int default 7 first");
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(60), SignedLongLong(6)]);
+    assert!(err.is_none());
+    assert!(tidb_executor::driver::insert_target_layout_builds() > builds, "a changed table resolves again");
+    tk.must_query("select c, id, k from t order by id")
+        .check(["7 1 10", "7 2 20", "7 3 30", "7 4 40", "7 5 50", "7 6 60"]);
+
+    tk.must_exec("create table heap (a int)");
+    tk.must_exec("set tidb_opt_write_row_id = 1");
+    let (id, _, _, err) = tk.prepare_stmt("insert into heap (_tidb_rowid, a) values (?, ?)");
+    assert!(err.is_none());
+    for key in 1..4 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(key), SignedLongLong(key)]);
+        assert!(err.is_none());
+    }
+    tk.must_exec("set tidb_opt_write_row_id = 0");
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(4), SignedLongLong(4)]);
+    assert!(err.is_some(), "the switch is off");
+    tk.must_query("select _tidb_rowid, a from heap order by a").check(["1 1", "2 2", "3 3"]);
 }
 
 /// Go keeps a cached point-get plan's executor (`PlanCacheStmt.PointGet`):

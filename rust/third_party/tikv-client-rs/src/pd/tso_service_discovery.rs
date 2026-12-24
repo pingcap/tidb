@@ -672,14 +672,21 @@ impl TsoServiceDiscovery {
         if urls.is_empty() {
             return Ok(String::new());
         }
-        let mut t = self.tso_server_discovery.lock().unwrap();
-        if t.urls.is_empty() || !equal_without_order(&t.urls, &urls) {
+        // Logged after the lock: an embedder's logger may park.
+        let (url, updated) = {
+            let mut t = self.tso_server_discovery.lock().unwrap();
+            let updated = t.urls.is_empty() || !equal_without_order(&t.urls, &urls);
+            if updated {
+                t.urls.clone_from(&urls);
+                t.select_idx = 0;
+            }
+            let url = t.urls[t.select_idx].clone();
+            t.select_idx = (t.select_idx + 1) % t.urls.len();
+            (url, updated)
+        };
+        if updated {
             log::info!("sorted-urls":serde = urls; "update tso server URLs");
-            t.urls = urls;
-            t.select_idx = 0;
         }
-        let url = t.urls[t.select_idx].clone();
-        t.select_idx = (t.select_idx + 1) % t.urls.len();
         Ok(url)
     }
 

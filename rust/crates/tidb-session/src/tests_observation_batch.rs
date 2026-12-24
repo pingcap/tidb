@@ -118,7 +118,7 @@ fn summary_execution_count(sql: &str) -> u64 {
         .map(|record| {
             let record = record.lock().unwrap();
             if record.digest == digest.as_str() {
-                record.cumulative.exec_count as u64
+                record.cumulative().exec_count as u64
             } else {
                 0
             }
@@ -620,8 +620,8 @@ fn observation_batch_tables_and_phase_times_follow_real_statement() {
         .unwrap();
     let (tables, parse, compile) = (
         record.table_names.clone(),
-        record.cumulative.sum_parse_latency,
-        record.cumulative.sum_compile_latency,
+        record.cumulative().sum_parse_latency,
+        record.cumulative().sum_compile_latency,
     );
     drop(record);
     assert_eq!(tables, "test.observation_attribution_table");
@@ -645,8 +645,8 @@ fn observation_batch_real_query_records_parse_and_compile_phases() {
         .lock()
         .unwrap();
     let (parse, compile) = (
-        record.cumulative.sum_parse_latency,
-        record.cumulative.sum_compile_latency,
+        record.cumulative().sum_parse_latency,
+        record.cumulative().sum_compile_latency,
     );
     drop(record);
     assert!(parse > std::time::Duration::ZERO);
@@ -694,7 +694,7 @@ fn observation_batch_prepared_cache_keeps_tables_and_one_execution_per_call() {
         .unwrap();
     let (tables, compile) = (
         record.table_names.clone(),
-        record.cumulative.sum_compile_latency,
+        record.cumulative().sum_compile_latency,
     );
     drop(record);
     assert_eq!(tables, "test.observation_prepared_table");
@@ -718,7 +718,7 @@ fn observation_batch_frontend_parse_is_transferred_and_not_reused() {
         .unwrap()
         .lock()
         .unwrap();
-    let parse = record.cumulative.sum_parse_latency;
+    let parse = record.cumulative().sum_parse_latency;
     drop(record);
     assert!(parse > std::time::Duration::ZERO);
     assert!(session.pending_observation_parse.is_none());
@@ -734,7 +734,7 @@ fn observation_batch_frontend_parse_is_transferred_and_not_reused() {
         .unwrap()
         .lock()
         .unwrap();
-    let parse = record.cumulative.sum_parse_latency;
+    let parse = record.cumulative().sum_parse_latency;
     drop(record);
     assert_eq!(parse, std::time::Duration::ZERO);
 }
@@ -798,8 +798,8 @@ fn observation_plan_samples(sql: &str) -> (String, String) {
         .lock()
         .unwrap();
     (
-        record.cumulative.sample_plan.clone(),
-        record.cumulative.sample_binary_plan.clone(),
+        record.cumulative().sample_plan.clone(),
+        record.cumulative().sample_binary_plan.clone(),
     )
 }
 
@@ -1383,7 +1383,7 @@ fn observation_binary_point_get_reaches_summary_and_top_sql() {
     // Go copies the cached plan's digest onto the statement and samples its
     // plan for the summary (`LazyInfo`), compile time included.
     assert!(!record.plan_digest.is_empty(), "the point plan has a digest");
-    let compile = record.cumulative.sum_compile_latency;
+    let compile = record.cumulative().sum_compile_latency;
     drop(record);
     assert!(compile > std::time::Duration::ZERO, "the point plan's compile time");
     let (encoded, binary) = observation_plan_samples(sql);
@@ -1500,7 +1500,7 @@ fn observation_batch_summary_records_the_profilers_tidb_cpu_time() {
         .unwrap()
         .lock()
         .unwrap();
-    assert_eq!(record.cumulative.sum_tidb_cpu, 7_000_000);
+    assert_eq!(record.cumulative().sum_tidb_cpu, 7_000_000);
 }
 
 /// Go `StmtCtx.PlanCacheUnqualified()` in the statement summary: an EXECUTE
@@ -1522,9 +1522,9 @@ fn observation_batch_summary_records_why_the_plan_cache_was_refused() {
         .unwrap()
         .lock()
         .unwrap();
-    assert_eq!(record.cumulative.plan_cache_unqualified_count, 1);
+    assert_eq!(record.cumulative().plan_cache_unqualified_count, 1);
     assert_eq!(
-        record.cumulative.last_plan_cache_unqualified,
+        record.cumulative().last_plan_cache_unqualified,
         "get a TableDual plan"
     );
 }
@@ -1553,8 +1553,8 @@ fn observation_batch_summary_keeps_no_refusal_reason_from_the_previous_statement
         .unwrap()
         .lock()
         .unwrap();
-    assert_eq!(record.cumulative.plan_cache_unqualified_count, 0);
-    assert_eq!(record.cumulative.last_plan_cache_unqualified, "");
+    assert_eq!(record.cumulative().plan_cache_unqualified_count, 0);
+    assert_eq!(record.cumulative().last_plan_cache_unqualified, "");
 }
 
 /// Go `exec.Next`'s `RegisterSQLAndPlanInExecForTopProfiling`: a statement

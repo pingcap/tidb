@@ -1445,6 +1445,8 @@ pub fn nanotime() -> u64 {
 
 /// [`nanotime`] from [`std::time::Instant`].
 #[cfg(not(target_arch = "aarch64"))]
+#[cold]
+#[inline(never)]
 fn instant_nanotime() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     NANOTIME_EPOCH_BIAS.saturating_add(
@@ -4254,7 +4256,7 @@ mod tests {
             let mut buffer = [0_u8; 16];
             let mut calls = 0;
             let first = fd
-                .wait_read(None, None, buffer.len(), || {
+                .wait_read(None, buffer.len(), || {
                     calls += 1;
                     (&server).read(&mut buffer)
                 })
@@ -4262,7 +4264,7 @@ mod tests {
             let first_calls = std::mem::replace(&mut calls, 0);
             sent.send(()).unwrap();
             let second = fd
-                .wait_read(None, None, buffer.len(), || {
+                .wait_read(None, buffer.len(), || {
                     calls += 1;
                     (&server).read(&mut buffer)
                 })

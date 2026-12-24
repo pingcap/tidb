@@ -201,10 +201,9 @@ pub fn broadcast(
         executors: vec![broadcast_exec],
         ..Default::default()
     };
-    let mut builder = tidb_distsql::RequestBuilder::from_context(
-        &crate::table_reader::dist_sql_context(ctx),
-    );
+    let mut builder = tidb_distsql::RequestBuilder::new();
     builder
+        .set_from_session_vars(&crate::remote_scan::dist_sql_context(ctx), Some(ctx.keys_read().counter()))
         .set_dag_request(
             crate::table_reader::executor_shapes(&dag_req),
             prost::Message::encode_to_vec(&dag_req),

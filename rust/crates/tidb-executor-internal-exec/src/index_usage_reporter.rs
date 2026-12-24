@@ -175,9 +175,6 @@ pub enum PointCommand {
 pub struct PointSnapshotStats {
     /// The snapshot's runtime statistics the point read accumulated.
     pub stats: Arc<tikv_client::SnapshotRuntimeStats>,
-    /// The reader's snapshot options without the stats, which Go's `Close`
-    /// restores (`snapshot.SetOption(kv.CollectRuntimeStats, nil)`).
-    pub options_without_stats: tidb_kv::SnapshotReadOptions,
     /// Go `SessionVars.SQLCPUUsages`.
     pub sql_cpu_usages: Option<Arc<tidb_ppcpuusage::SqlCpuUsages>>,
 }
@@ -283,7 +280,12 @@ impl PointIndexUsageExec {
 
 impl Executor for PointIndexUsageExec {
     fn open(&mut self) -> Result<(), ExecError> {
-        self.before = self.store.as_mut().map_or((0, 0), |store| store.point_rpc_counts());
+        // The reader's own statistics start at zero; only the transaction's
+        // have earlier RPCs to leave out.
+        self.before = match (&self.snapshot_stats, &self.store) {
+            (None, Some(store)) => store.point_rpc_counts(),
+            _ => (0, 0),
+        };
         self.rows = 0;
         self.reported = false;
         self.child.open()
@@ -326,7 +328,7 @@ impl Executor for PointIndexUsageExec {
 
     fn close(&mut self) -> Result<(), ExecError> {
         let result = self.child.close();
-        if let Some(snapshot) = &mut self.snapshot_stats {
+        if let Some(snapshot) = &self.snapshot_stats {
             // Go `Close`: `MergeTikvCPUTime(GetTimeDetail().ProcessTime)`,
             // then `snapshot.SetOption(kv.CollectRuntimeStats, nil)`.
             if let Some(usages) = &snapshot.sql_cpu_usages {
@@ -336,9 +338,8 @@ impl Executor for PointIndexUsageExec {
                 );
             }
             if !std::mem::replace(&mut self.snapshot_stats_released, true) {
-                // Restored once (the flag above): the saved options move out.
                 if let Some(store) = &self.store {
-                    store.set_snapshot_read_options(std::mem::take(&mut snapshot.options_without_stats));
+                    store.clear_snapshot_runtime_stats();
                 }
             }
         }

@@ -213,24 +213,14 @@ impl AdminIndexContext {
             self.client.as_ref(),
             &statement,
             crate::cop_reader::TableRead {
-                store_type: tidb_kv::store_type::StoreType::TiKv,
-                dag,
-                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges).into(),
-                partition_id_and_ranges: Vec::new(),
-                batch_cop: false,
-                schema_version: 0,
-                connection_id: tidb_exprctx::Columns::connection_id(&self.ctx).unwrap_or_default(),
-                connection_alias: self.ctx.ddl_session_alias().to_owned(),
-                start_ts,
                 keep_order: true,
-                desc: false,
-                paging: statement.paging,
-                field_types: field_types.to_vec(),
-                cop_plan_ids: Vec::new(),
-                root_plan_id: 0,
-                mem_tracker: None,
-                intermediate_output_types: Vec::new(),
-                tidb_server_id: None,
+                ..crate::cop_reader::TableRead::new(
+                    &statement,
+                    dag,
+                    tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges),
+                    start_ts,
+                    field_types.to_vec(),
+                )
             },
         )
         .map_err(|error| ExecError::Internal(error.into()))

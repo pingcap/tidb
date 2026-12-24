@@ -276,7 +276,7 @@ pub(crate) fn request_source_allows_txn_file(
     request_source: &RequestSource,
     whitelist: &[String],
 ) -> bool {
-    !request_source.internal || whitelist.contains(&request_source.source_type)
+    !request_source.internal || whitelist.iter().any(|allowed| *allowed == request_source.source_type)
 }
 
 /// Returns whether the source is admitted by the current txn-file whitelist.
@@ -652,7 +652,7 @@ mod tests {
             (
                 RequestSource {
                     internal: true,
-                    source_type: "ddl_modify_column".to_owned(),
+                    source_type: "ddl_modify_column".into(),
                     explicit_source_type: String::new(),
                 },
                 vec!["ddl_modify_column".to_owned()],
@@ -661,7 +661,7 @@ mod tests {
             (
                 RequestSource {
                     internal: true,
-                    source_type: "ddl_modify_column".to_owned(),
+                    source_type: "ddl_modify_column".into(),
                     explicit_source_type: String::new(),
                 },
                 vec![
@@ -673,7 +673,7 @@ mod tests {
             (
                 RequestSource {
                     internal: true,
-                    source_type: "ddl_modify_column".to_owned(),
+                    source_type: "ddl_modify_column".into(),
                     explicit_source_type: String::new(),
                 },
                 Vec::new(),
@@ -682,7 +682,7 @@ mod tests {
             (
                 RequestSource {
                     internal: true,
-                    source_type: "ddl_modify_column".to_owned(),
+                    source_type: "ddl_modify_column".into(),
                     explicit_source_type: String::new(),
                 },
                 vec!["ddl_alter_partition".to_owned()],

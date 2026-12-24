@@ -322,8 +322,13 @@ impl StmtSummaryByDigestEvictedElement {
 /// Go takes `addTo.Lock()`; the `&mut` receiver stands in for that lock.
 #[allow(clippy::too_many_lines)]
 pub fn add_info(add_to: &mut StmtSummaryByDigestElement, add_with: &StmtSummaryByDigestElement) {
-    let (add_to, add_with) = (&mut add_to.stats, &add_with.stats);
+    add_stats(&mut add_to.stats, &add_with.stats);
+    // `resourceGroupName` might not be inited, because this is an evicted item.
+    add_to.stats.resource_group_name = add_with.stats.resource_group_name.clone();
+}
 
+/// The sums, extremes and sets Go's `addInfo` merges.
+pub(crate) fn add_stats(add_to: &mut StmtSummaryStats, add_with: &StmtSummaryStats) {
     // user
     for user in &add_with.auth_users {
         add_to.auth_users.insert(user.clone());
@@ -502,8 +507,6 @@ pub fn add_info(add_to: &mut StmtSummaryByDigestElement, add_with: &StmtSummaryB
     add_to.sum_errors += add_with.sum_errors;
 
     add_to.ru.merge(&add_with.ru);
-    // `resourceGroupName` might not be inited, because this is an evicted item.
-    add_to.resource_group_name = add_with.resource_group_name.clone();
 }
 
 #[cfg(test)]

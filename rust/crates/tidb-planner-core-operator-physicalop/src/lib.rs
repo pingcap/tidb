@@ -3868,6 +3868,12 @@ impl ExecMemo {
         kept.downcast::<T>().ok()
     }
 
+    /// Reads the value kept, when it is a `T`, in place.
+    pub fn read<T: std::any::Any + Send + Sync, R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref()?.downcast_ref::<T>().map(read)
+    }
+
     /// Keeps `value`, replacing what was kept.
     pub fn set<T: std::any::Any + Send + Sync>(&self, value: std::sync::Arc<T>) {
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
@@ -6130,6 +6136,12 @@ impl PhysicalPlan {
     /// [`tidb_planner_core_operator_logicalop::LogicalPlan::clone_shallow`].
     #[must_use]
     pub fn clone_shallow(&self) -> Self {
+        /// Each operator's copy is its own function: a plan has a few
+        /// kinds, and one frame with every kind's fields serves none.
+        #[inline(never)]
+        fn own<T>(copy: impl FnOnce() -> T) -> crate::PlanBox<T> {
+            crate::PlanBox::new(copy())
+        }
         fn index_join_of(op: &PhysicalIndexJoin) -> PhysicalIndexJoin {
             PhysicalIndexJoin {
                 base: base_of(&op.base),
@@ -6171,18 +6183,18 @@ impl PhysicalPlan {
             }
         }
         match self {
-            Self::Selection(op) => Self::Selection(crate::PlanBox::new(PhysicalSelection {
+            Self::Selection(op) => Self::Selection(own(|| PhysicalSelection {
                 base: base_of(&op.base),
                 conditions: op.conditions.clone(),
                 from_data_source: op.from_data_source,
             })),
-            Self::Projection(op) => Self::Projection(crate::PlanBox::new(PhysicalProjection {
+            Self::Projection(op) => Self::Projection(own(|| PhysicalProjection {
                 base: base_of(&op.base),
                 exprs: op.exprs.clone(),
                 calculate_no_delay: op.calculate_no_delay,
                 avoid_column_evaluator: op.avoid_column_evaluator,
             })),
-            Self::HashJoin(op) => Self::HashJoin(crate::PlanBox::new(PhysicalHashJoin {
+            Self::HashJoin(op) => Self::HashJoin(own(|| PhysicalHashJoin {
                 base: base_of(&op.base),
                 concurrency: op.concurrency,
                 join_type: op.join_type,
@@ -6200,7 +6212,7 @@ impl PhysicalPlan {
                 store_tp: op.store_tp,
                 mpp_shuffle_join: op.mpp_shuffle_join,
             })),
-            Self::MergeJoin(op) => Self::MergeJoin(crate::PlanBox::new(PhysicalMergeJoin {
+            Self::MergeJoin(op) => Self::MergeJoin(own(|| PhysicalMergeJoin {
                 base: base_of(&op.base),
                 join_type: op.join_type,
                 left_join_keys: op.left_join_keys.clone(),
@@ -6213,17 +6225,17 @@ impl PhysicalPlan {
                 desc: op.desc,
                 compare_funcs: op.compare_funcs.clone(),
             })),
-            Self::IndexJoin(op) => Self::IndexJoin(crate::PlanBox::new(index_join_of(op))),
-            Self::IndexHashJoin(op) => Self::IndexHashJoin(crate::PlanBox::new(PhysicalIndexHashJoin {
+            Self::IndexJoin(op) => Self::IndexJoin(own(|| index_join_of(op))),
+            Self::IndexHashJoin(op) => Self::IndexHashJoin(own(|| PhysicalIndexHashJoin {
                 physical_index_join: index_join_of(&op.physical_index_join),
                 keep_outer_order: op.keep_outer_order,
             })),
-            Self::Sort(op) => Self::Sort(crate::PlanBox::new(PhysicalSort {
+            Self::Sort(op) => Self::Sort(own(|| PhysicalSort {
                 base: base_of(&op.base),
                 by_items: op.by_items.clone(),
                 is_partial_sort: op.is_partial_sort,
             })),
-            Self::Limit(op) => Self::Limit(crate::PlanBox::new(PhysicalLimit {
+            Self::Limit(op) => Self::Limit(own(|| PhysicalLimit {
                 base: base_of(&op.base),
                 partition_by: op.partition_by.clone(),
                 offset: op.offset,
@@ -6231,7 +6243,7 @@ impl PhysicalPlan {
                 prefix_col: op.prefix_col,
                 prefix_len: op.prefix_len,
             })),
-            Self::TableScan(op) => Self::TableScan(crate::PlanBox::new(PhysicalTableScan {
+            Self::TableScan(op) => Self::TableScan(own(|| PhysicalTableScan {
                 table: op.table.clone(),
                 columns: op.columns.clone(),
                 handle_idx: op.handle_idx.clone(),
@@ -6270,14 +6282,14 @@ impl PhysicalPlan {
                 prop: op.prop.clone(),
                 is_temporary: op.is_temporary,
             })),
-            Self::TableSample(op) => Self::TableSample(crate::PlanBox::new(PhysicalTableSample {
+            Self::TableSample(op) => Self::TableSample(own(|| PhysicalTableSample {
                 base: base_of(&op.base),
                 table_sample_info: op.table_sample_info.clone(),
                 table_info: op.table_info.clone(),
                 physical_table_id: op.physical_table_id,
                 desc: op.desc,
             })),
-            Self::MemTable(op) => Self::MemTable(crate::PlanBox::new(PhysicalMemTable {
+            Self::MemTable(op) => Self::MemTable(own(|| PhysicalMemTable {
                 base: base_of(&op.base),
                 db_name: op.db_name.clone(),
                 table: op.table.clone(),
@@ -6285,19 +6297,19 @@ impl PhysicalPlan {
                 query_time_range: op.query_time_range.clone(),
                 extractor: op.extractor.clone(),
             })),
-            Self::TableDual(op) => Self::TableDual(crate::PlanBox::new(PhysicalTableDual {
+            Self::TableDual(op) => Self::TableDual(own(|| PhysicalTableDual {
                 base: base_of(&op.base),
                 row_count: op.row_count,
             })),
-            Self::MaxOneRow(op) => Self::MaxOneRow(crate::PlanBox::new(PhysicalMaxOneRow {
+            Self::MaxOneRow(op) => Self::MaxOneRow(own(|| PhysicalMaxOneRow {
                 base: base_of(&op.base),
             })),
-            Self::NominalSort(op) => Self::NominalSort(crate::PlanBox::new(NominalSort {
+            Self::NominalSort(op) => Self::NominalSort(own(|| NominalSort {
                 base: base_of(&op.base),
                 by_items: op.by_items.clone(),
                 only_column: op.only_column,
             })),
-            Self::CTE(op) => Self::CTE(crate::PlanBox::new(PhysicalCTE {
+            Self::CTE(op) => Self::CTE(own(|| PhysicalCTE {
                 base: base_of(&op.base),
                 seed_plan: Box::new(op.seed_plan.deep_clone()),
                 recur_plan: op
@@ -6309,13 +6321,13 @@ impl PhysicalPlan {
                 cte_as_name: op.cte_as_name.clone(),
                 cte_name: op.cte_name.clone(),
             })),
-            Self::CTEStorage(op) => Self::CTEStorage(crate::PlanBox::new(PhysicalCTEStorage {
+            Self::CTEStorage(op) => Self::CTEStorage(own(|| PhysicalCTEStorage {
                 base: base_of(&op.base),
                 cte: op.cte.clone(),
                 cte_as_name: op.cte_as_name.clone(),
                 cte_name: op.cte_name.clone(),
             })),
-            Self::CTESink(op) => Self::CTESink(crate::PlanBox::new(PhysicalCTESink {
+            Self::CTESink(op) => Self::CTESink(own(|| PhysicalCTESink {
                 base: base_of(&op.base),
                 id_for_storage: op.id_for_storage,
                 // Go's `Clone` leaves the tasks to fragment generation.
@@ -6325,42 +6337,42 @@ impl PhysicalPlan {
                 cte_sink_num: op.cte_sink_num,
                 cte_source_num: op.cte_source_num,
             })),
-            Self::CTESource(op) => Self::CTESource(crate::PlanBox::new(PhysicalCTESource {
+            Self::CTESource(op) => Self::CTESource(own(|| PhysicalCTESource {
                 base: base_of(&op.base),
                 id_for_storage: op.id_for_storage,
                 cte_sink_num: op.cte_sink_num,
                 cte_source_num: op.cte_source_num,
             })),
-            Self::CTETable(op) => Self::CTETable(crate::PlanBox::new(PhysicalCTETable {
+            Self::CTETable(op) => Self::CTETable(own(|| PhysicalCTETable {
                 base: base_of(&op.base),
                 id_for_storage: op.id_for_storage,
             })),
-            Self::Show(op) => Self::Show(crate::PlanBox::new(PhysicalShow {
+            Self::Show(op) => Self::Show(own(|| PhysicalShow {
                 base: base_of(&op.base),
                 contents: op.contents.clone(),
                 extractor: op.extractor.clone(),
             })),
-            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(crate::PlanBox::new(PhysicalShowDDLJobs {
+            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(own(|| PhysicalShowDDLJobs {
                 base: base_of(&op.base),
                 job_number: op.job_number,
             })),
-            Self::Lock(op) => Self::Lock(crate::PlanBox::new(PhysicalLock {
+            Self::Lock(op) => Self::Lock(own(|| PhysicalLock {
                 base: base_of(&op.base),
                 lock: op.lock.clone(),
                 tbl_id2_handle: op.tbl_id2_handle.clone(),
                 tbl_id2_phys_tbl_id_col: op.tbl_id2_phys_tbl_id_col.clone(),
             })),
-            Self::UnionAll(op) => Self::UnionAll(crate::PlanBox::new(PhysicalUnionAll {
+            Self::UnionAll(op) => Self::UnionAll(own(|| PhysicalUnionAll {
                 base: base_of(&op.base),
                 mpp: op.mpp,
             })),
-            Self::Sequence(op) => Self::Sequence(crate::PlanBox::new(PhysicalSequence {
+            Self::Sequence(op) => Self::Sequence(own(|| PhysicalSequence {
                 base: base_of(&op.base),
             })),
-            Self::CalcFoundRows(op) => Self::CalcFoundRows(crate::PlanBox::new(physical_calc_found_rows::PhysicalCalcFoundRows {
+            Self::CalcFoundRows(op) => Self::CalcFoundRows(own(|| physical_calc_found_rows::PhysicalCalcFoundRows {
                 base: base_of(&op.base),
             })),
-            Self::Apply(op) => Self::Apply(crate::PlanBox::new(PhysicalApply {
+            Self::Apply(op) => Self::Apply(own(|| PhysicalApply {
                 hash_join: PhysicalHashJoin {
                     base: base_of(&op.hash_join.base),
                     concurrency: op.hash_join.concurrency,
@@ -6385,7 +6397,7 @@ impl PhysicalPlan {
                 outer_schema: op.outer_schema.clone(),
                 no_decorrelate: op.no_decorrelate,
             })),
-            Self::TableReader(op) => Self::TableReader(crate::PlanBox::new(PhysicalTableReader {
+            Self::TableReader(op) => Self::TableReader(own(|| PhysicalTableReader {
                 base: base_of(&op.base),
                 table_plan: op.table_plan.clone(),
                 store_type: op.store_type,
@@ -6395,7 +6407,7 @@ impl PhysicalPlan {
                 table_scan_and_partition_infos: op.table_scan_and_partition_infos.clone(),
                 exec_memo: Default::default(),
             })),
-            Self::ExchangeSender(op) => Self::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
+            Self::ExchangeSender(op) => Self::ExchangeSender(own(|| PhysicalExchangeSender {
                 base: base_of(&op.base),
                 exchange_type: op.exchange_type,
                 hash_cols: op.hash_cols.clone(),
@@ -6405,11 +6417,11 @@ impl PhysicalPlan {
                 target_tasks: Vec::new(),
                 tasks: Vec::new(),
             })),
-            Self::ExchangeReceiver(op) => Self::ExchangeReceiver(crate::PlanBox::new(PhysicalExchangeReceiver {
+            Self::ExchangeReceiver(op) => Self::ExchangeReceiver(own(|| PhysicalExchangeReceiver {
                 base: base_of(&op.base),
                 tasks: Vec::new(),
             })),
-            Self::IndexScan(op) => Self::IndexScan(crate::PlanBox::new(PhysicalIndexScan {
+            Self::IndexScan(op) => Self::IndexScan(own(|| PhysicalIndexScan {
                 // Go `plan-cache-clone:"shallow"`.
                 used_stats_info: op.used_stats_info.clone(),
                 columns: op.columns.clone(),
@@ -6445,13 +6457,13 @@ impl PhysicalPlan {
                 pk_is_handle_col: op.pk_is_handle_col.clone(),
                 is_temporary: op.is_temporary,
             })),
-            Self::IndexReader(op) => Self::IndexReader(crate::PlanBox::new(PhysicalIndexReader {
+            Self::IndexReader(op) => Self::IndexReader(own(|| PhysicalIndexReader {
                 output_columns: op.output_columns.clone(),
                 base: base_of(&op.base),
                 index_plan: op.index_plan.clone(),
                 plan_part_info: op.plan_part_info.clone(),
             })),
-            Self::IndexLookUpReader(op) => Self::IndexLookUpReader(crate::PlanBox::new(PhysicalIndexLookUpReader {
+            Self::IndexLookUpReader(op) => Self::IndexLookUpReader(own(|| PhysicalIndexLookUpReader {
                 base: base_of(&op.base),
                 index_plan: op.index_plan.clone(),
                 table_plan: op.table_plan.clone(),
@@ -6464,11 +6476,11 @@ impl PhysicalPlan {
                 pushed_limit: op.pushed_limit,
                 plan_part_info: op.plan_part_info.clone(),
             })),
-            Self::LocalIndexLookUp(op) => Self::LocalIndexLookUp(crate::PlanBox::new(PhysicalLocalIndexLookUp {
+            Self::LocalIndexLookUp(op) => Self::LocalIndexLookUp(own(|| PhysicalLocalIndexLookUp {
                 base: base_of(&op.base),
                 index_handle_offsets: op.index_handle_offsets.clone(),
             })),
-            Self::PointGet(op) => Self::PointGet(crate::PlanBox::new(PointGetPlan {
+            Self::PointGet(op) => Self::PointGet(own(|| PointGetPlan {
                 base: base_of(&op.base),
                 table_id: op.table_id,
                 tbl_info: op.tbl_info.clone(),
@@ -6482,7 +6494,7 @@ impl PhysicalPlan {
                 masking_exprs: op.masking_exprs.clone(),
                 exec_memo: op.exec_memo.clone(),
             })),
-            Self::BatchPointGet(op) => Self::BatchPointGet(crate::PlanBox::new(BatchPointGetPlan {
+            Self::BatchPointGet(op) => Self::BatchPointGet(own(|| BatchPointGetPlan {
                 base: base_of(&op.base),
                 table_id: op.table_id,
                 index_id: op.index_id,
@@ -6498,7 +6510,7 @@ impl PhysicalPlan {
                 select_lock: op.select_lock,
                 masking_exprs: op.masking_exprs.clone(),
             })),
-            Self::IndexMergeReader(op) => Self::IndexMergeReader(crate::PlanBox::new(PhysicalIndexMergeReader {
+            Self::IndexMergeReader(op) => Self::IndexMergeReader(own(|| PhysicalIndexMergeReader {
                 base: base_of(&op.base),
                 partial_plans_raw: op.partial_plans_raw.clone(),
                 table_plan: op.table_plan.clone(),
@@ -6510,7 +6522,7 @@ impl PhysicalPlan {
                 plan_part_info: op.plan_part_info.clone(),
                 handle_cols: op.handle_cols.clone(),
             })),
-            Self::Dml(op) => Self::Dml(crate::PlanBox::new(PhysicalDmlRoot {
+            Self::Dml(op) => Self::Dml(own(|| PhysicalDmlRoot {
                 base: base_of(&op.base),
                 go_operator: op.go_operator.clone(),
                 explain_info: op.explain_info.clone(),
@@ -6528,7 +6540,7 @@ impl PhysicalPlan {
                 plan_id: op.plan_id,
                 exec_memo: ExecMemo::default(),
             })),
-            Self::TopN(op) => Self::TopN(crate::PlanBox::new(PhysicalTopN {
+            Self::TopN(op) => Self::TopN(own(|| PhysicalTopN {
                 base: base_of(&op.base),
                 by_items: op.by_items.clone(),
                 partition_by: op.partition_by.clone(),
@@ -6539,7 +6551,7 @@ impl PhysicalPlan {
                 allow_projection_push_down: op.allow_projection_push_down,
                 heavy_function_optimize: op.heavy_function_optimize,
             })),
-            Self::HashAgg(op) => Self::HashAgg(crate::PlanBox::new(PhysicalHashAgg {
+            Self::HashAgg(op) => Self::HashAgg(own(|| PhysicalHashAgg {
                 base: base_of(&op.base),
                 agg_funcs: op.agg_funcs.clone(),
                 group_by_items: op.group_by_items.clone(),
@@ -6549,17 +6561,17 @@ impl PhysicalPlan {
                 enable_3_stage_multi_distinct_agg: op.enable_3_stage_multi_distinct_agg,
                 tiflash_pre_agg_mode: op.tiflash_pre_agg_mode.clone(),
             })),
-            Self::StreamAgg(op) => Self::StreamAgg(crate::PlanBox::new(PhysicalStreamAgg {
+            Self::StreamAgg(op) => Self::StreamAgg(own(|| PhysicalStreamAgg {
                 base: base_of(&op.base),
                 agg_funcs: op.agg_funcs.clone(),
                 group_by_items: op.group_by_items.clone(),
             })),
-            Self::ShuffleReceiver(op) => Self::ShuffleReceiver(crate::PlanBox::new(PhysicalShuffleReceiverStub {
+            Self::ShuffleReceiver(op) => Self::ShuffleReceiver(own(|| PhysicalShuffleReceiverStub {
                 base: base_of(&op.base),
                 data_source: op.data_source.clone(),
                 receiver: tidb_goruntime::sync::Mutex::new(op.receiver.lock().unwrap().clone()),
             })),
-            Self::Shuffle(op) => Self::Shuffle(crate::PlanBox::new(PhysicalShuffle {
+            Self::Shuffle(op) => Self::Shuffle(own(|| PhysicalShuffle {
                 base: base_of(&op.base),
                 concurrency: op.concurrency,
                 tails: op.tails.clone(),
@@ -6567,12 +6579,12 @@ impl PhysicalPlan {
                 splitter_type: op.splitter_type,
                 by_item_arrays: op.by_item_arrays.clone(),
             })),
-            Self::UnionScan(op) => Self::UnionScan(crate::PlanBox::new(PhysicalUnionScan {
+            Self::UnionScan(op) => Self::UnionScan(own(|| PhysicalUnionScan {
                 base: base_of(&op.base),
                 conditions: op.conditions.clone(),
                 handle_cols: op.handle_cols.clone(),
             })),
-            Self::Window(op) => Self::Window(crate::PlanBox::new(PhysicalWindow {
+            Self::Window(op) => Self::Window(own(|| PhysicalWindow {
                 base: base_of(&op.base),
                 window_func_descs: op.window_func_descs.clone(),
                 partition_by: op.partition_by.clone(),
@@ -6580,7 +6592,7 @@ impl PhysicalPlan {
                 frame: op.frame.clone(),
                 store_tp: op.store_tp,
             })),
-            Self::Expand(op) => Self::Expand(crate::PlanBox::new(expand::PhysicalExpand {
+            Self::Expand(op) => Self::Expand(own(|| expand::PhysicalExpand {
                 base: base_of(&op.base),
                 grouping_id_col: op.grouping_id_col.clone(),
                 grouping_sets: op.grouping_sets.clone(),

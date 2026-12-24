@@ -229,14 +229,15 @@ impl StmtSummaryReader<'_> {
     /// Go locks `ssbd` here; the caller already holds that lock, because the
     /// digest string it filters on lives behind the same mutex.
     fn get_stmt_by_digest_cumulative_row(&self, ssbd: &StmtSummaryByDigest) -> Option<Vec<Datum>> {
-        if !self.is_authed(&ssbd.cumulative) {
+        let cumulative = ssbd.cumulative();
+        if !self.is_authed(&cumulative) {
             return None;
         }
 
         Some(
             self.column_value_factories
                 .iter()
-                .map(|factory| factory(self, None, Some(ssbd), &ssbd.cumulative))
+                .map(|factory| factory(self, None, Some(ssbd), &cumulative))
                 .collect(),
         )
     }

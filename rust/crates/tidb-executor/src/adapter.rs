@@ -62,7 +62,7 @@ pub struct SummaryGate<'a> {
 
 /// What `SummaryStmt` does for a given gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SummaryAction {
+pub enum SummaryAction<'a> {
     /// Go: summary disabled for this statement — `SetPrevStmtDigest("")` then
     /// return. Note this is the *only* skip path that clears the digest.
     ClearPrevDigestAndSkip,
@@ -78,7 +78,7 @@ pub enum SummaryAction {
         is_internal: bool,
         /// Go: the previous statement digest a `COMMIT` is attributed to;
         /// `None` for every other statement kind.
-        attributed_prev_digest: Option<String>,
+        attributed_prev_digest: Option<&'a str>,
     },
 }
 
@@ -96,7 +96,7 @@ pub fn is_internal_sql(in_restricted_sql: bool, user_name: &str, in_explain_expl
 ///
 /// Go: `ExecStmt.SummaryStmt` at `pkg/executor/adapter.go:2189`.
 #[must_use]
-pub fn decide_summary_stmt(gate: &SummaryGate<'_>) -> SummaryAction {
+pub fn decide_summary_stmt<'a>(gate: &SummaryGate<'a>) -> SummaryAction<'a> {
     let is_internal = is_internal_sql(
         gate.in_restricted_sql,
         &gate.user_name,
@@ -112,7 +112,7 @@ pub fn decide_summary_stmt(gate: &SummaryGate<'_>) -> SummaryAction {
         if gate.prev_stmt_digest.is_empty() {
             return SummaryAction::SkipCommitWithoutPrevDigest;
         }
-        Some(gate.prev_stmt_digest.to_owned())
+        Some(gate.prev_stmt_digest)
     } else {
         None
     };
@@ -226,7 +226,7 @@ mod tests {
             decide_summary_stmt(&gate),
             SummaryAction::Record {
                 is_internal: false,
-                attributed_prev_digest: Some("abc".to_owned()),
+                attributed_prev_digest: Some("abc"),
             }
         );
     }
@@ -364,7 +364,7 @@ pub trait PessimisticDmlSession {
     fn lock_txn_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome, String>>;
 
@@ -400,7 +400,7 @@ pub trait PessimisticDmlSession {
         // them in share mode after the exclusive locks, except a key this
         // transaction wrote (`moveWrittenSharedLockKeysToExclusive`).
         let mut shared_keys = Vec::new();
-        if self.foreign_key_check_in_shared_lock() {
+        if !taken.unchanged_shared.is_empty() && self.foreign_key_check_in_shared_lock() {
             let exclusive: std::collections::BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
             for key in taken.unchanged_shared {
                 if exclusive.contains(&key) {
@@ -464,7 +464,10 @@ pub trait PessimisticDmlSession {
         use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
         // Go `tryLockKeys`' `filterTemporaryTableKeys`: a temporary table's
         // rows are never locked in the store.
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(self.statement_temporary_tables(), keys);
+        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
+            self.statement_temporary_tables(),
+            keys.into_iter().map(tidb_kv::Key::from).collect::<Vec<_>>(),
+        );
         if self.statement_txn_pessimistic().is_none() {
             return Ok(PessimisticStep::Done);
         }
@@ -484,7 +487,7 @@ pub trait PessimisticDmlSession {
         };
         let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
-        let lock_result = self.lock_txn_keys(&mut lock_ctx, keys, duplicate_hints);
+        let lock_result = self.lock_txn_keys(&mut lock_ctx, &keys, duplicate_hints);
         self.publish_lock_waiting(false);
         let outcome = match lock_result {
             None => return Ok(PessimisticStep::Done),

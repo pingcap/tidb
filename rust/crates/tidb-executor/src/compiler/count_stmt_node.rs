@@ -85,7 +85,7 @@ impl StmtNodeCount {
         match &self.db_labels {
             Some(db_labels) if record_qps_by_db => {
                 for db_label in db_labels {
-                    tidb_metrics::local_series::with_sharded_series(
+                    tidb_metrics::local_series::with_series(
                         &tidb_metrics::executor::DB_STATEMENT_TOTAL,
                         &[db_label.as_str(), self.type_label],
                         |counter| counter.inc(),
@@ -94,7 +94,7 @@ impl StmtNodeCount {
             }
             Some(db_labels) => {
                 for db_label in db_labels {
-                    tidb_metrics::local_series::with_sharded_series(
+                    tidb_metrics::local_series::with_series(
                         &tidb_metrics::executor::STATEMENT_TOTAL,
                         &[db_label.as_str(), &self.resource_group, self.type_label],
                         |counter| counter.inc(),
@@ -102,7 +102,7 @@ impl StmtNodeCount {
                 }
             }
             None => {
-                tidb_metrics::local_series::with_sharded_series(
+                tidb_metrics::local_series::with_series(
                     &tidb_metrics::executor::STATEMENT_TOTAL,
                     &["", &self.resource_group, self.type_label],
                     |counter| counter.inc(),

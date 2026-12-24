@@ -149,6 +149,7 @@ impl<T> Manager<T> {
 
     /// Cancels and removes all registered entries; the manager can be reused.
     /// It does not evict them, so `on_evict` is not called.
+    #[inline(never)]
     pub fn release_all(&self) {
         let mut connections = self
             .connections

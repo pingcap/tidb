@@ -124,6 +124,29 @@ impl Collator {
         }
     }
 
+    /// The first eight bytes of `value`'s place in [`Self::compare`]'s order,
+    /// as a number: of two values with different prefixes, the one with the
+    /// smaller prefix is the smaller; equal prefixes decide nothing. Zero for
+    /// every value of a collation that does not order by the bytes.
+    #[must_use]
+    pub fn key_prefix(self, value: &[u8]) -> u64 {
+        let ordered = match self {
+            Self::DerivedBinary | Self::New(Collation::Binary | Collation::Utf8Mb40900Bin) => value,
+            Self::New(
+                Collation::AsciiBin | Collation::Latin1Bin | Collation::Utf8Bin | Collation::Utf8Mb4Bin,
+            ) => trim_trailing_spaces(value),
+            Self::New(_) => return 0,
+        };
+        match ordered.first_chunk::<8>() {
+            Some(head) => u64::from_be_bytes(*head),
+            None => {
+                let mut head = [0u8; 8];
+                head[..ordered.len()].copy_from_slice(ordered);
+                u64::from_be_bytes(head)
+            }
+        }
+    }
+
     /// Returns the source sort key.
     pub fn key(self, value: &[u8]) -> Vec<u8> {
         match self {
@@ -1377,5 +1400,42 @@ mod tests {
             Collation::Utf8GeneralCi.key_without_trim_right_space(b"a "),
             [0, 0x41, 0, 0x20]
         );
+    }
+}
+
+#[cfg(test)]
+mod key_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn different_prefixes_are_in_the_collations_order() {
+        let texts = [
+            "", " ", "a", "a ", "a\0", "a\t", "a!", "abcdefg ", "abcdefgh", "abcdefgh ", "abcdefghi", "abcdefgz", "\u{e9}", "B", "b",
+        ];
+        for (collator, by_bytes) in [
+            (Collator::DerivedBinary, true),
+            (Collator::New(Collation::Binary), true),
+            (Collator::New(Collation::Utf8Mb40900Bin), true),
+            (Collator::New(Collation::AsciiBin), true),
+            (Collator::New(Collation::Latin1Bin), true),
+            (Collator::New(Collation::Utf8Bin), true),
+            (Collator::New(Collation::Utf8Mb4Bin), true),
+            (Collator::New(Collation::Utf8Mb4GeneralCi), false),
+            (Collator::New(Collation::Utf8Mb4UnicodeCi), false),
+            (Collator::New(Collation::Utf8Mb40900AiCi), false),
+        ] {
+            let mut decided = 0;
+            for left in texts {
+                for right in texts {
+                    let (left, right) = (left.as_bytes(), right.as_bytes());
+                    let order = collator.key_prefix(left).cmp(&collator.key_prefix(right));
+                    if order != Ordering::Equal {
+                        decided += 1;
+                        assert_eq!(order, collator.compare(left, right), "{collator:?} {left:?} {right:?}");
+                    }
+                }
+            }
+            assert_eq!(decided > 150, by_bytes, "{collator:?}: {decided}");
+        }
     }
 }

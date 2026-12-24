@@ -1055,6 +1055,42 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     txn.rollback().unwrap();
 }
 
+/// A transaction's statements that read by the same rules each bring their
+/// own statistics: replacing or clearing those leaves the rules in force,
+/// and a changed rule still replaces them.
+#[test]
+fn a_statements_own_statistics_leave_the_read_rules_in_force() {
+    let store = Store::new();
+    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let (sent, recorder) = record_requests();
+    let mut txn = store.facade();
+    txn.add_rpc_interceptor(recorder);
+    let stats = [(); 3].map(|()| Arc::new(tikv_client::SnapshotRuntimeStats::default()));
+    let options = |group: &'static str, stats: &Arc<tikv_client::SnapshotRuntimeStats>| tidb_kv::SnapshotReadOptions {
+        resource_group_name: Some(group.into()),
+        runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(stats))),
+        ..Default::default()
+    };
+    let gets = || [0, 1, 2].map(|i: usize| stats[i].rpc_count(tikv_client::SnapshotRpcCommand::Get));
+    let read = |txn: &mut tidb_store_driver_txn::transaction::TikvTxn<StorePdClient>, key: &[u8]| {
+        txn.snapshot_get(key, &call).unwrap();
+        resource_group(sent.lock().unwrap().gets.last().unwrap().context.as_ref())
+    };
+
+    txn.set_snapshot_read_options(&options("one", &stats[0]));
+    assert_eq!(read(&mut txn, b"a").as_deref(), Some("one"));
+    txn.set_snapshot_read_options(&options("one", &stats[1]));
+    assert_eq!(read(&mut txn, b"b").as_deref(), Some("one"));
+    assert_eq!(gets(), [1, 1, 0]);
+    txn.clear_snapshot_runtime_stats();
+    assert_eq!(read(&mut txn, b"c").as_deref(), Some("one"));
+    assert_eq!(gets(), [1, 1, 0]);
+    txn.set_snapshot_read_options(&options("two", &stats[2]));
+    assert_eq!(read(&mut txn, b"d").as_deref(), Some("two"));
+    assert_eq!(gets(), [1, 1, 1]);
+    txn.rollback().unwrap();
+}
+
 /// `NOWAIT` fails the statement at once instead of queueing behind a live
 /// owner.
 #[test]

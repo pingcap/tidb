@@ -18,7 +18,6 @@
 
 use std::any::Any;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tidb_model::go_duration::format_go_duration;
@@ -83,39 +82,36 @@ struct AggWorkerStatSnapshot {
 /// Go `HashAggRuntimeStats` while the aggregation runs.
 #[derive(Debug, Default)]
 pub struct HashAggRuntimeStats {
-    partial_concurrency: usize,
     partial_wall_time: AtomicI64,
-    final_concurrency: usize,
     final_wall_time: AtomicI64,
-    partial_stats: Vec<Arc<AggWorkerStat>>,
-    final_stats: Vec<Arc<AggWorkerStat>>,
+    /// One for each worker, by its index (Go `PartialStats`).
+    partial_stats: Vec<AggWorkerStat>,
+    /// Go `FinalStats`.
+    final_stats: Vec<AggWorkerStat>,
 }
 
 impl HashAggRuntimeStats {
     /// Go `initRuntimeStats`.
     #[must_use]
     pub fn new(partial_concurrency: usize, final_concurrency: usize) -> Self {
+        let stats = |concurrency| std::iter::repeat_with(AggWorkerStat::default).take(concurrency).collect();
         Self {
-            partial_concurrency,
-            final_concurrency,
+            partial_stats: stats(partial_concurrency),
+            final_stats: stats(final_concurrency),
             ..Self::default()
         }
     }
 
-    /// Go `e.stats.PartialStats = append(..., w.stats)` for a new worker.
+    /// The `id`th partial worker's.
     #[must_use]
-    pub fn partial_worker(&mut self) -> Arc<AggWorkerStat> {
-        let stat = Arc::new(AggWorkerStat::default());
-        self.partial_stats.push(Arc::clone(&stat));
-        stat
+    pub fn partial_worker(&self, id: usize) -> &AggWorkerStat {
+        &self.partial_stats[id]
     }
 
-    /// Go `e.stats.FinalStats = append(..., w.stats)` for a new worker.
+    /// The `id`th final worker's.
     #[must_use]
-    pub fn final_worker(&mut self) -> Arc<AggWorkerStat> {
-        let stat = Arc::new(AggWorkerStat::default());
-        self.final_stats.push(Arc::clone(&stat));
-        stat
+    pub fn final_worker(&self, id: usize) -> &AggWorkerStat {
+        &self.final_stats[id]
     }
 
     /// Go `atomic.AddInt64(partialWallTimePtr, time.Since(partialStart))`.
@@ -133,11 +129,11 @@ impl HashAggRuntimeStats {
     /// The stats as Close registers them.
     #[must_use]
     pub fn snapshot(&self) -> HashAggRuntimeStatsSnapshot {
-        let collect = |stats: &[Arc<AggWorkerStat>]| stats.iter().map(|stat| stat.snapshot()).collect();
+        let collect = |stats: &[AggWorkerStat]| stats.iter().map(AggWorkerStat::snapshot).collect();
         HashAggRuntimeStatsSnapshot {
-            partial_concurrency: self.partial_concurrency,
+            partial_concurrency: self.partial_stats.len(),
             partial_wall_time: self.partial_wall_time.load(Ordering::Relaxed),
-            final_concurrency: self.final_concurrency,
+            final_concurrency: self.final_stats.len(),
             final_wall_time: self.final_wall_time.load(Ordering::Relaxed),
             partial_stats: collect(&self.partial_stats),
             final_stats: collect(&self.final_stats),

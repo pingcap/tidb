@@ -281,15 +281,10 @@ pub(crate) fn apply_statement_kv_context<S: PdClient>(
                 snapshot.set_exec_details(Arc::clone(exec_details));
             }
             if let Some(tagger) = &context.resource_group_tagger {
-                let tagger = Arc::clone(tagger);
-                snapshot.set_resource_group_tagger(Some(Arc::new(
-                    move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
-                    },
-                )));
+                snapshot.set_resource_group_tagger(Some(tagger.for_requests()));
             }
             if let Some(source_type) = &context.request_source_type {
-                snapshot.set_request_source_type(source_type.to_string());
+                snapshot.set_request_source_type(source_type.clone());
             }
             if let Some(name) = &context.resource_group_name {
                 snapshot.set_resource_group_name(name.clone());

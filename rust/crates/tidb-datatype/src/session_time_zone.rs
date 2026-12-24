@@ -95,28 +95,29 @@ impl SessionTimeZone {
     /// so Go takes it at `time.Now()` and so does this.
     #[must_use]
     pub fn dag_zone(&self) -> (String, i64) {
-        match self {
-            Self::Local => (
-                "System".to_owned(),
-                i64::from(Local::now().offset().fix().local_minus_utc()),
-            ),
+        let name = match self {
+            Self::Local => "System".to_owned(),
             // Go's `SystemLocation()` keeps its own name, which `Zone`
             // rewrites from `"Local"` to `"System"`; every other fixed zone
             // this session builds is the anonymous offset one.
-            Self::Fixed { name, offset_secs } => (
-                if name.starts_with(['+', '-']) {
-                    String::new()
-                } else {
-                    name.to_string()
-                },
-                i64::from(*offset_secs),
-            ),
-            Self::Named(zone) => {
-                let now = chrono::Utc::now().naive_utc();
-                let offset = zone.offset_from_utc_datetime(&now).fix().local_minus_utc();
-                (zone.name().to_owned(), i64::from(offset))
-            }
-        }
+            Self::Fixed { name, .. } if name.starts_with(['+', '-']) => String::new(),
+            Self::Fixed { name, .. } => name.to_string(),
+            Self::Named(zone) => zone.name().to_owned(),
+        };
+        (name, self.offset_now())
+    }
+
+    /// Seconds east of UTC at this moment ([`Self::dag_zone`]'s offset).
+    #[must_use]
+    pub fn offset_now(&self) -> i64 {
+        i64::from(match self {
+            Self::Local => Local::now().offset().fix().local_minus_utc(),
+            Self::Fixed { offset_secs, .. } => *offset_secs,
+            Self::Named(zone) => zone
+                .offset_from_utc_datetime(&chrono::Utc::now().naive_utc())
+                .fix()
+                .local_minus_utc(),
+        })
     }
 
     /// Whether this zone is UTC, which is what lets the storage codecs skip

@@ -58,14 +58,20 @@ impl MemArbitrator {
 
     /// Go `GetDigestProfileCache`.
     pub fn get_digest_profile_cache(&self, digest_id: u64, utime_sec: i64) -> Option<i64> {
-        let pf = self.with_digest_shard(digest_id, |shard| shard.map.lock().unwrap().get(&digest_id).cloned())?;
-        if utime_sec > pf.last_fetch_utime_sec.load(SeqCst) {
-            pf.last_fetch_utime_sec.store(utime_sec, SeqCst);
-        }
-        Some(pf.max_val.load(SeqCst))
+        // Read under the shard's lock: the profile is shared by every session
+        // that runs the digest, and a handle of it is two writes to its count.
+        self.with_digest_shard(digest_id, |shard| {
+            let map = shard.map.lock().unwrap();
+            let pf = map.get(&digest_id)?;
+            if utime_sec > pf.last_fetch_utime_sec.load(SeqCst) {
+                pf.last_fetch_utime_sec.store(utime_sec, SeqCst);
+            }
+            Some(pf.max_val.load(SeqCst))
+        })
     }
 
     /// Go `UpdateDigestProfileCache`.
+    #[inline(never)]
     pub fn update_digest_profile_cache(&self, digest_id: u64, mem_consumed: i64, utime_sec: i64) {
         let pf = self.with_digest_shard(digest_id, |shard| {
             let mut map = shard.map.lock().unwrap();

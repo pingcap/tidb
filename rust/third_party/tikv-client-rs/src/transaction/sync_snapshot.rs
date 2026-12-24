@@ -113,7 +113,7 @@ impl<PdC: PdClient> SyncSnapshot<PdC> {
         self.inner.set_request_source_internal(internal);
     }
 
-    pub fn set_request_source_type(&mut self, source_type: impl Into<String>) {
+    pub fn set_request_source_type(&mut self, source_type: impl Into<std::borrow::Cow<'static, str>>) {
         self.inner.set_request_source_type(source_type);
     }
 
