@@ -1471,6 +1471,7 @@ func (sc *StatementContext) DetachMemDiskTracker() {
 	if sc == nil {
 		return
 	}
+	sc.ReleaseRowInput()
 	if sc.MemTracker != nil {
 		sc.MemTracker.Detach()
 	}

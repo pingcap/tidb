@@ -185,7 +185,7 @@ type TransactionContext struct {
 
 // TxnCtxNeedToRestore stores transaction variables which need to be restored when rolling back to a savepoint.
 type TxnCtxNeedToRestore struct {
-	restoreRowVersions func()
+	rowVersionPos int
 	// TableDeltaMap is used in the schema validator for DDL changes in one table not to block others.
 	// It's also used in the statistics updating.
 	// Note: for the partitioned table, it stores all the partition IDs.
@@ -404,23 +404,19 @@ func (tc *TransactionContext) UpdateDeltaForTable(
 	tc.TableDeltaMap[physicalTableID] = item
 }
 
+// ObserveRowVersion uses the current transaction even when a batch replaces it mid-scan.
+func (s *SessionVars) ObserveRowVersion(key []byte, ts uint64) error {
+	return s.TxnCtx.RowVersions.Observe(key, ts)
+}
+
 // GetKeyInPessimisticLockCache returns the cached lock value and its commit timestamp, checking the current statement first.
 func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val kv.ValueEntry, ok bool) {
-	if tc.pessimisticLockCache == nil && tc.CurrentStmtPessimisticLockCache == nil {
-		return kv.ValueEntry{}, false
-	}
-	if tc.CurrentStmtPessimisticLockCache != nil {
-		val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
-		if ok {
-			tc.PessimisticCacheHit++
-			return
-		}
-	}
-	if tc.pessimisticLockCache != nil {
+	val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
+	if !ok {
 		val, ok = tc.pessimisticLockCache[string(key)]
-		if ok {
-			tc.PessimisticCacheHit++
-		}
+	}
+	if ok {
+		tc.PessimisticCacheHit++
 	}
 	return
 }
@@ -494,12 +490,12 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 	for k, v := range tc.TableDeltaMap {
 		tableDeltaMap[k] = v.Clone()
 	}
-	var restore func()
+	var rowVersionPos int
 	if tc.RowVersions != nil {
-		restore = tc.RowVersions.Checkpoint()
+		rowVersionPos = tc.RowVersions.Savepoint()
 	}
 	return TxnCtxNeedToRestore{
-		restoreRowVersions:   restore,
+		rowVersionPos:        rowVersionPos,
 		TableDeltaMap:        tableDeltaMap,
 		pessimisticLockCache: maps.Clone(tc.pessimisticLockCache),
 		CachedTables:         maps.Clone(tc.CachedTables),
@@ -509,8 +505,8 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 
 // RestoreBySavepoint restores TransactionContext to the specify savepoint.
 func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) {
-	if savepoint.restoreRowVersions != nil {
-		savepoint.restoreRowVersions()
+	if tc.RowVersions != nil {
+		tc.RowVersions.Restore(savepoint.rowVersionPos)
 	}
 	tc.TableDeltaMap = savepoint.TableDeltaMap
 	tc.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)

@@ -674,7 +674,6 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 		if rs == nil {
 			// Detaching the tracker resets SQLKiller, so preserve its error first.
 			err = NormalizeStmtCancellationError(sctx.GetSessionVars(), err)
-			sc.ReleaseRowInput()
 			sc.DetachMemDiskTracker()
 			if cteErr := resetCTEStorageMap(sctx); err == nil {
 				// Only overwrite err when it's nil.
@@ -2056,9 +2055,7 @@ func (a *ExecStmt) CloseRecordSet(txnStartTS uint64, lastErr error) {
 	failpoint.InjectCall("observeCloseRecordSetForTest", a, &lastErr)
 	a.FinishExecuteStmt(txnStartTS, lastErr, false)
 	a.logAudit()
-	sc := a.Ctx.GetSessionVars().StmtCtx
-	sc.ReleaseRowInput()
-	sc.DetachMemDiskTracker()
+	a.Ctx.GetSessionVars().StmtCtx.DetachMemDiskTracker()
 }
 
 // Clean CTE storage shared by different CTEFullScan executor within a SQL stmt.

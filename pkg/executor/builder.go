@@ -5800,10 +5800,9 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 	if err != nil {
 		return nil, err
 	}
-	e.versions = builder.inputs
-	e.addVersionColumn()
+	e.scan = builder.inputs.prepareScan(e, e.table, e.dagPB)
 	kvReq, err := reqBuilderWithRange.
-		SetDAGRequest(e.dagPB).
+		SetDAGRequest(e.scan.dag).
 		SetStartTS(startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
@@ -5821,7 +5820,7 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 	}
 	e.kvRanges = kvReq.KeyRanges.AppendSelfTo(e.kvRanges)
 	e.resultHandler = &tableResultHandler{}
-	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, e.scanTypes(), getPhysicalPlanIDs(e.plans), e.ID())
+	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, e.scan.types, getPhysicalPlanIDs(e.plans), e.ID())
 	if err != nil {
 		return nil, err
 	}
@@ -6371,13 +6370,8 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		b.err = err
 		return nil
 	}
-	if kv.EnableExpectedRowVersion && plan.TblInfo.TempTableType == model.TempTableNone {
-		e.trackRowVersion = plan.Lock || b.inputs != nil
-		if !plan.Lock {
-			e.inputs = b.inputs
-		}
-	}
-	if !e.trackRowVersion && plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+	e.recordVersion = pointVersionRecorder(b.sctx, plan.TblInfo, e.lock, b.inputs)
+	if e.recordVersion == nil && plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(plan.Schema()); err != nil {
 			b.err = err
 			return nil
@@ -6889,11 +6883,7 @@ func (b *executorBuilder) buildInput(p base.PhysicalPlan, targets map[int64][]pl
 	stream = stream && sv.StmtCtx.RowInput == nil
 	if b.inputs == nil {
 		if sv.StmtCtx.RowInput == nil {
-			// A batch boundary can replace TxnCtx without rebuilding the reader.
-			sv.StmtCtx.RowInput = &pendingVersions{
-				observe: func(key []byte, ts uint64) error { return sv.TxnCtx.RowVersions.Observe(key, ts) },
-				sc:      sv.StmtCtx,
-			}
+			sv.StmtCtx.RowInput = &pendingVersions{observe: sv.ObserveRowVersion, sc: sv.StmtCtx}
 		}
 		// Parent lookup workers may still use their targets when a cascade reuses b.
 		b.inputs = &inputVersions{

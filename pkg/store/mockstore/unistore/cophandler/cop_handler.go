@@ -567,10 +567,6 @@ func newRowDecoder(columnInfos []*tipb.ColumnInfo, fieldTps []*types.FieldType, 
 	)
 	for i := range columnInfos {
 		info := columnInfos[i]
-		if info.ColumnId == model.ExtraPhysTblID {
-			// Skip since it needs to be filled in from the key
-			continue
-		}
 		ft := fieldTps[i]
 		col := rowcodec.ColInfo{
 			ID:         info.ColumnId,
@@ -591,6 +587,10 @@ func newRowDecoder(columnInfos []*tipb.ColumnInfo, fieldTps []*types.FieldType, 
 	}
 	def := func(i int, chk *chunk.Chunk) error {
 		info := columnInfos[i]
+		if info.ColumnId == model.ExtraPhysTblID {
+			// Keep this offset for the scan to fill from the record key.
+			return nil
+		}
 		if info.PkHandle || len(info.DefaultVal) == 0 {
 			chk.AppendNull(i)
 			return nil

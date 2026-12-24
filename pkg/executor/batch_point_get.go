@@ -48,8 +48,7 @@ import (
 
 // BatchPointGetExec executes a bunch of point select queries.
 type BatchPointGetExec struct {
-	inputs          *inputVersions
-	trackRowVersion bool
+	recordVersion func([]byte, uint64) error
 	exec.BaseExecutor
 	indexUsageReporter *exec.IndexUsageReporter
 
@@ -117,7 +116,7 @@ func (e *BatchPointGetExec) Open(context.Context) error {
 		lock := e.tblInfo.Lock
 		if e.lock {
 			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), &PessimisticLockCacheGetter{txnCtx: txnCtx}, e.snapshot)
-		} else if !e.trackRowVersion && lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) && e.Ctx().GetSessionVars().EnablePointGetCache {
+		} else if e.recordVersion == nil && lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) && e.Ctx().GetSessionVars().EnablePointGetCache {
 			batchGetter = newCacheBatchGetter(e.Ctx(), e.tblInfo.ID, e.snapshot)
 		} else {
 			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, e.snapshot)
@@ -465,7 +464,7 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 	}
 	// Fetch all values.
 	var options []kv.BatchGetOption
-	if e.trackRowVersion {
+	if e.recordVersion != nil {
 		options = append(options, kv.WithReturnCommitTS())
 	}
 	values, err = batchGetter.BatchGet(ctx, keys, options...)
@@ -483,9 +482,9 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 		if val.IsValueEmpty() {
 			// RR also prewrites locks on missing keys. A tombstone from our own
 			// transaction retains its original input version.
-			if e.trackRowVersion && e.lock && !rc {
+			if e.recordVersion != nil && e.lock && !rc {
 				if _, localErr := e.txn.GetMemBuffer().GetLocal(ctx, key); kv.IsErrNotFound(localErr) {
-					if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, 0); err != nil {
+					if err := e.recordVersion(key, 0); err != nil {
 						return err
 					}
 				} else if localErr != nil {
@@ -514,12 +513,8 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 			}
 			continue
 		}
-		if e.trackRowVersion && val.CommitTS != 0 {
-			if e.inputs != nil {
-				if err := e.inputs.stage(key, val.CommitTS); err != nil {
-					return err
-				}
-			} else if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, val.CommitTS); err != nil {
+		if e.recordVersion != nil && val.CommitTS != 0 {
+			if err := e.recordVersion(key, val.CommitTS); err != nil {
 				return err
 			}
 		}

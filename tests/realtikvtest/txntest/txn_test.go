@@ -1145,7 +1145,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 	store := realtikvtest.CreateMockStoreAndSetup(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("drop table if exists rv_inputs, rv_join")
+	vars := tk.Session().GetSessionVars()
 	tk.MustExec("create table rv_inputs (id int primary key, i int unique, v int, k int, index by_k(k))")
 	key := tablecodec.EncodeRowKeyWithHandle(external.GetTableByName(t, tk, "test", "rv_inputs").Meta().ID, kv.IntHandle(1))
 	checkConflict := func(t *testing.T, err error) {
@@ -1155,17 +1155,17 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		require.ErrorContains(t, err, "ExpectedCommitTsMismatch")
 	}
 
-	tk.MustExec("create table rv_join (v int)")
-	tk.MustExec("insert into rv_join values (5)")
+	tk.MustExec("create table rv_join (v int unique, flag int default 1)")
+	tk.MustExec("insert into rv_join(v) values (5)")
+	tk.MustExec("insert into rv_inputs values (1,11,10,1),(2,12,20,2),(3,13,30,3)")
 	t.Run("ignored lock", func(t *testing.T) {
 		rs, err := tk.Exec("select * from rv_join for update")
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rs.Close()) }()
 		require.NoError(t, rs.Next(context.Background(), rs.NewChunk(nil)))
-		require.Nil(t, tk.Session().GetSessionVars().StmtCtx.RowInput)
+		require.Nil(t, vars.StmtCtx.RowInput)
 	})
 	t.Run("ignored duplicates", func(t *testing.T) {
-		tk.MustExec("insert into rv_inputs(id,i) values (1,11)")
 		tk.MustExec("begin optimistic")
 		defer tk.MustExec("rollback")
 		txn, err := tk.Session().Txn(true)
@@ -1173,12 +1173,11 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		before := txn.Mem()
 		peak := before
 		txn.SetMemoryFootprintChangeHook(func(n uint64) { peak = max(peak, n) })
-		tk.MustExec("insert ignore into rv_inputs(id,i) values (1,12),(2,11)")
+		tk.MustExec("insert ignore into rv_inputs(id,i) values (1,14),(4,11)")
 		require.Zero(t, tk.Session().AffectedRows())
 		require.Equal(t, before, peak)
 	})
 	t.Run("reopen lookup", func(t *testing.T) {
-		tk.MustExec("replace into rv_inputs(id,k,v) values (1,1,10),(2,2,20),(3,3,30)")
 		tk.MustExec("set tidb_enable_parallel_apply=0, tidb_enable_chunk_rpc=0")
 		defer tk.MustExec("set tidb_enable_parallel_apply=default, tidb_enable_chunk_rpc=default")
 		tk.MustExec("begin pessimistic")
@@ -1190,6 +1189,31 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 	})
 	tk.MustExec("set tidb_enable_shared_lock_promotion=1")
 	const partial = "update rv_inputs set v=v+(id=1)"
+	checkWrite := func(t *testing.T, mode, sql string, ts uint64) {
+		t.Helper()
+		trace := traceRow(t, tk, mode, key, "", kv.ValueEntry{})
+		ctx := vars.TxnCtx
+		if strings.Contains(sql, "use_index_merge") {
+			tk.MustHavePlan(sql, "IndexMerge")
+		}
+		if strings.HasPrefix(sql, "select") {
+			tk.MustQuery(sql).Check(testkit.Rows("1"))
+		} else {
+			tk.MustExec(sql)
+		}
+		if mode == "pessimistic" || sql == partial {
+			require.Equal(t, 1, trace.inputs)
+		}
+		if mode != "autocommit" {
+			tk.MustExec("commit")
+		}
+		require.Nil(t, ctx.RowVersions)
+		if ts == 0 {
+			require.Equal(t, &kvrpcpb.ExpectedRowVersion{}, trace.expected)
+		} else {
+			require.Equal(t, ts, trace.expected.GetCommitTs())
+		}
+	}
 	for _, tc := range []struct{ mode, sql string }{
 		{"optimistic", partial},
 		{"optimistic", "update rv_inputs a set v=(select /*+ no_decorrelate() */ b.v from rv_inputs b where b.id=a.id+1 limit 1 for update) where a.v=5"},
@@ -1211,25 +1235,10 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		{"pessimistic", "select id from rv_inputs where v=5 for share"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			tk.MustExec("delete from rv_inputs")
-			tk.MustExec("insert into rv_inputs(id,i,v) values (1,11,4),(2,12,6)")
+			tk.MustExec("replace into rv_inputs(id,i,v) values (1,11,4),(2,12,6)")
 			// The table row now has a later commit TS than its unchanged unique index.
 			tk.MustExec("update rv_inputs set v=5 where id=1")
-			ts := tk.Session().GetSessionVars().LastCommitTS
-			require.NotZero(t, ts)
-			trace := traceRow(t, tk, tc.mode, key, "", kv.ValueEntry{})
-			ctx := tk.Session().GetSessionVars().TxnCtx
-			if strings.HasPrefix(tc.sql, "select") {
-				tk.MustQuery(tc.sql).Check(testkit.Rows("1"))
-			} else {
-				tk.MustExec(tc.sql)
-			}
-			if tc.mode == "pessimistic" || tc.sql == partial {
-				require.Equal(t, 1, trace.inputs, "observe the single changed or locked row once")
-			}
-			tk.MustExec("commit")
-			require.Nil(t, ctx.RowVersions)
-			require.Equal(t, ts, trace.expected.GetCommitTs())
+			checkWrite(t, tc.mode, tc.sql, vars.LastCommitTS)
 			tk.MustExec("admin check table rv_inputs")
 		})
 	}
@@ -1240,7 +1249,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		tk.MustExec("savepoint s")
 		tk.MustExec("update rv_inputs set v=v+1 where id=1")
 		tk.MustExec("rollback to s")
-		require.NoError(t, tk.Session().GetSessionVars().TxnCtx.RowVersions.Observe(key, 0))
+		require.NoError(t, vars.TxnCtx.RowVersions.Observe(key, 0))
 		tk.MustExec("rollback to s")
 		tk.MustExec("update rv_inputs set v=v+1 where id=1")
 		tk.MustExec("update rv_inputs set v=v+1 where id=1")
@@ -1259,11 +1268,11 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 			require.NoError(t, err)
 			require.NotZero(t, old.CommitTS)
 			tk.MustExec("update rv_inputs set k=20 where id=1")
-			current := tk.Session().GetSessionVars().LastCommitTS
+			current := vars.LastCommitTS
 			require.Greater(t, current, old.CommitTS)
 			trace := traceRow(t, tk, "pessimistic", key, mode, old)
 			// A 1PC commit at the next transaction's start TS is already visible.
-			require.GreaterOrEqual(t, tk.Session().GetSessionVars().TxnCtx.StartTS, current)
+			require.GreaterOrEqual(t, vars.TxnCtx.StartTS, current)
 			where := "id=1"
 			switch mode {
 			case "batch-stale":
@@ -1300,7 +1309,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 	t.Run("local conflict", func(t *testing.T) {
 		tk.MustExec("replace into rv_inputs(id,k) values (1,10)")
 		tk.MustExec("begin optimistic")
-		txnCtx := tk.Session().GetSessionVars().TxnCtx
+		txnCtx := vars.TxnCtx
 		require.NoError(t, txnCtx.RowVersions.Observe(key, 0))
 		checkConflict(t, tk.ExecToErr("update rv_inputs set k=k+1 where id=1"))
 		tk.MustExec("rollback")
@@ -1311,10 +1320,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		t.Run(op+" missing row", func(t *testing.T) {
 			tk.MustExec("delete from rv_inputs")
 			sql := op + " into rv_inputs(id,k) values (1,11)"
-			trace := traceRow(t, tk, "optimistic", key, "", kv.ValueEntry{})
-			tk.MustExec(sql)
-			tk.MustExec("commit")
-			require.Equal(t, &kvrpcpb.ExpectedRowVersion{}, trace.expected)
+			checkWrite(t, "optimistic", sql, 0)
 			// A buffered deletion preserves the committed input of DELETE.
 			tk.MustExec("begin optimistic")
 			tk.MustExec("delete from rv_inputs where id=1")
@@ -1328,35 +1334,24 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		defer tk.MustExec("set global tidb_enable_batch_dml=0")
 		tk.MustExec("set tidb_txn_mode='optimistic', tidb_batch_delete=1, tidb_dml_batch_size=1")
 		tk.MustExec("replace into rv_inputs(id,v) values (0,1),(1,1)")
-		ts := tk.Session().GetSessionVars().LastCommitTS
-		trace := traceRow(t, tk, "autocommit", key, "", kv.ValueEntry{})
-		// The first batch commits id=0 before id=1 is consumed from the same scan.
-		tk.MustExec("delete from rv_inputs where v=1 order by id")
-		require.Equal(t, ts, trace.expected.GetCommitTs())
+		// Committing id=0 replaces the transaction before id=1 consumes its input.
+		checkWrite(t, "autocommit", "delete from rv_inputs where v=1 order by id", vars.LastCommitTS)
 	})
 	t.Run("foreign key cascade", func(t *testing.T) {
 		tk.MustExec("delete from rv_inputs")
-		tk.MustExec("alter table rv_join add unique key(v), add flag int default 1")
 		tk.MustExec("alter table rv_inputs add foreign key(k) references rv_join(v) on delete cascade")
-		tk.MustExec("insert into rv_inputs(id,i,k) values (1,11,5)")
-		ts := tk.Session().GetSessionVars().LastCommitTS
-		trace := traceRow(t, tk, "optimistic", key, "", kv.ValueEntry{})
-		tk.MustExec("delete from rv_join where v=5")
-		tk.MustExec("commit")
-		require.Equal(t, ts, trace.expected.GetCommitTs())
+		tk.MustExec("insert into rv_join(v) with recursive s(n) as (select 6 union all select n+1 from s where n<261) select n from s")
+		tk.MustExec("insert into rv_inputs(id,k) select v-4,v from rv_join")
+		checkWrite(t, "optimistic", "delete from rv_join where v=5", vars.LastCommitTS)
 
 		// LIMIT can start the cascade while the parent lookup is still reading.
-		tk.MustExec("set tidb_index_lookup_size=4, tidb_enable_adaptive_limit_scan=0, tidb_index_lookup_pushdown_policy='hint-only'")
-		tk.MustExec("insert into rv_join(v) with recursive s(n) as (select 1 union all select n+1 from s where n<256) select n from s")
-		tk.MustExec("insert into rv_inputs(id,k) select v,v from rv_join")
+		tk.MustExec("set tidb_txn_mode='optimistic', tidb_index_lookup_size=4, tidb_enable_adaptive_limit_scan=0, tidb_index_lookup_pushdown_policy='hint-only'")
 		const sql = "delete /*+ use_index(rv_join,v) */ from rv_join where v>0 and flag=1 limit 1"
 		tk.MustHavePlan(sql, "IndexLookUp")
 		for range 8 {
-			tk.MustExec("begin optimistic")
 			tk.MustExec(sql)
-			tk.MustQuery("select count(*) from rv_inputs").Check(testkit.Rows("255"))
-			tk.MustExec("rollback")
 		}
+		tk.MustQuery("select count(*) from rv_inputs").Check(testkit.Rows("248"))
 	})
 }
 

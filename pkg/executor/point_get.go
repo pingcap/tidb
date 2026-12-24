@@ -95,19 +95,14 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 	e.SetInitCap(1)
 	e.SetMaxChunkSize(1)
 	e.Init(p)
-	if b.inputs != nil && p.TblInfo.TempTableType == model.TempTableNone {
-		e.trackRowVersion = true
-		if !e.lock {
-			e.inputs = b.inputs
-		}
-	}
+	e.recordVersion = pointVersionRecorder(b.sctx, p.TblInfo, e.lock, b.inputs)
 
 	snapshotTS, err := b.getSnapshotTS()
 	if err != nil {
 		b.err = err
 		return nil
 	}
-	if !e.trackRowVersion && p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+	if e.recordVersion == nil && p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(p.Schema()); err != nil {
 			b.err = err
 			return nil
@@ -126,9 +121,8 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 
 // PointGetExecutor executes point select query.
 type PointGetExecutor struct {
-	inputs *inputVersions
 	exec.BaseExecutor
-	trackRowVersion    bool
+	recordVersion      func([]byte, uint64) error
 	indexUsageReporter *exec.IndexUsageReporter
 
 	tblInfo          *model.TableInfo
@@ -205,6 +199,7 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
 
 	e.Init(p)
+	e.recordVersion = pointVersionRecorder(ctx, p.TblInfo, e.lock, nil)
 	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
 }
 
@@ -226,8 +221,6 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 		e.lock = false
 		e.lockWaitTime = 0
 	}
-	e.inputs = nil
-	e.trackRowVersion = kv.EnableExpectedRowVersion && e.lock
 	e.rowDecoder = decoder
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
@@ -759,23 +752,31 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 	return nil, nil
 }
 
-// rowValue keeps the commit TS with the value from the same read. A locking
-// PointGet replaces SelectLock. Other plans may consume the TS in a parent.
+// Locking point reads consume the row directly. A DML parent can still filter it.
+func pointVersionRecorder(ctx sessionctx.Context, t *model.TableInfo, lock bool, inputs *inputVersions) func([]byte, uint64) error {
+	if !kv.EnableExpectedRowVersion || t.TempTableType != model.TempTableNone {
+		return nil
+	}
+	if lock {
+		return ctx.GetSessionVars().ObserveRowVersion
+	}
+	if inputs != nil {
+		return inputs.stage
+	}
+	return nil
+}
+
+// Only table records carry row versions. A unique index lookup also reads index keys.
 func (e *PointGetExecutor) rowValue(key kv.Key, entry kv.ValueEntry) ([]byte, error) {
-	if e.trackRowVersion && tablecodec.IsRecordKey(key) {
-		if e.inputs != nil {
-			return entry.Value, e.inputs.stage(key, entry.CommitTS)
-		}
-		if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, entry.CommitTS); err != nil {
+	if e.recordVersion != nil && tablecodec.IsRecordKey(key) {
+		if err := e.recordVersion(key, entry.CommitTS); err != nil {
 			return nil, err
 		}
 	}
 	return entry.Value, nil
 }
 
-// get checks the transaction buffer first because a local write can supersede
-// a cached value. Locking reads then check the pessimistic lock cache before
-// falling back to the statement snapshot.
+// get checks the transaction buffer before the lock cache and snapshot.
 func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) {
 	if len(key) == 0 {
 		return nil, kv.ErrNotExist
@@ -806,7 +807,7 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		// fallthrough to snapshot get.
 	}
 
-	track := e.trackRowVersion && tablecodec.IsRecordKey(key)
+	track := e.recordVersion != nil && tablecodec.IsRecordKey(key)
 	lock := e.tblInfo.Lock
 	if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
 		if !track && e.Ctx().GetSessionVars().EnablePointGetCache {

@@ -134,7 +134,8 @@ type RowVersions interface {
 	TakeReadVersion(key []byte) error
 	Observe(key []byte, commitTS uint64) error
 	FinishStatement(commit bool, participates func([]byte) bool)
-	Checkpoint() func()
+	Savepoint() int
+	Restore(int)
 }
 
 // TxnSizeLimits is the argument type for `SizeLimits` option

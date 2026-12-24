@@ -596,7 +596,6 @@ type IndexLookUpExecutor struct {
 
 	// Whether to push down the index lookup to TiKV
 	indexLookUpPushDown bool
-	pushedVersions      *TableReaderExecutor
 }
 
 type kvRangesWithPhysicalTblID struct {
@@ -889,22 +888,12 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 		e.dagPB.OutputOffsets = e.dagPB.OutputOffsets[len(e.byItems):]
 		e.byItems = nil
 	}
-	var tps []*types.FieldType
+	scan := rowScan{dag: e.dagPB}
 	tblScanIdxForRewritePartitionID := -1
 	if e.indexLookUpPushDown {
-		tps = e.RetFieldTypes()
-		// Apply can reopen the lookup. Extend a fresh request each time.
-		e.pushedVersions = nil
-		if e.inputs != nil {
-			v := &TableReaderExecutor{BaseExecutorV2: e.BaseExecutorV2, table: e.table, plans: e.tblPlans, versions: e.inputs, dagPB: e.dagPB}
-			v.addVersionColumn()
-			if v.versionTypes != nil {
-				e.pushedVersions = v
-				tps = v.versionTypes
-			}
-		}
+		scan = e.inputs.prepareScan(e, e.table, e.dagPB)
 		if e.partitionTableMode {
-			for idx, executor := range e.dagPB.Executors {
+			for idx, executor := range scan.dag.Executors {
 				if executor.Tp == tipb.ExecType_TypeTableScan {
 					tblScanIdxForRewritePartitionID = idx
 					break
@@ -916,7 +905,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 			}
 		}
 	} else {
-		tps = e.getRetTpsForIndexReader()
+		scan.types = e.getRetTpsForIndexReader()
 	}
 	idxID := e.getIndexPlanRootID()
 	needMerge := e.keepOrder && needMergeSort(e.byItems, len(kvRanges))
@@ -930,6 +919,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 		}()
 
 		worker := &indexWorker{
+			stageVersion:    scan.stage,
 			idxLookup:       e,
 			finished:        e.finished,
 			resultCh:        e.resultCh,
@@ -971,7 +961,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 					nextRange,
 					kvRanges[nextRange],
 					tblScanIdxForRewritePartitionID,
-					tps,
+					scan,
 					idxID,
 					tracker,
 					len(kvRanges),
@@ -1027,7 +1017,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 				idx,
 				kvRanges[idx],
 				tblScanIdxForRewritePartitionID,
-				tps,
+				scan,
 				idxID,
 				tracker,
 				len(kvRanges),
@@ -1130,7 +1120,7 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	rangeIdx int,
 	kvRange []kv.KeyRange,
 	tblScanIdxForRewritePartitionID int,
-	tps []*types.FieldType,
+	scan rowScan,
 	idxID int,
 	tracker *memory.Tracker,
 	totalRanges int,
@@ -1138,14 +1128,10 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	indexScanConcurrency int,
 	sharedCoprRequestLimiter *kv.CoprRequestLimiter,
 ) (distsql.SelectResult, error) {
-	dag := e.dagPB
-	if e.pushedVersions != nil {
-		dag = e.pushedVersions.dagPB
-	}
 	if tblScanIdxForRewritePartitionID >= 0 {
 		// We should set the TblScan's TableID to the partition physical ID to make sure
 		// the push-down index lookup can encode the table handle key correctly.
-		dag.Executors[tblScanIdxForRewritePartitionID].TblScan.TableId = e.prunedPartitions[rangeIdx].GetPhysicalID()
+		scan.dag.Executors[tblScanIdxForRewritePartitionID].TblScan.TableId = e.prunedPartitions[rangeIdx].GetPhysicalID()
 	}
 
 	var builder distsql.RequestBuilder
@@ -1154,7 +1140,7 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	if indexScanConcurrency > 0 {
 		builder.SetConcurrency(indexScanConcurrency)
 	}
-	builder.SetDAGRequest(dag).
+	builder.SetDAGRequest(scan.dag).
 		SetStartTS(e.startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
@@ -1192,7 +1178,7 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	if err != nil {
 		return nil, err
 	}
-	return distsql.SelectWithRuntimeStats(ctx, e.dctx, kvReq, tps, getPhysicalPlanIDs(e.idxPlans), idxID)
+	return distsql.SelectWithRuntimeStats(ctx, e.dctx, kvReq, scan.types, getPhysicalPlanIDs(e.idxPlans), idxID)
 }
 
 // calculateBatchSize calculates a suitable initial batch size.
@@ -1432,10 +1418,11 @@ func (e *IndexLookUpExecutor) getTableRootPlanID() int {
 
 // indexWorker is used by IndexLookUpExecutor to maintain index lookup background goroutines.
 type indexWorker struct {
-	idxLookup *IndexLookUpExecutor
-	finished  <-chan struct{}
-	resultCh  chan<- *lookupTableTask
-	keepOrder bool
+	stageVersion func(chunk.Row) error
+	idxLookup    *IndexLookUpExecutor
+	finished     <-chan struct{}
+	resultCh     chan<- *lookupTableTask
+	keepOrder    bool
 
 	// adaptiveLimitController gates handle extraction into lookup tasks. The
 	// owning LimitExec controls its lifecycle; nil preserves legacy admission.
@@ -1889,8 +1876,8 @@ func (w *indexWorker) extractLookUpPushDownRowsOrHandles(ctx context.Context, it
 
 		switch row.ChannelIndex {
 		case channelIdxRow:
-			if v := w.idxLookup.pushedVersions; v != nil {
-				if err := v.stageVersion(row.Row); err != nil {
+			if w.stageVersion != nil {
+				if err := w.stageVersion(row.Row); err != nil {
 					return nil, nil, false, err
 				}
 			}

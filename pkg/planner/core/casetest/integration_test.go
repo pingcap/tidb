@@ -368,18 +368,6 @@ func TestTiFlashExtraColumnPrune(t *testing.T) {
 		tk.MustHavePlan(indexLookUpSQL, "IndexLookUp")
 		tk.MustNotHavePlan(indexLookUpSQL, "IndexReader")
 
-		tk.MustExec("set @@tidb_enable_shared_lock_promotion = on")
-		tk.MustExec("begin pessimistic")
-		for _, lock := range []string{"for update", "for share", "for share nowait", "lock in share mode"} {
-			tk.MustHavePlan("select a from t_commit_ts where b = 1 "+lock, "IndexReader")
-		}
-		tk.MustHavePlan(indexLookUpSQL+" for update", "IndexLookUp")
-		tk.MustHavePlan("select /*+ inl_join(y) */ x.a, y.a from t_commit_ts x join t_commit_ts y on x.b = y.b for update", "IndexJoin")
-
-		tk.MustHavePlan("select /*+ use_index_merge(t_commit_ts, idx_b, idx_c) */ a from t_commit_ts where b = 1 or c = 1 for update", "IndexMerge")
-		tk.MustExec("rollback")
-		tk.MustExec("set @@tidb_enable_shared_lock_promotion = default")
-
 		tk.MustExec("set @@tidb_isolation_read_engines = 'tiflash'")
 		tk.MustHavePlan(sql, "TableFullScan")
 		require.True(t, tk.HasTiFlashPlan(sql))

@@ -283,6 +283,7 @@ func newClosureExecutor(dagCtx *dagContext, outputOffsets []uint32, scanExec *ti
 	e.kvRanges = ranges
 	e.scanCtx.chk = chunk.NewChunkWithCapacity(e.fieldTps, 32)
 	if e.scanType == TableScan {
+		e.scanCtx.physTblIDColIdx = slices.IndexFunc(e.columnInfos, func(c *tipb.ColumnInfo) bool { return c.ColumnId == model.ExtraPhysTblID })
 		e.scanCtx.decoder, err = newRowDecoder(e.evalContext.columnInfos, e.evalContext.fieldTps, e.evalContext.primaryCols, e.evalContext.sctx.GetSessionVars().StmtCtx.TimeZone())
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -515,6 +516,8 @@ type closureProcessor interface {
 }
 
 type scanCtx struct {
+	physTblIDColIdx int
+
 	chk     *chunk.Chunk
 	desc    bool
 	decoder *rowcodec.ChunkDecoder
@@ -847,11 +850,8 @@ func (e *closureExecutor) tableScanProcessCore(key, value []byte, commitTS uint6
 	if err != nil {
 		return errors.Trace(err)
 	}
-	// Add ExtraPhysTblID if requested
-	// Assumes it is always last!
-	if e.columnInfos[len(e.columnInfos)-1].ColumnId == model.ExtraPhysTblID {
-		tblID := tablecodec.DecodeTableID(key)
-		e.scanCtx.chk.AppendInt64(len(e.columnInfos)-1, tblID)
+	if i := e.scanCtx.physTblIDColIdx; i >= 0 {
+		e.scanCtx.chk.AppendInt64(i, tablecodec.DecodeTableID(key))
 	}
 	incRow = true
 	return nil

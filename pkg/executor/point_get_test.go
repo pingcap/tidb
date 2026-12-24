@@ -79,7 +79,13 @@ func TestReturnValues(t *testing.T) {
 	tk.Session().GetSessionVars().EnableClusteredIndex = vardef.ClusteredIndexDefModeIntOnly
 	tk.MustExec("create table t (a varchar(64) primary key, b int)")
 	tk.MustExec("insert t values ('a', 1), ('b', 2), ('c', 3)")
+	tk.MustExec("set tidb_enable_shared_lock_promotion=1")
 	tk.MustExec("begin pessimistic")
+	for _, lock := range []string{"for update", "for share", "for share nowait", "lock in share mode"} {
+		tk.MustHavePlan("select a from t where a>'a' "+lock, "IndexReader")
+	}
+	tk.MustHavePlan("select _tidb_commit_ts from t use index(primary) where a>'a' for update", "IndexLookUp")
+	tk.MustHavePlan("select /*+ inl_join(y) */ x.b,y.b from t x join t y on x.a=y.a for update", "IndexJoin")
 	tk.MustQuery("select * from t where a = 'b' for update").Check(testkit.Rows("b 2"))
 	tid := external.GetTableByName(t, tk, "test", "t").Meta().ID
 	idxVal, err := codec.EncodeKey(tk.Session().GetSessionVars().StmtCtx.TimeZone(), nil, types.NewStringDatum("b"))
