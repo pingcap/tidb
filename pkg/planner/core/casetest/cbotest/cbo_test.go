@@ -729,8 +729,13 @@ func TestAnalyzeSuiteRegression(t *testing.T) {
 		"  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n" +
 		"  KEY idx_id1_id2_id3_id4_id5 (id1, id2, id3, id4, id5)\n" +
 		")")
-	tk.MustExec("insert into t_small(id1, id2, id3, id4) values " + buildReproHashJoinIssueSmallRows(1000))
-	tk.MustExec("insert into t_big(id1, id2, id3, id4, id5) values " + buildReproHashJoinIssueBigRows(1000))
+	// Keep each insert within one commit batch. MockStore ANALYZE can miss
+	// rows while a large transaction's secondary keys are still committing.
+	const batchSize = 100
+	for offset := 0; offset < 1000; offset += batchSize {
+		tk.MustExec("insert into t_small(id1, id2, id3, id4) values " + buildReproHashJoinIssueSmallRows(batchSize))
+		tk.MustExec("insert into t_big(id1, id2, id3, id4, id5) values " + buildReproHashJoinIssueBigRows(offset, batchSize))
+	}
 	tk.MustExec("analyze table t_small, t_big all columns")
 	tk.MustExec("set @@session.tidb_cost_model_version = 2")
 	tk.MustExec("set @@session.tidb_opt_hash_join_cost_factor = 100")
@@ -771,11 +776,11 @@ func buildReproHashJoinIssueSmallRows(n int) string {
 	return strings.Join(vals, ",")
 }
 
-func buildReproHashJoinIssueBigRows(n int) string {
+func buildReproHashJoinIssueBigRows(offset, n int) string {
 	vals := make([]string, 0, n)
 	for i := 0; i < n; i++ {
 		// Low cardinality on id1 makes each outer-row probe hit many inner rows.
-		vals = append(vals, fmt.Sprintf("(%d, 10001, 0, 20991231, %d)", i%10, i))
+		vals = append(vals, fmt.Sprintf("(%d, 10001, 0, 20991231, %d)", i%10, offset+i))
 	}
 	return strings.Join(vals, ",")
 }
