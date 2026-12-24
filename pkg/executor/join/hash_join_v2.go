@@ -642,6 +642,19 @@ type HashJoinV2Exec struct {
 
 	IsGA bool
 
+	// ReuseHashTable is set for a join in the recursive part of a CTE whose build side is the same in
+	// every iteration (see PhysicalHashJoin.CanReuseHashTableInRecursiveCTE). The CTE executor closes
+	// and opens the recursive part between iterations: with keepHashTableOnClose set, Close keeps the
+	// hash table, and the next Open neither opens the build side nor builds again.
+	ReuseHashTable       bool
+	keepHashTableOnClose bool
+	// hashTableComplete is true once the whole build side is in the in-memory hash table and all of
+	// the probe side has been joined with it.
+	hashTableComplete atomic.Bool
+	// hashTableKept is true between a Close that kept the hash table and the Close after it.
+	hashTableKept   bool
+	buildSideOpened bool
+
 	isMemoryClearedForTest bool
 
 	FileNamePrefixForTest string
@@ -687,8 +700,12 @@ func (e *HashJoinV2Exec) Close() error {
 		}
 		e.ProbeSideTupleFetcher.probeChkResourceCh = nil
 		e.waiterWg.Wait()
+	}
+	keep := e.ReuseHashTable && e.keepHashTableOnClose && e.prepared && e.hashTableComplete.Load()
+	if (e.prepared || e.hashTableKept) && !keep && e.hashTableContext != nil {
 		e.hashTableContext.reset()
 	}
+	e.hashTableKept = keep
 	for _, w := range e.ProbeWorkers {
 		w.joinChkResourceCh = nil
 	}
@@ -708,14 +725,37 @@ func (e *HashJoinV2Exec) Close() error {
 	if e.spillHelper != nil {
 		e.spillHelper.close()
 	}
-	err := e.BaseExecutor.Close()
+	if !e.ReuseHashTable {
+		return e.BaseExecutor.Close()
+	}
+	// The build side is not opened when the hash table of the previous iteration is used.
+	err := exec.Close(e.ProbeSideTupleFetcher.ProbeSideExec)
+	if e.buildSideOpened {
+		e.buildSideOpened = false
+		if buildErr := exec.Close(e.BuildWorkers[0].BuildSideExec); err == nil {
+			err = buildErr
+		}
+	}
 	return err
+}
+
+// SetKeepHashTableOnClose tells a join with ReuseHashTable whether the next Close ends an iteration of
+// the recursive CTE (keep the hash table) or the execution (release it).
+func (e *HashJoinV2Exec) SetKeepHashTableOnClose(keep bool) {
+	e.keepHashTableOnClose = keep
 }
 
 // Open implements the Executor Open interface.
 func (e *HashJoinV2Exec) Open(ctx context.Context) error {
 	e.hashStateStats = nil
-	if err := e.BaseExecutor.Open(ctx); err != nil {
+	var err error
+	if e.hashTableKept {
+		err = exec.Open(ctx, e.ProbeSideTupleFetcher.ProbeSideExec)
+	} else {
+		e.buildSideOpened = true
+		err = e.BaseExecutor.Open(ctx)
+	}
+	if err != nil {
 		e.closeCh = nil
 		e.prepared = false
 		return err
@@ -727,9 +767,14 @@ func (e *HashJoinV2Exec) Open(ctx context.Context) error {
 func (e *HashJoinV2Exec) OpenSelf() error {
 	e.prepared = false
 	e.inRestore = false
+	e.hashTableComplete.Store(false)
 	needScanRowTableAfterProbeDone := e.ProbeWorkers[0].JoinProbe.NeedScanRowTable()
 	e.HashJoinCtxV2.needScanRowTableAfterProbeDone = needScanRowTableAfterProbeDone
-	if e.RightAsBuildSide {
+	if e.hashTableKept {
+		// The rows of the kept hash table were written with the current meta.
+		// Take the hash table out of the tracker before it is reset, and put it back after.
+		e.hashTableContext.memoryTracker.Detach()
+	} else if e.RightAsBuildSide {
 		e.hashTableMeta = newTableMeta(e.BuildWorkers[0].BuildKeyColIdx, e.BuildWorkers[0].BuildTypes,
 			e.BuildKeyTypes, e.ProbeKeyTypes, e.RUsedInOtherCondition, e.RUsed, needScanRowTableAfterProbeDone)
 	} else {
@@ -743,6 +788,9 @@ func (e *HashJoinV2Exec) OpenSelf() error {
 		e.memTracker = memory.NewTracker(e.ID(), -1)
 	}
 	e.memTracker.AttachTo(e.Ctx().GetSessionVars().StmtCtx.MemTracker)
+	if e.hashTableKept {
+		e.hashTableContext.memoryTracker.AttachTo(e.memTracker)
+	}
 
 	if e.diskTracker != nil {
 		e.diskTracker.Reset()
@@ -1131,6 +1179,13 @@ func (e *HashJoinV2Exec) startBuildAndProbe(ctx context.Context) {
 		if !e.ProbeSideTupleFetcher.buildSuccess {
 			return
 		}
+		if e.ReuseHashTable && !e.inRestore && !e.spillHelper.isSpillTriggered() && !e.finished.Load() {
+			// Everything is in memory and nothing is left to restore: leave the hash table as it is, so
+			// that Close can keep it for the next iteration of the recursive CTE.
+			e.resetProbeStatus()
+			e.hashTableComplete.Store(true)
+			return
+		}
 		e.collectSpillStats()
 		e.reset()
 
@@ -1164,6 +1219,25 @@ func (e *HashJoinV2Exec) startBuildAndProbe(ctx context.Context) {
 	}
 }
 
+// startProbeWithKeptHashTable is startBuildAndProbe for an iteration of a recursive CTE that uses the
+// hash table built by an earlier iteration.
+func (e *HashJoinV2Exec) startProbeWithKeptHashTable(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			e.joinResultCh <- &hashjoinWorkerResult{err: util.GetRecoverError(r)}
+		}
+		close(e.joinResultCh)
+	}()
+	// The probe side waits for the build to finish.
+	close(e.buildFinished)
+	e.fetchAndProbeHashTable(ctx)
+	e.waiterWg.Wait()
+	if e.ProbeSideTupleFetcher.buildSuccess && !e.finished.Load() {
+		e.resetProbeStatus()
+		e.hashTableComplete.Store(true)
+	}
+}
+
 func (e *HashJoinV2Exec) resetProbeStatus() {
 	for _, probe := range e.ProbeWorkers {
 		probe.JoinProbe.ResetProbe()
@@ -1192,12 +1266,19 @@ func (e *HashJoinV2Exec) releaseDisk() {
 // step 2. fetch data from probe child in a background goroutine and probe the hash table in multiple join workers.
 func (e *HashJoinV2Exec) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	if !e.prepared {
-		e.initHashTableContext()
-		e.initializeForProbe()
-		e.spillHelper.setCanSpillFlag(true)
-		e.buildFinished = make(chan error, 1)
-		e.hashTableContext.memoryTracker.AttachTo(e.memTracker)
-		go e.startBuildAndProbe(ctx)
+		if e.hashTableKept {
+			e.initializeForProbe()
+			e.spillHelper.setCanSpillFlag(false)
+			e.buildFinished = make(chan error, 1)
+			go e.startProbeWithKeptHashTable(ctx)
+		} else {
+			e.initHashTableContext()
+			e.initializeForProbe()
+			e.spillHelper.setCanSpillFlag(true)
+			e.buildFinished = make(chan error, 1)
+			e.hashTableContext.memoryTracker.AttachTo(e.memTracker)
+			go e.startBuildAndProbe(ctx)
+		}
 		e.prepared = true
 	}
 	if e.ProbeSideTupleFetcher.shouldLimitProbeFetchSize() {
