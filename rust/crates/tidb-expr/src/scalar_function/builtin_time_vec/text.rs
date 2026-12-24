@@ -1,16 +1,16 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
 use super::{
-    arithmetic::{add_to_datetime, shift_datetime},
-    vec_eval, ScalarFunction,
+    arithmetic::{add_to_datetime, shift_datetime, shift_duration},
+    date_time, vec_eval, ScalarFunction,
 };
 use crate::{
-    time_fn::{duration_parse, time_diff, time_text},
+    time_fn::{add_sub, time_diff, time_text},
     Columns, EvalError,
 };
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{
-    types_errors, DurationParseError, EvalType, FieldTypeFlags, MySqlDuration, SessionTimeZone,
+    types_errors, Datum, DurationParseError, EvalType, FieldTypeFlags, MySqlDuration, SessionTimeZone,
     Time, TimeType,
 };
 use tidb_proto::tipb::ScalarFuncSig;
@@ -79,13 +79,7 @@ pub(super) fn arithmetic(
                         };
                         add_to_datetime(time, delta, ctx)?
                     } else {
-                        let nanos = if subtract {
-                            time_diff::subtract_duration(raw, nanos)?
-                        } else {
-                            raw.checked_add(nanos)
-                                .ok_or_else(|| time_diff::duration_overflow(raw, nanos))?
-                        };
-                        nanos.to_ne_bytes()
+                        shift_duration(raw, nanos, subtract)?.to_ne_bytes()
                     };
                     *output = value;
                     continue;
@@ -97,15 +91,142 @@ pub(super) fn arithmetic(
     })
 }
 
+/// Go `builtin{Add,Sub}{Datetime,Date,Duration,String}And*Sig.eval*`.
+pub(in crate::scalar_function) fn arithmetic_row(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    use crate::arg_eval_type::{eval_duration, eval_string_bytes, eval_time};
+    use ScalarFuncSig::*;
+    let sig = function.pb_code();
+    let subtract = matches!(
+        sig,
+        SubDatetimeAndDuration
+            | SubDatetimeAndString
+            | SubDateAndDuration
+            | SubDateAndString
+            | SubDurationAndDuration
+            | SubDurationAndString
+            | SubStringAndDuration
+            | SubStringAndString
+    );
+    let signed = |delta: MySqlDuration| {
+        if subtract {
+            MySqlDuration::from_raw_parts(delta.nanoseconds().wrapping_neg(), delta.fsp())
+        } else {
+            delta
+        }
+    };
+    let text_operand = |parse: fn(&[u8], &dyn Columns) -> Option<MySqlDuration>| {
+        Ok::<_, EvalError>(eval_string_bytes(&values[1])?.and_then(|text| parse(text, ctx)))
+    };
+    let mut text = String::new();
+    let result = match sig {
+        AddDatetimeAndDuration | SubDatetimeAndDuration | AddDatetimeAndString
+        | SubDatetimeAndString => {
+            let Some(time) = eval_time(&values[0])?.filter(|time| !time.is_zero()) else {
+                return Ok(Datum::Null);
+            };
+            let delta = if matches!(sig, AddDatetimeAndDuration | SubDatetimeAndDuration) {
+                eval_duration(&values[1])?
+            } else {
+                text_operand(parse_operand)?
+            };
+            delta
+                .map(|delta| shift_datetime(time, signed(delta), ctx).map(Datum::Time))
+                .transpose()?
+        }
+        AddDurationAndDuration | SubDurationAndDuration | AddDurationAndString
+        | SubDurationAndString => {
+            let Some(left) = eval_duration(&values[0])? else {
+                return Ok(Datum::Null);
+            };
+            let delta = if matches!(sig, AddDurationAndDuration | SubDurationAndDuration) {
+                eval_duration(&values[1])?
+            } else {
+                text_operand(parse_operand)?
+            };
+            delta
+                .map(|delta| {
+                    let nanos = shift_duration(left.nanoseconds(), delta.nanoseconds(), subtract)?;
+                    let fsp = left.fsp().max(delta.fsp());
+                    Ok(Datum::Duration(MySqlDuration::from_raw_parts(nanos, fsp)))
+                })
+                .transpose()?
+        }
+        AddDateAndDuration | SubDateAndDuration | AddDateAndString | SubDateAndString => {
+            let Some(date) = eval_time(&values[0])?.filter(|time| !time.is_zero()) else {
+                return Ok(Datum::Null);
+            };
+            let delta = if matches!(sig, AddDateAndDuration | SubDateAndDuration) {
+                eval_duration(&values[1])?
+            } else {
+                text_operand(date_time::parse_operand)?
+            };
+            delta
+                .map(|delta| {
+                    date_time::shift_date(date, signed(delta), &mut text, ctx)?;
+                    Ok(Datum::new_string_datum(text))
+                })
+                .transpose()?
+        }
+        AddStringAndDuration | SubStringAndDuration | AddStringAndString | SubStringAndString => {
+            let Some(left) = eval_string_bytes(&values[0])? else {
+                return Ok(Datum::Null);
+            };
+            let delta = if matches!(sig, AddStringAndDuration | SubStringAndDuration) {
+                eval_duration(&values[1])?
+            } else if is_binary_operand(function) {
+                None
+            } else {
+                text_operand(parse_string_operand)?.filter(|_| {
+                    // Only `builtinAddStringAndStringSig.evalString` refuses
+                    // `<digits>-<more>`.
+                    sig == SubStringAndString
+                        || !eval_string_bytes(&values[1])
+                            .ok()
+                            .flatten()
+                            .is_some_and(add_sub::is_number_and_dash)
+                })
+            };
+            let Some(delta) = delta else {
+                return Ok(Datum::Null);
+            };
+            let zone = ctx.time_zone();
+            shift_text(left, delta.nanoseconds(), subtract, &zone, &mut text, ctx)?
+                .then(|| Datum::new_string_datum(text))
+        }
+        // `builtin{Add,Sub}Time*NullSig`: a DATETIME second argument.
+        _ => None,
+    };
+    Ok(result.unwrap_or(Datum::Null))
+}
+
+/// Go reads no binary second argument in the string and string signatures.
+fn is_binary_operand(function: &ScalarFunction) -> bool {
+    function.args[1]
+        .static_type()
+        .is_some_and(|field| field.flags() & FieldTypeFlags::BINARY != 0)
+}
+
 /// The generated ADDTIME/SUBTIME signatures warn even in strict statements
 /// after the duration-pattern check accepts text that ParseDuration rejects.
 fn parse_operand(text: &[u8], ctx: &dyn Columns) -> Option<MySqlDuration> {
-    if !duration_parse::is_duration_bytes(text) {
+    if !add_sub::is_duration(text) {
         return None;
     }
     let text = std::str::from_utf8(text).expect("duration pattern is ASCII");
-    let fsp = i64::from(duration_parse::get_fsp(text));
+    let fsp = i64::from(tidb_datatype::get_fsp(text));
     parse_text_duration(text, fsp, ctx)
+}
+
+/// The second operand of `builtin{Add,Sub}StringAndStringSig`, which needs no
+/// duration pattern.
+fn parse_string_operand(text: &[u8], ctx: &dyn Columns) -> Option<MySqlDuration> {
+    let text = String::from_utf8_lossy(text);
+    let fsp = i64::from(add_sub::get_fsp_4_time_add_sub(&text));
+    parse_text_duration(&text, fsp, ctx)
 }
 
 pub(super) fn parse_text_duration(
@@ -160,11 +281,7 @@ pub(super) fn string_arithmetic(
     let subtract = matches!(sig, SubStringAndDuration | SubStringAndString);
     let left = vec_eval::read_argument(&function.args[0], EvalType::String, ctx, input)?;
     let rows = input.num_rows();
-    if !typed_duration
-        && function.args[1]
-            .static_type()
-            .is_some_and(|field| field.flags() & FieldTypeFlags::BINARY != 0)
-    {
+    if !typed_duration && is_binary_operand(function) {
         result.reserve_string(rows);
         return result.try_append_byte_rows(rows, |_, _| Ok(false));
     }
@@ -185,57 +302,65 @@ pub(super) fn string_arithmetic(
         let delta = if typed_duration {
             i64::from_ne_bytes(right.try_into().expect("TIME cell width"))
         } else {
-            let text = String::from_utf8_lossy(right);
-            let fsp = i64::from(duration_parse::get_fsp_4_time_add_sub(&text));
-            let Some(duration) = parse_text_duration(&text, fsp, ctx) else {
+            let Some(duration) = parse_string_operand(right, ctx) else {
                 return Ok(false);
             };
             duration.nanoseconds()
         };
         scratch.clear();
-        if duration_parse::is_duration_bytes(left) {
-            let text = std::str::from_utf8(left).expect("duration pattern is ASCII");
-            let Some(duration) = parse_text_duration(text, 6, ctx) else {
-                return Ok(false);
-            };
-            let base = duration.nanoseconds();
-            let nanos = if subtract {
-                time_diff::subtract_duration(base, delta)?
-            } else {
-                base.checked_add(delta)
-                    .ok_or_else(|| time_diff::duration_overflow(base, delta))?
-            };
-            let duration = MySqlDuration::from_raw_parts(nanos, 6);
-            if nanos < 0 {
-                scratch.push('-');
-            }
-            let pattern = if duration.microsecond() == 0 {
-                "%T"
-            } else {
-                "%T.%f"
-            };
-            duration.append_duration_format(pattern, &mut scratch);
-        } else {
-            let text = String::from_utf8_lossy(left);
-            let Some(time) = parse_arithmetic_date(&text, &zone, ctx) else {
-                return Ok(false);
-            };
-            let delta = if subtract {
-                delta.wrapping_neg()
-            } else {
-                delta
-            };
-            let time = shift_datetime(time, MySqlDuration::from_raw_parts(delta, 6), ctx)?;
-            let fsp = if time.core_time().microsecond() == 0 {
-                0
-            } else {
-                6
-            };
-            append_datetime(time, fsp, &mut scratch);
+        let shifted = shift_text(left, delta, subtract, &zone, &mut scratch, ctx)?;
+        if shifted {
+            output.append(scratch.as_bytes());
         }
-        output.append(scratch.as_bytes());
-        Ok(true)
+        Ok(shifted)
     })
+}
+
+/// Go `str{Duration,Datetime}{Add,Sub}Duration`: `left` is a duration or a
+/// datetime, as its text says. `false` is NULL.
+fn shift_text(
+    left: &[u8],
+    delta: i64,
+    subtract: bool,
+    zone: &SessionTimeZone,
+    output: &mut String,
+    ctx: &dyn Columns,
+) -> Result<bool, EvalError> {
+    if add_sub::is_duration(left) {
+        let text = std::str::from_utf8(left).expect("duration pattern is ASCII");
+        let Some(duration) = parse_text_duration(text, 6, ctx) else {
+            return Ok(false);
+        };
+        let nanos = shift_duration(duration.nanoseconds(), delta, subtract)?;
+        let duration = MySqlDuration::from_raw_parts(nanos, 6);
+        if nanos < 0 {
+            output.push('-');
+        }
+        let pattern = if duration.microsecond() == 0 {
+            "%T"
+        } else {
+            "%T.%f"
+        };
+        duration.append_duration_format(pattern, output);
+        return Ok(true);
+    }
+    let text = String::from_utf8_lossy(left);
+    let Some(time) = parse_arithmetic_date(&text, zone, ctx) else {
+        return Ok(false);
+    };
+    let delta = if subtract {
+        delta.wrapping_neg()
+    } else {
+        delta
+    };
+    let time = shift_datetime(time, MySqlDuration::from_raw_parts(delta, 6), ctx)?;
+    let fsp = if time.core_time().microsecond() == 0 {
+        0
+    } else {
+        6
+    };
+    append_datetime(time, fsp, output);
+    Ok(true)
 }
 
 pub(super) fn append_datetime(time: Time, fsp: u8, output: &mut String) {

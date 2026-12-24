@@ -1,13 +1,16 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
-use super::{arithmetic::shift_datetime, text, vec_eval, ScalarFunction};
+use super::{
+    arithmetic::{check_error, shift_datetime},
+    text, vec_eval, ScalarFunction};
 use crate::expression::Expression;
 use crate::scalar_function::Kernel;
-use crate::time_fn::duration_parse;
+use crate::time_fn::add_sub;
 use crate::{Columns, EvalError, EvalErrorSql};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Offset, TimeZone};
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{
-    types_errors, ConversionFlags, CoreTime, EvalType, FieldTypeCode, MySqlDuration,
+    types_errors, ConversionFlags, CoreTime, Datum, EvalType, FieldTypeCode, MySqlDuration,
     SessionTimeZone, Time, TimeError, TimeType,
 };
 use tidb_proto::tipb::ScalarFuncSig;
@@ -56,12 +59,7 @@ pub(super) fn arithmetic(
                 fsp,
             )
         } else {
-            if !duration_parse::is_duration_bytes(right) {
-                return Ok(false);
-            }
-            let right = std::str::from_utf8(right).expect("duration pattern is ASCII");
-            let fsp = i64::from(duration_parse::get_fsp_4_time_add_sub(right));
-            let Some(delta) = text::parse_text_duration(right, fsp, ctx) else {
+            let Some(delta) = parse_operand(right, ctx) else {
                 return Ok(false);
             };
             delta
@@ -71,11 +69,10 @@ pub(super) fn arithmetic(
         } else {
             delta.nanoseconds()
         };
-        let date = Time::new(date.core_time(), TimeType::DateTime, 0).expect("zero FSP is valid");
-        match shift_datetime(date, MySqlDuration::from_raw_parts(nanos, delta.fsp()), ctx) {
-            Ok(time) => {
-                scratch.clear();
-                text::append_datetime(time, time.fsp(), &mut scratch);
+        scratch.clear();
+        let delta = MySqlDuration::from_raw_parts(nanos, delta.fsp());
+        match shift_date(date, delta, &mut scratch, ctx) {
+            Ok(()) => {
                 output.append(scratch.as_bytes());
                 Ok(true)
             }
@@ -85,6 +82,207 @@ pub(super) fn arithmetic(
             }
         }
     })
+}
+
+/// The string operand of `builtin{Add,Sub}DateAndStringSig`.
+pub(super) fn parse_operand(text: &[u8], ctx: &dyn Columns) -> Option<MySqlDuration> {
+    if !add_sub::is_duration(text) {
+        return None;
+    }
+    let text = std::str::from_utf8(text).expect("duration pattern is ASCII");
+    let fsp = i64::from(add_sub::get_fsp_4_time_add_sub(text));
+    text::parse_text_duration(text, fsp, ctx)
+}
+
+/// The DATE signatures add to the date's midnight and print the datetime.
+pub(super) fn shift_date(
+    date: Time,
+    delta: MySqlDuration,
+    output: &mut String,
+    ctx: &dyn Columns,
+) -> Result<(), EvalError> {
+    let date = Time::new(date.core_time(), TimeType::DateTime, 0).expect("zero FSP is valid");
+    let time = shift_datetime(date, delta, ctx)?;
+    text::append_datetime(time, time.fsp(), output);
+    Ok(())
+}
+
+/// Go `builtinTimestamp{1Arg,2Args}Sig.evalTime`.
+pub(in crate::scalar_function) fn timestamp_row(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    use crate::arg_eval_type::eval_string_bytes;
+    let is_float = function.sig == crate::builtin::SigFields::Timestamp { is_float: true };
+    let Some(first) = eval_string_bytes(&values[0])? else {
+        return Ok(Datum::Null);
+    };
+    let zone = ctx.time_zone();
+    let flags = ctx.type_flags();
+    let time = parse_timestamp(first, EvalType::String, is_float, flags, &zone, ctx)?;
+    let time = match (time, values.get(1)) {
+        (Some(time), Some(second)) => match eval_string_bytes(second)? {
+            Some(second) => add_clock_text(time, second, ctx)?,
+            None => None,
+        },
+        (time, _) => time,
+    };
+    Ok(time.map_or(Datum::Null, Datum::Time))
+}
+
+/// The second argument of `TIMESTAMP`, added to the first.
+fn add_clock_text(
+    time: Time,
+    text: &[u8],
+    ctx: &dyn Columns,
+) -> Result<Option<Time>, EvalError> {
+    if time.core_time().year() == 0 || !add_sub::is_duration(text) {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(text).expect("duration pattern is ASCII");
+    let fsp = i64::from(tidb_datatype::get_fsp(text));
+    let Some(delta) = text::read_duration_text(text, fsp, ctx) else {
+        ctx.handle_truncate_error(text::duration_parse_error(text))?;
+        return Ok(None);
+    };
+    shift_datetime(time, delta, ctx).map(Some)
+}
+
+/// Go `builtinTimestampAddSig.evalString`.
+pub(in crate::scalar_function) fn timestamp_add(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    use crate::arg_eval_type::{eval_real, eval_string_bytes, eval_time};
+    let [unit, amount, time] = values else {
+        return Err(EvalError::Unsupported("bad function arity"));
+    };
+    let Some(unit) = eval_string_bytes(unit)? else {
+        return Ok(Datum::Null);
+    };
+    let (Some(amount), Some(time)) = (eval_real(amount, ctx)?, eval_time(time)?) else {
+        return Ok(Datum::Null);
+    };
+    let unit = String::from_utf8_lossy(unit).to_ascii_uppercase();
+    // Go computes in the zone of the machine (`time.Local`), not the session's.
+    let Ok(start) = time.go_time(&chrono::Local) else {
+        ctx.append_error_warning(
+            &types_errors::ERR_WRONG_VALUE
+                .generate(format!("Incorrect time value: '{}'", time.core_time()))
+                .to_sql_error(),
+        );
+        return Ok(Datum::Null);
+    };
+    let Some(sum) = add_unit_to_time(&unit, start, amount)? else {
+        return crate::time_fn::calendar::date_arithmetic_overflow(ctx);
+    };
+    // Go `resolveType`: a DATE stays one unless the unit is a part of a day.
+    let kind = if time.kind() == TimeType::Date
+        && matches!(unit.as_str(), "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND")
+    {
+        TimeType::DateTime
+    } else {
+        time.kind()
+    };
+    let fsp = if sum.microsecond() == 0 { 0 } else { 6 };
+    let sum = Time::new(sum, kind, fsp).expect("valid precision");
+    let flags = ctx.type_flags();
+    let zone = ctx.time_zone();
+    if sum
+        .validate(
+            flags.ignore_zero_in_date_err(),
+            flags.ignore_invalid_date_err(),
+            &zone,
+        )
+        .is_err()
+    {
+        let error = check_error(sum, &zone);
+        if error.code() == types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION.code() {
+            // `handleInvalidTimeError` returns this one whatever the mode.
+            return Err(EvalError::Conversion(error));
+        }
+        ctx.handle_truncate_error(error)?;
+        return Ok(Datum::Null);
+    }
+    Ok(Datum::new_string_datum(sum.to_string()))
+}
+
+/// Go `addUnitToTime`. `None` is its overflow answer.
+fn add_unit_to_time<TZ: TimeZone>(
+    unit: &str,
+    start: DateTime<TZ>,
+    amount: f64,
+) -> Result<Option<CoreTime>, EvalError> {
+    // SECOND keeps the microseconds of the amount; every other unit rounds it.
+    let truncated_micros = (amount * 1_000_000.0).trunc();
+    let amount = amount.round();
+    let zone = start.timezone();
+    let wall = start.naive_local();
+    let nanos_of = |time: NaiveDateTime| {
+        let time = time.and_utc();
+        time.timestamp() as f64 * 1e9 + f64::from(time.timestamp_subsec_nanos())
+    };
+    let bound = |year, month, day, hour, minute, second, micro| {
+        let wall = NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_micro_opt(hour, minute, second, micro))
+            .expect("a calendar time");
+        nanos_of(go_date(&zone, wall))
+    };
+    // Go `validAddTime`: the sum must stay within MySQL's calendar.
+    let valid_time = |nanos: f64| {
+        let sum = nanos + nanos_of(start.naive_utc());
+        sum >= bound(1, 1, 1, 0, 0, 0, 0) && sum <= bound(9999, 12, 31, 23, 59, 59, 999_999)
+    };
+    // Go `validAddMonth`.
+    let valid_month = |months: f64| {
+        let sum = months + f64::from(wall.year() * 12 + wall.month0() as i32);
+        (12.0..=f64::from(9999 * 12 + 11)).contains(&sum)
+    };
+    // The product is an `int64` count of nanoseconds, which wraps past 292
+    // years as `time.Duration` does.
+    let add_clock = |count: f64, unit: i64| {
+        start.naive_utc() + chrono::Duration::nanoseconds((count as i64).wrapping_mul(unit))
+    };
+    // `time.Time.AddDate`: a day past the month's end runs into the next one.
+    let add_date = |months: i64, days: i64| {
+        let total = i64::from(wall.year()) * 12 + i64::from(wall.month0()) + months;
+        let first = NaiveDate::from_ymd_opt((total.div_euclid(12)) as i32, total.rem_euclid(12) as u32 + 1, 1)
+            .expect("checked by valid_time and valid_month");
+        let date = first + chrono::Duration::days(i64::from(wall.day()) - 1 + days);
+        go_date(&zone, date.and_time(wall.time()))
+    };
+    let of = |seconds: f64| amount * seconds * 1e9;
+    let sum = match unit {
+        "MICROSECOND" => valid_time(amount * 1e3).then(|| add_clock(amount, 1_000)),
+        "SECOND" => valid_time(truncated_micros * 1e3).then(|| add_clock(truncated_micros, 1_000)),
+        "MINUTE" => valid_time(of(60.0)).then(|| add_clock(amount, 60_000_000_000)),
+        "HOUR" => valid_time(of(3600.0)).then(|| add_clock(amount, 3_600_000_000_000)),
+        "DAY" => valid_time(of(86_400.0)).then(|| add_date(0, amount as i64)),
+        "WEEK" => valid_time(of(604_800.0)).then(|| add_date(0, 7 * amount as i64)),
+        "MONTH" => valid_month(amount).then(|| {
+            // Go `types.AddDate` keeps the last day of a shorter month.
+            let total = wall.year() * 12 + wall.month0() as i32 + amount as i32;
+            let last = tidb_datatype::get_last_day(total / 12, (total % 12 + 1) as u8);
+            add_date(amount as i64, (i64::from(last) - i64::from(wall.day())).min(0))
+        }),
+        "QUARTER" => valid_month(amount * 3.0).then(|| add_date(3 * amount as i64, 0)),
+        "YEAR" => valid_month(amount * 12.0).then(|| add_date(12 * amount as i64, 0)),
+        _ => {
+            return Err(EvalError::Conversion(
+                types_errors::ERR_WRONG_VALUE.generate(format!("Incorrect time value: '{unit}'")),
+            ))
+        }
+    };
+    Ok(sum.map(|sum| tidb_datatype::core_time_from_datetime(zone.from_utc_datetime(&sum))))
+}
+
+/// Go `time.Date`: the UTC time a wall clock names in `zone`. One that a
+/// transition skips moves by the length of the gap.
+fn go_date<TZ: TimeZone>(zone: &TZ, wall: NaiveDateTime) -> NaiveDateTime {
+    let offset = |utc: &NaiveDateTime| {
+        chrono::Duration::seconds(i64::from(
+            zone.offset_from_utc_datetime(utc).fix().local_minus_utc(),
+        ))
+    };
+    wall - offset(&(wall - offset(&wall)))
 }
 
 pub(super) fn timestamp(
@@ -126,16 +324,7 @@ pub(super) fn timestamp(
                 let Some(delta) = delta else {
                     return Ok(Some(time));
                 };
-                if time.core_time().year() == 0 || !duration_parse::is_duration_bytes(delta) {
-                    return Ok(None);
-                }
-                let text = std::str::from_utf8(delta).expect("duration pattern is ASCII");
-                let fsp = i64::from(tidb_datatype::get_fsp(text));
-                let Some(delta) = text::read_duration_text(text, fsp, ctx) else {
-                    ctx.handle_truncate_error(text::duration_parse_error(text))?;
-                    return Ok(None);
-                };
-                shift_datetime(time, delta, ctx).map(Some)
+                add_clock_text(time, delta, ctx)
             };
             if let Some(time) = convert()? {
                 *output = time.go_raw().to_ne_bytes();

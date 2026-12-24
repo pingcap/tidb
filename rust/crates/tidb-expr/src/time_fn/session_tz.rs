@@ -28,20 +28,16 @@
 //! - `UNIX_TIMESTAMP`'s fsp comes from the argument's fractional digits;
 //!   the value is TRUNCATED after Go's six-digit input rounding; datetimes
 //!   outside `['1970-01-01 00:00:01', '3001-01-18 23:59:59.999999']` UTC are
-//!   0. An all-zero date or syntactically invalid value is NULL, while a
-//!   partially zero date (for example `2017-00-02`) returns numeric 0; fsp 0
-//!   yields an integer, otherwise a decimal.
+//!   0, and so is a date Go's time cannot hold (`2017-00-02`); fsp 0 yields
+//!   an integer, otherwise a decimal.
 //! - `TIDB_PARSE_TSO` renders `tso >> 18` milliseconds since epoch at full
 //!   (6-digit) precision; a non-positive tso is NULL.
 //! - The zero-argument `UNIX_TIMESTAMP()` needs the statement clock and
 //!   declines when [`Columns::now`] is absent.
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{Datelike, NaiveDateTime, Timelike, Utc};
 
-use super::calendar::date_format;
-use crate::coerce::coerce_str;
 use tidb_datatype::SessionTimeZone;
-use crate::scalar_function::ScalarFunction;
 use crate::{Columns, Datum, Decimal, EvalError};
 use tidb_datatype::{CoreTime, Time, TimeType};
 
@@ -87,136 +83,6 @@ pub(crate) fn time_from_epoch(
     .ok()
 }
 
-fn format_local(local: NaiveDateTime, fsp: usize) -> String {
-    let mut out = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        local.year(),
-        local.month(),
-        local.day(),
-        local.hour(),
-        local.minute(),
-        local.second()
-    );
-    if fsp > 0 {
-        let micros = local.and_utc().timestamp_subsec_micros();
-        let shown = micros / 10_u32.pow(6 - fsp as u32);
-        out.push('.');
-        out.push_str(&format!("{shown:0fsp$}"));
-    }
-    out
-}
-
-/// The unix-seconds argument as `(total_nanoseconds, fsp)`; `None` is NULL.
-/// Go derives fsp from the argument TYPE: int 0, decimal its capped scale,
-/// real/string `MaxFsp`; real values first pass through
-/// `MyDecimal.FromFloat64`'s shortest `%g` spelling. The nanoseconds keep the
-/// full written fraction so rounding at fsp happens on the complete value, as
-/// in `evalFromUnixTime`.
-fn unix_arg_nanos(value: &Datum, cols: &dyn Columns) -> Result<Option<(i128, usize)>, EvalError> {
-    let (text, fsp) = match value {
-        Datum::Null => return Ok(None),
-        Datum::Int(v) => (v.to_string(), 0),
-        Datum::UInt(v) => (v.to_string(), 0),
-        Datum::Decimal(d) => {
-            let text = d.to_string();
-            let scale = text.split_once('.').map_or(0, |(_, f)| f.len()).min(6);
-            (text, scale)
-        }
-        Datum::Real(v) | Datum::Float32(v) => {
-            let Some(decimal) = Decimal::from_f64(*v) else {
-                return Ok(None);
-            };
-            (decimal.to_string(), 6)
-        }
-        other => {
-            let Some(text) = coerce_str(other)? else {
-                return Ok(None);
-            };
-            // go's `builtinFromUnixTimeSig` takes an ETDecimal argument, so a
-            // textual source was already cast: a wholly non-numeric string
-            // (`'a'`) casts to 0 and answers the epoch, while a numeric
-            // spelling keeps its own scale.
-            let trimmed = text.trim();
-            let (int_part, _) = trimmed.split_once('.').unwrap_or((trimmed, ""));
-            if int_part.parse::<i64>().is_err() {
-                // go's ETDecimal argument cast runs `StrToDecimal` through
-                // `HandleTruncate`: a wholly non-numeric string warns
-                // "Truncated incorrect DECIMAL value: 'a'" on its way to the
-                // epoch answer (captured on the oracle).
-                crate::expression_errors::handle_truncate(cols, &format!(
-                    "Truncated incorrect DECIMAL value: '{}'",
-                    tidb_datatype::warning_subject_byte_cap(trimmed)
-                ))?;
-                return Ok(Some((0_i128, 0)));
-            }
-            (text, 6)
-        }
-    };
-
-    let text = text.trim();
-    let (int_part, frac_part) = text.split_once('.').unwrap_or((text, ""));
-    let Ok(int_part): Result<i64, _> = int_part.parse() else {
-        return Ok(None);
-    };
-    // Test the whole magnitude before discarding fractional precision. A
-    // negative zero still denotes the epoch, as after Go's decimal conversion.
-    if text.starts_with('-') && text.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
-        return Ok(None);
-    }
-    let frac_digits: String = frac_part.chars().take(9).collect();
-    if !frac_digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(None);
-    }
-    let frac_nanos: i128 = if frac_digits.is_empty() {
-        0
-    } else {
-        format!("{frac_digits:0<9}").parse().unwrap()
-    };
-    Ok(Some((
-        i128::from(int_part) * 1_000_000_000 + frac_nanos,
-        fsp,
-    )))
-}
-
-/// Go evalFromUnixTime rounds once at the builtin's result precision. The
-/// untyped entry retains its inferred precision for value-only callers.
-pub(crate) fn from_unixtime_with_precision(
-    vals: &[Datum],
-    cols: &dyn Columns,
-    precision: Option<i64>,
-) -> Result<Datum, EvalError> {
-    if !(1..=2).contains(&vals.len()) {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let Some((total_nanos, fsp)) = unix_arg_nanos(&vals[0], cols)? else {
-        return Ok(Datum::Null);
-    };
-    let fsp = precision.map_or(
-        fsp,
-        |value| if value < 0 { 6 } else { value.min(6) as usize },
-    );
-    let integral = total_nanos / 1_000_000_000;
-    if integral > i128::from(MAX_UNIX_SECS) {
-        return Ok(Datum::Null);
-    }
-
-    // Round half-up at fsp over the complete value (convertTimeToMysqlTime
-    // with ModeHalfUp), carrying into the seconds when the fraction rolls.
-    let factor = 10_i128.pow(9 - fsp as u32);
-    let rounded = (total_nanos + factor / 2) / factor * factor;
-    let secs = (rounded / 1_000_000_000) as i64;
-    let micros = ((rounded % 1_000_000_000) / 1000) as u32;
-
-    let Some(local) = instant_to_local(secs, micros, &cols.time_zone()) else {
-        return Ok(Datum::Null);
-    };
-    let formatted = format_local(local, fsp);
-    if vals.len() == 2 {
-        return date_format(&Datum::new_string_datum(formatted), &vals[1]);
-    }
-    Ok(Datum::new_string_datum(formatted))
-}
-
 /// Go `builtinUnixTimestampCurrentSig.evalInt`: the statement clock.
 pub(crate) fn unix_timestamp_current(_: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
     // The statement clock; absent outside a session.
@@ -227,105 +93,30 @@ pub(crate) fn unix_timestamp_current(_: &[Datum], cols: &dyn Columns) -> Result<
     Ok(unix_result(micros, 0))
 }
 
-/// Go `builtinUnixTimestampIntSig.evalInt` / `builtinUnixTimestampDecSig
-/// .evalDecimal`: `goTimeToMysqlUnixTimestamp(t, b.tp.GetDecimal())`, whose
-/// scale is the one `unixTimestampFunctionClass.getFunction` gave the
-/// signature -- never the argument value's own.
-pub(crate) fn unix_timestamp(
-    function: &ScalarFunction,
-    vals: &[Datum],
-    cols: &dyn Columns,
-) -> Result<Datum, EvalError> {
-    let fsp = function
-        .ret_type
-        .as_deref()
-        .expect("getFunction types the signature")
-        .decimal() as usize;
-    // A temporal argument reaches Go's `GoTime` uncast, and a zero date
-    // fails it: the answer is 0.
-    if let Datum::Time(time) = &vals[0] {
-        if time.is_zero() {
-            return Ok(unix_result(0, fsp));
-        }
-    }
-    let Some(text) = coerce_str(&vals[0])? else {
-        return Ok(Datum::Null);
+/// The epoch microseconds of a datetime, as Go `goTimeToMysqlUnixTimestamp`
+/// reads them; 0 is a value outside the range or one no Go time can hold.
+/// `adjust_gap` is `AdjustedGoTime` (the integer signature) against `GoTime`.
+pub(crate) fn unix_micros(core: CoreTime, zone: &SessionTimeZone, adjust_gap: bool) -> i64 {
+    let instant = match zone {
+        SessionTimeZone::Fixed { offset_secs, .. } => return fixed_unix_micros(core, *offset_secs),
+        SessionTimeZone::Named(tz) => core
+            .to_datetime(&Utc)
+            .ok()
+            .and_then(|wall| named_wall_clock(tz, wall.naive_utc(), adjust_gap)),
+        SessionTimeZone::Local => core
+            .to_datetime(&Utc)
+            .ok()
+            .and_then(|wall| local_to_instant(&chrono::Local, &wall.naive_utc(), adjust_gap)),
     };
-    // Go's `UNIX_TIMESTAMP` receives a DATETIME after its argument-cast
-    // layer. Numeric and DECIMAL source values therefore use the packed
-    // float-string parser, while textual/temporal values use the ordinary
-    // string parser. The AST value tier has no static FieldType, so preserve
-    // the distinction from the runtime Datum kind here.
-    let is_float = matches!(
-        vals[0],
-        Datum::Int(_) | Datum::UInt(_) | Datum::Decimal(_) | Datum::Real(_) | Datum::Float32(_)
-    );
-    let parsed = tidb_datatype::parse_time(
-        &text,
-        tidb_datatype::TimeType::DateTime,
-        i64::from(tidb_datatype::get_fsp(&text)),
-        is_float,
-        true,
-        false,
-        &cols.time_zone(),
-    );
-    let Ok(parsed) = parsed else {
-        // go's argument-cast layer warns `Incorrect datetime value: '<text>'`
-        // before answering NULL (oracle-captured on g-fsp).
-        let shown = super::calendar::go_parse_time_error_value(&text, cols);
-        cols.append_go_warning(
-            &tidb_datatype::types_errors::ERR_WRONG_VALUE,
-            &format!("Incorrect datetime value: '{shown}'"),
-        );
-        return Ok(Datum::Null);
-    };
-    let core = parsed.time.core_time();
-    // Go's IgnoreZeroInDate mode lets month/day-zero values through parsing,
-    // but `GoTime` cannot represent them and the unix conversion returns the
-    // out-of-range zero sentinel rather than attempting calendar arithmetic.
-    // An all-zero date is the separate invalid-date case: under
-    // `NO_ZERO_DATE` Go's cast to DATETIME refuses it (a warning and NULL),
-    // which is distinct from a partially zero date such as `2017-00-02`
-    // returning the numeric zero sentinel. Without the mode the zero date
-    // casts and fails `GoTime` like any other.
-    if core.year() == 0 && core.month() == 0 && core.day() == 0 {
-        if !cols.date_modes().no_zero_date {
-            return Ok(unix_result(0, fsp));
-        }
-        cols.append_go_warning(
-            &tidb_datatype::types_errors::ERR_WRONG_VALUE,
-            &format!("Incorrect datetime value: '{}'", parsed.time),
-        );
-        return Ok(Datum::Null);
-    }
-    if core.month() == 0 || core.day() == 0 {
-        return Ok(unix_result(0, fsp));
-    }
-    let Some(date) =
-        NaiveDate::from_ymd_opt(core.year(), u32::from(core.month()), u32::from(core.day()))
-    else {
-        return Ok(unix_result(0, fsp));
-    };
-    let Some(naive) = date.and_hms_micro_opt(
-        u32::from(core.hour()),
-        u32::from(core.minute()),
-        u32::from(core.second()),
-        core.microsecond(),
-    ) else {
-        return Ok(unix_result(0, fsp));
-    };
+    in_unix_range(instant.map_or(0, |instant| instant.timestamp_micros()))
+}
 
-    let instant = match &cols.time_zone() {
-        SessionTimeZone::Local => local_to_instant(&chrono::Local, &naive),
-        SessionTimeZone::Fixed { offset_secs, .. } => {
-            Some(naive.and_utc() - chrono::Duration::seconds(i64::from(*offset_secs)))
-        }
-        SessionTimeZone::Named(tz) => named_wall_clock(tz, naive, fsp == 0),
-    };
-    let Some(instant) = instant else {
-        return Ok(unix_result(0, fsp));
-    };
-    Ok(unix_result(instant.timestamp_micros(), fsp))
+fn in_unix_range(micros: i64) -> i64 {
+    if (1_000_000..=MAX_UNIX_MICROS).contains(&micros) {
+        micros
+    } else {
+        0
+    }
 }
 
 /// Go `time.Date` for a NAMED zone: the instant a wall clock names.
@@ -349,6 +140,7 @@ pub(crate) fn unix_timestamp(
 pub(super) fn local_to_instant<TZ: chrono::TimeZone>(
     tz: &TZ,
     naive: &NaiveDateTime,
+    adjust_gap: bool,
 ) -> Option<chrono::DateTime<Utc>> {
     let first = *naive - chrono::Duration::seconds(i64::from(offset_at(tz, naive)));
     let second = *naive - chrono::Duration::seconds(i64::from(offset_at(tz, &first)));
@@ -357,7 +149,7 @@ pub(super) fn local_to_instant<TZ: chrono::TimeZone>(
             return Some(candidate.and_utc());
         }
     }
-    dst_gap_bound(tz, naive)
+    adjust_gap.then(|| dst_gap_bound(tz, naive)).flatten()
 }
 
 fn go_wall_clock_guess(tz: &chrono_tz::Tz, naive: NaiveDateTime) -> chrono::DateTime<Utc> {
@@ -443,20 +235,6 @@ fn extended_wall_clock(
     chrono::DateTime::from_timestamp(bound.as_second(), bound.subsec_nanosecond() as u32)
 }
 
-/// The UNIX_TIMESTAMP vector signatures differ in their gap policy.
-pub(crate) fn named_unix_micros(core: CoreTime, tz: &chrono_tz::Tz, adjust_gap: bool) -> i64 {
-    let micros = core
-        .to_datetime(&Utc)
-        .ok()
-        .and_then(|wall| named_wall_clock(tz, wall.naive_utc(), adjust_gap))
-        .map_or(0, |instant| instant.timestamp_micros());
-    if (1_000_000..=MAX_UNIX_MICROS).contains(&micros) {
-        micros
-    } else {
-        0
-    }
-}
-
 /// The zone's offset east of UTC at a UTC instant (Go's `Location.lookup`).
 fn offset_at<TZ: chrono::TimeZone>(tz: &TZ, instant: &NaiveDateTime) -> i32 {
     use chrono::Offset as _;
@@ -513,7 +291,7 @@ fn dst_gap_bound<TZ: chrono::TimeZone>(
 }
 
 /// Go's strict packed datetime conversion in a zone with a fixed offset.
-pub(crate) fn fixed_unix_micros(core: tidb_datatype::CoreTime, offset_secs: i32) -> i64 {
+fn fixed_unix_micros(core: tidb_datatype::CoreTime, offset_secs: i32) -> i64 {
     let year = core.year();
     let month = core.month();
     let day = core.day();
@@ -537,23 +315,18 @@ pub(crate) fn fixed_unix_micros(core: tidb_datatype::CoreTime, offset_secs: i32)
     let seconds = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60
         + i64::from(second)
         - i64::from(offset_secs);
-    let micros = seconds * 1_000_000 + i64::from(micros);
-    if (1_000_000..=MAX_UNIX_MICROS).contains(&micros) {
-        micros
-    } else {
-        0
-    }
+    in_unix_range(seconds * 1_000_000 + i64::from(micros))
 }
 
 /// Builds `UNIX_TIMESTAMP`'s result from epoch microseconds, truncating at fsp.
-fn unix_result(micros: i64, fsp: usize) -> Datum {
-    let micros = if (1_000_000..=MAX_UNIX_MICROS).contains(&micros) {
-        micros
-    } else {
-        0
-    };
+/// A value without a timestamp is Go's `new(MyDecimal)`: `0`, with no scale.
+pub(crate) fn unix_result(micros: i64, fsp: usize) -> Datum {
+    let micros = in_unix_range(micros);
     if fsp == 0 {
         return Datum::Int(micros / 1_000_000);
+    }
+    if micros == 0 {
+        return Datum::Decimal(Decimal::from_literal("0"));
     }
     let secs = micros / 1_000_000;
     // A scale past the sixth digit, which a DECIMAL widened for a DOUBLE

@@ -55,6 +55,7 @@ pub mod thread;
 pub mod time;
 pub mod go_runtime;
 pub mod go_strconv;
+pub mod go_unicode;
 mod go_string;
 #[cfg(test)]
 mod bench_vs_go;

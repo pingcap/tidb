@@ -76,10 +76,11 @@ pub(crate) fn extract_datetime_from_string(
                 .generate(format!("Truncated incorrect time value: '{text}'")),
         )
     };
+    let zone = ctx.time_zone();
     let parsed_duration = tidb_datatype::parse_mysql_duration(
         &text,
         i64::from(tidb_datatype::get_fsp(&text)),
-        &chrono::Utc,
+        &zone,
         true,
         ctx.date_modes().allow_invalid_dates,
     )
@@ -94,7 +95,7 @@ pub(crate) fn extract_datetime_from_string(
     .map_err(|_| invalid())?;
     if let Ok(parsed) = tidb_datatype::parse_datetime(
         &text,
-        &chrono::Utc,
+        &zone,
         true,
         ctx.date_modes().allow_invalid_dates,
     ) {

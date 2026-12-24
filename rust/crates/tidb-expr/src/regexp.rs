@@ -76,6 +76,16 @@ pub(crate) fn find_ascii_folded<'a>(
     })
 }
 
+/// The pattern as text: `regexp.Compile` refuses invalid UTF-8.
+pub(crate) fn pattern_text(pattern: &[u8]) -> Result<&str, EvalError> {
+    std::str::from_utf8(pattern).map_err(|_| {
+        err_regexp(&format!(
+            "error parsing regexp: invalid UTF-8: `{}`",
+            String::from_utf8_lossy(pattern)
+        ))
+    })
+}
+
 fn with_regexp_flags<T>(
     pattern: &str,
     match_type: &str,

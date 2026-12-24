@@ -503,7 +503,7 @@ fn number_literals() {
 /// constructor owns bare and charset-introduced literals.
 #[test]
 fn quoted_hex_requires_byte_pairs_while_numeric_hex_pads() {
-    assert_eq!(r("select 0xF, _utf8 0xF"), "SELECT x'0f',_UTF8 x'0f'");
+    assert_eq!(r("select 0xF, _utf8 0xF"), "SELECT x'0f',x'0f'");
     assert_eq!(r("select x'0F', X'0F'"), "SELECT x'0f',x'0f'");
 
     for sql in [

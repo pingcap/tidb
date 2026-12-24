@@ -407,12 +407,14 @@ impl MyDecimal {
     /// canonical text form: `coefficient` is an unsigned digit string whose
     /// last `storage_scale` digits are fractional, and the word buffer stores
     /// the integer and fraction groups in Go's base-1e9 order.
+    /// `stored_integer_len` is `digitsInt`, at least the coefficient's own
+    /// integer digits.
     pub(crate) fn from_decimal_parts(
         negative: bool,
         bytes: &[u8],
         storage_scale: u32,
         result_frac: u32,
-        minimum_integer_digit: bool,
+        stored_integer_len: usize,
     ) -> Result<MyDecimal, DecimalError> {
         if bytes.is_empty() || bytes.iter().any(|byte| !byte.is_ascii_digit()) {
             return Err(DecimalError::BadNumber);
@@ -424,11 +426,7 @@ impl MyDecimal {
         }
 
         let integer_len = bytes.len() - storage_scale;
-        let stored_integer_len = if minimum_integer_digit {
-            integer_len.max(1)
-        } else {
-            integer_len
-        };
+        debug_assert!(stored_integer_len >= integer_len);
         let words_int = digits_to_words(stored_integer_len as i32) as usize;
         let words_frac = digits_to_words(storage_scale as i32) as usize;
         if words_int + words_frac > MAX_WORD_BUF_LEN {
@@ -445,7 +443,7 @@ impl MyDecimal {
 
         // Integer words are big-endian and the leading word may contain fewer
         // than nine digits. This is the same grouping used by FromString.
-        let mut word_idx = usize::from(minimum_integer_digit && integer_len == 0);
+        let mut word_idx = words_int - digits_to_words(integer_len as i32) as usize;
         let first_digits = integer_len % DIGITS_PER_WORD as usize;
         let mut integer_offset = 0usize;
         if first_digits > 0 {
@@ -1472,6 +1470,12 @@ impl MyDecimal {
             -1
         }
     }
+    /// Go `digitsInt`: the decimal digits stored before the point.
+    #[must_use]
+    pub fn digits_int(&self) -> i8 {
+        self.digits_int
+    }
+
     /// Go `digitsFrac`: the decimal digits after the point.
     #[must_use]
     pub fn digits_frac(&self) -> i8 {
@@ -2177,7 +2181,7 @@ mod tests {
                 coefficient.as_bytes(),
                 storage_scale,
                 result_frac,
-                true,
+                coefficient.len() - storage_scale as usize,
             )
             .ok();
             assert_eq!(

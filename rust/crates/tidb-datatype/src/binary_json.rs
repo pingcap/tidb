@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1601,6 +1602,7 @@ impl BinaryJSON {
         if text.trim().is_empty() {
             return Err(BinaryJSONError::EmptyDocument);
         }
+        let text = &*integer_zeros(text);
         let value: Value = match serde_json::from_str(text) {
             Ok(value) => value,
             Err(error) => {
@@ -4101,6 +4103,38 @@ fn decode_one_escaped_unicode(hex: &[u8]) -> Result<char, (BinaryJSONError, bool
             (0xd800..=0xdfff).contains(&scalar),
         )
     })
+}
+
+/// Writes the integer `-0` as `0`: Go's `appendBinaryNumber` reads it as the
+/// integer 0, where `serde_json` gives the double -0.0. A `-0` with a fraction
+/// or an exponent is a double to both.
+fn integer_zeros(text: &str) -> Cow<'_, str> {
+    if memchr::memmem::find(text.as_bytes(), b"-0").is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut chars = text.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' => in_string = !in_string,
+            '\\' if in_string => {
+                output.push(ch);
+                output.extend(chars.next().map(|(_, escaped)| escaped));
+                continue;
+            }
+            '-' if !in_string
+                && text[at + 1..].starts_with('0')
+                && !text[..at].ends_with(['e', 'E'])
+                && !text[at + 2..].starts_with(['.', 'e', 'E']) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        output.push(ch);
+    }
+    Cow::Owned(output)
 }
 
 /// Rewrites the `\uXXXX` surrogate escapes that Go `encoding/json` decodes

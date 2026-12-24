@@ -107,6 +107,10 @@ impl std::fmt::Display for DecimalDigits {
     }
 }
 
+/// The most fraction digits a product keeps: `DecimalMul` caps `digitsFrac` at
+/// `notFixedDec`, so a product of a product has fraction words to spare.
+const MAX_PRODUCT_FRACTION: u32 = 31;
+
 /// A fixed-point decimal value: `(-1)^negative * digits * 10^-scale`, where
 /// `digits` is an unsigned decimal digit string (no separators) at least
 /// `scale` characters long (left-padded with `0` so slicing off the
@@ -126,6 +130,12 @@ impl std::fmt::Display for DecimalDigits {
 #[derive(Debug, Clone)]
 pub struct Decimal {
     negative: bool,
+    /// Go `MyDecimal.digitsInt`: the width the integer part is stored in, which
+    /// can exceed the digits `digits` holds (a whole word after an integer
+    /// conversion or an arithmetic result, the written width of a literal).
+    /// `DecimalMul` sizes its result from it, so a wide product drops the
+    /// fraction words Go drops.
+    integer_digits: u8,
     digits: DecimalDigits,
     /// Fractional digits visible through `Display`/SQL result formatting.
     /// This is MyDecimal's `resultFrac` equivalent.
@@ -228,12 +238,50 @@ impl Decimal {
         }
         let negative =
             negative && (preserve_zero_sign || digits.as_bytes().iter().any(|&digit| digit != b'0'));
+        let integer_digits = stored_integer_width(digits.len() - storage_scale as usize);
         Decimal {
             negative,
+            integer_digits,
             digits,
             scale,
             storage_scale,
             declared_shape: None,
+        }
+    }
+
+    /// Records Go's `digitsInt` when it is wider than the digits themselves.
+    fn with_integer_digits(mut self, integer_digits: usize) -> Self {
+        self.integer_digits = self.integer_digits.max(stored_integer_width(integer_digits));
+        self
+    }
+
+    /// Go's `digitsInt` for a result stored in whole integer words.
+    fn with_integer_words_of(self, integer_digits: usize) -> Self {
+        self.with_integer_digits(digits_to_words(integer_digits) * DIGITS_PER_WORD)
+    }
+
+    /// The integer digits left after the leading zeros.
+    fn significant_integer_digits(&self) -> usize {
+        // Normalization leaves a leading zero only in a value below one.
+        let integer = self.digits.len() - self.storage_scale as usize;
+        if integer == 1 && self.digits.as_bytes()[0] == b'0' {
+            0
+        } else {
+            integer
+        }
+    }
+
+    /// Go's `digitsInt`, or the digits themselves when that width and the
+    /// fraction do not fit the nine-word buffer together.
+    pub(super) fn stored_integer_digits(&self) -> usize {
+        let natural = self.digits.len() - self.storage_scale as usize;
+        let stored = natural.max(usize::from(self.integer_digits));
+        if digits_to_words(stored) + digits_to_words(self.storage_scale as usize)
+            > CODEC_WORD_BUF_LEN
+        {
+            natural
+        } else {
+            stored
         }
     }
 
@@ -259,6 +307,8 @@ impl Decimal {
     }
 
     fn from_digit_parts(negative: bool, integer: &str, fraction: &str) -> Self {
+        // Go `FromString` counts the leading zeros it read.
+        let written_integer_digits = integer.len();
         let integer = integer.trim_start_matches('0');
         let mut digits = SmallVec::with_capacity(integer.len() + fraction.len());
         digits.extend_from_slice(integer.as_bytes());
@@ -267,6 +317,7 @@ impl Decimal {
             digits.push(b'0');
         }
         Self::new(negative, DecimalDigits::from_ascii(digits), fraction.len() as u32)
+            .with_integer_digits(written_integer_digits)
     }
 
     /// Builds an exact decimal from a signed base-10 coefficient and scale.
@@ -297,6 +348,7 @@ impl Decimal {
             .into()
         };
         Self::new_with_storage(negative, digits, result_scale, storage_scale)
+            .with_integer_digits(value.digits_int().max(0) as usize)
     }
 
     /// Converts this value to Go's exact `MyDecimal` storage shape without
@@ -307,7 +359,7 @@ impl Decimal {
             self.digits.as_bytes(),
             self.storage_scale,
             self.scale,
-            false,
+            self.stored_integer_digits(),
         )
     }
 
@@ -362,7 +414,7 @@ impl Decimal {
             self.digits.as_bytes(),
             self.storage_scale,
             self.scale,
-            true,
+            self.stored_integer_digits().max(1),
         )
     }
 
@@ -386,7 +438,7 @@ impl Decimal {
         let storage_scale = self.storage_scale as usize;
         debug_assert!(storage_scale <= text.len());
         if storage_scale > 0 {
-            // `from_decimal_parts(..., minimum_integer_digit = true)` gives
+            // [`Self::to_chunk_my_decimal`] gives
             // values below one a leading zero in Go's chunk cell. Preserve
             // that source shape before asking `MyDecimal.FromString` to
             // apply its fixed-word truncation.
@@ -528,7 +580,9 @@ impl Decimal {
     /// Promotes an integer to a decimal of scale 0, for mixed `int op decimal`
     /// arithmetic/comparison (MySQL's implicit promotion rule).
     pub fn from_int(i: i64) -> Self {
-        Decimal::new(i < 0, DecimalDigits::from_unsigned(u128::from(i.unsigned_abs())), 0)
+        let digits = DecimalDigits::from_unsigned(u128::from(i.unsigned_abs()));
+        let width = digits.len();
+        Decimal::new(i < 0, digits, 0).with_integer_words_of(width)
     }
 
     /// Promotes an unsigned integer to a decimal of scale 0. This must not
@@ -536,7 +590,9 @@ impl Decimal {
     /// `UNSIGNED` values and retain their full magnitude in decimal
     /// arithmetic and comparison.
     pub fn from_uint(i: u64) -> Self {
-        Decimal::new(false, DecimalDigits::from_unsigned(u128::from(i)), 0)
+        let digits = DecimalDigits::from_unsigned(u128::from(i));
+        let width = digits.len();
+        Decimal::new(false, digits, 0).with_integer_words_of(width)
     }
 
     /// Source `MyDecimal.FromFloat64`.
@@ -767,17 +823,18 @@ impl Decimal {
 
     /// Returns this value with its sign reversed, canonicalizing zero.
     pub fn negate(&self) -> Self {
-        Decimal::new_with_storage(
-            !self.negative,
-            self.digits.clone(),
-            self.scale,
-            self.storage_scale,
-        )
+        let mut value = self.abs();
+        value.negative = !self.negative && !value.is_zero();
+        value
     }
 
     /// Returns the non-negative magnitude of this value.
     pub fn abs(&self) -> Self {
-        Decimal::new_with_storage(false, self.digits.clone(), self.scale, self.storage_scale)
+        Decimal {
+            negative: false,
+            declared_shape: None,
+            ..self.clone()
+        }
     }
 
     /// `-1` / `0` / `1`, for `SIGN`.
@@ -795,6 +852,20 @@ impl Decimal {
     /// (an exact, no-rounding rescale — padding the shorter fractional part
     /// with zero digits), then adds or subtracts magnitudes depending on sign.
     pub fn add(&self, other: &Decimal) -> Decimal {
+        // Go `doAdd` keeps the wider operand's stored words, `doSub` first
+        // drops the words that are zero.
+        let operands = if self.negative == other.negative {
+            self.integer_digits.max(other.integer_digits).into()
+        } else {
+            self.significant_integer_digits()
+                .max(other.significant_integer_digits())
+        };
+        let sum = self.add_digits(other);
+        let width = operands.max(sum.significant_integer_digits());
+        sum.with_integer_words_of(width)
+    }
+
+    fn add_digits(&self, other: &Decimal) -> Decimal {
         if let Some(result) = self.try_add_fast(other) {
             return result;
         }
@@ -951,7 +1022,7 @@ impl Decimal {
         // and base-1e9 words in this common exact case; wider values retain
         // the complete source implementation below.
         if let Some(product) = self.try_mul_mysql_fast(other) {
-            return (product, None);
+            return (product.with_integer_words_of(1), None);
         }
         let left = MyDecimalWords::from_decimal(self);
         let right = MyDecimalWords::from_decimal(other);
@@ -1010,6 +1081,7 @@ impl Decimal {
             negative: left.negative != right.negative,
             digits_int: words_int * DIGITS_PER_WORD as i32,
             digits_frac: (left.digits_frac + right.digits_frac)
+                .min(MAX_PRODUCT_FRACTION as i32)
                 .min(words_frac * DIGITS_PER_WORD as i32),
             word_buf: [0; CODEC_WORD_BUF_LEN],
         };
@@ -1078,10 +1150,12 @@ impl Decimal {
 
         let value = product.to_decimal();
         let storage_scale = value.storage_scale.max(result_scale);
-        (
-            value.round_or_truncate_to_scale_with_storage(result_scale as i32, true, storage_scale),
-            warning,
-        )
+        let mut value =
+            value.round_or_truncate_to_scale_with_storage(result_scale as i32, true, storage_scale);
+        // Go drops the leading zero words of the product, down to one word.
+        let words = digits_to_words(value.significant_integer_digits()).max(1);
+        value.integer_digits = stored_integer_width(words * DIGITS_PER_WORD);
+        (value, warning)
     }
 
     /// Exact bounded multiply for values whose unscaled digits fit in `i128`.
@@ -1102,6 +1176,9 @@ impl Decimal {
         // path uses the same inline digit representation.
         let digits = DecimalDigits::from_unsigned(product.unsigned_abs());
         let storage_scale = self.storage_scale.checked_add(other.storage_scale)?;
+        if storage_scale > MAX_PRODUCT_FRACTION {
+            return None;
+        }
         Some(Decimal::new_with_storage(
             negative,
             digits,
@@ -1306,12 +1383,14 @@ impl Decimal {
         // denominator so only the dividend needs to scale up.
         let shift = storage_scale - self.storage_scale + other.storage_scale;
         let quotient = scaled_quotient(&self.digits, &other.digits, shift);
-        Some(Decimal::new_with_storage(
+        let quotient = Decimal::new_with_storage(
             self.negative != other.negative,
             quotient,
             result_scale,
             storage_scale,
-        ))
+        );
+        let width = quotient.significant_integer_digits();
+        Some(quotient.with_integer_words_of(width))
     }
 
     /// MyDecimal `ToString`, which exposes stored fraction words without the
@@ -1712,7 +1791,8 @@ impl Decimal {
         let shift = self.storage_scale as i32 - target_scale;
         if shift <= 0 {
             let digits = pad_scale(&self.digits, self.storage_scale, storage_scale);
-            return Decimal::new_with_storage(self.negative, digits, result_scale, storage_scale);
+            return Decimal::new_with_storage(self.negative, digits, result_scale, storage_scale)
+                .with_integer_digits(self.integer_digits.into());
         }
         let shift = shift as usize;
         let mut digits = self.digits.clone();
@@ -1732,7 +1812,13 @@ impl Decimal {
         }
         let digits = pad_scale(&kept, result_scale, storage_scale);
         Decimal::new_with_storage(self.negative, digits, result_scale, storage_scale)
+            .with_integer_digits(self.integer_digits.into())
     }
+}
+
+/// Go's `digitsInt` is at most the nine words' 81 digits.
+fn stored_integer_width(integer_digits: usize) -> u8 {
+    integer_digits.min(CODEC_WORD_BUF_LEN * DIGITS_PER_WORD) as u8
 }
 
 /// Go `doAdd` decides an overflow from the leading base-1e9 word before it

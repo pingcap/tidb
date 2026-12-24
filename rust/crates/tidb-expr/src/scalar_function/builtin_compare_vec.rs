@@ -227,7 +227,7 @@ fn string_as_time(
         function.pb_code(),
         ScalarFuncSig::GreatestCmpStringAsDate | ScalarFuncSig::LeastCmpStringAsDate
     );
-    let mut values = vec![String::new(); input.num_rows()];
+    let mut values = vec![Vec::new(); input.num_rows()];
     let mut nulls = vec![false; input.num_rows()];
     for (j, arg) in function.args.iter().enumerate() {
         vec_eval::eval_into(arg, EvalType::String, ctx, input, result)?;
@@ -236,9 +236,8 @@ fn string_as_time(
             if nulls[i] {
                 continue;
             }
-            let text = tidb_goruntime::GoString::from(result.get_bytes(i).as_ref())
-                .to_utf8_lossy_go();
-            let text = crate::builtin_ext::time_conversion_for_gl(as_date, &text, ctx)?;
+            let text = result.get_bytes(i).to_vec();
+            let text = crate::builtin_ext::time_conversion_for_gl(as_date, text, ctx)?;
             if j == 0 || (greatest && text > values[i]) || (!greatest && text < values[i]) {
                 values[i] = text;
             }
@@ -249,7 +248,7 @@ fn string_as_time(
         if nulls[i] {
             result.append_null();
         } else {
-            result.append_string(&values[i]);
+            result.append_bytes(&values[i]);
         }
     }
     Ok(())

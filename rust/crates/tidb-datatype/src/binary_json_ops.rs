@@ -1396,32 +1396,18 @@ fn selected_indices(selection: &JSONPathArraySelection, length: usize) -> Range<
         JSONPathArraySelection::Asterisk => 0..length,
         JSONPathArraySelection::Index(index) => normalize_index(*index, length)
             .map_or(0..0, |index| index..index + 1),
-        JSONPathArraySelection::Range { start, end } if length != 0 => {
-            let Some(start) = normalize_range_start(*start, length) else {
+        // A bound counted from `last` that falls before the first element
+        // stays negative and selects nothing, whichever bound it is.
+        JSONPathArraySelection::Range { start, end } => {
+            let length = i64::try_from(length).unwrap_or(i64::MAX);
+            let from_start = |index: i64| if index < 0 { length + index } else { index };
+            let (start, end) = (from_start(*start), from_start(*end).min(length - 1));
+            if start < 0 || end < start {
                 return 0..0;
-            };
-            let end = normalize_range_end(*end, length);
-            start..end + 1
+            }
+            start as usize..end as usize + 1
         }
-        JSONPathArraySelection::Range { .. } => 0..0,
     }
-}
-
-fn normalize_range_start(index: i64, length: usize) -> Option<usize> {
-    if index >= 0 {
-        return usize::try_from(index).ok().filter(|index| *index < length);
-    }
-    Some(i64::try_from(length).ok()?.saturating_add(index).max(0) as usize)
-}
-
-fn normalize_range_end(index: i64, length: usize) -> usize {
-    if index >= 0 {
-        return usize::try_from(index).unwrap_or(usize::MAX).min(length - 1);
-    }
-    i64::try_from(length)
-        .unwrap_or(i64::MAX)
-        .saturating_add(index)
-        .max(0) as usize
 }
 
 /// Whether an array selection applied to a non-array autowraps it, i.e. selects

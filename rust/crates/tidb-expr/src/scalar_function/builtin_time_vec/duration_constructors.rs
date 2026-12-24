@@ -1,9 +1,10 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
 use super::{ScalarFunction, vec_eval};
+use crate::arg_eval_type::{eval_int, eval_real};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{EvalType, MAX_TIME_NANOS, TIME_MAX_HOUR, parse_frac};
+use tidb_datatype::{Datum, EvalType, MAX_TIME_NANOS, MySqlDuration, TIME_MAX_HOUR, parse_frac};
 use tidb_goruntime::go_strconv::append_float;
 use tidb_proto::tipb::ScalarFuncSig;
 
@@ -16,10 +17,10 @@ pub(super) fn eval(
     result: &mut Column,
 ) -> Option<Result<(), EvalError>> {
     let sig = function.pb_code();
-    let fsp = function.get_static_type()?.decimal();
-    if !(0..=6).contains(&fsp) {
-        return None;
-    }
+    let fsp = match result_fsp(function) {
+        Ok(fsp) => fsp,
+        Err(error) => return Some(Err(error)),
+    };
     if sig == ScalarFuncSig::SecToTime {
         return Some(sec_to_time(function, ctx, input, result, fsp));
     }
@@ -37,6 +38,106 @@ pub(super) fn eval(
         fsp,
         hour.is_unsigned(),
     ))
+}
+
+/// The precision `ParseDuration` rounds the result to.
+fn result_fsp(function: &ScalarFunction) -> Result<i64, EvalError> {
+    let decimal = function
+        .get_static_type()
+        .expect("TIME constructor type")
+        .decimal();
+    tidb_datatype::check_fsp(decimal).map_err(|error| EvalError::Raw(error.to_string()))
+}
+
+/// Go `builtinSecToTimeSig.evalDuration`.
+pub(in crate::scalar_function) fn sec_to_time_row(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let Some(seconds) = eval_real(&values[0], ctx)? else {
+        return Ok(Datum::Null);
+    };
+    let fsp = result_fsp(function)?;
+    let nanos = sec_to_time_value(seconds, fsp, &mut Vec::new(), ctx)?;
+    Ok(Datum::Duration(MySqlDuration::from_raw_parts(nanos, fsp)))
+}
+
+/// Go `builtinMakeTimeSig.evalDuration`.
+pub(in crate::scalar_function) fn maketime_row(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let (Some(hour), Some(minute), Some(second)) = (
+        eval_int(&values[0])?,
+        eval_int(&values[1])?,
+        eval_real(&values[2], ctx)?,
+    ) else {
+        return Ok(Datum::Null);
+    };
+    let hour_unsigned = function.args[0]
+        .static_type()
+        .is_some_and(tidb_datatype::FieldType::is_unsigned);
+    let fsp = result_fsp(function)?;
+    let nanos = maketime_value(hour, hour_unsigned, minute, second, fsp, &mut Vec::new())?;
+    Ok(nanos.map_or(Datum::Null, |nanos| {
+        Datum::Duration(MySqlDuration::from_raw_parts(nanos, fsp))
+    }))
+}
+
+#[inline]
+fn sec_to_time_value(
+    seconds: f64,
+    fsp: i64,
+    text: &mut Vec<u8>,
+    ctx: &dyn Columns,
+) -> Result<i64, EvalError> {
+    let negative = seconds < 0.0;
+    let magnitude = seconds.abs();
+    let whole = magnitude as u64;
+    let nanos = if whole / 3600 > TIME_MAX_HOUR as u64 {
+        crate::time_fn::sec_to_time_overflow(magnitude, ctx)?;
+        MAX_TIME_NANOS
+    } else {
+        let second = (whole % 60) as f64 + (magnitude - whole as f64);
+        rounded_duration((whole / 60 * 60) as i64, second, fsp, b'f', text).ok_or_else(|| {
+            let sign = if negative { "-" } else { "" };
+            invalid_duration(
+                format_args!("{sign}{:02}", whole / 3600),
+                (whole / 60 % 60) as i64,
+                text,
+            )
+        })?
+    };
+    Ok(if negative { -nanos } else { nanos })
+}
+
+#[inline]
+fn maketime_value(
+    hour: i64,
+    hour_unsigned: bool,
+    minute: i64,
+    second: f64,
+    fsp: i64,
+    text: &mut Vec<u8>,
+) -> Result<Option<i64>, EvalError> {
+    // Ordered comparisons match Go, including NaN reaching the parser.
+    if !(0..60).contains(&minute) || second < 0.0 || second >= 60.0 {
+        return Ok(None);
+    }
+    let negative = hour < 0 && !hour_unsigned;
+    let magnitude = hour.unsigned_abs();
+    let nanos = if (hour_unsigned && hour < 0)
+        || magnitude > TIME_MAX_HOUR as u64
+        || (magnitude == TIME_MAX_HOUR as u64 && minute == 59 && second > 59.0)
+    {
+        MAX_TIME_NANOS
+    } else {
+        rounded_duration(magnitude as i64 * 3600 + minute * 60, second, fsp, b'g', text)
+            .ok_or_else(|| invalid_duration(format_args!("{hour:02}"), minute, text))?
+    };
+    Ok(Some(if negative { -nanos } else { nanos }))
 }
 
 fn sec_to_time(
@@ -64,31 +165,7 @@ fn sec_to_time(
                         continue;
                     }
                     let seconds = f64::from_ne_bytes(values[source]);
-                    let negative = seconds < 0.0;
-                    let magnitude = seconds.abs();
-                    let whole = magnitude as u64;
-                    if whole / 3600 > TIME_MAX_HOUR as u64 {
-                        crate::time_fn::sec_to_time_overflow(magnitude, ctx)?;
-                        *output = (if negative {
-                            -MAX_TIME_NANOS
-                        } else {
-                            MAX_TIME_NANOS
-                        })
-                        .to_ne_bytes();
-                        continue;
-                    }
-                    let second = (whole % 60) as f64 + (magnitude - whole as f64);
-                    let nanos =
-                        rounded_duration((whole / 60 * 60) as i64, second, fsp, b'f', &mut text)
-                            .ok_or_else(|| {
-                                let sign = if negative { "-" } else { "" };
-                                invalid_duration(
-                                    format_args!("{sign}{:02}", whole / 3600),
-                                    (whole / 60 % 60) as i64,
-                                    &text,
-                                )
-                            })?;
-                    *output = (if negative { -nanos } else { nanos }).to_ne_bytes();
+                    *output = sec_to_time_value(seconds, fsp, &mut text, ctx)?.to_ne_bytes();
                 }
                 Ok(())
             })
@@ -125,33 +202,15 @@ fn maketime(
                     if let (Some(&hour), Some(&minute), Some(&second)) =
                         (hours(row), minutes(row), seconds(row))
                     {
-                        let hour = i64::from_ne_bytes(hour);
-                        let minute = i64::from_ne_bytes(minute);
-                        let second = f64::from_ne_bytes(second);
-                        // Ordered comparisons match Go, including NaN reaching the parser.
-                        if (0..60).contains(&minute) && !(second < 0.0 || second >= 60.0) {
-                            let negative = hour < 0 && !hour_unsigned;
-                            let magnitude = hour.unsigned_abs();
-                            let nanos = if (hour_unsigned && hour < 0)
-                                || magnitude > TIME_MAX_HOUR as u64
-                                || (magnitude == TIME_MAX_HOUR as u64
-                                    && minute == 59
-                                    && second > 59.0)
-                            {
-                                MAX_TIME_NANOS
-                            } else {
-                                rounded_duration(
-                                    magnitude as i64 * 3600 + minute * 60,
-                                    second,
-                                    fsp,
-                                    b'g',
-                                    &mut text,
-                                )
-                                .ok_or_else(|| {
-                                    invalid_duration(format_args!("{hour:02}"), minute, &text)
-                                })?
-                            };
-                            *output = (if negative { -nanos } else { nanos }).to_ne_bytes();
+                        if let Some(nanos) = maketime_value(
+                            i64::from_ne_bytes(hour),
+                            hour_unsigned,
+                            i64::from_ne_bytes(minute),
+                            f64::from_ne_bytes(second),
+                            fsp,
+                            &mut text,
+                        )? {
+                            *output = nanos.to_ne_bytes();
                             continue;
                         }
                     }

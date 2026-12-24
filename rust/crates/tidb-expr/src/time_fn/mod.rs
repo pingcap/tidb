@@ -18,20 +18,18 @@
 //! callers enter through one narrow [`dispatch`] seam instead of growing the
 //! generic builtin dispatcher or splitting helpers across unrelated modules.
 //!
-//! `ADDTIME`, `SUBTIME`, `TIMESTAMP`, `TIMESTAMPADD` and `SYSDATE` -- the
-//! five that Go types from the argument `FieldType`s rather than from their
-//! values -- live in [`add_sub`], with the microsecond value domain they
-//! need in [`duration_parse`].
+//! A function with a vector form (`ADDTIME`, `STR_TO_DATE`, `MAKETIME`, ...)
+//! has both forms in `scalar_function::builtin_time_vec`, over one per-value
+//! function.
 
 pub(crate) mod add_sub;
 pub(crate) mod calendar;
 pub(crate) mod convert_tz;
-pub(crate) mod duration_parse;
 pub(crate) mod extract;
 pub(crate) mod session_tz;
 pub(crate) mod time_diff;
 
-use self::calendar::{civil_from_days, days_from_civil, parse_date_ymd, week_core};
+use self::calendar::{civil_from_days, days_from_civil, week_core};
 use crate::coerce::coerce_str;
 use crate::{Columns, Datum, EvalError};
 
@@ -277,17 +275,8 @@ pub(crate) fn utc_time(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Eval
 /// returns NULL, unlike `TIME()` which reports the same truncation through the
 /// statement context.
 pub(crate) fn microsecond(vals: &[Datum]) -> Result<Datum, EvalError> {
-    if vals.len() != 1 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let Some(value) = coerce_str(&vals[0])? else {
-        return Ok(Datum::Null);
-    };
-    let fsp = duration_parse::get_fsp(&value);
-    Ok(match duration_parse::parse_duration(&value, fsp) {
-        Ok(duration) => Datum::Int(duration.micro_second()),
-        Err(_) => Datum::Null,
-    })
+    let duration = crate::arg_eval_type::eval_duration(&vals[0])?;
+    Ok(duration.map_or(Datum::Null, |duration| Datum::Int(duration.microsecond().into())))
 }
 
 /// Go `builtinTimeSig.evalDuration`: `types.ParseDuration` at the text's
@@ -298,18 +287,18 @@ pub(crate) fn microsecond(vals: &[Datum]) -> Result<Datum, EvalError> {
 /// Text shaped like a datetime is parsed as one and answers its clock;
 /// `ParseDatetime` appends its own warning for what it had to drop.
 pub(crate) fn time(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
-    if vals.len() != 1 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let Some(value) = coerce_str(&vals[0])? else {
+    let Some(value) = crate::arg_eval_type::eval_string_bytes(&vals[0])? else {
         return Ok(Datum::Null);
     };
-    time_text(&value, cols).map(Datum::Duration)
+    time_text(&String::from_utf8_lossy(value), cols).map(Datum::Duration)
 }
 
 pub(crate) fn time_text(value: &str, cols: &dyn Columns) -> Result<tidb_datatype::MySqlDuration, EvalError> {
     use tidb_datatype::{DurationParseError, MySqlDuration};
-    let fsp = i64::from(duration_parse::get_fsp(value));
+    // Counted from the FIRST dot, unlike `types.GetFsp`.
+    let fsp = value
+        .find('.')
+        .map_or(0, |dot| (value.len() - dot - 1).min(6) as i64);
     let trimmed = value.trim();
     let (duration, truncated) = match tidb_datatype::parse_duration(trimmed.as_bytes(), fsp) {
         Ok(parsed) => (
@@ -856,161 +845,10 @@ fn int_arg(value: &Datum) -> Result<Option<i64>, EvalError> {
     }
 }
 
-fn number_arg(value: &Datum, cols: &dyn Columns) -> Result<Option<f64>, EvalError> {
-    Ok(match value {
-        Datum::Null => None,
-        Datum::Int(v) => Some(*v as f64),
-        Datum::UInt(v) => Some(*v as f64),
-        Datum::Decimal(v) => Some(v.to_f64()),
-        Datum::Real(v) => Some(*v),
-        // go's ETReal argument cast (WrapWithCastAsReal) warns the DOUBLE
-        // truncation for a non-numeric string (oracle: MAKETIME's second
-        // hand warns 1292 with 'x' -- g-fsp).
-        Datum::String(v) => match v.as_utf8().ok().map(|text| text.trim().parse::<f64>()) {
-            Some(Ok(parsed)) => Some(parsed),
-            Some(Err(_)) => {
-                let text = v.as_utf8().unwrap_or_default();
-                let text = text.trim();
-                cols.append_go_warning(
-                    &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                    &format!("Truncated incorrect DOUBLE value: '{text}'"),
-                );
-                Some(0.0)
-            }
-            None => Some(0.0),
-        },
-        Datum::Bytes(v) => {
-            match std::str::from_utf8(v)
-                .ok()
-                .map(|text| text.trim().parse::<f64>())
-            {
-                Some(Ok(parsed)) => Some(parsed),
-                Some(Err(_)) => {
-                    let text = std::str::from_utf8(v).unwrap_or_default();
-                    let text = text.trim();
-                    cols.append_go_warning(
-                        &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                        &format!("Truncated incorrect DOUBLE value: '{text}'"),
-                    );
-                    Some(0.0)
-                }
-                None => Some(0.0),
-            }
-        }
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel numeric argument"));
-        }
-        other => Some(
-            other
-                .to_f64()
-                .map_err(|_| EvalError::Unsupported("numeric argument conversion"))?
-                .value,
-        ),
-    })
-}
-
-/// Parses TiDB's duration inputs used by `TIME_TO_SEC` and `TIME_FORMAT`.
-/// This covers the accepted `H:M[:S[.fraction]]` and right-aligned numeric
-/// forms exercised by `builtin_time_test.go`; the return is signed seconds
-/// plus the fraction text preserved for formatting.
-fn duration(value: &Datum) -> Result<Option<(i64, String)>, EvalError> {
-    let Some(text) = coerce_str(value)? else {
-        return Ok(None);
-    };
-    let text = text.trim();
-    // EvalDuration accepts a datetime-shaped string and uses its time suffix.
-    // This is the `1990-05-07 19:30:10` row in TestTimeFormat, not a generic
-    // temporal parser: the current Datum domain still represents the input as
-    // a string, and the already-owned duration conversion only needs the
-    // suffix after the date separator.
-    let text = match text.rsplit_once(' ') {
-        Some((date, time)) if parse_date_ymd(date).is_some() => time,
-        _ => text,
-    };
-    let (negative, text) = text.strip_prefix('-').map_or((false, text), |s| (true, s));
-    let (h, m, seconds) = if text.contains(':') {
-        let parts: Vec<_> = text.split(':').collect();
-        if !(2..=3).contains(&parts.len()) {
-            return Ok(None);
-        }
-        let Ok(h) = parts[0].parse::<i64>() else {
-            return Ok(None);
-        };
-        let Ok(m) = parts[1].parse::<i64>() else {
-            return Ok(None);
-        };
-        let s = parts.get(2).copied().unwrap_or("0");
-        (h, m, s.to_string())
-    } else {
-        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-        if digits.is_empty() {
-            return Ok(Some((0, String::new())));
-        }
-        let Ok(n) = digits.parse::<i64>() else {
-            return Ok(None);
-        };
-        (n / 10_000, n / 100 % 100, (n % 100).to_string())
-    };
-    let (whole, fraction) = seconds
-        .split_once('.')
-        .map_or((seconds.as_str(), ""), |(a, b)| (a, b));
-    let Ok(s) = whole.parse::<i64>() else {
-        return Ok(None);
-    };
-    if h > 838 || !(0..60).contains(&m) || !(0..60).contains(&s) {
-        return Ok(None);
-    }
-    let total = h * 3600 + m * 60 + s;
-    Ok(Some((
-        if negative { -total } else { total },
-        fraction.chars().take(6).collect(),
-    )))
-}
-
-fn format_time_diff(micros: i64, fsp: usize) -> String {
-    let sign = if micros < 0 { "-" } else { "" };
-    let absolute = micros.unsigned_abs();
-    let hours = absolute / 3_600_000_000;
-    let minutes = absolute / 60_000_000 % 60;
-    let seconds = absolute / 1_000_000 % 60;
-    if fsp == 0 {
-        return format!("{sign}{hours:02}:{minutes:02}:{seconds:02}");
-    }
-    let divisor = 10u64.pow(6 - fsp as u32);
-    let fraction = absolute / divisor % 10u64.pow(fsp as u32);
-    format!(
-        "{sign}{hours:02}:{minutes:02}:{seconds:02}.{fraction:0width$}",
-        width = fsp
-    )
-}
-
 /// `builtinTimeToSecSig` in `pkg/expression/builtin_time.go`.
 pub(crate) fn time_to_sec(vals: &[Datum]) -> Result<Datum, EvalError> {
-    if vals.len() != 1 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    Ok(duration(&vals[0])?.map_or(Datum::Null, |(seconds, _)| Datum::Int(seconds)))
-}
-
-/// `builtinSecToTimeSig` in `pkg/expression/builtin_time.go`.
-pub(crate) fn sec_to_time(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
-    if vals.len() != 1 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let Some(seconds) = number_arg(&vals[0], cols)? else {
-        return Ok(Datum::Null);
-    };
-    // Go clamps once the whole hours pass 838 and reports the absolute
-    // seconds, `strconv.FormatFloat(secondsFloat, 'f', -1, 64)`, through
-    // `HandleTruncate`.
-    let magnitude = seconds.abs();
-    if (magnitude as u64) / 3600 > 838 {
-        sec_to_time_overflow(magnitude, cols)?;
-    }
-    Ok(Datum::new_string_datum(format_duration(
-        seconds,
-        duration_precision(&vals[0])?,
-    )))
+    let duration = crate::arg_eval_type::eval_duration(&vals[0])?;
+    Ok(duration.map_or(Datum::Null, |duration| Datum::Int(duration.nanoseconds() / 1_000_000_000)))
 }
 
 /// Go's `errTruncatedWrongValue` is the expression package's.
@@ -1023,88 +861,6 @@ pub(crate) fn sec_to_time_overflow(magnitude: f64, ctx: &dyn Columns) -> Result<
         crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE
             .generate(format!("Truncated incorrect time value: '{seconds}'")),
     )
-}
-
-/// The result FSP comes from TiDB's argument type. String coercion uses the
-/// duration parser's default FSP six; numeric literals preserve their own
-/// fractional scale; integers have no fractional component.
-fn duration_precision(value: &Datum) -> Result<usize, EvalError> {
-    Ok(match value {
-        Datum::Int(_) | Datum::UInt(_) => 0,
-        Datum::String(_) | Datum::Bytes(_) => 6,
-        Datum::Decimal(v) => v
-            .to_string()
-            .split_once('.')
-            .map_or(0, |(_, f)| f.len().min(6)),
-        // Go's makeTimeFunctionClass.getFunction
-        // (`builtin_time.go:5587-5597`): an ETReal/ETDecimal argument takes
-        // its field type's decimal, with >6 and Unspecified both clamping to
-        // 6. A datum-level port cannot see the column's declared scale, and
-        // the CONSTANT every test passes carries UnspecifiedLength -- so a
-        // real argument answers 6 here, which is exactly what the source
-        // table shows (MAKETIME(12,15,30.3000001) -> ...300000).
-        Datum::Real(_) | Datum::Float32(_) => 6,
-        Datum::Duration(value) => {
-            usize::try_from(value.fsp()).expect("duration FSP is nonnegative")
-        }
-        Datum::Time(value) => usize::from(value.fsp()),
-        Datum::Null => 0,
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel duration argument"));
-        }
-        other => other
-            .sql_string()
-            .ok()
-            .and_then(|text| text.split_once('.').map(|(_, f)| f.len().min(6)))
-            .unwrap_or(0),
-    })
-}
-
-fn format_duration(seconds: f64, fsp: usize) -> String {
-    let sign = if seconds < 0.0 { "-" } else { "" };
-    let max = 838.0 * 3600.0 + 59.0 * 60.0 + 59.0;
-    let mut seconds = seconds.abs();
-    if seconds > max {
-        seconds = max;
-    }
-    let whole = seconds.trunc() as i64;
-    let hour = whole / 3600;
-    let minute = whole / 60 % 60;
-    let mut second = whole % 60;
-    if fsp == 0 {
-        return format!("{sign}{hour:02}:{minute:02}:{second:02}");
-    }
-    // Go reaches this text through `fmt.Sprintf("%v", second)` followed by
-    // `ParseDuration`, whose fraction rounding works on the DECIMAL DIGITS
-    // and carries half-up at the requested precision
-    // (`Duration.RoundFrac`: Go's time.Round rounds nearest values and sends
-    // exact ties toward positive infinity).
-    // Doing the arithmetic in f64 first re-derives 30.0000005 as
-    // ...4999996µs and loses the digit -- so round off the SHORTEST decimal
-    // rendering instead.
-    // Go formats the REAL second value with %v (shortest repr): 30.1 stays
-    // "30.1", 30.0000005 stays "30.0000005".
-    let digits = format!("{seconds}");
-    let mut digits_fraction = match digits.split_once('.') {
-        Some((_, fraction)) => fraction.to_owned(),
-        None => String::new(),
-    };
-    // Round half-up at the requested precision off the FIRST DISCARDED
-    // digit, carrying into the whole part when the fraction overflows.
-    let round_up = digits_fraction.len() > fsp && digits_fraction.as_bytes()[fsp] >= b'5';
-    digits_fraction.truncate(fsp);
-    while digits_fraction.len() < fsp {
-        digits_fraction.push('0');
-    }
-    let mut fraction: i64 = digits_fraction.parse().unwrap_or(0);
-    if round_up {
-        fraction += 1;
-        if fraction >= 10_i64.pow(fsp as u32) {
-            fraction = 0;
-            second += 1;
-        }
-    }
-    format!("{sign}{hour:02}:{minute:02}:{second:02}.{fraction:0fsp$}")
 }
 
 /// `builtinMakeDateSig` in `pkg/expression/builtin_time.go`.
@@ -1134,49 +890,6 @@ pub(crate) fn makedate_int(mut year: i64, day: i64) -> Option<tidb_datatype::Tim
     let ret_timestamp = tidb_datatype::calc_daynr(year, 1, 1);
     let ret = tidb_datatype::time_from_days(ret_timestamp.wrapping_add(day).wrapping_sub(1));
     (!ret.is_zero() && ret.core_time().year() <= 9999).then_some(ret)
-}
-
-/// `builtinMakeTimeSig` in `pkg/expression/builtin_time.go`.
-pub(crate) fn maketime(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
-    if vals.len() != 3 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let (Some(mut hour), Some(minute), Some(second)) = (
-        int_arg(&vals[0])?,
-        int_arg(&vals[1])?,
-        number_arg(&vals[2], cols)?,
-    ) else {
-        return Ok(Datum::Null);
-    };
-    if !(0..60).contains(&minute) || !(0.0..60.0).contains(&second) {
-        return Ok(Datum::Null);
-    }
-    // Go's `makeTime` checks the argument FieldType's UnsignedFlag before it
-    // interprets the signed value.  A UInt datum carrying a wrapped negative
-    // hour (for example `CAST(-1 AS UNSIGNED)`) therefore clamps to the
-    // positive TIME limit instead of producing a negative duration.  The
-    // value-level evaluator has no separate FieldType parameter, so Datum::UInt
-    // is the equivalent type signal here.
-    let hour_unsigned = matches!(vals[0], Datum::UInt(_));
-    let mut overflow = false;
-    if hour < 0 && hour_unsigned {
-        hour = 838;
-        overflow = true;
-    }
-    let negative = hour < 0;
-    let hour_abs = hour.unsigned_abs();
-    if hour_abs > 838 || (hour_abs == 838 && minute == 59 && second > 59.0) {
-        overflow = true;
-    }
-    let total = if overflow {
-        838.0 * 3600.0 + 59.0 * 60.0 + 59.0
-    } else {
-        hour_abs as f64 * 3600.0 + minute as f64 * 60.0 + second
-    };
-    Ok(Datum::new_string_datum(format_duration(
-        if negative { -total } else { total },
-        duration_precision(&vals[2])?,
-    )))
 }
 
 /// `PERIOD_ADD(period, months)`, ported from `builtinPeriodAddSig.evalInt`
@@ -1271,19 +984,8 @@ pub(crate) fn time_format(vals: &[Datum]) -> Result<Datum, EvalError> {
     if vals.len() != 2 {
         return Err(EvalError::Unsupported("bad function arity"));
     }
-    let duration = match &vals[0] {
-        Datum::Duration(duration) => *duration,
-        other => {
-            let Some((seconds, fraction)) = duration(other)? else {
-                return Ok(Datum::Null);
-            };
-            let (micros, _) = tidb_datatype::parse_frac(fraction.as_bytes(), 6).unwrap_or((0, false));
-            let sign = if seconds < 0 { -1 } else { 1 };
-            tidb_datatype::MySqlDuration::from_raw_parts(
-                seconds.saturating_mul(1_000_000_000).saturating_add(sign * micros * 1_000),
-                0,
-            )
-        }
+    let Some(duration) = crate::arg_eval_type::eval_duration(&vals[0])? else {
+        return Ok(Datum::Null);
     };
     let Some(mask) = coerce_str(&vals[1])? else {
         return Ok(Datum::Null);

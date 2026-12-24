@@ -470,7 +470,7 @@ impl Constant {
     }
 }
 
-fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
+pub(crate) fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
     use tidb_datatype::DecimalError;
     EvalError::Conversion(match error {
         DecimalError::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),

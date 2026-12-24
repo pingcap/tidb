@@ -858,11 +858,17 @@ fn wrap_between_arguments(
             wrap_with_cast_as_decimal(ctx, low.clone())?,
             wrap_with_cast_as_decimal(ctx, high.clone())?,
         ]),
-        EvalType::String => Ok([
-            wrap_with_cast_as_string(ctx, expr.clone())?,
-            wrap_with_cast_as_string(ctx, low.clone())?,
-            wrap_with_cast_as_string(ctx, high.clone())?,
-        ]),
+        EvalType::String => {
+            // A string kind, which JSON is, needs no cast: each bound is then
+            // compared by its own type.
+            let cast = |operand: &Expression| {
+                if operand.static_type().is_some_and(|tp| tp.eval_type().is_string_kind()) {
+                    return Ok(operand.clone());
+                }
+                wrap_with_cast_as_string(ctx, operand.clone())
+            };
+            Ok([cast(expr)?, cast(low)?, cast(high)?])
+        }
         EvalType::Duration => Ok([
             wrap_with_cast_as_duration(ctx, expr.clone())?,
             wrap_with_cast_as_duration(ctx, low.clone())?,

@@ -20,6 +20,33 @@ fn string_datum(value: &str) -> Datum {
     Datum::new_string_datum(value.to_string())
 }
 
+/// The text of `name` over constants, through its class and signature.
+/// `None` is SQL NULL.
+fn call(name: &str, args: &[Datum], cols: &dyn Columns) -> Option<String> {
+    // Go's tests set the scale of the exact constants they pass.
+    let args = args
+        .iter()
+        .map(|arg| {
+            let mut field = crate::tests::kind_to_field_type(arg);
+            match arg {
+                Datum::Int(_) | Datum::UInt(_) => field.set_decimal(0),
+                Datum::Decimal(value) => field.set_decimal(i64::from(value.scale())),
+                _ => {}
+            }
+            crate::expression::Expression::Constant(crate::constant::Constant::new(arg.clone(), field))
+        })
+        .collect();
+    let value = crate::tests::eval_builtin_func_over(name, args, cols)
+        .expect("the class accepts the argument count")
+        .unwrap();
+    (!value.is_null()).then(|| value.sql_string().unwrap())
+}
+
+/// `EvalDuration` of a string argument, whose cast the class adds.
+fn duration_datum(value: &str) -> Datum {
+    crate::cast::cast_arg_as_duration(&string_datum(value), None, &crate::NoColumns).unwrap()
+}
+
 /// A single argument as an `types.ETDatetime`-declaring signature
 /// actually receives it: through Go's build-time `WrapWithCastAsTime`.
 /// A source vector written against `builtin_time_test.go` states the SQL
@@ -472,53 +499,29 @@ fn current_clock_null_fsp_follows_each_go_signature() {
 
 #[test]
 fn go_time_vectors_cover_duration_scale_and_clamp() {
+    let decimal = |text| Datum::Decimal(crate::Decimal::from_literal(text));
+    // Go's TestSecToTime sets the type of the constant 86401.4 to DECIMAL 1;
+    // a bare REAL has no scale and answers six digits.
+    for (name, args, want) in [
+        ("sec_to_time", vec![string_datum("123.4")], "00:02:03.400000"),
+        ("sec_to_time", vec![decimal("86401.4")], "24:00:01.4"),
+        ("sec_to_time", vec![Datum::Real(86_401.543_21)], "24:00:01.543210"),
+        (
+            "maketime",
+            vec![Datum::Int(1_000), Datum::Int(1), decimal("1.0")],
+            "838:59:59.0",
+        ),
+        (
+            "time_format",
+            vec![string_datum("1990-05-07 19:30:10"), string_datum("%H %i %s")],
+            "19 30 10",
+        ),
+    ] {
+        assert_eq!(call(name, &args, &crate::NoColumns).as_deref(), Some(want), "{name}({args:?})");
+    }
     assert_eq!(
-        sec_to_time(&[Datum::new_string_datum("123.4".to_string())], &crate::NoColumns).unwrap(),
-        Datum::new_string_datum("00:02:03.400000".to_string())
-    );
-    // Go's TestSecToTime pins this row with the constant's field type set
-    // to DECIMAL 1 (`SetDecimal(1)`): an SQL literal 86401.4 IS a DECIMAL,
-    // so the port represents it as one; a bare Real carries no scale and
-    // answers Go's unspecified default of six digits.
-    assert_eq!(
-        sec_to_time(
-            &[Datum::Decimal(crate::Decimal::from_literal("86401.4"))],
-            &crate::NoColumns
-        )
-        .unwrap(),
-        Datum::new_string_datum("24:00:01.4".to_string())
-    );
-    assert_eq!(
-        sec_to_time(&[Datum::Real(86_401.543_21)], &crate::NoColumns).unwrap(),
-        Datum::new_string_datum("24:00:01.543210".to_string())
-    );
-    assert_eq!(
-        maketime(
-            &[
-                Datum::Int(1_000),
-                Datum::Int(1),
-                Datum::Decimal(crate::Decimal::from_literal("1.0")),
-            ],
-            &crate::NoColumns
-        )
-        .unwrap(),
-        Datum::new_string_datum("838:59:59.0".to_string())
-    );
-    assert_eq!(
-        time_format(&[
-            Datum::new_string_datum("1990-05-07 19:30:10".to_string()),
-            Datum::new_string_datum("%H %i %s".to_string()),
-        ])
-        .unwrap(),
-        Datum::new_string_datum("19 30 10".to_string())
-    );
-    assert_eq!(
-        time_format(&[
-            Datum::new_string_datum("12:34:56".to_string()),
-            Datum::new_string_datum(String::new()),
-        ])
-        .unwrap(),
-        Datum::Null
+        call("time_format", &[string_datum("12:34:56"), string_datum("")], &crate::NoColumns),
+        None
     );
 }
 
@@ -543,7 +546,7 @@ fn time_to_sec_source_vectors() {
         ("020005", 7_205),
     ] {
         assert_eq!(
-            time_to_sec(&[string_datum(input)]).unwrap(),
+            time_to_sec(&[duration_datum(input)]).unwrap(),
             Datum::Int(want),
             "TIME_TO_SEC({input:?})"
         );
@@ -589,15 +592,12 @@ fn sec_to_time_source_vectors() {
         (Datum::Real(86_401.543_21), "24:00:01.543210"),
     ] {
         assert_eq!(
-            sec_to_time(std::slice::from_ref(&input), &crate::NoColumns).unwrap(),
-            Datum::new_string_datum(want.to_string()),
+            call("sec_to_time", std::slice::from_ref(&input), &crate::NoColumns).as_deref(),
+            Some(want),
             "SEC_TO_TIME({input:?})"
         );
     }
-    assert_eq!(
-        sec_to_time(&[Datum::Null], &crate::NoColumns).unwrap(),
-        Datum::Null
-    );
+    assert_eq!(call("sec_to_time", &[Datum::Null], &crate::NoColumns), None);
 }
 
 #[test]
@@ -614,12 +614,9 @@ fn go_week_vectors_cover_year_boundaries() {
         Datum::Int(199_952)
     );
     assert_eq!(
-        calendar::date_format(
-            &Datum::new_string_datum("2020-01-01".to_string()),
-            &Datum::new_string_datum("%U %u %V %v %X %x".to_string()),
-        )
-        .unwrap(),
-        Datum::new_string_datum("00 01 52 01 2019 2020".to_string())
+        call("date_format", &[Datum::new_string_datum("2020-01-01".to_string()),
+            Datum::new_string_datum("%U %u %V %v %X %x".to_string())], &crate::NoColumns).as_deref(),
+        Some("00 01 52 01 2019 2020")
     );
 }
 
@@ -692,14 +689,14 @@ fn date_format_source_vectors() {
     ];
     for (date, format, want) in cases {
         assert_eq!(
-            calendar::date_format(&string_datum(date), &string_datum(format)).unwrap(),
-            Datum::new_string_datum(want.to_string()),
+            call("date_format", &[string_datum(date), string_datum(format)], &crate::NoColumns).as_deref(),
+        Some(want),
             "DATE_FORMAT({date}, {format})"
         );
     }
     assert_eq!(
-        calendar::date_format(&Datum::Null, &string_datum("%Y-%M-%D")).unwrap(),
-        Datum::Null
+        call("date_format", &[Datum::Null, string_datum("%Y-%M-%D")], &crate::NoColumns),
+        None
     );
 }
 
@@ -710,8 +707,8 @@ fn date_format_source_vectors() {
 #[test]
 fn date_format_negative_week_year_uses_go_uint32_sentinel() {
     assert_eq!(
-        calendar::date_format(&string_datum("0000-01-01"), &string_datum("%X %x"),).unwrap(),
-        Datum::new_string_datum("0000 4294967295".to_owned())
+        call("date_format", &[string_datum("0000-01-01"), string_datum("%X %x")], &crate::NoColumns).as_deref(),
+        Some("0000 4294967295")
     );
 }
 
@@ -818,25 +815,27 @@ fn str_to_date_source_vectors() {
         ("21:13:24", "%T", Some("21:13:24")),
     ];
     for (date, format, want) in cases {
-        let got = calendar::str_to_date(
-            &[string_datum(date), string_datum(format)],
-            &crate::NoColumns,
-        )
-        .unwrap();
-        let want = want.map_or(Datum::Null, |want| Datum::new_string_datum(want.to_string()));
-        assert_eq!(got, want, "STR_TO_DATE({date:?}, {format:?})");
+        assert_eq!(
+            call("str_to_date", &[string_datum(date), string_datum(format)], &crate::NoColumns)
+                .as_deref(),
+            want,
+            "STR_TO_DATE({date:?}, {format:?})"
+        );
     }
     assert_eq!(
-        calendar::str_to_date(&[Datum::Null, string_datum("%Y")], &crate::NoColumns).unwrap(),
-        Datum::Null
+        call("str_to_date", &[Datum::Null, string_datum("%Y")], &crate::NoColumns),
+        None
     );
-    assert!(calendar::str_to_date(&[string_datum("2020")], &crate::NoColumns).is_err());
+    assert!(
+        crate::tests::eval_builtin_func("str_to_date", &[string_datum("2020")], &crate::NoColumns)
+            .is_none()
+    );
 }
 
-/// Go's `STR_TO_DATE` `%.` token consumes Unicode punctuation
-/// (`unicode.IsPunct`) but does not consume ASCII symbols such as `+`.
-/// Keep the expression-level implementation aligned with the datatype parser
-/// rather than using Rust's ASCII-only punctuation predicate.
+/// Go's `STR_TO_DATE` `%.` token consumes `unicode.IsPunct` characters, not
+/// symbols such as `+`. `skipAllPunct` resumes one BYTE after the last one,
+/// so a multi-byte mark leaves its tail behind and the month does not parse
+/// (master answers NULL).
 #[test]
 fn str_to_date_punctuation_token_uses_go_unicode_categories() {
     let relaxed = Modes(tidb_datatype::DateModes {
@@ -845,14 +844,16 @@ fn str_to_date_punctuation_token_uses_go_unicode_categories() {
         allow_invalid_dates: false,
     });
     assert_eq!(
-        calendar::str_to_date(&[string_datum("2013¿5"), string_datum("%Y%.%c")], &relaxed,)
-            .unwrap(),
-        Datum::new_string_datum("2013-05-00".to_owned())
+        call("str_to_date", &[string_datum("2013!.5"), string_datum("%Y%.%c")], &relaxed),
+        Some("2013-05-00".to_owned())
     );
     assert_eq!(
-        calendar::str_to_date(&[string_datum("2013+5"), string_datum("%Y%.%c")], &relaxed,)
-            .unwrap(),
-        Datum::Null
+        call("str_to_date", &[string_datum("2013¿5"), string_datum("%Y%.%c")], &relaxed),
+        None
+    );
+    assert_eq!(
+        call("str_to_date", &[string_datum("2013+5"), string_datum("%Y%.%c")], &relaxed,),
+        None
     );
 }
 
@@ -861,24 +862,18 @@ fn str_to_date_exhausted_tokens_preserve_go_meridiem_fix_state() {
     // Go records ctx["%p"] = 0 after the clock is consumed. `%H` plus that
     // marker is invalid, while `%h` treats the absent marker as AM.
     assert_eq!(
-        calendar::str_to_date(
-            &[string_datum("11:30:45"), string_datum("%H:%i:%s %p")],
-            &crate::NoColumns,
-        )
-        .unwrap(),
-        Datum::Null
+        call("str_to_date", &[string_datum("11:30:45"), string_datum("%H:%i:%s %p")],
+            &crate::NoColumns,),
+        None
     );
     assert_eq!(
-        calendar::str_to_date(
-            &[string_datum("11:30:45"), string_datum("%h:%i:%s %p")],
-            &crate::NoColumns,
-        )
-        .unwrap(),
-        Datum::new_string_datum("11:30:45".to_owned())
+        call("str_to_date", &[string_datum("11:30:45"), string_datum("%h:%i:%s %p")],
+            &crate::NoColumns,),
+        Some("11:30:45".to_owned())
     );
     assert_eq!(
-        calendar::str_to_date(&[string_datum(""), string_datum("%p")], &crate::NoColumns).unwrap(),
-        Datum::Null
+        call("str_to_date", &[string_datum(""), string_datum("%p")], &crate::NoColumns),
+        None
     );
 }
 
@@ -933,13 +928,13 @@ fn str_to_date_partial_formats_follow_no_zero_date() {
     for (date, format, want) in cases {
         let args = [string_datum(date), string_datum(format)];
         assert_eq!(
-            calendar::str_to_date(&args, &crate::NoColumns).unwrap(),
-            Datum::Null,
+            call("str_to_date", &args, &crate::NoColumns),
+            None,
             "STR_TO_DATE({date:?}, {format:?}) under the default sql_mode"
         );
         assert_eq!(
-            calendar::str_to_date(&args, &relaxed).unwrap(),
-            Datum::new_string_datum(want.to_string()),
+            call("str_to_date", &args, &relaxed),
+            Some(want.to_string()),
             "STR_TO_DATE({date:?}, {format:?}) without NO_ZERO_DATE"
         );
     }
@@ -959,12 +954,9 @@ fn str_to_date_partial_formats_follow_no_zero_date() {
 #[test]
 fn str_to_date_duration_signature_ignores_no_zero_date() {
     assert_eq!(
-        calendar::str_to_date(
-            &[string_datum("202310"), string_datum("%H%i%s")],
-            &crate::NoColumns
-        )
-        .unwrap(),
-        Datum::new_string_datum("20:23:10".to_string()),
+        call("str_to_date", &[string_datum("202310"), string_datum("%H%i%s")],
+            &crate::NoColumns),
+        Some("20:23:10".to_owned()),
     );
 }
 
@@ -975,21 +967,18 @@ fn str_to_date_duration_signature_ignores_no_zero_date() {
 fn str_to_date_day_of_month_follows_allow_invalid_dates() {
     let args = [string_datum("2021-02-30"), string_datum("%Y-%m-%d")];
     assert_eq!(
-        calendar::str_to_date(&args, &crate::NoColumns).unwrap(),
-        Datum::Null,
+        call("str_to_date", &args, &crate::NoColumns),
+        None,
         "February 30 is out of range by default"
     );
     assert_eq!(
-        calendar::str_to_date(
-            &args,
+        call("str_to_date", &args,
             &Modes(tidb_datatype::DateModes {
                 no_zero_date: true,
                 no_zero_in_date: true,
                 allow_invalid_dates: true,
-            })
-        )
-        .unwrap(),
-        Datum::new_string_datum("2021-02-30".to_string()),
+            })),
+        Some("2021-02-30".to_owned()),
         "ALLOW_INVALID_DATES keeps Go's maxDay = 31"
     );
 }

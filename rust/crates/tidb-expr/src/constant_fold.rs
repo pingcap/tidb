@@ -607,50 +607,10 @@ pub(crate) fn folds_to_constant(expr: &Expression) -> bool {
 /// functions whose result is not a property of their arguments -- a clock, a
 /// counter, a random source, a session variable, or a side effect.
 pub fn is_unfoldable(name: &str) -> bool {
-    matches!(
-        name,
-        "sysdate"
-            | "found_rows"
-            | "rand"
-            | "uuid"
-            | "uuid_v4"
-            | "uuid_v7"
-            | "sleep"
-            | "row"
-            | "values"
-            | "setvar"
-            | "getvar"
-            | "getparam"
-            | "benchmark"
-            | "dayname"
-            // Information functions read session properties in Go. The
-            // planner fold has only `NoColumns`, where their Rust evaluators
-            // otherwise return NULL instead of Go's missing-property error;
-            // retaining the function lets the live session supply the value.
-            | "database"
-            | "schema"
-            | "current_user"
-            | "current_role"
-            | "current_resource_group"
-            | "user"
-            | "session_user"
-            | "system_user"
-            | "connection_id"
-            | "row_count"
-            | "version"
-            | "tidb_version"
-            // Reads the statement summaries through the session's SQL
-            // executor and checks its PROCESS privilege.
-            | "tidb_decode_sql_digests"
-            // Reads the SESSION transaction context at evaluation: folding
-            // it at plan time would freeze the zero the statement had before
-            // its first read opened a snapshot.
-            | "tidb_current_tso"
-            | "nextval"
-            | "lastval"
-            | "setval"
-            | "any_value"
-    )
+    // Reads the SESSION transaction context at evaluation: folding it at plan
+    // time would freeze the zero the statement had before its first read
+    // opened a snapshot.
+    name == "tidb_current_tso" || crate::scalar_function::is_unfoldable_function(name)
 }
 
 /// Go folds the information functions as `NewFunction` builds them, against

@@ -1,9 +1,11 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
 use super::{vec_eval, ScalarFunction};
+use crate::arg_eval_type::eval_time;
+use crate::eval_error_sql::EvalErrorSql as _;
 use crate::{time_fn, Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{EvalType, MyDecimal, RoundMode, SessionTimeZone, Time};
+use tidb_datatype::{Datum, EvalType, MyDecimal, RoundMode, Time};
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(super) fn from_days(
@@ -53,23 +55,23 @@ pub(super) fn unix_timestamp(
     ctx: &dyn Columns,
     input: &Chunk,
     result: &mut Column,
-) -> Option<Result<(), EvalError>> {
+) -> Result<(), EvalError> {
     let zone = ctx.time_zone();
-    if matches!(zone, SessionTimeZone::Local) {
-        return None;
-    }
     let first = &function.args[0];
-    if first.static_type()?.eval_type() != EvalType::Datetime {
-        return None;
-    }
-    let fsp = u32::try_from(function.get_static_type()?.decimal()).ok()?;
-    if fsp > 6 {
-        return None;
-    }
+    // A DATETIME argument is a DATETIME, DATE or TIMESTAMP expression.
+    let domain = first
+        .static_type()
+        .expect("typed temporal argument")
+        .eval_type();
+    // A DECIMAL widened for a DOUBLE context asks for more than six digits.
+    let fsp = function
+        .get_static_type()
+        .expect("UNIX_TIMESTAMP type")
+        .decimal() as u32;
     let integer_result = function.pb_code() == ScalarFuncSig::UnixTimestampInt;
     let decoded = vec_eval::with_argument_column(
         first,
-        EvalType::Datetime,
+        domain,
         ctx,
         input,
         |column, selection| {
@@ -77,15 +79,7 @@ pub(super) fn unix_timestamp(
             let values = cells.fixed_cells::<8>();
             let micros = |row| {
                 let core = Time::from_go_raw_like_go(u64::from_ne_bytes(values[row])).core_time();
-                match &zone {
-                    SessionTimeZone::Fixed { offset_secs, .. } => {
-                        time_fn::session_tz::fixed_unix_micros(core, *offset_secs)
-                    }
-                    SessionTimeZone::Named(tz) => {
-                        time_fn::session_tz::named_unix_micros(core, tz, integer_result)
-                    }
-                    SessionTimeZone::Local => unreachable!("Local zone uses the row fallback"),
-                }
+                time_fn::session_tz::unix_micros(core, &zone, integer_result)
             };
             if integer_result {
                 let convert = |row| (!cells.is_null(row)).then(|| micros(row) / 1_000_000);
@@ -95,7 +89,7 @@ pub(super) fn unix_timestamp(
                     result.write_int64_rows((0..column.rows()).map(convert));
                 }
             } else {
-                let divisor = 10_i64.pow(6 - fsp);
+                let divisor = 10_i64.pow(6_u32.saturating_sub(fsp));
                 result.resize_decimal(input.num_rows(), false);
                 result.with_fixed_cells_mut(|output, bitmap| {
                     for (row, output) in output.iter_mut().enumerate() {
@@ -105,7 +99,7 @@ pub(super) fn unix_timestamp(
                         } else {
                             let micros = micros(source);
                             if micros != 0 {
-                                let mut decimal = if micros % divisor == 0 {
+                                let mut decimal = if fsp <= 6 && micros % divisor == 0 {
                                     MyDecimal::from_scaled_i128(
                                         i128::from(micros / divisor),
                                         fsp,
@@ -118,7 +112,7 @@ pub(super) fn unix_timestamp(
                                 // Shift discards trailing zeroes before Go's Round.
                                 // When truncating significant digits, Round also
                                 // updates the packed integer digit count.
-                                if micros % divisor != 0 {
+                                if fsp > 6 || micros % divisor != 0 {
                                     let error =
                                         decimal.round_in_place(fsp as i32, RoundMode::Truncate);
                                     debug_assert!(error.is_none());
@@ -132,10 +126,33 @@ pub(super) fn unix_timestamp(
         },
     );
     // Go falls back to scalar evaluation only when the first argument fails.
-    Some(
-        decoded
-            .or_else(|_| super::super::builtin_control_vec::fallback(function, ctx, input, result)),
-    )
+    decoded.or_else(|_| super::super::builtin_control_vec::fallback(function, ctx, input, result))
+}
+
+/// Go `builtinUnixTimestampIntSig.evalInt` / `builtinUnixTimestampDecSig
+/// .evalDecimal`: an argument that fails to become a time does not fail the
+/// statement. The integer signature answers 0 for a wrong time value.
+pub(in crate::scalar_function) fn unix_timestamp_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: tidb_chunk::row::Row<'_>,
+) -> Result<Datum, EvalError> {
+    let integer_result = function.pb_code() == ScalarFuncSig::UnixTimestampInt;
+    let time = match function.args[0].eval_arg(ctx, row).and_then(|value| eval_time(&value)) {
+        Ok(Some(time)) => time,
+        // `types.ErrWrongValue`.
+        Err(error) if integer_result && error.to_sql_error().code == 1292 => {
+            return Ok(Datum::Int(0));
+        }
+        Ok(None) | Err(_) => return Ok(Datum::Null),
+    };
+    let micros =
+        time_fn::session_tz::unix_micros(time.core_time(), &ctx.time_zone(), integer_result);
+    let fsp = function
+        .get_static_type()
+        .expect("UNIX_TIMESTAMP type")
+        .decimal();
+    Ok(time_fn::session_tz::unix_result(micros, fsp as usize))
 }
 
 pub(super) fn period(
@@ -181,6 +198,7 @@ mod tests {
         column::Column as ExpressionColumn, evaluator::EvaluatorSuite, expression::Expression,
         new_function::new_function_base, NoColumns,
     };
+    use tidb_datatype::SessionTimeZone;
     use tidb_datatype::{CoreTime, Datum, FieldType, FieldTypeCode, TimeType};
 
     #[test]

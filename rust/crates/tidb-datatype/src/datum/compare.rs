@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 
 use super::{decimal_from_bytes, Datum, DatumValueError};
 use crate::{
-    compare_binary_json, parse_datetime, parse_duration, str_to_float, BinaryJSON, BinaryLiteral,
+    compare_binary_json, parse_datetime, parse_duration, parse_mysql_duration, str_to_float, BinaryJSON, BinaryLiteral,
     Collation, ConversionContext, CoreTime, Decimal, MySqlDuration, SessionTimeZone, Time,
     TimeType, VectorFloat32,
 };
@@ -141,7 +141,7 @@ impl Datum {
                 timezone,
             ),
             Self::Decimal(value) => self.compare_decimal(value),
-            Self::Duration(value) => self.compare_duration(*value),
+            Self::Duration(value) => self.compare_duration(*value, allow_zero_in_date, allow_invalid_date, timezone),
             Self::Enum(value, _) => {
                 self.compare_named_number(value.name_bytes(), value.to_number(), comparer)
             }
@@ -241,15 +241,12 @@ impl Datum {
             Self::Bytes(left) => Ok(comparer.compare(left, value)),
             Self::Decimal(left) => Ok(left.cmp(&decimal_from_bytes(value)?.value)),
             Self::Time(left) => {
-                let text = std::str::from_utf8(value)?;
-                let parsed = parse_datetime(text, timezone, allow_zero_in_date, allow_invalid_date)
-                    .map_err(|error| DatumValueError::Comparison(error.to_string()))?;
-                Ok(left.compare(parsed.time))
+                compare_time_bytes(value, *left, allow_zero_in_date, allow_invalid_date, timezone)
+                    .map(Ordering::reverse)
             }
             Self::Duration(left) => {
-                let parsed = parse_duration(value, 6)
-                    .map_err(|error| DatumValueError::Comparison(error.to_string()))?;
-                Ok(left.nanoseconds().cmp(&parsed.nanoseconds()))
+                compare_duration_bytes(value, *left, allow_zero_in_date, allow_invalid_date, timezone)
+                    .map(Ordering::reverse)
             }
             Self::Set(left, _) => Ok(comparer.compare(left.name().as_bytes(), value)),
             Self::Enum(left, _) => Ok(comparer.compare(left.name().as_bytes(), value)),
@@ -270,13 +267,20 @@ impl Datum {
         Ok(left.cmp(value))
     }
 
-    fn compare_duration(&self, value: MySqlDuration) -> Result<Ordering, DatumValueError> {
-        match self {
-            Self::Duration(left) => Ok(left.compare(value)),
-            Self::String(left) => compare_duration_bytes(left.bytes(), value),
-            Self::Bytes(left) => compare_duration_bytes(left, value),
-            _ => self.compare_f64(value.nanoseconds() as f64 / 1_000_000_000.0),
-        }
+    fn compare_duration(
+        &self,
+        value: MySqlDuration,
+        allow_zero_in_date: bool,
+        allow_invalid_date: bool,
+        timezone: &SessionTimeZone,
+    ) -> Result<Ordering, DatumValueError> {
+        let left = match self {
+            Self::Duration(left) => return Ok(left.compare(value)),
+            Self::String(left) => left.bytes(),
+            Self::Bytes(left) => left,
+            _ => return self.compare_f64(value.nanoseconds() as f64 / 1_000_000_000.0),
+        };
+        compare_duration_bytes(left, value, allow_zero_in_date, allow_invalid_date, timezone)
     }
 
     /// The shared rule of `compareMysqlEnum` and `compareMysqlSet`, whose Go
@@ -370,9 +374,17 @@ fn numeric_bytes_to_float(bytes: &[u8]) -> Result<f64, DatumValueError> {
     Ok(str_to_float(&text, false).value)
 }
 
-fn compare_duration_bytes(bytes: &[u8], value: MySqlDuration) -> Result<Ordering, DatumValueError> {
-    let parsed =
-        parse_duration(bytes, 6).map_err(|error| DatumValueError::Comparison(error.to_string()))?;
+/// Go `ParseDuration(ctx, text, MaxFsp)`, which reads a datetime too.
+fn compare_duration_bytes(
+    bytes: &[u8],
+    value: MySqlDuration,
+    allow_zero_in_date: bool,
+    allow_invalid_date: bool,
+    timezone: &SessionTimeZone,
+) -> Result<Ordering, DatumValueError> {
+    let text = String::from_utf8_lossy(bytes);
+    let parsed = parse_mysql_duration(&text, 6, timezone, allow_zero_in_date, allow_invalid_date)
+        .map_err(|error| DatumValueError::Comparison(error.to_string()))?;
     Ok(parsed.nanoseconds().cmp(&value.nanoseconds()))
 }
 
@@ -383,8 +395,8 @@ fn compare_time_bytes(
     allow_invalid_date: bool,
     timezone: &SessionTimeZone,
 ) -> Result<Ordering, DatumValueError> {
-    let text = std::str::from_utf8(bytes)?;
-    let parsed = parse_datetime(text, timezone, allow_zero_in_date, allow_invalid_date)
+    let text = String::from_utf8_lossy(bytes);
+    let parsed = parse_datetime(&text, timezone, allow_zero_in_date, allow_invalid_date)
         .map_err(|error| DatumValueError::Comparison(error.to_string()))?;
     Ok(parsed.time.compare(value))
 }

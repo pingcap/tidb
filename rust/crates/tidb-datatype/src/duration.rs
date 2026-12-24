@@ -18,6 +18,8 @@ use std::{cmp::Ordering, error::Error, fmt};
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone};
 
+use tidb_goruntime::go_unicode::{is_punct_byte, is_space_byte, trim_space};
+
 use crate::mysql_time::{push_time_clock, push_time_number};
 use crate::time_parse::adjust_year_with_event;
 use crate::{
@@ -443,7 +445,7 @@ pub enum DurationParseError {
     DateTimeFallback(DurationDateTimeFallbackKind),
     /// The literal does not match the dependency-closed duration grammar.
     InvalidFormat,
-    /// A numeric component does not fit the parser's unsigned accumulator.
+    /// The value rounded to its precision does not fit a duration.
     NumericOverflow,
     /// The fractional byte parser rejected its input.
     Fraction(FspError),
@@ -590,116 +592,151 @@ pub const fn truncate_overflow_mysql_time(value: i64) -> DurationRangeResult {
     DurationRangeResult::unchanged(value)
 }
 
-/// Parses the source's dependency-closed `[-]HH:MM[:SS][.fraction]` and
-/// compact `[-]HHMMSS[.fraction]` grammars.
+/// Go `ParseDuration` up to its datetime fallback.
 ///
-/// A day prefix (`D HH[:MM[:SS]]`) is also accepted because Go's
-/// `matchDayHHMMSS` feeds it through the same duration path. Date/datetime
-/// calendar conversion, statement warnings, and session context are
-/// deliberately not included. Date-shaped input returns a typed
-/// [`DurationParseError::DateTimeFallback`] signal. Values beyond MySQL's
-/// `TIME` range are clamped and exposed via [`ParsedDuration::overflow`],
-/// matching the source value/error split; callers can consume
-/// [`ParsedDuration::event`] without importing SQL warning policy.
+/// Text the duration grammar refuses, or accepts only by cutting or clamping,
+/// is a datetime when it is shaped like one: the caller parses it, see
+/// [`DurationParseError::DateTimeFallback`]. Otherwise a cut or clamped value
+/// comes with its [`ParsedDuration::event`].
 pub fn parse_duration(input: &[u8], target_fsp: i64) -> Result<ParsedDuration, DurationParseError> {
     let fsp = check_fsp(target_fsp).map_err(DurationParseError::InvalidFsp)?;
-    let input = trim_ascii_space(input);
-    if input.is_empty() {
-        return Err(DurationParseError::InvalidFormat);
+    let input = trim_space(input);
+    let matched = match_duration(input, fsp);
+    if !matches!(&matched, Ok(parsed) if parsed.event().is_none()) {
+        if let Some(kind) = can_fallback_to_date_time(input) {
+            return Err(DurationParseError::DateTimeFallback(kind));
+        }
     }
-    if let Some(kind) = can_fallback_to_date_time(input) {
-        return Err(DurationParseError::DateTimeFallback(kind));
-    }
-    let mut index = 0;
-    let negative = input.first() == Some(&b'-');
-    if negative {
-        index += 1;
-        skip_ascii_space(input, &mut index);
-    }
+    matched
+}
 
-    // Source `matchDuration` measures `charsLen` after the sign and its
-    // padding, and later uses it to decide whether trailing bytes are a
-    // warning or a NULL.
-    let chars_len = input.len() - index;
-
-    let first = parse_duration_number(input, &mut index)?;
-    let before_space = index;
-    skip_ascii_space(input, &mut index);
-    let day_form =
-        index != before_space && input.get(index).is_some_and(|byte| byte.is_ascii_digit());
-    let (mut hours, mut minutes, mut seconds) = if day_form {
-        let day = first;
-        let hour = parse_duration_number(input, &mut index)?;
-        let hours = day
-            .checked_mul(24)
-            .and_then(|value| value.checked_add(hour))
-            .ok_or(DurationParseError::NumericOverflow)?;
-        (hours, 0, 0)
-    } else {
-        (first, 0, 0)
+/// Go `matchDuration`.
+fn match_duration(input: &[u8], fsp: i64) -> Result<ParsedDuration, DurationParseError> {
+    let (negative, rest) = match input.strip_prefix(b"-") {
+        Some(rest) => (true, rest),
+        None => (false, input),
     };
-
-    if consume_duration_colon(input, &mut index) {
-        minutes = parse_duration_number(input, &mut index)?;
-        if consume_duration_colon(input, &mut index) {
-            seconds = parse_duration_number(input, &mut index)?;
-        }
-    } else if !day_form {
-        // Source `matchHHMMSSCompact` derives HH/MM/SS from the complete
-        // numeric token, preserving short forms such as `1`, `12`, and `112`.
-        hours = first / 10_000;
-        minutes = (first / 100) % 100;
-        seconds = first % 100;
+    let rest = space0(rest);
+    let chars_len = rest.len();
+    let (mut hhmmss, rest) = match_day_hhmmss(rest)
+        .or_else(|| match_hhmmss_delimited(rest, true))
+        .or_else(|| match_hhmmss_compact(rest))
+        .ok_or(DurationParseError::InvalidFormat)?;
+    let (overflow, microseconds, rest) = match_frac(space0(rest), fsp)?;
+    if !rest.is_empty() && chars_len >= 12 {
+        return Err(DurationParseError::InvalidFormat);
     }
+    if overflow {
+        hhmmss_add_overflow(&mut hhmmss);
+    }
+    let [hours, minutes, seconds] = hhmmss;
+    if minutes >= 60 || seconds >= 60 {
+        return Err(DurationParseError::InvalidFormat);
+    }
+    let range = if hours > TIME_MAX_HOUR {
+        truncate_overflow_mysql_time(if negative { i64::MIN } else { i64::MAX })
+    } else {
+        // Go's `int` and `time.Duration` wrap.
+        let nanoseconds = hours
+            .wrapping_mul(3_600)
+            .wrapping_add(minutes * 60 + seconds)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(microseconds * 1_000);
+        truncate_overflow_mysql_time(if negative {
+            nanoseconds.wrapping_neg()
+        } else {
+            nanoseconds
+        })
+    };
+    Ok(ParsedDuration {
+        nanoseconds: range.value,
+        fsp,
+        overflow: range.overflow,
+        truncated: !rest.is_empty(),
+        datetime_truncated: false,
+    })
+}
 
-    // Source `matchDuration` applies `parser.Space0` before the fraction and
-    // never again afterwards, so trailing padding is part of the leftover.
-    skip_ascii_space(input, &mut index);
-    let mut microseconds = 0_i64;
-    if input.get(index) == Some(&b'.') {
-        index += 1;
-        let start = index;
-        while input.get(index).is_some_and(u8::is_ascii_digit) {
-            index += 1;
-        }
-        // Source `matchFrac` reads `parser.Digit(rest, 0)`, so an empty digit
-        // run is legal and `ParseFrac("")` yields a zero fraction.
-        let (fraction, overflow) =
-            parse_frac(&input[start..index], fsp).map_err(DurationParseError::Fraction)?;
-        microseconds = fraction;
-        if overflow {
-            seconds = seconds
-                .checked_add(1)
-                .ok_or(DurationParseError::NumericOverflow)?;
-            if seconds == 60 {
-                seconds = 0;
-                minutes = minutes
-                    .checked_add(1)
-                    .ok_or(DurationParseError::NumericOverflow)?;
-                if minutes == 60 {
-                    minutes = 0;
-                    // Carrying into hours is source `hhmmssAddOverflow`.
-                    hours = hours
-                        .checked_add(1)
-                        .ok_or(DurationParseError::NumericOverflow)?;
-                }
+/// Go `parser.Space0`.
+fn space0(input: &[u8]) -> &[u8] {
+    let spaces = input.iter().take_while(|&&byte| is_space_byte(byte)).count();
+    &input[spaces..]
+}
+
+/// Go `parser.Digit(input, 0)`: the leading digits and the rest.
+fn digits(input: &[u8]) -> (&[u8], &[u8]) {
+    let digits = input.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    input.split_at(digits)
+}
+
+/// Go `parser.Number`: at least one digit, and a value that fits an `int`.
+fn number(input: &[u8]) -> Option<(i64, &[u8])> {
+    let (digits, rest) = digits(input);
+    let number = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some((number, rest))
+}
+
+/// Go `matchColon`: a colon with spaces on either side.
+fn match_colon(input: &[u8]) -> Option<&[u8]> {
+    space0(input).strip_prefix(b":").map(space0)
+}
+
+/// Go `matchDayHHMMSS`, the days already in the hours.
+fn match_day_hhmmss(input: &[u8]) -> Option<([i64; 3], &[u8])> {
+    let (day, rest) = number(input)?;
+    let after_space = space0(rest);
+    if after_space.len() == rest.len() {
+        return None;
+    }
+    let (mut hhmmss, rest) = match_hhmmss_delimited(after_space, false)?;
+    hhmmss[0] = hhmmss[0].wrapping_add(day.wrapping_mul(24));
+    Some((hhmmss, rest))
+}
+
+/// Go `matchHHMMSSDelimited`.
+fn match_hhmmss_delimited(input: &[u8], require_colon: bool) -> Option<([i64; 3], &[u8])> {
+    let (hour, mut rest) = number(input)?;
+    let mut hhmmss = [hour, 0, 0];
+    for index in 1..3 {
+        let Some(after_colon) = match_colon(rest) else {
+            if index == 1 && require_colon {
+                return None;
             }
+            break;
+        };
+        (hhmmss[index], rest) = number(after_colon)?;
+    }
+    Some((hhmmss, rest))
+}
+
+/// Go `matchHHMMSSCompact`: one number read as `HHMMSS`.
+fn match_hhmmss_compact(input: &[u8]) -> Option<([i64; 3], &[u8])> {
+    let (number, rest) = number(input)?;
+    Some(([number / 10_000, number / 100 % 100, number % 100], rest))
+}
+
+/// Go `matchFrac`: whether the rounded fraction carries into the seconds, its
+/// microseconds, and the rest.
+fn match_frac(input: &[u8], fsp: i64) -> Result<(bool, i64, &[u8]), DurationParseError> {
+    let Some(fraction) = input.strip_prefix(b".") else {
+        return Ok((false, 0, input));
+    };
+    let (digits, rest) = digits(fraction);
+    let (microseconds, overflow) =
+        parse_frac(digits, fsp).map_err(DurationParseError::Fraction)?;
+    Ok((overflow, microseconds, rest))
+}
+
+/// Go `hhmmssAddOverflow`: one more second.
+fn hhmmss_add_overflow(hhmmss: &mut [i64; 3]) {
+    for index in [2, 1] {
+        hhmmss[index] += 1;
+        if hhmmss[index] != 60 {
+            return;
         }
+        hhmmss[index] = 0;
     }
-    // Source order: the leftover verdict runs before `checkHHMMSS`. Long
-    // literals (`charsLen >= 12`) with leftover bytes are NULL; shorter ones
-    // keep the parsed value and only raise `ErrTruncatedWrongVal`.
-    let leftover = index != input.len();
-    if leftover && chars_len >= 12 {
-        return Err(DurationParseError::InvalidFormat);
-    }
-    if minutes > 59 || seconds > 59 {
-        return Err(DurationParseError::InvalidFormat);
-    }
-    let mut parsed =
-        parsed_duration_from_parts(negative, hours, minutes, seconds, microseconds, fsp)?;
-    parsed.truncated |= leftover;
-    Ok(parsed)
+    hhmmss[0] = hhmmss[0].wrapping_add(1);
 }
 
 /// Parses the complete Go `ParseDuration` surface, including datetime fallback.
@@ -748,9 +785,9 @@ pub fn parse_mysql_duration<TZ: TimeZone>(
 /// The input must already have the outer whitespace removed, as it is at the
 /// call site in Go `ParseDuration`. The source parser treats each byte as a
 /// Unicode code point; for the 0..255 range that means ASCII digits and the
-/// Latin-1 punctuation code points listed by [`is_source_punctuation`].
+/// Latin-1 punctuation code points listed by [`is_punct_byte`].
 pub fn can_fallback_to_date_time(input: &[u8]) -> Option<DurationDateTimeFallbackKind> {
-    let first_len = source_digit_prefix(input);
+    let first_len = digits(input).0.len();
     if first_len == 0 {
         return None;
     }
@@ -764,7 +801,7 @@ pub fn can_fallback_to_date_time(input: &[u8]) -> Option<DurationDateTimeFallbac
     if !consume_source_punctuation(input, &mut index) {
         return None;
     }
-    let second_len = source_digit_prefix(&input[index..]);
+    let second_len = digits(&input[index..]).0.len();
     if second_len == 0 {
         return None;
     }
@@ -772,7 +809,7 @@ pub fn can_fallback_to_date_time(input: &[u8]) -> Option<DurationDateTimeFallbac
     if !consume_source_punctuation(input, &mut index) {
         return None;
     }
-    let third_len = source_digit_prefix(&input[index..]);
+    let third_len = digits(&input[index..]).0.len();
     if third_len == 0 {
         return None;
     }
@@ -789,140 +826,16 @@ pub fn can_fallback_to_datetime(input: &[u8]) -> bool {
     can_fallback_to_date_time(input).is_some()
 }
 
-fn source_digit_prefix(input: &[u8]) -> usize {
-    input
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count()
-}
-
 fn consume_source_punctuation(input: &[u8], index: &mut usize) -> bool {
     if input
         .get(*index)
-        .is_some_and(|byte| is_source_punctuation(*byte))
+        .is_some_and(|byte| is_punct_byte(*byte))
     {
         *index += 1;
         true
     } else {
         false
     }
-}
-
-fn is_source_punctuation(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'"'
-            | b'#'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'('
-            | b')'
-            | b'*'
-            | b','
-            | b'-'
-            | b'.'
-            | b'/'
-            | b':'
-            | b';'
-            | b'?'
-            | b'@'
-            | b'['
-            | b'\\'
-            | b']'
-            | b'_'
-            | b'{'
-            | b'}'
-            | 0xA1
-            | 0xA7
-            | 0xAB
-            | 0xB6
-            | 0xB7
-            | 0xBB
-            | 0xBF
-    )
-}
-
-fn parsed_duration_from_parts(
-    negative: bool,
-    hours: u64,
-    minutes: u64,
-    seconds: u64,
-    microseconds: i64,
-    fsp: i64,
-) -> Result<ParsedDuration, DurationParseError> {
-    let magnitude = i128::from(hours) * 3_600 * 1_000_000_000
-        + i128::from(minutes) * 60 * 1_000_000_000
-        + i128::from(seconds) * 1_000_000_000
-        + i128::from(microseconds) * 1_000;
-    let signed = if negative { -magnitude } else { magnitude };
-    let range = if signed > i128::from(i64::MAX) {
-        DurationRangeResult {
-            value: MAX_TIME_NANOS,
-            overflow: Some(DurationOverflow::Positive),
-        }
-    } else if signed < i128::from(i64::MIN) {
-        DurationRangeResult {
-            value: MIN_TIME_NANOS,
-            overflow: Some(DurationOverflow::Negative),
-        }
-    } else {
-        truncate_overflow_mysql_time(signed as i64)
-    };
-    Ok(ParsedDuration {
-        nanoseconds: range.value,
-        fsp,
-        overflow: range.overflow,
-        truncated: false,
-        datetime_truncated: false,
-    })
-}
-
-fn parse_duration_number(input: &[u8], index: &mut usize) -> Result<u64, DurationParseError> {
-    let start = *index;
-    let mut value = 0_u64;
-    while let Some(byte) = input.get(*index).copied() {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        value = value
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u64::from(byte - b'0')))
-            .ok_or(DurationParseError::NumericOverflow)?;
-        *index += 1;
-    }
-    if *index == start {
-        return Err(DurationParseError::InvalidFormat);
-    }
-    Ok(value)
-}
-
-fn consume_duration_colon(input: &[u8], index: &mut usize) -> bool {
-    skip_ascii_space(input, index);
-    if input.get(*index) != Some(&b':') {
-        return false;
-    }
-    *index += 1;
-    skip_ascii_space(input, index);
-    true
-}
-
-fn skip_ascii_space(input: &[u8], index: &mut usize) {
-    while input.get(*index).is_some_and(u8::is_ascii_whitespace) {
-        *index += 1;
-    }
-}
-
-fn trim_ascii_space(input: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = input.len();
-    while input.get(start).is_some_and(u8::is_ascii_whitespace) {
-        start += 1;
-    }
-    while end > start && input.get(end - 1).is_some_and(u8::is_ascii_whitespace) {
-        end -= 1;
-    }
-    &input[start..end]
 }
 
 /// Rounds duration nanoseconds using Go `Duration.RoundFrac`'s nearest-value

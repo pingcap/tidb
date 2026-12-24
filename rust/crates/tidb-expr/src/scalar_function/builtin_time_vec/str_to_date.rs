@@ -3,7 +3,9 @@
 use super::{vec_eval, ScalarFunction};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{types_errors, EvalType, Time, TimeType};
+use tidb_datatype::{
+    types_errors, ConversionFlags, Datum, EvalType, SessionTimeZone, Time, TimeType,
+};
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(super) fn eval(
@@ -15,16 +17,8 @@ pub(super) fn eval(
     let date = vec_eval::read_argument(&function.args[0], EvalType::String, ctx, input)?;
     let format = vec_eval::read_argument(&function.args[1], EvalType::String, ctx, input)?;
     let (date, format) = (date.cells(), format.cells());
-    let sig = function.pb_code();
-    let duration = sig == ScalarFuncSig::StrToDateDuration;
-    let date_only = sig == ScalarFuncSig::StrToDateDate;
-    let no_zero_date = !duration && ctx.date_modes().no_zero_date;
-    let flags = ctx.type_flags();
-    let zone = ctx.time_zone();
-    let fsp = function
-        .get_static_type()
-        .expect("STR_TO_DATE type")
-        .decimal();
+    let signature = StrToDate::new(function, ctx);
+    let duration = signature.duration;
     if duration {
         result.resize_go_duration(input.num_rows(), false);
     } else {
@@ -34,46 +28,120 @@ pub(super) fn eval(
     result.with_fixed_cells_mut(|output, bitmap| {
         for (row, output) in output.iter_mut().enumerate() {
             if let (Some(date), Some(format)) = (date.bytes(row), format.bytes(row)) {
-                match Time::str_to_date_bytes(
-                    date,
-                    format,
-                    flags.ignore_zero_in_date_err(),
-                    flags.ignore_invalid_date_err(),
-                    &zone,
-                ) {
-                    Ok((mut time, truncated)) => {
-                        if truncated {
-                            warn_trailing_input(ctx, date);
-                        }
-                        let core = time.core_time();
-                        if no_zero_date
-                            && (core.year() == 0 || core.month() == 0 || core.day() == 0)
-                        {
-                            invalid_time(ctx, time)?;
-                        } else {
-                            if date_only {
-                                time.set_kind(TimeType::Date);
-                            } else {
-                                time.set_fsp(fsp).expect("valid STR_TO_DATE precision");
-                            }
-                            *output = if duration {
-                                time.to_duration()
-                                    .expect("valid clock")
-                                    .nanoseconds()
-                                    .to_ne_bytes()
-                            } else {
-                                time.go_raw().to_ne_bytes()
-                            };
-                            continue;
-                        }
-                    }
-                    Err((time, _)) => invalid_time(ctx, time)?,
+                if let Some(time) = signature.parse(date, format, true)? {
+                    *output = if duration {
+                        time.to_duration()
+                            .expect("valid clock")
+                            .nanoseconds()
+                            .to_ne_bytes()
+                    } else {
+                        time.go_raw().to_ne_bytes()
+                    };
+                    continue;
                 }
             }
             bitmap[row / 8] &= !(1 << (row % 8));
         }
         Ok(())
     })
+}
+
+/// Go `builtinStrToDate*Sig.eval*`.
+pub(in crate::scalar_function) fn eval_row(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let (Some(date), Some(format)) = (
+        crate::arg_eval_type::eval_string_bytes(&values[0])?,
+        crate::arg_eval_type::eval_string_bytes(&values[1])?,
+    ) else {
+        return Ok(Datum::Null);
+    };
+    let signature = StrToDate::new(function, ctx);
+    Ok(match signature.parse(date, format, false)? {
+        None => Datum::Null,
+        Some(time) if signature.duration => {
+            Datum::Duration(time.to_duration().expect("valid clock"))
+        }
+        Some(time) => Datum::Time(time),
+    })
+}
+
+/// What a `STR_TO_DATE` signature reads of its type and of the session.
+struct StrToDate<'a> {
+    duration: bool,
+    date_only: bool,
+    /// The TIME signature has no zero-date rule.
+    no_zero_date: bool,
+    fsp: i64,
+    flags: ConversionFlags,
+    zone: SessionTimeZone,
+    ctx: &'a dyn Columns,
+}
+
+impl<'a> StrToDate<'a> {
+    fn new(function: &ScalarFunction, ctx: &'a dyn Columns) -> Self {
+        let sig = function.pb_code();
+        let duration = sig == ScalarFuncSig::StrToDateDuration;
+        Self {
+            duration,
+            date_only: sig == ScalarFuncSig::StrToDateDate,
+            no_zero_date: !duration && ctx.date_modes().no_zero_date,
+            fsp: function
+                .get_static_type()
+                .expect("STR_TO_DATE type")
+                .decimal(),
+            flags: ctx.type_flags(),
+            zone: ctx.time_zone(),
+            ctx,
+        }
+    }
+
+    fn parse(
+        &self,
+        date: &[u8],
+        format: &[u8],
+        vectorized: bool,
+    ) -> Result<Option<Time>, EvalError> {
+        let (mut time, truncated) = match Time::str_to_date_bytes(
+            date,
+            format,
+            self.flags.ignore_zero_in_date_err(),
+            self.flags.ignore_invalid_date_err(),
+            &self.zone,
+        ) {
+            Ok(parsed) => parsed,
+            Err((time, _)) => {
+                invalid_time(self.ctx, time)?;
+                return Ok(None);
+            }
+        };
+        if truncated {
+            warn_trailing_input(self.ctx, date);
+        }
+        let core = time.core_time();
+        if self.no_zero_date && (core.year() == 0 || core.month() == 0 || core.day() == 0) {
+            if self.date_only && !vectorized {
+                // Only `builtinStrToDateDateSig.evalTime` names the input.
+                self.ctx.handle_truncate_error(
+                    types_errors::ERR_WRONG_VALUE_FOR_TYPE.generate(format!(
+                        "Incorrect datetime value: '{}' for function str_to_date",
+                        String::from_utf8_lossy(date)
+                    )),
+                )?;
+            } else {
+                invalid_time(self.ctx, time)?;
+            }
+            return Ok(None);
+        }
+        if self.date_only {
+            time.set_kind(TimeType::Date);
+        } else {
+            time.set_fsp(self.fsp).expect("valid STR_TO_DATE precision");
+        }
+        Ok(Some(time))
+    }
 }
 
 #[cold]
@@ -101,7 +169,7 @@ mod tests {
         expression::Expression, new_function::new_function_base,
     };
     use std::cell::RefCell;
-    use tidb_datatype::{CoreTime, DateModes, Datum, FieldType, FieldTypeCode};
+    use tidb_datatype::{CoreTime, DateModes, FieldType, FieldTypeCode};
 
     #[derive(Default)]
     struct Context {

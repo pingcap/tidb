@@ -15,7 +15,7 @@
 //! Go `getSignatureByPB`: select an implementation from the wire enum.
 //! SQL function names are diagnostic metadata, never an overload selector here.
 
-use super::{class_kernels, cast_json_argument_value, eval_numeric_operand_row, eval_numeric_row, ScalarFunction};
+use super::{builtin_time_vec, class_kernels, cast_json_argument_value, eval_numeric_operand_row, eval_numeric_row, ScalarFunction};
 use std::borrow::Cow;
 use std::ops::Range;
 use tidb_exprctx::context::{Columns, EvalError};
@@ -165,16 +165,15 @@ fn with_slice_argument(
     arg: &Expression,
     row: Row<'_>,
     collation: Collation,
-    evaluate: impl FnOnce(&[u8], bool) -> Result<StringSlice, EvalError>,
+    evaluate: impl FnOnce(&[u8]) -> Result<StringSlice, EvalError>,
 ) -> Result<Option<Datum>, EvalError> {
     let column = string_column(arg);
     let borrowed = match column {
-        Some((index, field)) => row.try_borrow_var_bytes(index)
-            .map(|bytes| (bytes, field.collation() == Collation::Binary)),
-        None => borrow_string_argument(arg, row),
+        Some((index, _)) => row.try_borrow_var_bytes(index),
+        None => borrow_string_argument(arg, row).map(|(bytes, _)| bytes),
     };
-    if let Some((bytes, binary)) = borrowed {
-        let result = evaluate(bytes, binary)?.into_datum(bytes, collation, |range| {
+    if let Some(bytes) = borrowed {
+        let result = evaluate(bytes)?.into_datum(bytes, collation, |range| {
             let (index, _) = column?;
             let width = range.len();
             let bytes = row.try_snapshot_var_cell_view(index, Some(range))?;
@@ -182,14 +181,14 @@ fn with_slice_argument(
         });
         return Ok(Some(result));
     }
-    let Some((index, field)) = column else {
+    let Some((index, _)) = column else {
         return Ok(None);
     };
     // Evaluate the remaining arguments after releasing the column read lock.
     let Some(bytes) = row.try_snapshot_var_cell_view(index, None) else {
         return Ok(None);
     };
-    let slice = evaluate(&bytes, field.collation() == Collation::Binary)?;
+    let slice = evaluate(&bytes)?;
     if let StringSlice::Input(range) = &slice {
         if range.len() >= tidb_chunk::column::Column::MIN_RETAINED_CELL_BYTES {
             return Ok(bytes.into_retained_string(range.clone(), collation).map(Datum::String));
@@ -233,13 +232,6 @@ fn from_days_values(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
 fn make_date_values(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
     let date = crate::time_fn::makedate(values)?;
     crate::cast::parse_computed_time(&date, ctx, tidb_datatype::TimeType::Date, Some(0))
-}
-
-/// Go `builtinMakeTimeSig.evalDuration`: a duration of the fsp its class
-/// derived into the result type.
-fn make_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let time = crate::time_fn::maketime(values, ctx)?;
-    crate::cast::parse_computed_duration(&time, ctx, function.get_static_type().map(FieldType::decimal))
 }
 
 /// Go `builtinSysDateWithFspSig` / `builtinSysDateWithoutFspSig`: a DATETIME
@@ -359,43 +351,6 @@ fn time_diff_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Colum
     crate::time_fn::time_diff::time_diff(values, kinds, fsp, ctx)
 }
 
-/// Go `builtinAdd*Sig` / `builtinSub*Sig` of `ADDTIME` / `SUBTIME`: the
-/// signature carries the two kinds its class switched on.
-pub(super) fn add_sub_time_of(
-    function: &ScalarFunction,
-    values: &[Datum],
-    sign: i64,
-    row_path: bool,
-    ctx: &dyn Columns,
-) -> Result<Datum, EvalError> {
-    use tidb_datatype::{FieldTypeCode, TimeType};
-    let kinds = crate::time_fn::add_sub::kinds_of_signature(function.pb_code())
-        .ok_or(EvalError::Unsupported("not an ADDTIME/SUBTIME signature"))?;
-    let result = crate::time_fn::add_sub::add_sub_time(values, kinds, sign, row_path, ctx)?;
-    match function.get_static_type().map(FieldType::code) {
-        Some(FieldTypeCode::Datetime) => {
-            crate::cast::parse_computed_time(&result, ctx, TimeType::DateTime, None)
-        }
-        Some(FieldTypeCode::Duration) => crate::cast::parse_computed_duration(&result, ctx, None),
-        _ => Ok(result),
-    }
-}
-
-fn add_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    add_sub_time_of(function, values, 1, true, ctx)
-}
-
-fn sub_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    add_sub_time_of(function, values, -1, true, ctx)
-}
-
-/// Go `builtinTimestamp1ArgSig` / `builtinTimestamp2ArgsSig`.
-fn timestamp_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let is_float = function.sig == crate::builtin::SigFields::Timestamp { is_float: true };
-    let result = crate::time_fn::add_sub::timestamp(values, is_float, ctx)?;
-    crate::cast::parse_computed_time(&result, ctx, tidb_datatype::TimeType::DateTime, None)
-}
-
 /// Go `builtinNowWithArgSig` / `builtinNowWithoutArgSig`.
 fn now_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
     temporal_of_ret_type(function, crate::time_fn::now(values, ctx)?, ctx)
@@ -437,29 +392,6 @@ fn utc_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Column
         [fsp] => crate::cast::parse_computed_duration(&result, ctx, crate::arg_eval_type::eval_int(fsp)?),
         _ => temporal_of_ret_type(function, result, ctx),
     }
-}
-
-/// Go `builtinSecToTimeSig`.
-fn sec_to_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    temporal_of_ret_type(function, crate::time_fn::sec_to_time(values, ctx)?, ctx)
-}
-
-/// Go `builtinStrToDateDateSig` / `builtinStrToDateDatetimeSig` /
-/// `builtinStrToDateDurationSig`: a time-only parse under the datetime
-/// signature is the zero date with that time, which NO_ZERO_DATE refuses.
-fn str_to_date_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let mut result = crate::time_fn::calendar::str_to_date(values, ctx)?;
-    if function.pb_code() == ScalarFuncSig::StrToDateDatetime {
-        if let Ok(text) = result.sql_string() {
-            if text.contains(':') && !text.contains('-') {
-                if ctx.date_modes().no_zero_date {
-                    return Ok(Datum::Null);
-                }
-                result = Datum::new_string_datum(format!("0000-00-00 {text}"));
-            }
-        }
-    }
-    temporal_of_ret_type(function, result, ctx)
 }
 
 /// Go `builtinConvertTzSig.evalTime` reads its arguments in turn and answers
@@ -597,18 +529,6 @@ fn trim_spaces_row(
         Trailing => crate::builtin_ext::string2::rtrim(&arg.eval_arg(ctx, row)?),
         Both => trim_row(function, ctx, row),
     }
-}
-
-fn left_values(values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_fn::str_take(values, true)
-}
-
-fn lpad_values(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_packet::pad(values, true, ctx)
-}
-
-fn rpad_values(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_packet::pad(values, false, ctx)
 }
 
 fn unhex_values(values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
@@ -751,8 +671,17 @@ fn convert_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Re
     crate::convert_charset::convert_using(&value, &string_type, &target)
 }
 
-fn right_values(values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_fn::str_take(values, false)
+/// An argument as the signature's `Eval{Int,Real}` reads it. The build casts
+/// an argument of another evaluation type, so a BIT value here is Go's
+/// `int64` of its bits and a FLOAT is a `float64`.
+fn signature_argument(value: Datum) -> Datum {
+    match value {
+        Datum::Bit(bits) => {
+            Datum::UInt(bits.as_bytes().iter().fold(0, |value, &byte| value << 8 | u64::from(byte)))
+        }
+        Datum::Float32(value) => Datum::Real(value),
+        value => value,
+    }
 }
 
 /// Go `builtinCeil*Sig` / `builtinFloor*Sig`: an `*IntToInt` or `*Real`
@@ -878,7 +807,6 @@ pub(crate) enum Kernel {
     ConvertCharset {
         from_binary: bool,
     },
-    FromUnixTime,
     Regexp,
     /// The positional regexp builtins, evaluated by the same method the
     /// root tier uses so the derived collation seeds the match type.
@@ -1240,11 +1168,12 @@ impl PbBuiltin {
             MonthName => Kernel::Values(crate::time_fn::monthname),
             FromDays => Kernel::Values(from_days_values),
             MakeDate => Kernel::Values(make_date_values),
-            MakeTime => Kernel::Method(make_time_method),
+            MakeTime => Kernel::Method(builtin_time_vec::maketime),
             TimeToSec => Kernel::Values(|values, _| crate::time_fn::time_to_sec(values)),
             Ascii => Kernel::Values(|values, _| crate::string_fn::ascii(values)),
             BitLength => Kernel::Values(|values, _| crate::string_fn::bit_length(values)),
-            Reverse | ReverseUtf8 => Kernel::Values(|values, _| crate::string_fn::reverse(values)),
+            Reverse => Kernel::Values(|values, _| crate::string_fn::reverse(values, true)),
+            ReverseUtf8 => Kernel::Values(|values, _| crate::string_fn::reverse(values, false)),
             Replace => Kernel::Values(|values, _| crate::string_fn::replace(values)),
             Strcmp => Kernel::Method(strcmp_method),
             Elt => Kernel::Values(|values, _| crate::string_fn::elt(values)),
@@ -1258,7 +1187,8 @@ impl PbBuiltin {
                 row: rtrim_row,
                 values: |values, _| crate::builtin_ext::string2::rtrim(&values[0]),
             },
-            Right | RightUtf8 => Kernel::Values(right_values),
+            Right => Kernel::Values(|values, _| crate::string_fn::str_take(values, false, true)),
+            RightUtf8 => Kernel::Values(|values, _| crate::string_fn::str_take(values, false, false)),
             Space => Kernel::Values(crate::string_packet::space),
             Md5 => Kernel::Values(md5_values),
             Crc32 => Kernel::Values(crc32_values),
@@ -1276,8 +1206,8 @@ impl PbBuiltin {
             Conv => Kernel::Conv,
             RoundInt | RoundReal | RoundDec => Kernel::Round,
             Date => Kernel::Values(crate::time_fn::date),
-            DateDiff => Kernel::Values(super::builtin_time_vec::projections::date_diff_row),
-            DateFormatSig => Kernel::Values(super::builtin_time_vec::projections::format_row),
+            DateDiff => Kernel::Values(builtin_time_vec::projections::date_diff_row),
+            DateFormatSig => Kernel::Values(builtin_time_vec::projections::format_row),
             Hour => Kernel::Values(|values, _| {
                 crate::time_fn::calendar::time_part(values, |time| i64::from(time.0))
             }),
@@ -1292,7 +1222,7 @@ impl PbBuiltin {
             WeekWithMode | WeekWithoutMode => Kernel::Values(|values, ctx| {
                 crate::time_fn::week(values, ctx.default_week_format(), ctx)
             }),
-            TimestampDiff => Kernel::Values(super::builtin_time_vec::projections::timestamp_diff_row),
+            TimestampDiff => Kernel::Values(builtin_time_vec::projections::timestamp_diff_row),
             ExtractDatetimeFromString => Kernel::Values(|values, ctx| {
                 crate::time_fn::extract::extract_values(
                     values,
@@ -1314,10 +1244,8 @@ impl PbBuiltin {
                     crate::time_fn::extract::extract_duration,
                 )
             }),
-            UnixTimestampInt | UnixTimestampDec => {
-                Kernel::Method(crate::time_fn::session_tz::unix_timestamp)
-            }
-            FromUnixTime1Arg | FromUnixTime2Arg => Kernel::FromUnixTime,
+            UnixTimestampInt | UnixTimestampDec => Kernel::Row(builtin_time_vec::unix_timestamp),
+            FromUnixTime1Arg | FromUnixTime2Arg => Kernel::Method(builtin_time_vec::from_unixtime),
             RegexpLikeSig => Kernel::Regexp,
             RegexpSubstrSig => Kernel::RegexpFamily("REGEXP_SUBSTR"),
             RegexpInStrSig => Kernel::RegexpFamily("REGEXP_INSTR"),
@@ -1460,9 +1388,12 @@ impl PbBuiltin {
             Encode => Kernel::Values(|values, _| crate::builtin_ext::crypto::sql_encode(&values[0], &values[1])),
             Decode => Kernel::Values(|values, _| crate::builtin_ext::crypto::sql_decode(&values[0], &values[1])),
             // builtin_string.go
-            Left | LeftUtf8 => Kernel::Values(left_values),
-            Lpad | LpadUtf8 => Kernel::Values(lpad_values),
-            Rpad | RpadUtf8 => Kernel::Values(rpad_values),
+            Left => Kernel::Values(|values, _| crate::string_fn::str_take(values, true, true)),
+            LeftUtf8 => Kernel::Values(|values, _| crate::string_fn::str_take(values, true, false)),
+            Lpad => Kernel::Values(|values, ctx| crate::string_packet::pad(values, true, true, ctx)),
+            LpadUtf8 => Kernel::Values(|values, ctx| crate::string_packet::pad(values, true, false, ctx)),
+            Rpad => Kernel::Values(|values, ctx| crate::string_packet::pad(values, false, true, ctx)),
+            RpadUtf8 => Kernel::Values(|values, ctx| crate::string_packet::pad(values, false, false, ctx)),
             Locate2Args | Locate2ArgsUtf8 => Kernel::Method(locate_2_args_method),
             Locate3Args | Locate3ArgsUtf8 => Kernel::Method(locate_3_args_method),
             Instr | InstrUtf8 => Kernel::Method(instr_method),
@@ -1472,7 +1403,10 @@ impl PbBuiltin {
             MakeSet => Kernel::Values(make_set_values),
             Format => Kernel::Values(crate::string_fn::format_num),
             FormatWithLocale => Kernel::Values(crate::builtin_ext::string2::format_with_locale),
-            Insert | InsertUtf8 => Kernel::Values(crate::string_fn::insert_with_context),
+            Insert => Kernel::Values(|values, ctx| crate::string_fn::insert_with_context(values, true, ctx)),
+            InsertUtf8 => {
+                Kernel::Values(|values, ctx| crate::string_fn::insert_with_context(values, false, ctx))
+            }
             Char => Kernel::Values(crate::string_fn::char_func_with_context),
             Trim1Arg => Kernel::Row(trim_both_spaces_row),
             Trim2Args | Trim3Args => Kernel::Row(trim_row),
@@ -1515,25 +1449,25 @@ impl PbBuiltin {
             AddDatetimeAndDuration | AddTimeDateTimeNull | AddDatetimeAndString
             | AddDateAndDuration | AddTimeStringNull | AddDateAndString | AddDurationAndDuration
             | AddTimeDurationNull | AddDurationAndString | AddStringAndDuration
-            | AddStringAndString => Kernel::Method(add_time_method),
+            | AddStringAndString => Kernel::Method(builtin_time_vec::add_sub_time),
             SubDatetimeAndDuration | SubTimeDateTimeNull | SubDatetimeAndString
             | SubDateAndDuration | SubTimeStringNull | SubDateAndString | SubDurationAndDuration
             | SubTimeDurationNull | SubDurationAndString | SubStringAndDuration
-            | SubStringAndString => Kernel::Method(sub_time_method),
-            Timestamp1Arg | Timestamp2Args => Kernel::Method(timestamp_method),
+            | SubStringAndString => Kernel::Method(builtin_time_vec::add_sub_time),
+            Timestamp1Arg | Timestamp2Args => Kernel::Method(builtin_time_vec::timestamp),
             NowWithArg | NowWithoutArg => Kernel::Method(now_method),
             UtcTimestampWithArg | UtcTimestampWithoutArg => Kernel::Method(utc_timestamp_method),
             CurrentTime0Arg | CurrentTime1Arg => Kernel::Method(current_time_method),
             UtcTimeWithArg | UtcTimeWithoutArg => Kernel::Method(utc_time_method),
-            SecToTime => Kernel::Method(sec_to_time_method),
+            SecToTime => Kernel::Method(builtin_time_vec::sec_to_time),
             StrToDateDate | StrToDateDatetime | StrToDateDuration => {
-                Kernel::Method(str_to_date_method)
+                Kernel::Method(builtin_time_vec::str_to_date)
             }
             ConvertTz => Kernel::Row(convert_tz_row),
             Time => Kernel::Values(crate::time_fn::time),
             YearWeekWithMode | YearWeekWithoutMode => Kernel::Values(crate::time_fn::yearweek),
             UnixTimestampCurrent => Kernel::Values(crate::time_fn::session_tz::unix_timestamp_current),
-            TimestampAdd => Kernel::Values(crate::time_fn::add_sub::timestamp_add),
+            TimestampAdd => Kernel::Values(builtin_time_vec::timestamp_add),
             _ => return None,
         })
     }
@@ -1582,15 +1516,7 @@ impl PbBuiltin {
                             return Err(EvalError::Unsupported("protobuf charset builtin arity"));
                         };
                         if from_binary {
-                            let charset = function
-                                .get_static_type()
-                                .map_or("binary", FieldType::charset_name);
-                            crate::convert_charset::from_binary(
-                                value,
-                                charset,
-                                function.extra.get().is_some_and(|e| e.cannot_convert_string_as_warning),
-                                ctx,
-                            )
+                            crate::convert_charset::from_binary(function, value, false, ctx)
                         } else {
                             let charset = args[0]
                                 .static_type()
@@ -1631,23 +1557,6 @@ impl PbBuiltin {
                                     binary,
                                 )
                             }
-                        }
-                    }
-                    Kernel::FromUnixTime => {
-                        let result = crate::time_fn::session_tz::from_unixtime_with_precision(
-                            &values,
-                            ctx,
-                            function.get_static_type().map(FieldType::decimal),
-                        )?;
-                        if self.signature == ScalarFuncSig::FromUnixTime1Arg {
-                            crate::cast::parse_computed_time(
-                                &result,
-                                ctx,
-                                tidb_datatype::TimeType::DateTime,
-                                function.get_static_type().map(FieldType::decimal),
-                            )
-                        } else {
-                            Ok(result)
                         }
                     }
                     Kernel::Json => {
@@ -1846,7 +1755,7 @@ impl PbBuiltin {
                 },
                 [arg, pos, length @ ..],
             ) if length.len() <= 1 => {
-                with_slice_argument(arg, row, string_return_collation(function), |bytes, _| {
+                with_slice_argument(arg, row, string_return_collation(function), |bytes| {
                     if binary {
                         if let Some(result) = binary_substring_columns(bytes, row, pos, length.first()) {
                             return Ok(result);
@@ -1882,7 +1791,7 @@ impl PbBuiltin {
                 let Some((delim, _)) = borrow_string_argument(delim, row) else {
                     return Ok(None);
                 };
-                with_slice_argument(arg, row, string_return_collation(function), |bytes, _| {
+                with_slice_argument(arg, row, string_return_collation(function), |bytes| {
                     let count = count.eval_arg(ctx, row)?;
                     if count.is_null() {
                         return Ok(StringSlice::Null);
@@ -1905,7 +1814,8 @@ impl PbBuiltin {
             {
                 let from_left =
                     matches!(self.signature, ScalarFuncSig::Left | ScalarFuncSig::LeftUtf8);
-                with_slice_argument(arg, row, string_return_collation(function), |bytes, binary| {
+                let binary = matches!(self.signature, ScalarFuncSig::Left | ScalarFuncSig::Right);
+                with_slice_argument(arg, row, string_return_collation(function), |bytes| {
                     let length = if let Some(index) = slice_int_column(length, row) {
                         row.get_nullable_int64(index)
                     } else {
@@ -2094,7 +2004,7 @@ impl PbBuiltin {
                 let [arg] = args.as_slice() else {
                     return Err(EvalError::Unsupported("protobuf unary builtin arity"));
                 };
-                let value = arg.eval_arg(ctx, row)?;
+                let value = signature_argument(arg.eval_arg(ctx, row)?);
                 crate::ops::eval_unary(op, value, crate::ops::Operand::Expr(arg), ctx)
             }
             Kernel::Compare(op, domain) => {
@@ -2233,7 +2143,7 @@ impl PbBuiltin {
                 }
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {
-                    let value = arg.eval_arg(ctx, row)?;
+                    let value = signature_argument(arg.eval_arg(ctx, row)?);
                     // The root tier's evaluators read a NULL argument
                     // themselves: Go `builtinConcatWSSig` skips a NULL member
                     // and `builtinWeekWithModeSig` reads a NULL mode as 0.

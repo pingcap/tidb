@@ -878,51 +878,49 @@ pub(crate) struct TimezoneParts<'a> {
     pub(crate) minute: Option<&'a str>,
 }
 
+/// Go `GetTimezone`: the zone a literal ends with. A `Z` may be followed by
+/// an offset (`10:11:12Z+08:00`), which then is the zone.
 pub(crate) fn get_timezone_parts(value: &str) -> Option<TimezoneParts<'_>> {
     let bytes = value.as_bytes();
-    if bytes.last() == Some(&b'Z') {
-        return Some(TimezoneParts {
-            index: bytes.len() - 1,
-            sign: None,
-            hour: None,
-            has_colon: false,
-            minute: None,
-        });
-    }
-
-    for suffix_length in [6_usize, 5, 3] {
-        if bytes.len() < suffix_length {
-            continue;
+    let length = bytes.len();
+    // Distances from the end, of the last `Z` and, after it, of the last
+    // sign and the last colon.
+    let (mut z, mut sign, mut colon) = (None, None, None);
+    for (from_end, byte) in (1..).zip(bytes.iter().rev()) {
+        match byte {
+            b'Z' => {
+                z = Some(from_end);
+                break;
+            }
+            b'+' | b'-' if sign.is_none() => sign = Some(from_end),
+            b':' if colon.is_none() => colon = Some(from_end),
+            _ => {}
         }
-        let index = bytes.len() - suffix_length;
-        let sign = match bytes[index] {
-            b'+' => '+',
-            b'-' => '-',
-            _ => continue,
-        };
-        let suffix = &bytes[index + 1..];
-        let (hour, has_colon, minute) = match suffix_length {
-            3 if suffix.iter().all(u8::is_ascii_digit) => (&suffix[..2], false, None),
-            5 if suffix.iter().all(u8::is_ascii_digit) => {
-                (&suffix[..2], false, Some(&suffix[2..4]))
-            }
-            6 if suffix[2] == b':'
-                && suffix[..2].iter().all(u8::is_ascii_digit)
-                && suffix[3..].iter().all(u8::is_ascii_digit) =>
-            {
-                (&suffix[..2], true, Some(&suffix[3..5]))
-            }
-            _ => continue,
-        };
-        return Some(TimezoneParts {
-            index,
-            sign: Some(sign),
-            hour: Some(std::str::from_utf8(hour).expect("ASCII digits")),
-            has_colon,
-            minute: minute.map(|minute| std::str::from_utf8(minute).expect("ASCII digits")),
-        });
     }
-    None
+    let has_colon = colon == Some(3);
+    // Go `validIdxCombinations`: where the hour and the minute start.
+    let (hour, minute) = match (z == Some(1), sign, has_colon) {
+        (true, None, false) => (None, None),
+        (false, Some(3), false) => (Some(2), None),
+        (false, Some(5), false) => (Some(4), Some(2)),
+        (false, Some(6), true) => (Some(5), Some(2)),
+        _ => return None,
+    };
+    let digits = |from_end: usize| {
+        let start = length - from_end;
+        value
+            .get(start..start + 2)
+            .filter(|field| field.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let hour = hour.map(digits).map_or(Some(None), |field| field.map(Some))?;
+    let minute = minute.map(digits).map_or(Some(None), |field| field.map(Some))?;
+    Some(TimezoneParts {
+        index: length - z.or(sign)?,
+        sign: sign.map(|from_end| bytes[length - from_end] as char),
+        hour,
+        has_colon,
+        minute,
+    })
 }
 
 const fn is_ascii_punctuation(byte: u8) -> bool {

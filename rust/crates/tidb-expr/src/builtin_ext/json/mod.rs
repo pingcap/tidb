@@ -51,7 +51,7 @@ use modify::{
     json_modify_with_paths, json_remove, JsonModifyMode,
 };
 use predicate::{json_contains, json_contains_path, json_member_of, json_overlaps};
-use report::json_valid;
+use report::{is_not_null, json_valid_string};
 use search::json_search;
 
 use crate::{Datum, EvalError};
@@ -286,9 +286,9 @@ pub(crate) fn eval_pb(
         }
         ScalarFuncSig::JsonRemoveSig => json_remove(vals, arg_types),
         ScalarFuncSig::JsonContainsSig => json_contains(vals, arg_types),
-        ScalarFuncSig::JsonValidJsonSig
-        | ScalarFuncSig::JsonValidStringSig
-        | ScalarFuncSig::JsonValidOthersSig => json_valid(&vals[0]),
+        ScalarFuncSig::JsonValidJsonSig => Ok(is_not_null(&vals[0], 1)),
+        ScalarFuncSig::JsonValidOthersSig => Ok(is_not_null(&vals[0], 0)),
+        ScalarFuncSig::JsonValidStringSig => json_valid_string(&vals[0]),
         ScalarFuncSig::JsonExtractSig => json_extract(vals, arg_types),
         ScalarFuncSig::JsonArrayAppendSig => json_array_append(vals, arg_types),
         ScalarFuncSig::JsonMergePatchSig => json_merge_patch(vals, arg_types),

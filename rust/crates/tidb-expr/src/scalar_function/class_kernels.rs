@@ -579,10 +579,32 @@ pub(crate) fn setvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>)
         return Ok(Datum::Null);
     };
     let value = function.args[1].eval_arg(ctx, row)?;
-    if !value.is_null() {
-        vars.set_user_var_val(&tidb_hack::go_to_lower(&var), value.clone());
+    if value.is_null() {
+        return Ok(value);
     }
-    Ok(value)
+    let var = tidb_hack::go_to_lower(&var);
+    // The string signature stores the string it returns; the others store the
+    // argument's datum as it is.
+    let result = match function.get_static_type().map(FieldType::eval_type) {
+        Some(EvalType::Int) => Datum::Int(value.get_int64()),
+        Some(EvalType::String) => {
+            let collation = match &value {
+                Datum::String(value) => value.collation(),
+                Datum::Enum(_, collation) | Datum::Set(_, collation) => *collation,
+                _ => tidb_charset::Collation::from_name(ctx.connection_charset_info().1)
+                    .unwrap_or(tidb_charset::Collation::DEFAULT),
+            };
+            let Some(text) = crate::arg_eval_type::eval_string(&value)? else {
+                return Ok(Datum::Null);
+            };
+            let text = Datum::new_collation_string_datum(text, collation);
+            vars.set_user_var_val(&var, text.clone());
+            return Ok(text);
+        }
+        _ => value.clone(),
+    };
+    vars.set_user_var_val(&var, value);
+    Ok(result)
 }
 
 /// Go `builtinWeightStringNullSig`.

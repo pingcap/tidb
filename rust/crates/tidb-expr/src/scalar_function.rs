@@ -227,6 +227,15 @@ pub fn is_unfoldable_function(name: &str) -> bool {
                 | "lastval"
                 | "setval"
                 | "any_value"
+                | "embed_text"
+                // The advisory lock functions act on the session. Folding one
+                // would run it while the statement is planned, for instance
+                // when it is prepared.
+                | "get_lock"
+                | "release_lock"
+                | "release_all_locks"
+                | "is_free_lock"
+                | "is_used_lock"
         )
 }
 
@@ -1632,16 +1641,13 @@ impl ScalarFunction {
                 // Go hands the raw bytes to `regexp.Compile`, which refuses
                 // invalid UTF-8 in a pattern; a match type outside `cimsu`
                 // (any invalid byte is) is `Invalid match type`.
-                String::from_utf8(bytes).map(Some).map_err(|error| {
-                    if index == 1 {
-                        crate::regexp::err_regexp(&format!(
-                            "error parsing regexp: invalid UTF-8: `{}`",
-                            String::from_utf8_lossy(error.as_bytes())
-                        ))
-                    } else {
-                        crate::regexp::err_regexp("Invalid match type")
-                    }
-                })
+                let text = if index == 1 {
+                    crate::regexp::pattern_text(&bytes)?
+                } else {
+                    std::str::from_utf8(&bytes)
+                        .map_err(|_| crate::regexp::err_regexp("Invalid match type"))?
+                };
+                Ok(Some(text.to_owned()))
             }
         };
         let Some(text) = string_arg(0)? else {

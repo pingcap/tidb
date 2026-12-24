@@ -14,7 +14,9 @@
 
 use smallvec::SmallVec;
 
-use super::{pad_scale, Decimal, DecimalDigits, INLINE_DECIMAL_DIGITS};
+use super::{
+    pad_scale, stored_integer_width, Decimal, DecimalDigits, INLINE_DECIMAL_DIGITS,
+};
 use crate::mydecimal::{parse_decimal_group, MyDecimal};
 
 // ===========================================================================
@@ -248,6 +250,13 @@ fn decode_small_coefficient(
 
     let mut formatted = itoa::Buffer::new();
     let text = formatted.format(coefficient).as_bytes();
+    let integer_digits =
+        leading_digits + words.len() * DIGITS_PER_WORD + trailing_digits - scale;
+    let significant = if coefficient == 0 {
+        0
+    } else {
+        text.len().saturating_sub(scale)
+    };
     let digits = if text.len() < scale {
         let mut padded = [b'0'; MAX_U64_COEFFICIENT_DIGITS];
         padded[scale - text.len()..scale].copy_from_slice(text);
@@ -257,11 +266,19 @@ fn decode_small_coefficient(
     };
     Some(Decimal {
         negative: mask != 0 && (coefficient != 0 || scale != 0),
+        integer_digits: decoded_integer_width(significant, integer_digits),
         digits: DecimalDigits::from_ascii(digits),
         scale: scale as u32,
         storage_scale: scale as u32,
         declared_shape: None,
     })
+}
+
+/// The `digitsInt` Go `FromBin` leaves: the column's, less its leading words
+/// of zeros.
+fn decoded_integer_width(significant: usize, integer_digits: usize) -> u8 {
+    let words = digits_to_words(significant) * DIGITS_PER_WORD;
+    stored_integer_width(words.min(integer_digits))
 }
 
 /// Decodes a complete, canonical binary payload directly into its coefficient.
@@ -328,6 +345,7 @@ fn decode_coefficient(
     let coefficient = &digits[first..precision];
     Some(Decimal {
         negative: mask != 0 && !coefficient.is_empty(),
+        integer_digits: decoded_integer_width(integer_digits - first, integer_digits),
         digits: DecimalDigits::from_ascii(SmallVec::from_slice(if coefficient.is_empty() {
             b"0"
         } else {
@@ -381,7 +399,7 @@ impl MyDecimalWords {
         // The Rust coefficient is left-padded to at least the storage scale, so
         // the integer digit count is the non-fraction remainder.
         let source_digits_int = digits.len() - storage_scale;
-        let mut digits_int = source_digits_int;
+        let mut digits_int = d.stored_integer_digits();
         let mut digits_frac = storage_scale;
 
         let words_int0 = digits_to_words(digits_int);
@@ -398,7 +416,7 @@ impl MyDecimalWords {
 
         // Retain the low integer words and the high fractional words when
         // an input fills the nine-word buffer.
-        let integer = &digits[source_digits_int - digits_int..source_digits_int];
+        let integer = &digits[source_digits_int.saturating_sub(digits_int)..source_digits_int];
         for (word, group) in word_buf[..words_int]
             .iter_mut()
             .rev()
@@ -485,13 +503,14 @@ impl MyDecimalWords {
         }
         let digits = DecimalDigits::from_ascii(coefficient);
         let scale = digits_frac.max(0) as u32;
-        if digits_frac > 0 {
+        let value = if digits_frac > 0 {
             Decimal::new_with_storage_preserving_zero_sign(self.negative, digits, scale, scale)
         } else {
             // Go `FromBin` resets to `zeroMyDecimal` only when both digit
             // counts are zero, clearing a non-canonical sign at scale zero.
             Decimal::new_with_storage(self.negative, digits, scale, scale)
-        }
+        };
+        value.with_integer_digits(self.digits_int.max(0) as usize)
     }
 
     /// Go `removeLeadingZeros`: index of the first significant word and the

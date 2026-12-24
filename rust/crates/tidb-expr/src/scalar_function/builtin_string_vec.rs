@@ -200,6 +200,9 @@ pub(super) fn eval(
     vec_eval::map_arguments_in_order(function, ctx, input, result, None, &order, |values| {
         match function.pb_code() {
             Trim1Arg | Trim2Args | Trim3Args => trim(&values),
+            FromBinary => {
+                crate::convert_charset::from_binary(function, &values[0], true, ctx)
+            }
             FindInSet => crate::builtin_ext::find_in_set_with_collation(
                 &values,
                 function.derived_collation(),

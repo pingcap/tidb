@@ -812,7 +812,7 @@ pub(crate) fn cast_to_duration_in(
     fsp: i64,
     vectorized: bool,
 ) -> Result<Datum, EvalError> {
-    let input = v.sql_string().unwrap_or_else(|_| "<binary>".to_owned());
+    let input = String::from_utf8_lossy(&datum_binary_bytes(v)?).into_owned();
     let target = FieldType::new(FieldTypeCode::Duration).with_decimal(fsp);
     let source_eval_type = source.map(FieldType::eval_type);
 
@@ -987,6 +987,18 @@ fn year_zero_string(value: &Datum, source: Option<&tidb_datatype::FieldType>) ->
     matches!(value, Datum::Int(0) | Datum::UInt(0)).then(|| "0000".to_owned())
 }
 
+/// A string value as the text Go's numeric and temporal parsers scan. Go scans
+/// the bytes; the parsers here take `str`, and no byte that is invalid UTF-8 is
+/// part of a number or a time, so decoding it as U+FFFD stops them where Go
+/// stops.
+fn string_text(value: &Datum) -> Option<std::borrow::Cow<'_, str>> {
+    match value {
+        Datum::String(value) => Some(String::from_utf8_lossy(value.bytes())),
+        Datum::Bytes(value) => Some(String::from_utf8_lossy(value)),
+        _ => None,
+    }
+}
+
 /// Returns the byte payload used by Go's `builtinCast*AsStringSig` binary
 /// target.  String/bytes datums already carry the source bytes; only numeric
 /// values need SQL stringification first.
@@ -995,6 +1007,9 @@ fn datum_binary_bytes(value: &Datum) -> Result<Vec<u8>, EvalError> {
         Datum::String(value) => Ok(value.bytes().to_vec()),
         Datum::Bytes(value) => Ok(value.clone()),
         Datum::BinaryLiteral(value) | Datum::Bit(value) => Ok(value.as_bytes().to_vec()),
+        // Go `builtinCastDecimalAsStringSig`: `MyDecimal.ToString`, every
+        // stored fraction digit.
+        Datum::Decimal(value) => Ok(value.storage_string().into_bytes()),
         _ => Ok(datum_sql_string(value)?.into_bytes()),
     }
 }
@@ -1052,8 +1067,9 @@ pub(crate) fn to_i64_signed_in(v: &Datum, zone: &tidb_datatype::SessionTimeZone)
         Datum::UInt(i) => *i as i64,
         Datum::Decimal(d) => d.round_to_i64_saturating(),
         Datum::Real(f) => f.round_ties_even() as i64,
-        Datum::String(s) => s.as_utf8().map(str_int_prefix).unwrap_or(0),
-        Datum::Bytes(s) => std::str::from_utf8(s).map(str_int_prefix).unwrap_or(0),
+        Datum::String(_) | Datum::Bytes(_) => {
+            str_int_prefix(&string_text(v).expect("a string value"))
+        }
         Datum::Null | Datum::MinNotNull | Datum::MaxValue => unreachable!("guarded by caller"),
         other => other.to_i64_in(zone).map_or(0, |converted| converted.value),
     }
@@ -1308,17 +1324,11 @@ fn report_signed_overflow(v: &Datum, ctx: &dyn crate::Columns) {
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
             &format!("Truncated incorrect DECIMAL value: '{value}'"),
         ),
-        Datum::String(value) => {
-            if let Ok(text) = value.as_utf8() {
-                report_positive_string_signed_complement(text, ctx);
+        _ => {
+            if let Some(text) = string_text(v) {
+                report_positive_string_signed_complement(&text, ctx);
             }
         }
-        Datum::Bytes(value) => {
-            if let Ok(text) = std::str::from_utf8(value) {
-                report_positive_string_signed_complement(text, ctx);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1351,10 +1361,7 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
     // document without an integer prefix warns exactly like a string one
     // (captured: CAST(a AS UNSIGNED) over the object document warns
     // `Truncated incorrect INTEGER value: '{...}'`).
-    let json_text;
     let text = match v {
-        Datum::String(value) => value.as_utf8().ok(),
-        Datum::Bytes(value) => std::str::from_utf8(value).ok(),
         // Only the STRUCTURED documents (object/array) re-read through the
         // string scanner: go converts a JSON boolean/number directly (the
         // `false` document casts to 0 silently -- captured g-json2), so
@@ -1365,12 +1372,11 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
                 tidb_datatype::JSON_TYPE_CODE_OBJECT | tidb_datatype::JSON_TYPE_CODE_ARRAY
             ) =>
         {
-            json_text = value.to_string();
-            Some(json_text.as_str())
+            Some(std::borrow::Cow::Owned(value.to_string()))
         }
-        _ => None,
+        _ => string_text(v),
     };
-    match text {
+    match text.as_deref() {
         // Go `StrToInt`/`StrToUint` report an out-of-range operand as
         // `ErrOverflow` (1690) naming the integer type, not as a truncation;
         // a read statement downgrades it to the same warning, while a strict
@@ -1407,12 +1413,7 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
 /// succeeds. A malformed or out-of-range prefix therefore keeps the normal
 /// truncation/overflow warning and does not add a second 8031 event.
 fn report_negative_string_unsigned(v: &Datum, ctx: &dyn crate::Columns) {
-    let text = match v {
-        Datum::String(value) => value.as_utf8().ok(),
-        Datum::Bytes(value) => std::str::from_utf8(value).ok(),
-        _ => None,
-    };
-    let Some(text) = text else {
+    let Some(text) = string_text(v) else {
         return;
     };
     let trimmed = text.trim();
@@ -1547,7 +1548,7 @@ fn exponent_prefix(s: &str) -> i32 {
 /// silently (`getValidFloatPrefix`'s early return), matching the explicit
 /// `CAST` this arm implements.
 #[inline(never)]
-fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Result<f64, EvalError> {
+pub(crate) fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Result<f64, EvalError> {
     if matches!(v, Datum::Json(_)) {
         let warnings = crate::constant::ConversionWarnings(ctx);
         let zone = ctx.time_zone();
@@ -1567,19 +1568,13 @@ fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Result<f64, Eval
             _ => Err(EvalError::Unsupported("JSON real conversion result")),
         };
     }
-    let (text, type_word) = match v {
-        Datum::String(value) => (
-            String::from_utf8_lossy(value.bytes()).into_owned(),
-            "DOUBLE",
-        ),
-        Datum::Bytes(value) => (String::from_utf8_lossy(value).into_owned(), "DOUBLE"),
-        _ => return Ok(to_f64_for_cast(v)),
+    let Some(text) = string_text(v) else {
+        return Ok(to_f64_for_cast(v));
     };
     let converted = tidb_datatype::str_to_float(&text, true);
     if converted.event.is_some() {
         crate::expression_errors::handle_truncate(ctx, &format!(
-            "Truncated incorrect {} value: '{}'",
-            type_word,
+            "Truncated incorrect DOUBLE value: '{}'",
             tidb_datatype::float_warning_input(&text)
         ))?;
     }
@@ -1592,10 +1587,9 @@ pub(crate) fn to_f64_for_cast(v: &Datum) -> f64 {
         Datum::UInt(i) => *i as f64,
         Datum::Decimal(d) => d.to_f64(),
         Datum::Real(f) => *f,
-        Datum::String(s) => s.as_utf8().map(decimal_prefix).map_or(0.0, |d| d.to_f64()),
-        Datum::Bytes(s) => std::str::from_utf8(s)
-            .map(decimal_prefix)
-            .map_or(0.0, |d| d.to_f64()),
+        Datum::String(_) | Datum::Bytes(_) => {
+            decimal_prefix(&string_text(v).expect("a string value")).to_f64()
+        }
         Datum::Null | Datum::MinNotNull | Datum::MaxValue => unreachable!("guarded by caller"),
         other => other.to_f64().map_or(0.0, |converted| converted.value),
     }
@@ -2309,7 +2303,7 @@ fn parse_time_by_source(
         // (`cast(151113102019.1234567 as datetime(6))` is `.123457`), unlike
         // the write path's `ParseTimeFromDecimal`, which truncates.
         Datum::Decimal(value) => {
-            let text = value.to_string();
+            let text = value.storage_string();
             if text.starts_with("0.0") {
                 // MySQL compatibility: 0.0 is the zero time, not NULL.
                 let mut zero = tidb_datatype::Time::new(

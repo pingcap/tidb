@@ -1,12 +1,13 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
 use super::{projections::utf8_layout, vec_eval, ScalarFunction};
+use crate::arg_eval_type::eval_string_bytes;
 use crate::expression::Expression;
 use crate::scalar_function::Kernel;
 use crate::time_fn::{convert_tz as tz, session_tz};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{types_errors, EvalType, FieldTypeCode, MyDecimal, SessionTimeZone, Time};
+use tidb_datatype::{types_errors, Datum, EvalType, FieldTypeCode, MyDecimal, SessionTimeZone, Time};
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(super) fn convert_tz(
@@ -123,6 +124,44 @@ pub(super) fn from_unixtime(
         }
         Ok(())
     })
+}
+
+/// Go `builtinFromUnixTime1ArgSig.evalTime` / `builtinFromUnixTime2ArgSig
+/// .evalString`.
+pub(in crate::scalar_function) fn from_unixtime_row(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let value = match &values[0] {
+        Datum::Null => return Ok(Datum::Null),
+        Datum::Decimal(value) => value
+            .to_my_decimal()
+            .map_err(crate::constant::constant_decimal_error)?,
+        _ => return Err(EvalError::Unsupported("FROM_UNIXTIME over a non-decimal argument")),
+    };
+    let fsp = function
+        .get_static_type()
+        .expect("FROM_UNIXTIME type")
+        .decimal();
+    let fsp = if fsp < 0 { 6 } else { fsp.min(6) };
+    let layout = match values.get(1) {
+        None => None,
+        Some(layout) => match eval_string_bytes(layout)? {
+            Some(layout) => Some(layout),
+            None => return Ok(Datum::Null),
+        },
+    };
+    let Some(time) = epoch_decimal(&value.to_raw_bytes(), fsp, &ctx.time_zone())? else {
+        return Ok(Datum::Null);
+    };
+    let Some(layout) = layout else {
+        return Ok(Datum::Time(time));
+    };
+    let mut output = String::new();
+    time.append_date_format(&utf8_layout(layout), &mut output)
+        .map_err(|_| EvalError::Unsupported("FROM_UNIXTIME format"))?;
+    Ok(Datum::new_string_datum(output))
 }
 
 /// The standard BIGINT-to-DECIMAL wrapper introduces neither diagnostics

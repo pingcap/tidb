@@ -341,7 +341,7 @@ pub fn convert_decimal_to_uint(
     upper_bound: u64,
     target: FieldTypeCode,
 ) -> Result<u64, (u64, ScalarConversionError)> {
-    convert_decimal_str_to_uint(&value.to_string(), upper_bound, target)
+    convert_decimal_str_to_uint(&value.storage_string(), upper_bound, target)
 }
 
 /// A source numeric prefix plus the truncation event that `Context` decides
@@ -1376,7 +1376,7 @@ pub fn scalar_to_string(value: ScalarStringValue<'_>) -> Result<String, std::str
         ScalarStringValue::Bytes(value) => std::str::from_utf8(value).map(str::to_owned),
         ScalarStringValue::Time(value) => Ok(value.to_string()),
         ScalarStringValue::Duration(value) => Ok(value.to_string()),
-        ScalarStringValue::Decimal(value) => Ok(value.to_string()),
+        ScalarStringValue::Decimal(value) => Ok(value.storage_string()),
         ScalarStringValue::BinaryLiteral(value) => {
             std::str::from_utf8(value.as_bytes()).map(str::to_owned)
         }

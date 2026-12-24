@@ -41,8 +41,9 @@ pub(crate) enum Operand {
 }
 
 /// Evaluates `TIMEDIFF` through the signature `kinds` selects. `fsp` is the
-/// result type's decimal (`max(getExpressionFsp(args))`), which is also the
-/// precision `convertStringToDuration` parses a string side at.
+/// result type's decimal (`max(getExpressionFsp(args))`), the precision
+/// `convertStringToDuration` parses a string side at. The result has the
+/// precision of the operands read, as Go's row form returns it.
 pub(crate) fn time_diff(
     vals: &[Datum],
     kinds: [TimeDiffArg; 2],
@@ -65,15 +66,7 @@ pub(crate) fn time_diff(
     let Some(right) = operand(right, kinds[1], fsp, cols)? else {
         return Ok(Datum::Null);
     };
-    let Some(difference) = difference(left, right, cols)? else {
-        return Ok(Datum::Null);
-    };
-    // The chunk column carries the result type's decimal, which is what Go
-    // reads the value back with.
-    Ok(Datum::Duration(MySqlDuration::from_raw_parts(
-        difference.nanoseconds(),
-        if fsp >= 0 { fsp } else { difference.fsp() },
-    )))
+    Ok(difference(left, right, cols)?.map_or(Datum::Null, Datum::Duration))
 }
 
 pub(crate) fn difference(left: Operand, right: Operand, cols: &dyn Columns) -> Result<Option<MySqlDuration>, EvalError> {

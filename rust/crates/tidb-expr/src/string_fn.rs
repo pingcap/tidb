@@ -288,7 +288,7 @@ pub(crate) fn bit_length(vals: &[Datum]) -> Result<Datum, EvalError> {
 /// `builtinRightSig` count BYTES for a binary argument (preserving invalid
 /// UTF-8) and their `...UTF8Sig` twins count CHARACTERS. `NULL` if either
 /// argument is `NULL`.
-pub(crate) fn str_take(vals: &[Datum], from_left: bool) -> Result<Datum, EvalError> {
+pub(crate) fn str_take(vals: &[Datum], from_left: bool, binary: bool) -> Result<Datum, EvalError> {
     if vals.len() != 2 {
         return Err(EvalError::Unsupported("bad LEFT/RIGHT arguments"));
     }
@@ -296,7 +296,7 @@ pub(crate) fn str_take(vals: &[Datum], from_left: bool) -> Result<Datum, EvalErr
         Datum::Null => return Ok(Datum::Null),
         value => crate::cast::to_i64_signed(value).max(0) as usize,
     };
-    let Some(units) = StrUnits::of(&vals[0])? else {
+    let Some(units) = StrUnits::of(&vals[0], binary)? else {
         return Ok(Datum::Null);
     };
     Ok(take_string_units(&units, n, from_left))
@@ -431,11 +431,11 @@ pub(crate) fn substring_range(
 /// (`reverseBytes`) for a binary or BIT argument and `builtinReverseUTF8Sig`
 /// (`reverseRunes`) otherwise, so reversing a binary value must NOT permute
 /// the bytes of a multi-byte character back into a valid one.
-pub(crate) fn reverse(vals: &[Datum]) -> Result<Datum, EvalError> {
+pub(crate) fn reverse(vals: &[Datum], binary: bool) -> Result<Datum, EvalError> {
     let [value] = vals else {
         return Err(EvalError::Unsupported("bad REVERSE arity"));
     };
-    let Some(units) = StrUnits::of(value)? else {
+    let Some(units) = StrUnits::of(value, binary)? else {
         return Ok(Datum::Null);
     };
     Ok(units.reversed())
@@ -1471,19 +1471,13 @@ fn nth_delimiter_from_right(value: &[u8], delim: &[u8], n: usize) -> Option<usiz
 /// oversized one does -- `builtinInsertUTF8Sig.evalString` clamps both with the
 /// single condition `length > runeLength-pos+1 || length < 0`. Reading it as
 /// zero instead would splice `newstr` in without removing anything.
-pub(crate) fn str_insert(vals: &[Datum]) -> Result<Datum, EvalError> {
-    // `insertFunctionClass.getFunction` selects `builtinInsertSig` (bytes) or
-    // `builtinInsertUTF8Sig` (characters) from the RESULT type's charset,
-    // which `addBinFlag` makes binary when either string argument is, so
-    // `pos` and `len` count bytes as soon as the replacement is binary.
-    let binary = crate::string_signature::is_binary_str(&vals[0])
-        || crate::string_signature::is_binary_str(&vals[3]);
+pub(crate) fn str_insert(vals: &[Datum], binary: bool) -> Result<Datum, EvalError> {
     // `pos` and `len` are Go's `types.ETInt` arguments, cast by
     // `crate::arg_eval_type`; each body below reads the `int64` carrier
     // `b.args[i].EvalInt` returns, so an UNSIGNED position keeps its bits
     // rather than turning the whole call NULL.
     let (Some(units), Some(pos), Some(len), Some(new)) = (
-        StrUnits::of_with_signature(&vals[0], binary)?,
+        StrUnits::of(&vals[0], binary)?,
         crate::arg_eval_type::eval_int(&vals[1])?,
         crate::arg_eval_type::eval_int(&vals[2])?,
         coerce_str_bytes(&vals[3])?,
@@ -1514,8 +1508,12 @@ pub(crate) fn str_insert(vals: &[Datum]) -> Result<Datum, EvalError> {
 /// even when their bit is set (matching MySQL). `NULL` if `bits` is `NULL`.
 /// Go `builtinInsertSig` / `builtinInsertUTF8Sig`: a result longer than
 /// `max_allowed_packet` is NULL with the packet-overflow warning.
-pub(crate) fn insert_with_context(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    let result = str_insert(vals)?;
+pub(crate) fn insert_with_context(
+    vals: &[Datum],
+    binary: bool,
+    ctx: &dyn crate::Columns,
+) -> Result<Datum, EvalError> {
+    let result = str_insert(vals, binary)?;
     let result_len = match &result {
         Datum::String(value) => value.bytes().len(),
         Datum::Bytes(value) => value.len(),
