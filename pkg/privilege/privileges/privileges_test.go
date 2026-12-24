@@ -1344,9 +1344,20 @@ func TestAdminCommand(t *testing.T) {
 	err = tk.ExecToErr("ADMIN CHECK TABLE t")
 	require.Error(t, err)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
+	superOnly := []string{
+		"ADMIN PLUGINS ENABLE audit",
+		"ADMIN PLUGINS DISABLE audit",
+	}
+	for _, sql := range superOnly {
+		require.True(t, terror.ErrorEqual(tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail), sql)
+	}
 
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	tk.MustExec("ADMIN SHOW DDL JOBS")
+	for _, sql := range superOnly {
+		// Some statements fail here for other reasons, for example the plugin does not exist.
+		require.False(t, terror.ErrorEqual(tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail), sql)
+	}
 }
 
 func TestLoadDataPrivilege(t *testing.T) {
