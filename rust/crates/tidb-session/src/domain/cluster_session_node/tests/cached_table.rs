@@ -461,11 +461,12 @@ fn a_commit_without_the_write_lease_rolls_the_transaction_back() {
     rows(&mut session, "update test.pl set v = 2 where id = 1");
     rows(&mut session, "insert into test.cl values (1, 1)");
     let mut other = stack.factory.open_session(session_context(168)).expect("session opens");
-    rows(&mut other, "rename table mysql.table_cache_meta to mysql.table_cache_meta_gone");
+    let id = int_rows(&mut other, "select tid from mysql.table_cache_meta")[0][0];
+    rows(&mut other, "delete from mysql.table_cache_meta");
     assert!(session.node_conn().execute("commit").is_err());
     // The transaction is over: the next write commits by itself.
     rows(&mut session, "insert into test.pl values (7, 7)");
     assert_eq!(int_rows(&mut other, "select id, v from test.pl order by id"), [[1, 1], [7, 7]]);
-    rows(&mut other, "rename table mysql.table_cache_meta_gone to mysql.table_cache_meta");
+    rows(&mut other, &format!("insert into mysql.table_cache_meta values ({id}, 'NONE', 0, 0)"));
     rows(&mut session, "insert into test.cl values (2, 2)");
 }

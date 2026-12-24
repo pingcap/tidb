@@ -2854,16 +2854,26 @@ fn explain_for_connection_renders_the_targets_runtime_stats_like_go() {
     // An `EXECUTE`'s plan is Go's `Execute` plan, whose brief binary plan
     // `EXPLAIN FOR CONNECTION` decodes (`shouldDecodeBriefBinaryPlan`): the
     // write root's estRows is the encoded `0.00`, not the live `N/A`.
-    assert_eq!(
-        [&plan[0][0], &plan[0][1], &plan[0][2], &plan[0][5]],
-        ["Update_3", "0.00", "0", "time:D, open:D, close:D, loops:1"]
-    );
+    // The second run changes nothing, so classic commits nothing. NextGen's
+    // autocommit write is pessimistic: it locks the row and commits the lock,
+    // whose details `FinishExecuteStmt` attaches to the root.
+    let next_gen = tidb_config_kerneltype::is_next_gen();
+    assert_eq!([&plan[0][0], &plan[0][1], &plan[0][2]], ["Update_3", "0.00", "0"]);
+    let root = plan[0][5].strip_prefix("time:D, open:D, close:D, loops:1").expect("the root's own stats");
+    assert_eq!(root.starts_with(", commit_txn: {"), next_gen, "{root}");
+    assert_eq!(root.contains("write_keys:1, write_byte:19}, lock_keys: {time:D, region:1, keys:1,"), next_gen, "{root}");
+    assert!(next_gen || root.is_empty(), "{root}");
     assert_eq!(
         [&plan[1][0], &plan[1][2], &plan[1][5]],
         [
             "└─Point_Get_1",
             "1",
-            "time:D, open:D, close:D, loops:2, Get:{num_rpc:1, total_time:D}"
+            // Go `getAndLock`: the lock's answer carries the row.
+            if next_gen {
+                "time:D, open:D, close:D, loops:2"
+            } else {
+                "time:D, open:D, close:D, loops:2, Get:{num_rpc:1, total_time:D}"
+            }
         ]
     );
     // The connection explaining itself renders its previous statement's

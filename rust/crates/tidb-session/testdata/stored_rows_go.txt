@@ -464,8 +464,10 @@ create table r(a int)
 insert into r(a,_tidb_rowid) values(1,1)
 replace into r(a,_tidb_rowid) values(2,1)
 => ERR 1062 Duplicate entry '7480000000000000805f728000000000000001' for key 'UNKNOWN'
+=> NEXTGEN ERR 1062 Duplicate entry '7480000000000000075f728000000000000001' for key 'UNKNOWN'
 insert into r(a,_tidb_rowid) values(3,1) on duplicate key update a=9
 => ERR 1062 Duplicate entry '7480000000000000805f728000000000000001' for key 'UNKNOWN'
+=> NEXTGEN ERR 1062 Duplicate entry '7480000000000000075f728000000000000001' for key 'UNKNOWN'
 select a,_tidb_rowid from r
 => RS 1|1
 replace into r(a,_tidb_rowid) values(5,2)
