@@ -1186,6 +1186,7 @@ func TestValidateSetVar(t *testing.T) {
 
 		admin := testkit.NewTestKit(t, store)
 		admin.MustExec("create user 'set_var'@'localhost'")
+		t.Cleanup(func() { admin.MustExec("drop user 'set_var'@'localhost'") })
 		user := testkit.NewTestKit(t, store)
 		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "set_var", Hostname: "localhost"}, nil, nil, nil))
 		const assignment = "set " + name + " = 'updated'"
