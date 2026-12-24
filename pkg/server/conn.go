@@ -2779,9 +2779,7 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	restoreOldSession := func() {
 		newResourceGroup := cc.currentResourceGroupName()
 		if newCtx := cc.getCtx(); newCtx != nil && newCtx != oldCtx {
-			if err := newCtx.Close(); err != nil {
-				logutil.Logger(ctx).Debug("close new context failed", zap.Error(err))
-			}
+			newCtx.CloseForReset()
 		}
 		cc.SetCtx(oldCtx)
 		cc.moveResourceGroupCounter(newResourceGroup)
@@ -2828,37 +2826,32 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 		return err
 	}
 	if oldCtx != nil {
-		if err := oldCtx.Close(); err != nil {
-			logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
-		}
+		oldCtx.CloseForReset()
 	}
 	return cc.handleCommonConnectionReset(ctx)
 }
 
 func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	oldResourceGroup := cc.currentResourceGroupName()
-	user := cc.ctx.GetSessionVars().User
-	err := cc.ctx.Close()
-	if err != nil {
-		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
+	oldCtx := cc.getCtx()
+	if oldCtx == nil || oldCtx.GetSessionVars().User == nil {
+		return errors.New("Could not reset connection")
 	}
+
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	if err != nil {
 		return err
 	}
+	// Keep the old session until both account and database restoration succeed.
+	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
+		tidbCtx.CloseForReset()
+		return err
+	}
+
+	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
-	if !cc.ctx.AuthWithoutVerification(ctx, user) {
-		return errors.New("Could not reset connection")
-	}
-	if cc.dbname != "" { // Restore the current DB
-		_, err = cc.useDB(context.Background(), cc.dbname)
-		if err != nil {
-			return err
-		}
-	}
-	cc.ctx.SetSessionManager(cc.server)
-
+	oldCtx.CloseForReset()
 	return cc.handleCommonConnectionReset(ctx)
 }
 
