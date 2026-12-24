@@ -1046,7 +1046,7 @@ func (sub *SubJob) ToProxyJob(parentJob *Job, seq int) Job {
 		reorgMeta.AnalyzeState = sub.AnalyzeState
 	}
 	addsPrimaryKey := parentJob.MultiSchemaInfo != nil && slices.ContainsFunc(parentJob.MultiSchemaInfo.SubJobs, func(other *SubJob) bool {
-		return other.Type == ActionAddPrimaryKey
+		return other != nil && other.Type == ActionAddPrimaryKey
 	})
 	return Job{
 		Version:             parentJob.Version,
