@@ -154,7 +154,13 @@ func (p *exploreCountingSessionPool) Get() (pools.Resource, error) {
 	return p.mockSessionPool.Get()
 }
 
-func TestCheckBindingPrivileges(t *testing.T) {
+func TestExplainExplorePrivileges(t *testing.T) {
+	t.Run("Caller", testCheckBindingPrivileges)
+	t.Run("FilteredHistory", testExplainExploreBindings)
+	t.Run("SEM", testExplainExploreSEM)
+}
+
+func testCheckBindingPrivileges(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -234,7 +240,7 @@ func TestCheckBindingPrivileges(t *testing.T) {
 	require.NotEmpty(t, reader.MustQuery("explain explore 'select * from v'").Rows())
 }
 
-func TestExplainExploreBindings(t *testing.T) {
+func testExplainExploreBindings(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -276,7 +282,7 @@ func TestExplainExploreBindings(t *testing.T) {
 	tk.MustQuery("explain explore '" + digest + "'").Check(testkit.Rows())
 }
 
-func TestExplainExploreSEM(t *testing.T) {
+func testExplainExploreSEM(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	const sql = "select * from mysql.tidb"
