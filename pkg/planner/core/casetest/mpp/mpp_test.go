@@ -23,6 +23,9 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/stretchr/testify/require"
@@ -871,6 +874,102 @@ func TestMppVersion(t *testing.T) {
 		tk.MustQuery("explain format = 'plan_tree' select /* issue:52828 */ MAX( OUTR . col_int ) AS X FROM C AS OUTR2 INNER JOIN B AS OUTR ON ( OUTR2 . col_decimal_not_null = OUTR . col_decimal_not_null AND OUTR2 . pk = OUTR . col_int_not_null ) " +
 			"WHERE OUTR . col_decimal_not_null IN ( SELECT INNR . col_int_not_null + 1 AS Y FROM DD AS INNR WHERE INNR . pk > INNR . pk OR INNR . col_varchar_10_not_null >= INNR . col_varchar_10 ) GROUP BY OUTR . col_datetime_not_null")
 	})
+}
+
+func TestMPPProjectionDropsShuffleKey(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table b (d decimal(10,0) not null)")
+	tk.MustExec("create table c (d decimal(10,0) not null)")
+	tk.MustExec("create table dd (i bigint not null)")
+	tk.MustExec("insert into b values (10)")
+	tk.MustExec("insert into c values (10), (20)")
+	tk.MustExec("insert into dd values (10), (20), (30)")
+	for _, table := range []string{"b", "c", "dd"} {
+		testkit.SetTiFlashReplica(t, dom, "test", table)
+	}
+	tk.MustExec("analyze table b, c, dd")
+	tk.MustExec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+	const query = "select b.d from c join b on c.d = b.d where exists (select 1 from dd where dd.i = b.d)"
+	plan := tk.MustQuery("explain format = 'plan_tree' " + query)
+	plan.MultiCheckContain([]string{"mpp[tiflash]", "semi join", "cast(test.b.d,"})
+}
+
+func TestMPPRollupRepartitionsAfterExpand(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, table := range []string{"t", "t2", "t3"} {
+		tk.MustExec("create table " + table + " (k int not null)")
+		testkit.SetTiFlashReplica(t, dom, "test", table)
+	}
+	tk.MustExec("insert into t values (1),(2),(3),(4),(5),(6),(7),(8),(9)")
+	tk.MustExec("insert into t2 values (1),(2),(3),(4)")
+	tk.MustExec("insert into t3 values (1),(2),(3),(4)")
+	tk.MustExec("analyze table t, t2, t3")
+	tk.MustExec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+	plan := tk.MustQuery(`explain format='plan_tree'
+		select g.k, g.n, t3.k from (
+			select /*+ mpp_1phase_agg() hash_join_build(t2) */ t.k, count(*) n
+			from t join t2 on t.k = t2.k group by t.k with rollup
+		) g left join t3 on g.k = t3.k`).String()
+	// Rows for the grand total must be shuffled together after Expand sets the grouping key to NULL.
+	require.Regexp(t, `HashAgg.*\n.*ExchangeReceiver.*\n`+
+		`.*ExchangeSender.*HashPartition.*Hash Cols: \[name: Column, collate: binary\] *\n`+
+		`.*Expand .*level-projection:\[<nil>->Column,`, plan)
+}
+
+func TestMPPProjectionWithCompositeShuffleJoin(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table l(a int not null, b int not null)")
+	tk.MustExec("create table r(c int not null, d int not null)")
+	tk.MustExec("create table lk(k int not null)")
+	tk.MustExec("create table rk(k int not null)")
+	tk.MustExec("insert into lk values (1),(2),(3),(4),(5),(6),(7),(8)")
+	tk.MustExec("insert into rk select k from lk")
+	tk.MustExec("insert into l select lk.k, rk.k from lk, rk")
+	tk.MustExec("insert into r select a, b from l")
+	for _, table := range []string{"l", "r", "lk", "rk"} {
+		testkit.SetTiFlashReplica(t, dom, "test", table)
+	}
+	tk.MustExec("analyze table l,r,lk,rk")
+	tk.MustExec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+
+	// The lower joins partition on l.a and r.d, which belong to different
+	// equalities of the upper join.
+	const query = `select x.a,x.b,x.z,y.z from
+		(select l.a,l.b,l.a+100 z from lk join l on l.a=lk.k
+		 group by l.a,l.b order by count(*)) x join
+		(select r.c,r.d,r.c+100 z from rk join r on r.d=rk.k
+		 group by r.c,r.d order by count(*)) y on x.a=y.c and x.b=y.d`
+	tk.MustQuery("explain " + query)
+	explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+	for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+		join, ok := op.Origin.(*physicalop.PhysicalHashJoin)
+		// Only the upper join has two equalities. The other joins each have one.
+		if !ok || len(join.EqualConditions) != 2 {
+			continue
+		}
+		require.True(t, join.MppShuffleJoin)
+		for i, want := range []string{
+			"[name: test.l.a, collate: binary], [name: test.l.b, collate: binary]",
+			"[name: test.r.c, collate: binary], [name: test.r.d, collate: binary]",
+		} {
+			child := join.Children()[i]
+			require.IsType(t, &physicalop.PhysicalExchangeReceiver{}, child)
+			sender := child.(*physicalop.PhysicalExchangeReceiver).GetExchangeSender()
+			require.Equal(t, property.HashType.ToExchangeType(), sender.ExchangeType)
+			require.Equal(t, want, string(property.ExplainColumnList(tk.Session().GetExprCtx().GetEvalCtx(), sender.HashCols)))
+		}
+		return
+	}
+	t.Fatal("missing upper shuffle join on both equalities")
 }
 
 func TestMPPJoinWithRemoveUselessExchange(t *testing.T) {

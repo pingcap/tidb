@@ -1346,6 +1346,7 @@ func (b *Builder) createSchemaTablesForDB(di *model.DBInfo, tableFromMeta tableF
 	}
 	// Add the rest name to ID mappings.
 	if b.enableV2 {
+		b.infoData.writeMu.Lock()
 		for name, id := range di.TableName2ID {
 			item := tableItem{
 				dbName:        di.Name,
@@ -1357,6 +1358,7 @@ func (b *Builder) createSchemaTablesForDB(di *model.DBInfo, tableFromMeta tableF
 			btreeSet(&b.infoData.byID, &item)
 			btreeSet(&b.infoData.byName, &item)
 		}
+		b.infoData.writeMu.Unlock()
 	}
 	b.addDB(schemaVersion, di, schTbls)
 
@@ -1429,6 +1431,40 @@ func (b *Builder) WithStore(s kv.Storage) *Builder {
 func (b *Builder) WithCrossKS(crossKS bool) *Builder {
 	b.crossKS = crossKS
 	return b
+}
+
+// TableWithDB is a table and its database, as the meta stores them.
+type TableWithDB struct {
+	DB    *model.DBInfo
+	Table *model.TableInfo
+}
+
+// BuildForTables builds an info schema of only the given tables, read from the meta at schemaVersion
+// and ts. It has no virtual tables, because a session of another keyspace cannot read them. It edits
+// the infos and adds each table to its DB info, so give infos read for this call only. A cached table
+// becomes a normal table, because this builder has no session factory to load the cache.
+func BuildForTables(parent InfoSchema, schemaVersion int64, ts uint64, tables ...TableWithDB) (InfoSchema, error) {
+	dbByID := make(map[int64]*model.DBInfo, 1)
+	dbs := make([]*model.DBInfo, 0, 1)
+	for _, t := range tables {
+		db, ok := dbByID[t.DB.ID]
+		if !ok {
+			db = t.DB
+			dbByID[db.ID] = db
+			dbs = append(dbs, db)
+		}
+		tbl := t.Table
+		ConvertOldVersionUTF8ToUTF8MB4IfNeed(tbl)
+		ConvertCharsetCollateToLowerCaseIfNeed(tbl)
+		tbl.DBID = db.ID
+		tbl.TableCacheStatusType = model.TableCacheStatusDisable
+		db.Deprecated.Tables = append(db.Deprecated.Tables, tbl)
+	}
+	b := NewBuilder(parent.GetAutoIDRequirement(), 0, nil, NewData(), false).WithCrossKS(true)
+	if err := b.InitWithDBInfos(dbs, parent.AllPlacementPolicies(), nil, nil, schemaVersion); err != nil {
+		return nil, err
+	}
+	return b.Build(ts), nil
 }
 
 func tableBucketIdx(tableID int64) int {

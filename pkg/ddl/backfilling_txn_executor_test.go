@@ -280,11 +280,12 @@ func TestExpectedIngestWorkerCnt(t *testing.T) {
 		{1, 0, false, 1, 2},
 
 		// Non-global sort path, various avgRowSize
-		{10, 100, false, 5, 10},
-		{10, 300, false, 10, 10},
-		{10, 600, false, 20, 10},
-		{10, 2000, false, 40, 10},
-		{10, 5000, false, 80, 10},
+		{10, 200, false, 5, 10},
+		{10, 201, false, 10, 10},
+		{10, 500, false, 10, 10},
+		{10, 501, false, 20, 10},
+		{10, 2000, false, 20, 10},
+		{10, 5000, false, 20, 10},
 	}
 
 	for _, tt := range tests {

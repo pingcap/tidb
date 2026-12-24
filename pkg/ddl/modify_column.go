@@ -186,6 +186,14 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	// The column found by name may not be the one checked when the job was submitted.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err := checkGeometryModify(oldCol, args.Column); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// Check index prefix length for the first time
 	if job.SchemaState == model.StateNone {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
@@ -204,14 +212,14 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// Jobs on the same table run serially: checking once before the first step
 	// is enough.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() &&
-		isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, args.Column) {
+		isMaskedColumnTypeOrCharsetChanged(oldCol, args.Column) {
 		policy, err := w.getMaskingPolicyByTableColumnFromSysTable(jobCtx.stepCtx, tblInfo.ID, oldCol.ID)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
 		if policy != nil {
 			job.State = model.JobStateCancelled
-			return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision change is forbidden"))
+			return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
 		}
 	}
 
@@ -267,6 +275,15 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	// Reject invalid positions before migrating the allocator used by the
+	// unchanged AUTO_INCREMENT table.
+	if args.NewShardBits != 0 {
+		if err = validatePosition(tblInfo, oldCol, args.Position); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// Do some checks for all modify column types.
 	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
 	if err != nil {
@@ -274,9 +291,20 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
+		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
 	if !resolvedModifyType {
-		if _, err = analyzeModifyColumn(tblInfo, oldCol, args.Column); err != nil {
-			job.State = model.JobStateCancelled
+		change, err := analyzeModifyColumn(tblInfo, oldCol, args.Column)
+		if err == nil && noReorg && !canResumeWithoutReorg(oldCol, args.ModifyColumnType, change) {
+			err = dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(
+				"the saved plan cannot safely reuse existing rows, please retry the DDL")
+		}
+		if err != nil {
+			if noReorg && hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
 			return ver, errors.Trace(err)
 		}
 	}
@@ -293,8 +321,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	if tblInfo.MaterializedViewBase != nil && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible &&
-		(args.ModifyColumnType == model.ModifyTypeNoReorg || args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck) {
+	if tblInfo.MaterializedViewBase != nil && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible && noReorg {
 		// Reject unsupported descendant changes before this sub-job's last reversible
 		// point. Applying the change rechecks dependencies, which can grow outside
 		// the submitted involving set between job steps.
@@ -1014,21 +1041,35 @@ func (w *worker) doModifyColumnWithCheck(
 
 // preserveOriginDefaultValue retains oldCol's origin default value when
 // MODIFY COLUMN reuses existing row storage without rewriting rows.
-func preserveOriginDefaultValue(newCol, oldCol *model.ColumnInfo) {
+func preserveOriginDefaultValue(newCol, oldCol *model.ColumnInfo) error {
 	newCol.OriginDefaultValue = oldCol.OriginDefaultValue
 	newCol.OriginDefaultValueBit = oldCol.OriginDefaultValueBit
 	newCol.Version = oldCol.Version
 	if newCol.GetOriginDefaultValue() == nil || oldCol.FieldType.Equals(&newCol.FieldType) {
-		return
+		return nil
 	}
-	// If the old origin default does not fit the narrowed target type (possible
-	// only when no row depends on it, otherwise data validation would have failed),
-	// clear it so coprocessor scans do not emit truncation warnings when encoding defaults.
 	ctx := exprctx.CtxWithHandleTruncateErrLevel(newReorgExprCtx(), errctx.LevelError)
-	if _, err := table.GetColOriginDefaultValue(ctx, newCol); err != nil {
-		newCol.OriginDefaultValue = nil
-		newCol.OriginDefaultValueBit = nil
+	if isStringStorageType(oldCol.GetType()) && isStringStorageType(newCol.GetType()) {
+		// Older versions could leave an oversized origin default after narrowing.
+		// Decode it as SELECT would, then enforce the target length strictly.
+		readCtx := exprctx.CtxWithHandleTruncateErrLevel(ctx, errctx.LevelWarn)
+		value, err := table.GetColOriginDefaultValue(readCtx, oldCol)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		converted, err := table.CastColumnValue(ctx, value, newCol, false, false)
+		if err == nil {
+			newCol.OriginDefaultValue = converted.GetString()
+			return nil
+		}
+	} else if _, err := table.GetColOriginDefaultValue(ctx, newCol); err == nil {
+		return nil
 	}
+	// A narrowed type can exclude an unused origin default. Data validation
+	// already checked every row that still depends on it.
+	newCol.OriginDefaultValue = nil
+	newCol.OriginDefaultValueBit = nil
+	return nil
 }
 
 func adjustTableInfoAfterModifyColumn(
@@ -1036,7 +1077,9 @@ func adjustTableInfoAfterModifyColumn(
 	// We need the latest column's offset and state. This information can be obtained from the store.
 	newCol.Offset = oldCol.Offset
 	newCol.State = oldCol.State
-	preserveOriginDefaultValue(newCol, oldCol)
+	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
+		return err
+	}
 	if pos != nil && pos.RelativeColumn != nil && oldCol.Name.L == pos.RelativeColumn.Name.L {
 		// For cases like `modify column b after b`, it should report this error.
 		return errors.Trace(infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name))
@@ -1180,7 +1223,7 @@ func buildCheckSQLFromModifyColumn(
 				lengthFunc = "LENGTH"
 			}
 			conditions = append(conditions, fmt.Sprintf("%s(%s) > %d", lengthFunc, checkColName, changingCol.GetFlen()))
-			if oldTp == mysql.TypeVarchar && changingTp == mysql.TypeString {
+			if needsTrailingSpaceCheck(oldCol, changingCol) {
 				conditions = append(conditions, fmt.Sprintf("%s LIKE '%% '", checkColName))
 			}
 		}
@@ -1615,7 +1658,9 @@ func (w *worker) doModifyColumnIndexReorg(
 			oldName := oldCol.Name
 			oldID := oldCol.ID
 			newCol := args.Column.Clone()
-			preserveOriginDefaultValue(newCol, oldCol)
+			if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
+				return ver, err
+			}
 			tblInfo.Columns[oldCol.Offset] = newCol
 			tblInfo.Columns[oldCol.Offset].ChangingFieldType = &oldTp
 			tblInfo.Columns[oldCol.Offset].Offset = oldCol.Offset
@@ -2266,13 +2311,19 @@ func GetModifiableColumnJob(
 	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
+	if err = checkGeometryColumn(newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
+	if err = checkGeometryModify(col.ColumnInfo, newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
 	if is != nil {
 		_, masked, err := is.MaskingPolicyByTableColumn(context.Background(), t.Meta().ID, col.ID)
 		if err != nil {
 			return nil, err
 		}
-		if masked && isMaskedColumnTypeLengthOrPrecisionChanged(col.ColumnInfo, newCol.ColumnInfo) {
-			return nil, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision change is forbidden"))
+		if masked && isMaskedColumnTypeOrCharsetChanged(col.ColumnInfo, newCol.ColumnInfo) {
+			return nil, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
 		}
 	}
 
@@ -2657,7 +2708,23 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 	return nil
 }
 
-func isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, newCol *model.ColumnInfo) bool {
+// checkGeometryModify allows MODIFY and CHANGE COLUMN on a geometry column, or to one,
+// only if the type, subtype and SRID attribute stay, so stored values are never rewritten.
+func checkGeometryModify(from, to *model.ColumnInfo) error {
+	if from.GetType() != mysql.TypeGeometry && to.GetType() != mysql.TypeGeometry {
+		return nil
+	}
+	if from.GetType() != to.GetType() {
+		return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't convert a column to or from a geometry type")
+	}
+	if from.FieldType.GetGeometryType() != to.FieldType.GetGeometryType() ||
+		from.HasSRID != to.HasSRID || from.SRID != to.SRID {
+		return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("a geometry column can only change its name, comment, position, nullability and default")
+	}
+	return nil
+}
+
+func isMaskedColumnTypeOrCharsetChanged(oldCol, newCol *model.ColumnInfo) bool {
 	if oldCol == nil || newCol == nil {
 		return false
 	}
@@ -2667,7 +2734,10 @@ func isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, newCol *model.ColumnInfo
 	if oldCol.GetFlen() != newCol.GetFlen() {
 		return true
 	}
-	return oldCol.GetDecimal() != newCol.GetDecimal()
+	// The owner may read mixed-case names from stored metadata.
+	return oldCol.GetDecimal() != newCol.GetDecimal() ||
+		!strings.EqualFold(oldCol.GetCharset(), newCol.GetCharset()) ||
+		!strings.EqualFold(oldCol.GetCollate(), newCol.GetCollate())
 }
 
 // ProcessModifyColumnOptions processes column options.
@@ -2755,10 +2825,12 @@ func processModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 		case ast.ColumnOptionCheck:
 			return errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't modify with check"))
 		case ast.ColumnOptionSRID:
-			// A geometry column is rejected by checkColumnAttributes.
 			if col.GetType() != mysql.TypeGeometry {
 				return errors.Trace(dbterror.ErrWrongUsage.GenWithStackByArgs("SRID", "non-geometry column"))
 			}
+			// The last SRID wins, as in MySQL.
+			col.HasSRID = true
+			col.SRID = opt.SRID
 		// Ignore ColumnOptionAutoRandom. It will be handled later.
 		case ast.ColumnOptionAutoRandom:
 		default:

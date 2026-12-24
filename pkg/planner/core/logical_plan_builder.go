@@ -252,6 +252,38 @@ func (b *PlanBuilder) buildExpand(p base.LogicalPlan, gbyItems []expression.Expr
 	return expand, newGbyItems, nil
 }
 
+// skewDistinctAggApplicable reports whether the skew distinct rewrite can apply to these aggregate
+// functions, on any store. It mirrors the checks in SkewDistinctAggRewriter: exactly one DISTINCT
+// aggregate, and every aggregate is a supported function over at most one column or constant.
+func skewDistinctAggApplicable(aggFuncList []*ast.AggregateFuncExpr) bool {
+	nDistinct := 0
+	for _, f := range aggFuncList {
+		if f.Distinct {
+			nDistinct++
+		}
+		if f.Order != nil || len(f.Args) > 1 {
+			return false
+		}
+		for _, arg := range f.Args {
+			switch arg.(type) {
+			case *ast.ColumnNameExpr, ast.ValueExpr:
+			default:
+				return false
+			}
+		}
+		switch strings.ToLower(f.F) {
+		case ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMax, ast.AggFuncMin:
+		case ast.AggFuncAvg:
+			if !f.Distinct {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return nDistinct == 1
+}
+
 func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, aggFuncList []*ast.AggregateFuncExpr, gbyItems []expression.Expression,
 	correlatedAggMap, havingMap, orderMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[int]int, error) {
 	b.optFlag |= rule.FlagBuildKeyInfo
@@ -265,6 +297,9 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 	b.optFlag |= rule.FlagEliminateAgg
 	b.optFlag |= rule.FlagEliminateProjection
 
+	if len(gbyItems) > 0 && skewDistinctAggApplicable(aggFuncList) {
+		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptSkewDistinctAgg)
+	}
 	if b.ctx.GetSessionVars().EnableSkewDistinctAgg {
 		b.optFlag |= rule.FlagSkewDistinctAgg
 	}
@@ -2114,6 +2149,12 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 }
 
 func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logicalop.LogicalAggregation, error) {
+	return b.buildDistinctForSchema(child, child.Schema(), child.OutputNames(), child.Schema().Columns[:length])
+}
+
+// buildDistinctForSchema returns one output row per group of keys. The keys can
+// include internal columns that do not belong in the result of a filtering IN.
+func (b *PlanBuilder) buildDistinctForSchema(child base.LogicalPlan, output *expression.Schema, names types.NameSlice, keys []*expression.Column) (*logicalop.LogicalAggregation, error) {
 	b.optFlag = b.optFlag | rule.FlagBuildKeyInfo
 	b.optFlag = b.optFlag | rule.FlagPushDownAgg
 	// flag it if cte contain distinct
@@ -2121,14 +2162,14 @@ func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logica
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 	}
 	plan4Agg := logicalop.LogicalAggregation{
-		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, child.Schema().Len()),
-		GroupByItems: expression.Column2Exprs(child.Schema().Clone().Columns[:length]),
+		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, output.Len()),
+		GroupByItems: expression.Column2Exprs(util.CloneCols(keys)),
 	}.Init(b.ctx, child.QueryBlockOffset())
 	if hintinfo := b.TableHints(); hintinfo != nil {
 		plan4Agg.PreferAggType = hintinfo.PreferAggType
 		plan4Agg.PreferAggToCop = hintinfo.PreferAggToCop
 	}
-	for _, col := range child.Schema().Columns {
+	for _, col := range output.Columns {
 		aggDesc, err := aggregation.NewAggFuncDesc(b.ctx.GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{col}, false)
 		if err != nil {
 			return nil, err
@@ -2136,8 +2177,8 @@ func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logica
 		plan4Agg.AggFuncs = append(plan4Agg.AggFuncs, aggDesc)
 	}
 	plan4Agg.SetChildren(child)
-	plan4Agg.SetSchema(child.Schema().Clone())
-	plan4Agg.SetOutputNames(child.OutputNames())
+	plan4Agg.SetSchema(output.Clone())
+	plan4Agg.SetOutputNames(names)
 	// Distinct will be rewritten as first_row, we reset the type here since the return type
 	// of first_row is not always the same as the column arg of first_row.
 	for i, col := range plan4Agg.Schema().Columns {
@@ -4400,6 +4441,7 @@ func (b *PlanBuilder) pushTableHints(hints []*ast.TableOptimizerHint, currentLev
 	if err != nil {
 		return
 	}
+	sessionVars.StmtCtx.DisableSkipScan = sessionVars.StmtCtx.DisableSkipScan || planHints.DisableSkipScan
 	b.tableHintInfo = append(b.tableHintInfo, planHints)
 	b.subQueryHintFlags |= subQueryHintFlags
 }
@@ -4417,6 +4459,77 @@ func (b *PlanBuilder) popTableHints() {
 		b.ctx.GetSessionVars().StmtCtx.SetHintWarning(warning)
 	}
 	b.tableHintInfo = b.tableHintInfo[:len(b.tableHintInfo)-1]
+}
+
+// bindSkipScanHints binds the current query block's Skip Scan hints to ds,
+// using ds.DBName and tblName (the table alias, if present, or the table name).
+// It updates the following state:
+//
+//   - NO_SKIP_SCAN(t) sets ds.NoSkipScan to disable Skip Scan for the table.
+//     NO_SKIP_SCAN(t, idx, ...) appends the excluded indexes to ds.NoSkipScanIndexes.
+//   - SKIP_SCAN(t, idx) stores the lowercase index name in ds.SkipScanHint.
+//     When table-level Skip Scan is allowed and the named TiKV access path is
+//     available, it sets that path's ForceSkipScan flag to prefer it if eligible.
+//     An unavailable index clears ds.SkipScanHint unless partition pruning may
+//     rebuild the access paths with that index.
+//   - Matching hints are marked as Matched. Invalid or unavailable directives
+//     add warnings to the statement context.
+//
+// Statement-wide NO_SKIP_SCAN() sets StmtCtx.DisableSkipScan in pushTableHints.
+func (b *PlanBuilder) bindSkipScanHints(ds *logicalop.DataSource, tblName ast.CIStr) {
+	hints := b.TableHints()
+	if hints == nil {
+		return
+	}
+	warn := b.ctx.GetSessionVars().StmtCtx.SetHintWarning
+	for i := range hints.NoSkipScan {
+		hint := &hints.NoSkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("no_skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		if len(hint.IndexHint.IndexNames) == 0 {
+			ds.NoSkipScan = true
+		}
+		ds.NoSkipScanIndexes = append(ds.NoSkipScanIndexes, hint.IndexHint.IndexNames...)
+	}
+	var forced *h.HintedIndex
+	for i := range hints.SkipScan {
+		hint := &hints.SkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.IndexHint.IndexNames) != 1 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable, specify exactly one index", hint.IndexString()))
+			continue
+		}
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		forced = hint
+	}
+	if forced == nil {
+		return
+	}
+	ds.SkipScanHint = forced.IndexHint.IndexNames[0].L
+	if ds.MarkSkipScanHintPath(ds.AllPossibleAccessPaths) {
+		return
+	}
+
+	// Static pruning can rebuild the paths with different index hints per partition.
+	// An index excluded by visibility or schema state cannot appear in those paths.
+	rebuildPartitionPaths := ds.TableInfo.GetPartitionInfo() != nil && b.optFlag&rule.FlagPartitionProcessor != 0
+	idx := ds.TableInfo.FindIndexByName(ds.SkipScanHint)
+	if !rebuildPartitionPaths || idx == nil || idx.State != model.StatePublic ||
+		(idx.Invisible && !b.ctx.GetSessionVars().OptimizerUseInvisibleIndexes) {
+		ds.WarnUnavailableSkipScanHint()
+	}
 }
 
 // TableHints returns the *TableHintInfo of PlanBuilder.
@@ -4807,6 +4920,9 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 }
 
 func (b *PlanBuilder) tryToBuildSequence(ctes []*cteInfo, p base.LogicalPlan) base.LogicalPlan {
+	if len(ctes) > 0 {
+		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableMPPSharedCTEExecution)
+	}
 	if !b.ctx.GetSessionVars().EnableMPPSharedCTEExecution {
 		return p
 	}
@@ -5179,6 +5295,9 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	if b.isCreateView && tableInfo.TempTableType == model.TempTableLocal {
 		return nil, plannererrors.ErrViewSelectTemporaryTable.GenWithStackByArgs(tn.Name)
 	}
+	if len(b.buildingViewStack) > 0 && !b.isCreateView {
+		b.tableModeCheckTables = append(b.tableModeCheckTables, tableInfo)
+	}
 
 	var authErr error
 	if sessionVars.User != nil {
@@ -5217,6 +5336,11 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 				globalStatsReady := tblStats.IsAnalyzed()
 				skipMissingPartition := b.ctx.GetSessionVars().SkipMissingPartitionStats
 				// If we already enabled the tidb_skip_missing_partition_stats, the global stats can be treated as exist.
+				b.ctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44262, variable.BoolToOnOff(skipMissingPartition))
+				if _, set := b.ctx.GetSessionVars().GetOptimizerFixControlMap()[fixcontrol.Fix44262]; !set {
+					// The variable supplies the value while the fix control is unset.
+					b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBSkipMissingPartitionStats)
+				}
 				allowDynamicWithoutStats := fixcontrol.GetBoolWithDefault(b.ctx.GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44262, skipMissingPartition)
 
 				// If dynamic partition prune isn't enabled or global stats is not ready, we won't enable dynamic prune mode in query
@@ -5438,6 +5562,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		IS:                     b.is,
 		IsForUpdateRead:        b.isForUpdateRead,
 	}.Init(b.ctx, b.getSelectOffset())
+	b.bindSkipScanHints(ds, tblName)
 	var handleCols util.HandleCols
 	schema := expression.NewSchema(make([]*expression.Column, 0, countCnt)...)
 	names := make([]*types.FieldName, 0, countCnt)
@@ -5561,7 +5686,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	}
 
 	var result base.LogicalPlan = ds
-	dirty := tableHasDirtyContent(b.ctx, tableInfo)
+	dirty := util.TableHasDirtyContent(b.ctx, tableInfo)
 	if dirty || tableInfo.TempTableType == model.TempTableLocal || tableInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		us := logicalop.LogicalUnionScan{HandleCols: handleCols}.Init(b.ctx, b.getSelectOffset())
 		us.SetChildren(ds)
@@ -6867,10 +6992,14 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		updatableList := make(map[string]bool)
 		tableNameByKey := make(map[string]*ast.TableName)
 		collectTableName(ds.TableRefs.TableRefs, &updatableList, &tableNameByKey)
+		defaultDB := sessionVars.CurrentDB
+		if stmtDB, ok := ctx.Value(preparedMultiDeleteDBKey{}).(string); ok {
+			defaultDB = stmtDB
+		}
 		for _, tn := range ds.Tables.Tables {
 			tb, canUpdate, foundMatch := resolveMultiDeleteTarget(
 				tn,
-				b.ctx.GetSessionVars().CurrentDB,
+				defaultDB,
 				updatableList,
 				tableNameByKey,
 			)
@@ -7364,6 +7493,15 @@ func sortWindowSpecs(groupedFuncs map[*ast.WindowSpec][]*ast.WindowFuncExpr, ord
 func (b *PlanBuilder) buildWindowFunctions(ctx context.Context, p base.LogicalPlan, groupedFuncs map[*ast.WindowSpec][]*ast.WindowFuncExpr, orderedSpec []*ast.WindowSpec, aggMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[*ast.WindowFuncExpr]int, error) {
 	if b.buildingCTE {
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
+	}
+	// Deriving a TopN needs a window function; the rule itself only visits the plan when the
+	// variable is on, so record it here to cover the default OFF case as well. A WINDOW clause
+	// that no function refers to builds no window operator.
+	for _, funcs := range groupedFuncs {
+		if len(funcs) > 0 {
+			b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDeriveTopN)
+			break
+		}
 	}
 	args := make([]ast.ExprNode, 0, 4)
 	windowMap := make(map[*ast.WindowFuncExpr]int)

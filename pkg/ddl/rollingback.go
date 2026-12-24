@@ -782,70 +782,7 @@ func deleteTruncatePartitionReplacementAffinityGroups(jobCtx *jobContext, job *m
 }
 
 func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	switch job.Type {
-	case model.ActionAddColumn:
-		ver, err = rollingbackAddColumn(jobCtx, job)
-	case model.ActionAddIndex:
-		ver, err = rollingbackAddIndex(jobCtx, job)
-	case model.ActionAddPrimaryKey:
-		ver, err = rollingbackAddIndex(jobCtx, job)
-	case model.ActionAddColumnarIndex:
-		ver, err = rollingbackAddColumanrIndex(w, jobCtx, job)
-	case model.ActionCreateMaterializedView:
-		ver, err = rollingbackCreateMaterializedView(jobCtx, job)
-	case model.ActionAddTablePartition:
-		ver, err = rollingbackAddTablePartition(jobCtx, job)
-	case model.ActionReorganizePartition, model.ActionRemovePartitioning,
-		model.ActionAlterTablePartitioning:
-		ver, err = onRollbackReorganizePartition(jobCtx, job)
-	case model.ActionDropColumn:
-		ver, err = rollingbackDropColumn(jobCtx, job)
-	case model.ActionDropIndex, model.ActionDropPrimaryKey:
-		ver, err = rollingbackDropIndex(w.sess.Session(), jobCtx, job)
-	case model.ActionDropTable, model.ActionDropView, model.ActionDropSequence,
-		model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
-		model.ActionDropMaterializedViewShadow:
-		err = rollingbackDropTableOrView(jobCtx, job)
-	case model.ActionDropTablePartition:
-		ver, err = rollingbackDropTablePartition(jobCtx, job)
-	case model.ActionExchangeTablePartition:
-		ver, err = rollingbackExchangeTablePartition(jobCtx, job)
-	case model.ActionDropSchema:
-		err = rollingbackDropSchema(jobCtx, job)
-	case model.ActionRenameIndex:
-		ver, err = rollingbackRenameIndex(jobCtx, job)
-	case model.ActionTruncateTable:
-		ver, err = rollingbackTruncateTable(jobCtx, job)
-	case model.ActionModifyColumn:
-		ver, err = rollingbackModifyColumn(jobCtx, job)
-	case model.ActionDropForeignKey:
-		ver, err = cancelOnlyNotHandledJob(job, model.StatePublic)
-	case model.ActionTruncateTablePartition:
-		ver, err = rollingbackTruncateTablePartition(jobCtx, job)
-	case model.ActionCreateMaterializedViewShadow:
-		ver, err = cancelOnlyNotHandledJob(job, model.StateNone)
-	case model.ActionRebaseAutoID, model.ActionShardRowID, model.ActionAddForeignKey,
-		model.ActionRenameTable, model.ActionRenameTables,
-		model.ActionModifyTableCharsetAndCollate,
-		model.ActionMViewRefreshOutOfPlaceCutover,
-		model.ActionModifySchemaCharsetAndCollate, model.ActionRepairTable,
-		model.ActionModifyTableAutoIDCache, model.ActionAlterIndexVisibility,
-		model.ActionModifySchemaDefaultPlacement, model.ActionRecoverSchema:
-		ver, err = cancelOnlyNotHandledJob(job, model.StateNone)
-	case model.ActionMultiSchemaChange:
-		err = rollingBackMultiSchemaChange(job)
-	case model.ActionAddCheckConstraint:
-		ver, err = rollingBackAddConstraint(jobCtx, job)
-	case model.ActionDropCheckConstraint:
-		ver, err = rollingBackDropConstraint(jobCtx, job)
-	case model.ActionAlterCheckConstraint:
-		ver, err = rollingBackAlterConstraint(jobCtx, job)
-	case model.ActionModifySchemaReadOnly:
-		ver, err = rollbackModifySchemaReadOnly(jobCtx, job)
-	default:
-		job.State = model.JobStateCancelled
-		err = dbterror.ErrCancelledDDLJob
-	}
+	ver, err = runCancelStep(w, jobCtx, job)
 
 	logger := jobCtx.logger
 	if err != nil {

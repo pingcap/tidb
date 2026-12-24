@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	_ "unsafe"
 
@@ -165,6 +166,23 @@ func TestNextKey(t *testing.T) {
 // The first half of this test is same as the test in tikv:
 // https://github.com/tikv/tikv/blob/dbfe7730dd0fddb34cb8c3a7f8a079a1349d2d41/components/engine_rocks/src/properties.rs#L572
 func TestRangeProperties(t *testing.T) {
+	t.Run("encoded format", func(t *testing.T) {
+		props := rangeProperties{
+			{Key: []byte("a"), rangeOffsets: rangeOffsets{Size: 0x0102030405060708, Keys: 9}},
+			{Key: []byte("bc"), rangeOffsets: rangeOffsets{Size: 10, Keys: 11}},
+		}
+		// The persisted format is key length (uint32), key, size and keys (uint64).
+		require.Equal(t, []byte{
+			0, 0, 0, 1, 'a',
+			1, 2, 3, 4, 5, 6, 7, 8,
+			0, 0, 0, 0, 0, 0, 0, 9,
+			0, 0, 0, 2, 'b', 'c',
+			0, 0, 0, 0, 0, 0, 0, 10,
+			0, 0, 0, 0, 0, 0, 0, 11,
+		}, props.Encode())
+		require.Empty(t, rangeProperties(nil).Encode())
+	})
+
 	type testCase struct {
 		key   []byte
 		vLen  int
@@ -457,6 +475,46 @@ func TestEngineLocalWriter(t *testing.T) {
 	testLocalWriter(t, true, true)
 }
 
+func TestEngineSizeWhileEnqueuingSST(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &Engine{
+			ctx:          context.Background(),
+			sstDir:       t.TempDir(),
+			sstMetasChan: make(chan metaOrFlush),
+			keyAdapter:   common.NoopKeyAdapter{},
+			logger:       log.L(),
+		}
+		pool := membuf.NewPool()
+		defer pool.Destroy()
+		w, err := openLocalWriter(&backend.LocalWriterConfig{}, e, keyspace.CodecV1, 1024, pool.NewBuffer())
+		require.NoError(t, err)
+		defer w.kvBuffer.Destroy()
+
+		ctx, cancel := context.WithCancel(e.ctx)
+		defer cancel()
+		require.NoError(t, w.AppendRows(ctx, nil, kv.MakeRowsFromKvPairs([]common.KvPair{
+			{Key: []byte("key"), Val: []byte("value")},
+		})))
+		bufferedSize := e.getEngineFileSize().MemSize
+		require.Positive(t, bufferedSize)
+
+		// With no queue receiver, the flush stops after closing the SST.
+		done := make(chan error, 1)
+		go func() { done <- w.flush(ctx) }()
+		synctest.Wait()
+		enqueuing := e.getEngineFileSize()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+
+		require.Positive(t, enqueuing.DiskSize)
+		require.Zero(t, enqueuing.MemSize)
+		// Cancellation leaves the file on disk and the batch available for retry.
+		after := e.getEngineFileSize()
+		require.Equal(t, enqueuing.DiskSize, after.DiskSize)
+		require.Equal(t, bufferedSize, after.MemSize)
+	})
+}
+
 type testIngester struct{}
 
 func (i testIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
@@ -531,7 +589,7 @@ func TestLocalIngestLoop(t *testing.T) {
 				size := int64(rand.Int31n(50) + 1)
 				m := &sstMeta{totalSize: size, totalCount: 1}
 				atomic.AddInt64(&totalSize, size)
-				metaSeq, err := f.addSST(engineCtx, m)
+				metaSeq, err := f.enqueueSST(engineCtx, m)
 				require.NoError(t, err)
 				if int32(i) >= flushCnt {
 					f.mutex.RLock()
@@ -565,6 +623,8 @@ func TestLocalIngestLoop(t *testing.T) {
 }
 
 func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
+	// IMPORT INTO and Lightning rely on merging even when disk space is low.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize", "return(1)")
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,
 		MaxConcurrentCompactions: func() int { return 16 },
@@ -613,13 +673,15 @@ func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
 		err = w.writeKVs(kv)
 		require.NoError(t, err)
 
-		require.NoError(t, w.writer.Close())
+		_, err = w.close()
+		require.NoError(t, err)
 		metas = append(metas, w.sstMeta)
 	}
 
 	i := dbSSTIngester{e: f}
 	newMeta, err := i.mergeSSTs(metas, tmpPath, 16*1024)
 	require.NoError(t, err)
+	require.NotNil(t, newMeta)
 
 	require.Equal(t, meta.totalCount, newMeta.totalCount)
 	require.Equal(t, meta.totalSize, newMeta.totalSize)
