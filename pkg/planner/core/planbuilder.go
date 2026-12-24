@@ -4188,7 +4188,21 @@ func collectVisitInfoFromRevokeStmt(ctx context.Context, sctx base.PlanContext, 
 	dbLowerName := strings.ToLower(dbName)
 	requireGlobalGrantPriv := dbLowerName == metadef.InformationSchemaName.L
 	requireRestrictedTablesAdmin := false
+	restrictedPrivAdminAdded := false
+	appendRestrictedPrivAdmin := func() {
+		if restrictedPrivAdminAdded {
+			return
+		}
+		restrictedPrivAdminAdded = true
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_PRIV_ADMIN")
+		vi = appendDynamicVisitInfo(vi, []string{"RESTRICTED_PRIV_ADMIN"}, false, err)
+	}
 	appendRevokePrivVisitInfo := func(priv mysql.PrivilegeType) {
+		if semv2.IsEnabled() && semv2.IsRestrictedPrivilege(strings.ToUpper(priv.String())) {
+			// In `semv2`, non-dynamic privileges can be restricted unless the user has `RESTRICTED_PRIV_ADMIN`.
+			// Checking here covers both explicit privileges and privileges expanded from `REVOKE ALL`.
+			appendRestrictedPrivAdmin()
+		}
 		checkDB, checkTable := dbName, tableName
 		if isMemDBRestrictedRevokePriv(dbLowerName, priv) {
 			// Memory schemas block granting or exercising these privileges (and
@@ -4215,12 +4229,11 @@ func collectVisitInfoFromRevokeStmt(ctx context.Context, sctx base.PlanContext, 
 	for _, item := range stmt.Privs {
 		if semv2.IsEnabled() {
 			if (len(item.Name) > 0 && semv2.IsRestrictedPrivilege(strings.ToUpper(item.Name))) ||
-				(len(item.Name) == 0 && semv2.IsRestrictedPrivilege(strings.ToUpper(item.Priv.String()))) {
+				(len(item.Name) == 0 && item.Priv == mysql.AllPriv && semv2.IsRestrictedPrivilege(strings.ToUpper(item.Priv.String()))) {
 				// In `semv2`, we'll support to limit non-dynamic privileges unless the user has the `RESTRICTED_PRIV_ADMIN` privilege.
 				// For example, `File` privilege might be restricted.
 				// It's also controlled by the `GRANT OPTION`, so the user will also need the `GRANT OPTION` for this privilege.
-				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_PRIV_ADMIN")
-				vi = appendDynamicVisitInfo(vi, []string{"RESTRICTED_PRIV_ADMIN"}, false, err)
+				appendRestrictedPrivAdmin()
 			}
 		}
 		if item.Priv == mysql.ExtendedPriv {

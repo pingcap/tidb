@@ -2891,3 +2891,44 @@ func TestMemSchemaPrivRestrictionsAndRevoke(t *testing.T) {
 	rootTk.MustExec("REVOKE TRIGGER, EVENT, CREATE ROUTINE, ALTER ROUTINE, OPERATE VIEW ON performance_schema.* FROM 'u_target'@'%'")
 	rootTk.MustQuery("SELECT DB FROM mysql.db WHERE User='u_target' AND Host='%'").Check(testkit.Rows())
 }
+
+func TestMemSchemaRevokeAllSEMv2RestrictedPriv(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+
+	rootTk.MustExec("CREATE USER 'u_sem_target'@'%', 'u_sem_no_rpa'@'%', 'u_sem_with_rpa'@'%'")
+	rootTk.MustExec("GRANT ALL ON *.* TO 'u_sem_no_rpa'@'%' WITH GRANT OPTION")
+	rootTk.MustExec("GRANT RESTRICTED_TABLES_ADMIN ON *.* TO 'u_sem_no_rpa'@'%'")
+	rootTk.MustExec("GRANT ALL ON *.* TO 'u_sem_with_rpa'@'%' WITH GRANT OPTION")
+	rootTk.MustExec("GRANT RESTRICTED_TABLES_ADMIN, RESTRICTED_PRIV_ADMIN ON *.* TO 'u_sem_with_rpa'@'%'")
+
+	// Seed pre-existing grants on PERFORMANCE_SCHEMA in mysql.db.
+	rootTk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Select_priv, Create_tmp_table_priv)
+		VALUES ('%', 'PERFORMANCE_SCHEMA', 'u_sem_target', 'Y', 'Y')`)
+	rootTk.MustExec("FLUSH PRIVILEGES")
+
+	defer sem.SwitchToSEMForTest(t, sem.V2)()
+	semv2.AddRestrictedPrivilegesForTest("SELECT")
+	defer semv2.RemoveRestrictedPrivilegesForTest("SELECT")
+
+	// Without RESTRICTED_PRIV_ADMIN, REVOKE ALL on performance_schema.* must be denied
+	// when SEMv2 restricts SELECT (expanded from ALL).
+	noRPATk := testkit.NewTestKit(t, store)
+	require.NoError(t, noRPATk.Session().Auth(&auth.UserIdentity{
+		Username: "u_sem_no_rpa", Hostname: "%", AuthUsername: "u_sem_no_rpa", AuthHostname: "%",
+	}, nil, nil, nil))
+	err := noRPATk.ExecToErr("REVOKE ALL ON performance_schema.* FROM 'u_sem_target'@'%'")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_PRIV_ADMIN privilege(s) for this operation")
+	err = noRPATk.ExecToErr("REVOKE SELECT ON performance_schema.* FROM 'u_sem_target'@'%'")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_PRIV_ADMIN privilege(s) for this operation")
+	rootTk.MustQuery("SELECT Select_priv, Create_tmp_table_priv FROM mysql.db WHERE User='u_sem_target' AND Host='%' AND DB='PERFORMANCE_SCHEMA'").
+		Check(testkit.Rows("Y Y"))
+
+	// With RESTRICTED_PRIV_ADMIN, the global-scope path allows REVOKE ALL to clean up the grant.
+	withRPATk := testkit.NewTestKit(t, store)
+	require.NoError(t, withRPATk.Session().Auth(&auth.UserIdentity{
+		Username: "u_sem_with_rpa", Hostname: "%", AuthUsername: "u_sem_with_rpa", AuthHostname: "%",
+	}, nil, nil, nil))
+	withRPATk.MustExec("REVOKE ALL ON performance_schema.* FROM 'u_sem_target'@'%'")
+	rootTk.MustQuery("SELECT DB FROM mysql.db WHERE User='u_sem_target' AND Host='%'").Check(testkit.Rows())
+}
