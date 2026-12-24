@@ -423,31 +423,49 @@ func TestBindingCacheFullLoadReconciliation(t *testing.T) {
 		skippedLive := makeBinding("skipped", "SELECT * FROM db4.t", 2, StatusEnabled)
 		skippedAfterDel := makeBinding("skipped-recreated", "SELECT * FROM db5.t", 4, StatusEnabled)
 		deletedAfterSkip := makeBinding("del-after-skip", "SELECT * FROM db6.t", 2, StatusEnabled)
-		for _, b := range []*Binding{keep, gone, outdatedDel, skippedLive, skippedAfterDel, deletedAfterSkip} {
+		skippedOverOlderLive := makeBinding("skipped-over-older", "SELECT * FROM db7.t", 4, StatusEnabled)
+		skippedOverDelAndLive := makeBinding("skipped-over-del-live", "SELECT * FROM db8.t", 4, StatusEnabled)
+		newerPreparedAfterSkip := makeBinding("newer-after-skip", "SELECT * FROM db9.t", 2, StatusEnabled)
+		for _, b := range []*Binding{keep, gone, outdatedDel, skippedLive, skippedAfterDel, deletedAfterSkip, skippedOverOlderLive, skippedOverDelAndLive, newerPreparedAfterSkip} {
 			require.NoError(t, cache.SetBinding(b.SQLDigest, b))
 		}
 
 		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
 		updater := &bindingCacheUpdater{BindingCache: recorder}
+		uncachedPrepared := makeBinding("uncached-with-skip", "SELECT * FROM db10.t", 2, StatusEnabled)
+		newerPrepared := makeBinding("newer-after-skip", "SELECT * FROM db9.t", 5, StatusEnabled)
 		loaded := []*Binding{
 			makeBinding("keep", "SELECT * FROM db1.t", 2, StatusDeleted),
 			makeBinding("keep", "SELECT * FROM db1.t", 3, StatusEnabled),
 			makeBinding("del", "SELECT * FROM db3.t", 1, StatusDeleted),
 			makeBinding("skipped-recreated", "SELECT * FROM db5.t", 3, StatusDeleted),
 			makeBinding("del-after-skip", "SELECT * FROM db6.t", 5, StatusDeleted),
+			makeBinding("skipped-over-older", "SELECT * FROM db7.t", 2, StatusEnabled),
+			makeBinding("skipped-over-del-live", "SELECT * FROM db8.t", 1, StatusDeleted),
+			makeBinding("skipped-over-del-live", "SELECT * FROM db8.t", 2, StatusEnabled),
+			newerPrepared,
+			uncachedPrepared,
 		}
 		skippedMaxTime := map[string]types.Time{
-			"skipped":           skippedLive.UpdateTime,
-			"skipped-recreated": skippedAfterDel.UpdateTime,
-			"del-after-skip":    deletedAfterSkip.UpdateTime,
+			"skipped":               skippedLive.UpdateTime,
+			"skipped-recreated":     skippedAfterDel.UpdateTime,
+			"del-after-skip":        deletedAfterSkip.UpdateTime,
+			"skipped-over-older":    skippedOverOlderLive.UpdateTime,
+			"skipped-over-del-live": skippedOverDelAndLive.UpdateTime,
+			"newer-after-skip":      makeBinding("newer-after-skip", "SELECT * FROM db9.t", 3, StatusEnabled).UpdateTime,
+			"uncached-with-skip":    makeBinding("uncached-with-skip", "SELECT * FROM db10.t", 4, StatusEnabled).UpdateTime,
 		}
 		require.NoError(t, updater.applyBindings(loaded, true, skippedMaxTime))
 
 		require.ElementsMatch(t, []string{"gone", "del", "del-after-skip"}, recorder.removed)
-		require.Zero(t, recorder.sets)
+		require.Equal(t, 2, recorder.sets)
 		require.Same(t, keep, cache.GetBinding("keep"))
 		require.Same(t, skippedLive, cache.GetBinding("skipped"))
 		require.Same(t, skippedAfterDel, cache.GetBinding("skipped-recreated"))
+		require.Same(t, skippedOverOlderLive, cache.GetBinding("skipped-over-older"))
+		require.Same(t, skippedOverDelAndLive, cache.GetBinding("skipped-over-del-live"))
+		require.Same(t, newerPrepared, cache.GetBinding("newer-after-skip"))
+		require.Same(t, uncachedPrepared, cache.GetBinding("uncached-with-skip"))
 		require.Nil(t, cache.GetBinding("gone"))
 		require.Nil(t, cache.GetBinding("del"))
 		require.Nil(t, cache.GetBinding("del-after-skip"))

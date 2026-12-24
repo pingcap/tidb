@@ -228,16 +228,27 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, 
 		selected[binding.SQLDigest] = current
 	}
 
+	shouldSkipDueToFailedPrep := func(digest string, current update) bool {
+		skipTime, skipped := skippedMaxTime[digest]
+		if !skipped || skipTime.Compare(current.maxUpdateTime) < 0 {
+			return false
+		}
+		// A live storage row at least as new as the latest prepared row failed
+		// hint preparation. Keep any existing cached binding untouched instead of
+		// evicting it on an older deletion or downgrading it to an older prepared
+		// row, while still allowing an uncached digest to load a prepared row.
+		return current.binding == nil || u.GetBinding(digest) != nil
+	}
+
 	removed := make([]string, 0, len(removedCandidates))
 	for _, digest := range removedCandidates {
 		current := selected[digest]
-		if current.binding == nil {
-			if skipTime, skipped := skippedMaxTime[digest]; skipped && skipTime.Compare(current.maxUpdateTime) >= 0 {
-				// A live storage row at least as new as the latest deletion failed
-				// hint preparation; do not evict the existing cached binding.
-				continue
-			}
-		} else if fullLoad && isSameBinding(u.GetBinding(digest), current.binding) {
+		if shouldSkipDueToFailedPrep(digest, current) {
+			current.skip = true
+			selected[digest] = current
+			continue
+		}
+		if fullLoad && current.binding != nil && isSameBinding(u.GetBinding(digest), current.binding) {
 			// Cached binding already matches the latest storage version; keep it
 			// in place to preserve UsageInfo and avoid a lookup gap.
 			current.skip = true
@@ -263,6 +274,9 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, 
 	for i, digest := range digests {
 		current := selected[digest]
 		if current.binding == nil || current.insertion != i || current.skip {
+			continue
+		}
+		if shouldSkipDueToFailedPrep(digest, current) {
 			continue
 		}
 		if fullLoad && !current.needsRemoval && isSameBinding(u.GetBinding(digest), current.binding) {
