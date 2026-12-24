@@ -200,6 +200,13 @@ go_test(
         "//pkg/util/chunk",
         "//pkg/util/context",
         "//pkg/util/dbterror/exeerrors",
+<<<<<<< HEAD
+=======
+        "//pkg/util/execdetails",
+        "//pkg/util/intest",
+        "//pkg/util/logutil",
+        "//pkg/util/metricsutil",
+>>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
         "//pkg/util/plancodec",
         "//pkg/util/replayer",
         "//pkg/util/sqlkiller",
@@ -216,5 +223,11 @@ go_test(
         "@com_github_tikv_client_go_v2//testutils",
         "@com_github_tikv_client_go_v2//tikv",
         "@org_uber_go_goleak//:goleak",
+<<<<<<< HEAD
+=======
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zapcore",
+        "@org_uber_go_zap//zaptest/observer",
+>>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
     ],
 )
