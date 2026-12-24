@@ -2849,6 +2849,10 @@ var defaultSysVars = []*SysVar{
 		}
 		return cloudStorageURI, nil
 	}, SetGlobal: func(ctx context.Context, s *SessionVars, val string) error {
+		scheme, _, hasScheme := strings.Cut(val, "://")
+		if !intest.InTest && hasScheme && (strings.EqualFold(scheme, "gs") || strings.EqualFold(scheme, "gcs")) {
+			return errors.New("tidb_cloud_storage_uri does not support GCS cloud storage")
+		}
 		if len(val) > 0 && val != CloudStorageURI.Load() {
 			if err := ValidateCloudStorageURI(ctx, val); err != nil {
 				// convert annotations (second-level message) to message so clientConn.writeError

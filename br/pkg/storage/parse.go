@@ -222,6 +222,12 @@ func IsLocalPath(p string) (bool, error) {
 	return IsLocal(u), nil
 }
 
+// IsGCSURI reports whether the URI uses a Google Cloud Storage scheme.
+func IsGCSURI(path string) bool {
+	u, err := ParseRawURL(path)
+	return err == nil && (u.Scheme == "gs" || u.Scheme == "gcs")
+}
+
 // IsLocal returns true if the URL is a local file path.
 func IsLocal(u *url.URL) bool {
 	return u.Scheme == "local" || u.Scheme == "file" || u.Scheme == ""

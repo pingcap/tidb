@@ -62,6 +62,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/filter"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	pd "github.com/tikv/pd/client"
@@ -774,6 +775,9 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 			}
 		}
 		p.CloudStorageURI = v
+	}
+	if !intest.InTest && storage.IsGCSURI(p.CloudStorageURI) {
+		return errors.New("IMPORT INTO does not support GCS cloud storage")
 	}
 	if opt, ok := specifiedOptions[maxEngineSizeOption]; ok {
 		v, err := optAsString(opt)

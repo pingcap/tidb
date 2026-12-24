@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -157,14 +158,29 @@ func TestInitOptionsPositiveCase(t *testing.T) {
 	err = plan.initOptions(ctx, sctx, convertOptions(stmt.(*ast.ImportIntoStmt).Options))
 	require.NoError(t, err, sql2)
 	require.Equal(t, "s3://bucket/path2", plan.CloudStorageURI, sql2)
-	// override with gs
+	// GCS import cloud storage is available only in test builds.
 	sql3 := sql + ", " + cloudStorageURIOption + "='gs://bucket/path2'"
 	stmt, err = p.ParseOneStmt(sql3, "", "")
 	require.NoError(t, err, sql3)
 	plan = &Plan{Format: DataFormatCSV}
 	err = plan.initOptions(ctx, sctx, convertOptions(stmt.(*ast.ImportIntoStmt).Options))
+	if intest.InTest {
+		require.NoError(t, err, sql3)
+		require.Equal(t, "gs://bucket/path2", plan.CloudStorageURI, sql3)
+	} else {
+		require.ErrorContains(t, err, "GCS cloud storage", sql3)
+	}
+	sql3 = sql + ", " + cloudStorageURIOption + "='gcs://bucket/path2'"
+	stmt, err = p.ParseOneStmt(sql3, "", "")
 	require.NoError(t, err, sql3)
-	require.Equal(t, "gs://bucket/path2", plan.CloudStorageURI, sql3)
+	plan = &Plan{Format: DataFormatCSV}
+	err = plan.initOptions(ctx, sctx, convertOptions(stmt.(*ast.ImportIntoStmt).Options))
+	if intest.InTest {
+		require.NoError(t, err, sql3)
+		require.Equal(t, "gcs://bucket/path2", plan.CloudStorageURI, sql3)
+	} else {
+		require.ErrorContains(t, err, "GCS cloud storage", sql3)
+	}
 	// override with empty string, force use local sort
 	sql4 := sql + ", " + cloudStorageURIOption + "=''"
 	stmt, err = p.ParseOneStmt(sql4, "", "")
@@ -173,6 +189,28 @@ func TestInitOptionsPositiveCase(t *testing.T) {
 	err = plan.initOptions(ctx, sctx, convertOptions(stmt.(*ast.ImportIntoStmt).Options))
 	require.NoError(t, err, sql4)
 	require.Equal(t, "", plan.CloudStorageURI, sql4)
+
+	// The global default follows the same rule.
+	variable.CloudStorageURI.Store("gs://bucket/path")
+	stmt, err = p.ParseOneStmt(sql, "", "")
+	require.NoError(t, err, sql)
+	plan = &Plan{Format: DataFormatCSV}
+	err = plan.initOptions(ctx, sctx, convertOptions(stmt.(*ast.ImportIntoStmt).Options))
+	if intest.InTest {
+		require.NoError(t, err, sql)
+		require.Equal(t, "gs://bucket/path", plan.CloudStorageURI, sql)
+	} else {
+		require.ErrorContains(t, err, "GCS cloud storage", sql)
+	}
+	variable.CloudStorageURI.Store("gcs://bucket/path")
+	plan = &Plan{Format: DataFormatCSV}
+	err = plan.initOptions(ctx, sctx, convertOptions(stmt.(*ast.ImportIntoStmt).Options))
+	if intest.InTest {
+		require.NoError(t, err, sql)
+		require.Equal(t, "gcs://bucket/path", plan.CloudStorageURI, sql)
+	} else {
+		require.ErrorContains(t, err, "GCS cloud storage", sql)
+	}
 }
 
 func TestAdjustOptions(t *testing.T) {
