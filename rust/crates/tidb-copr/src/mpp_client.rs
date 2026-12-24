@@ -346,6 +346,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
             };
         // Go `backoff.NewBackofferWithVars(ctx, copBuildTaskMaxBackoff, nil)`.
         let mut bo = crate::cop_client::new_backoffer_with_vars(
+            Default::default(),
             crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
             None,
         );

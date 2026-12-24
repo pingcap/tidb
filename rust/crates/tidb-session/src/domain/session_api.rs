@@ -44,13 +44,13 @@ pub trait ActiveQueryCancellation: Send + Sync {
     }
 }
 
-impl ActiveQueryCancellation for tidb_sqlkiller::StatementCancellation {
+impl ActiveQueryCancellation for tidb_variable::mem_quota::CommandCancellation {
     fn cancel(&self) {
-        tidb_sqlkiller::StatementCancellation::cancel(self);
+        tidb_variable::mem_quota::CommandCancellation::cancel(self);
     }
 
     fn cancel_with(&self, signal: tidb_sqlkiller::KillSignal) {
-        tidb_sqlkiller::StatementCancellation::cancel_with(self, signal);
+        tidb_variable::mem_quota::CommandCancellation::cancel_with(self, signal);
     }
 }
 

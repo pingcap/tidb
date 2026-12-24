@@ -183,7 +183,7 @@ impl QuerySession for Session {
     }
 
     fn query_cancellation(&self) -> Option<Arc<dyn ActiveQueryCancellation>> {
-        Some(Arc::new(self.begin_query_cancellation()))
+        Some(Arc::new(self.begin_command()))
     }
 
     fn sql_killer(&self) -> Option<Arc<tidb_sqlkiller::SqlKiller>> {

@@ -21,9 +21,7 @@ use tidb_jemalloc as _;
 
 #[cfg(feature = "jemalloc")]
 use std::ffi::{c_char, c_void, CString};
-#[cfg(feature = "jemalloc")]
 use std::io;
-#[cfg(feature = "jemalloc")]
 use std::path::Path;
 
 #[cfg(feature = "jemalloc")]
@@ -117,6 +115,15 @@ pub fn dump(path: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::from_raw_os_error(result))
     }
+}
+
+/// The platform allocator keeps no live-allocation profile.
+#[cfg(not(feature = "jemalloc"))]
+pub fn dump(_path: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "heap profiling requires the production jemalloc build",
+    ))
 }
 
 #[cfg(all(feature = "jemalloc", target_os = "linux", not(test)))]

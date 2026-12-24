@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tidb_datatype::{core_time_from_datetime, Datum, Time, TimeType};
@@ -52,7 +52,6 @@ pub static GLOBAL_MEMORY_OPS_HISTORY_MANAGER: MemoryOpsHistoryManager =
 struct SessionToBeKilled {
     is_killing: bool,
     sql_start_time: Option<DateTime<Utc>>,
-    sql_start_instant: Option<Instant>,
     session_id: u64,
     session_tracker: Option<Arc<Tracker>>,
 
@@ -65,7 +64,6 @@ impl SessionToBeKilled {
     fn reset(&mut self) {
         self.is_killing = false;
         self.sql_start_time = None;
-        self.sql_start_instant = None;
         self.session_id = 0;
         self.session_tracker = None;
         self.kill_start_time = None;
@@ -129,11 +127,7 @@ fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn SessionManag
     if s.is_killing {
         'check: {
             if let Some(info) = sm.get_process_info(s.session_id) {
-                let same_statement = match (info.started_instant, s.sql_start_instant) {
-                    (Some(current), Some(started)) => current == started,
-                    _ => Some(info.time) == s.sql_start_time,
-                };
-                if same_statement {
+                if Some(info.time) == s.sql_start_time {
                     let last_log = s
                         .last_log_time
                         .unwrap_or_else(tidb_sessmgr::processinfo::zero_time);
@@ -259,7 +253,6 @@ fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn SessionManag
                 );
                 s.session_id = session_id;
                 s.sql_start_time = Some(info.time);
-                s.sql_start_instant = info.started_instant;
                 s.is_killing = true;
                 s.session_tracker = Some(Arc::clone(&tracker));
                 tracker
@@ -445,6 +438,38 @@ mod tests {
             Datum::UInt(v) => *v as i64,
             other => panic!("expected integer datum, got {other:?}"),
         }
+    }
+
+    /// Go `killSessIfNeeded` while the victim still runs the statement it was
+    /// killed in: it waits for it, and neither picks a victim again nor
+    /// reports success.
+    #[test]
+    fn a_running_victim_is_killed_once() {
+        let registry = tidb_sessmgr::ProcessRegistry::default();
+        let _guard = registry.register(7, "root".into(), "%".into(), "test".into(), None);
+        registry.statement_started(7, "select sleep(100)", "");
+        let tracker = Tracker::new(tidb_memory::LABEL_FOR_SESSION, -1);
+        tracker.session_id.store(7, Ordering::SeqCst);
+        tidb_memory::SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.store(0, Ordering::SeqCst);
+        let previous = tidb_memory::MEM_USAGE_TOP1_TRACKER.load();
+        assert!(tidb_memory::MEM_USAGE_TOP1_TRACKER.compare_and_swap(previous.as_ref(), Some(Arc::clone(&tracker))));
+
+        let kills = SESSION_KILL_TOTAL.load(Ordering::SeqCst);
+        let mut state = SessionToBeKilled::default();
+        for _ in 0..5 {
+            kill_sess_if_needed(&mut state, 1, &registry);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(SESSION_KILL_TOTAL.load(Ordering::SeqCst) - kills, 1);
+        assert!(IS_KILLING.load(Ordering::SeqCst));
+
+        // The victim's statement ended: the slot is free again.
+        registry.statement_finished(7, "test", "");
+        tidb_memory::MEM_USAGE_TOP1_TRACKER.compare_and_swap(Some(&tracker), None);
+        registry.statement_started(7, "select 1", "");
+        kill_sess_if_needed(&mut state, 1, &registry);
+        assert!(!IS_KILLING.load(Ordering::SeqCst));
+        assert_eq!(SESSION_KILL_TOTAL.load(Ordering::SeqCst) - kills, 1);
     }
 
     /// Go test `TestMemoryUsageOpsHistory`.

@@ -26,7 +26,7 @@ use tidb_hack::GoCaseCompare;
 /// Go `dataForAnalyzeStatusHelper` over the recorded jobs.
 pub fn data_for_analyze_status_helper(
     provider: Option<&dyn AnalyzeStatusProvider>,
-    resource_group: &str,
+    ctx: &tidb_gocontext::Context,
     visibility: &crate::infoschema_reader::SchemaVisibility,
     session_zone: &tidb_datatype::SessionTimeZone,
     stats_handle: &tidb_stats_handle::StatsHandle,
@@ -107,7 +107,7 @@ pub fn data_for_analyze_status_helper(
                 if (physical_id > 0 && total_rows == 0) || job.processed_rows > total_rows {
                     total_rows = provider.map_or(0, |provider| {
                         provider.approximate_table_count(
-                            resource_group,
+                            ctx,
                             physical_id,
                             &job.table_schema,
                             &job.table_name,

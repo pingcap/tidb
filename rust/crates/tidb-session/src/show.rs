@@ -51,9 +51,13 @@ impl tidb_executor::show::exec::ShowExec for Session {
         self.show_materialized_view_rows(contents, extractor)
     }
 
+    fn execution_context(&self) -> tidb_gocontext::Context {
+        self.session_memory.context()
+    }
+
     fn exec_restricted_sql_with_options(
         &mut self,
-        ctx: &tikv_client::trace::TraceContext,
+        ctx: &tidb_gocontext::Context,
         options: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         args: &[tidb_sqlescape::SqlArg],
@@ -463,6 +467,7 @@ impl tidb_executor::admin::AdminExec for Session {
         self.set_session_sys_var(TIDB_OPT_USE_INVISIBLE_INDEXES, "1".to_owned())?;
         let options = [tidb_sqlexec::exec_option_with_snapshot(snapshot)];
         let rows = tidb_executor::memtable_reader::exec_restricted_sql_with_options(
+            &self.session_memory.context(),
             self.restricted_sql_executor().as_deref(),
             tidb_kv::INTERNAL_TXN_ADMIN,
             &options,

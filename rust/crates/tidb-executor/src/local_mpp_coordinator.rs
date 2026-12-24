@@ -711,7 +711,7 @@ impl LocalMppCoordinator {
         let statement = crate::remote_scan::pushdown_statement_context(ctx);
         // Go `ctxChild, c.cancelFunc = context.WithCancel(ctx)`.
         let (mpp_ctx, cancel_func) =
-            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+            tidb_gocontext::Context::with_cancel(&statement.memory.execution_context());
         self.cancel_func = Some(cancel_func);
         let memory = statement.memory.clone();
         let gen_ctx = GeneratorContext {

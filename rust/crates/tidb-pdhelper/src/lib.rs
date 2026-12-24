@@ -36,7 +36,7 @@ pub trait ApproximateTableCountProvider: Send + Sync {
     /// return `true`, matching Go's cache-hit contract.
     fn approximate_table_count(
         &self,
-        resource_group: &str,
+        ctx: &tidb_gocontext::Context,
         physical_id: i64,
         database: &str,
         table: &str,
@@ -161,8 +161,10 @@ pub struct RegionCountStats {
 /// the memcomparable-encoded record-key range of one physical table, through
 /// the store's PD HTTP client (`TryGetPDHTTPClient`, caller ID
 /// `tidb-store-helper`) and `GetRegionStatusByKeyRange(.., false)`. The
-/// request is bounded by `timeout`, the caller's statement budget.
+/// request is bounded by `timeout`, the caller's statement budget, and ends
+/// with `ctx`.
 pub async fn load_record_region_stats(
+    ctx: &tidb_gocontext::Context,
     pd_http_client: &tikv_client::pd_http::Client,
     table_id: i64,
     timeout: Duration,
@@ -176,10 +178,13 @@ pub async fn load_record_region_stats(
     let pd_cli = pd_http_client.with_caller_id("tidb-store-helper");
     let key_range = tikv_client::pd_http::new_key_range(encoded_start, encoded_end);
     let request = pd_cli.get_region_status_by_key_range(&key_range, false);
-    let stats = tokio::time::timeout(timeout, request)
-        .await
-        .map_err(|_| "PD region statistics request timed out".to_owned())?
-        .map_err(|error| error.to_string())?;
+    let stats = tokio::select! {
+        biased;
+        () = ctx.done_async() => return Err(ctx.err().map_or_else(String::new, |error| error.to_string())),
+        stats = tokio::time::timeout(timeout, request) => stats,
+    }
+    .map_err(|_| "PD region statistics request timed out".to_owned())?
+    .map_err(|error| error.to_string())?;
     let count = usize::try_from(stats.count).map_err(|error| error.to_string())?;
     Ok(RegionCountStats {
         count,
@@ -207,7 +212,7 @@ impl Default for NoPdApproximateTableCounts {
 impl ApproximateTableCountProvider for NoPdApproximateTableCounts {
     fn approximate_table_count(
         &self,
-        _resource_group: &str,
+        _ctx: &tidb_gocontext::Context,
         physical_id: i64,
         database: &str,
         table: &str,

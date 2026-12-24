@@ -68,6 +68,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `infoschema`'s `TableSizeStats` image: the statement's catalog
     /// with the table-size cache folded in.
     fn table_storage_statistics_catalog(&mut self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
+    /// The `ctx` Go hands `ShowExec.Next`: the running command's.
+    fn execution_context(&self) -> tidb_gocontext::Context;
     /// Go `ExecRestrictedSQL` with `options` on the session's restricted
     /// executor: the rows.
     ///
@@ -76,7 +78,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// The statement's failure.
     fn exec_restricted_sql_with_options(
         &mut self,
-        ctx: &tikv_client::trace::TraceContext,
+        ctx: &tidb_gocontext::Context,
         options: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         args: &[tidb_sqlescape::SqlArg],
@@ -97,8 +99,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         } else {
             u64::try_from(vars.current_tso.value()).unwrap_or_default()
         };
-        let context = tikv_client::util::with_internal_source_type(
-            &tikv_client::trace::TraceContext::new(),
+        let context = tidb_kv::with_internal_source_type(
+            &self.execution_context(),
             tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
         );
         let options = [
@@ -1048,14 +1050,14 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// jobs the session may see, with a running job's progress estimate.
     fn analyze_status_rows(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
         let provider = self.analyze_status_provider();
-        let resource_group = self.active_resource_group().to_owned();
+        let ctx = self.execution_context();
         let visibility = self.schema_visibility();
         let zone = self.session_time_zone();
         let stats_handle = self.stats_handle();
         self.with_catalog_mut(|catalog| {
             data_for_analyze_status_helper(
                 provider.as_deref(),
-                &resource_group,
+                &ctx,
                 &visibility,
                 &zone,
                 &stats_handle,

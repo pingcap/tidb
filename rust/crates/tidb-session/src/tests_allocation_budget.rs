@@ -111,29 +111,29 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(542, 122899, 184, 105232, "Cop 1, TSO 1"),
-            cost(571, 126290, 196, 98800, "Cop 1, TSO 1"),
+            cost(542, 122899, 191, 105232, "Cop 1, TSO 1"),
+            cost(571, 126290, 203, 98800, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select sum(c2) from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(477, 119121, 202, 107344, "Cop 1, TSO 1"),
-            cost(514, 122604, 216, 100816, "Cop 1, TSO 1"),
+            cost(477, 119121, 209, 107344, "Cop 1, TSO 1"),
+            cost(514, 122604, 223, 100816, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select c1 from t where id between ? and ? order by c1", &[3, 12])],
         cost: [
-            cost(566, 134234, 210, 113088, "Cop 1, TSO 1"),
-            cost(603, 137714, 224, 106656, "Cop 1, TSO 1"),
+            cost(566, 134234, 217, 113088, "Cop 1, TSO 1"),
+            cost(603, 137714, 231, 106656, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select distinct c1 from t where id between ? and ? order by c1", &[3, 12])],
         cost: [
-            cost(616, 142448, 278, 115728, "Cop 1, TSO 1"),
-            cost(653, 145929, 294, 109104, "Cop 1, TSO 1"),
+            cost(616, 142448, 285, 115728, "Cop 1, TSO 1"),
+            cost(653, 145929, 301, 109104, "Cop 1, TSO 1"),
         ],
     },
     // `select_random_points`: a lookup through the index.
@@ -149,8 +149,8 @@ const SHAPES: &[Shape] = &[
         steps: &[("select count(c2) from t where c2 between ? and ? or c2 between ? and ? or c2 between ? and ? \
              or c2 between ? and ? or c2 between ? and ?", &[0, 1, 10, 11, 20, 21, 30, 31, 40, 41])],
         cost: [
-            cost(627, 143534, 239, 111312, "Cop 1, TSO 1"),
-            cost(670, 147255, 255, 104672, "Cop 1, TSO 1"),
+            cost(627, 143534, 246, 111312, "Cop 1, TSO 1"),
+            cost(670, 147255, 262, 104672, "Cop 1, TSO 1"),
         ],
     },
     // `oltp_update_non_index`.

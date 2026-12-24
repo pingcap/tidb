@@ -23,6 +23,9 @@ use tidb_gocontext::{CancelFunc, Context};
 /// client-go `interceptorCtxKey`.
 struct RpcInterceptorCtxKey;
 
+/// The client's half of a [`CancelHandle`]'s context.
+struct ClientScopeKey;
+
 /// client-go `interceptor.WithRPCInterceptor`: `ctx` with the statement's
 /// RPC interceptor bound (an unset option leaves `ctx` as it is).
 #[must_use]
@@ -55,6 +58,8 @@ pub fn time_until_deadline(ctx: &Context) -> Duration {
 pub struct CancelHandle {
     ctx: Context,
     cancel: CancelFunc,
+    /// The same scope as client-go sees it (Go hands one `ctx` to both).
+    client: tikv_client::async_util::Cancellation,
 }
 
 impl std::fmt::Debug for CancelHandle {
@@ -66,21 +71,29 @@ impl std::fmt::Debug for CancelHandle {
 impl Default for CancelHandle {
     fn default() -> Self {
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        Self { ctx, cancel }
+        Self { ctx, cancel, client: tikv_client::async_util::Cancellation::background().child() }
     }
 }
 
 impl CancelHandle {
-    /// Go `cancel()`: this scope and every request derived from it.
+    /// Go `cancel()`: this scope and every request derived from it, those
+    /// already sent to a store included.
     pub fn cancel(&self) {
         self.cancel.cancel();
+        self.client.cancel();
+    }
+
+    /// The scope a client-go backoffer of this request runs under.
+    #[must_use]
+    pub fn client(&self) -> &tikv_client::async_util::Cancellation {
+        &self.client
     }
 
     /// Go `context.WithCancel(scope)` for one request.
     #[must_use]
     pub fn request_child(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
         let (ctx, cancel) = Context::with_cancel(&self.ctx);
-        std::sync::Arc::new(Self { ctx, cancel })
+        std::sync::Arc::new(Self { ctx, cancel, client: self.client.child() })
     }
 
     /// Go `ctx.Err() != nil`.
@@ -94,11 +107,47 @@ impl CancelHandle {
     pub fn context(&self) -> Context {
         self.ctx.clone()
     }
+
+    /// [`Self::context`] for a callee that opens request scopes of its own:
+    /// [`Self::under`] derives them from this one.
+    #[must_use]
+    pub fn caller_context(&self) -> Context {
+        Context::with_value::<ClientScopeKey, tikv_client::async_util::Cancellation>(&self.ctx, self.client.clone())
+    }
+
+    /// Go `context.WithCancel(ctx)` for a callee's requests: a statement's
+    /// context ([`Self::caller_context`]) ends those already sent too; any
+    /// other context ends the waits between them.
+    #[must_use]
+    pub fn under(ctx: &Context) -> std::sync::Arc<Self> {
+        let (child, cancel) = Context::with_cancel(ctx);
+        let client = ctx
+            .value::<ClientScopeKey, tikv_client::async_util::Cancellation>()
+            .map_or_else(|| tikv_client::async_util::Cancellation::background().child(), |client| client.child());
+        std::sync::Arc::new(Self { ctx: child, cancel, client })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One Go `ctx` reaches TiDB's waits and client-go's: a cancel ends both
+    /// for every request derived from the scope, and a request's own cancel
+    /// leaves the others.
+    #[test]
+    fn a_cancel_reaches_the_client_scope_of_every_request() {
+        let command = std::sync::Arc::new(CancelHandle::default());
+        let (first, second) = (command.request_child(), command.request_child());
+        first.cancel();
+        assert!(first.client().is_cancelled() && first.is_cancelled());
+        assert!(!second.client().is_cancelled() && !command.client().is_cancelled());
+        let callee = CancelHandle::under(&command.caller_context());
+        assert!(!callee.client().is_cancelled() && !callee.is_cancelled());
+        command.cancel();
+        assert!(second.client().is_cancelled() && second.is_cancelled());
+        assert!(callee.client().is_cancelled() && callee.is_cancelled());
+    }
 
     /// client-go `WithRPCInterceptor` / `GetRPCInterceptorFromCtx`: the bound
     /// interceptor rides every context derived from the call; an unset option

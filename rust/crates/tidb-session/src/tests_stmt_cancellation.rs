@@ -77,6 +77,106 @@ fn a_query_kill_during_a_cop_rpc_answers_interrupted() {
     assert_eq!(error.code, 1317, "{}", error.message);
 }
 
+/// Go server `killQuery` cancels the command's ctx (`cancelDispatch`), which
+/// every request in flight waits on: against TiKV the statement ends at once
+/// (measured: Go 1.0 s, Rust 184 s before the request had the ctx). The
+/// embedded store cannot abort a running request, so the request itself says
+/// whether its ctx ended.
+#[test]
+fn a_kill_ends_the_request_in_flight() {
+    for (signal, code) in
+        [(tidb_sqlkiller::KillSignal::QueryInterrupted, 1317), (tidb_sqlkiller::KillSignal::MaxExecTimeExceeded, 3024)]
+    {
+        for sql in [
+            "select v from cop_rpc_kill",
+            "select count(*) from cop_rpc_kill where v > 0",
+            "select /*+ use_index(cop_rpc_kill, k) */ * from cop_rpc_kill where k > 0",
+            "insert into cop_rpc_kill_to select * from cop_rpc_kill",
+            "update cop_rpc_kill set v = v + 1 where v > 0",
+        ] {
+            let mut session = Session::new();
+            session.run("create table cop_rpc_kill (v int, k int, c int, key k(k))").unwrap();
+            session.run("create table cop_rpc_kill_to (v int, k int, c int)").unwrap();
+            session.run("insert into cop_rpc_kill values (1, 1, 1)").unwrap();
+            let table_id: i64 = crate::tests_support::row_text(session.run(
+                "select tidb_table_id from information_schema.tables where table_name = 'cop_rpc_kill'",
+            ))[0][0]
+                .parse()
+                .unwrap();
+            let prefix = tidb_tablecodec::table_key::gen_table_prefix(table_id);
+            let command = session.begin_command();
+            let ended = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let hook_ended = std::sync::Arc::clone(&ended);
+            session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+                let ours = request
+                    .as_any()
+                    .downcast_ref::<tikv_client::proto::coprocessor::Request>()
+                    .is_some_and(|request| reads_table(request, &prefix));
+                if ours && hook_ended.lock().unwrap().is_none() {
+                    command.cancel_with(signal);
+                    let ctx = tikv_client::async_util::rpc_cancellation();
+                    *hook_ended.lock().unwrap() = Some(ctx.is_some_and(|ctx| ctx.is_cancelled()));
+                }
+            })));
+            let error = session.run(sql).map(drop).unwrap_err().to_mysql_error();
+            session.set_store_send_hook(None);
+            assert_eq!(*ended.lock().unwrap(), Some(true), "{sql}: the request's ctx ended");
+            assert_eq!(error.code, code, "{sql}: {}", error.message);
+            // The next command has a ctx of its own.
+            let _command = session.begin_command();
+            assert_eq!(crate::tests_support::row_text(session.run("select v from cop_rpc_kill")), [["1"]], "{sql}");
+        }
+    }
+}
+
+/// Go runs a statement's internal SQL under the statement's ctx, so a kill
+/// ends the internal request in flight as well: ANALYZE's approximate row
+/// count (`pdhelper.countTableRows`) reads the table with an internal
+/// `count(*)`.
+#[test]
+fn a_kill_ends_the_internal_request_in_flight() {
+    let _small_table = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount",
+        "return(1)",
+    );
+    let count = |session: &mut Session| {
+        session.exec_restricted_sql(tidb_kv::INTERNAL_TXN_OTHERS, "select count(*) from test.cop_rpc_internal").map(drop)
+    };
+    let analyze = |session: &mut Session| session.run("analyze table cop_rpc_internal").map(drop);
+    type Run<'a> = &'a dyn Fn(&mut Session) -> Result<(), tidb_driver_error::DriverError>;
+    for (name, run) in [("restricted SQL", &count as Run), ("ANALYZE", &analyze as Run)] {
+        let mut session = Session::new();
+        session.run("create table cop_rpc_internal (v int)").unwrap();
+        session.run("insert into cop_rpc_internal values (1)").unwrap();
+        let table_id: i64 = crate::tests_support::row_text(session.run(
+            "select tidb_table_id from information_schema.tables where table_name = 'cop_rpc_internal'",
+        ))[0][0]
+            .parse()
+            .unwrap();
+        let prefix = tidb_tablecodec::table_key::gen_table_prefix(table_id);
+        let command = session.begin_command();
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let hook_ended = std::sync::Arc::clone(&ended);
+        session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+            let ours = request
+                .as_any()
+                .downcast_ref::<tikv_client::proto::coprocessor::Request>()
+                .is_some_and(|request| reads_table(request, &prefix));
+            if ours && hook_ended.lock().unwrap().is_none() {
+                command.cancel_with(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                let ctx = tikv_client::async_util::rpc_cancellation();
+                *hook_ended.lock().unwrap() = Some(ctx.is_some_and(|ctx| ctx.is_cancelled()));
+            }
+        })));
+        let result = run(&mut session).map_err(|error| error.to_mysql_error());
+        session.set_store_send_hook(None);
+        assert_eq!(*ended.lock().unwrap(), Some(true), "{name}: the internal request's ctx ended ({result:?})");
+        assert!(result.is_err(), "{name}");
+        let _command = session.begin_command();
+        run(&mut session).unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
 /// Go `ExecStmt.Exec`'s `checkMaxExecutionTimeExceeded` before Open
 /// (b82bed1eca2): the process info's `Time` is the statement's start before
 /// `Compile` (`SetProcessInfo` keeps it), so a deadline spent while planning

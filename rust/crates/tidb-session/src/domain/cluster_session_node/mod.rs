@@ -3673,9 +3673,7 @@ pub(crate) fn execute_internal_under(
     if let Some(source) = sessions::context_request_source(context) {
         session.set_internal_request_source(&source.source_type);
     }
-    // Go `executeStmtImpl`: "honor a canceled caller before executing the
-    // next statement".
-    sessions::honor_canceled_caller(context)?;
+    let _caller = sessions::enter_caller(session, context)?;
     let restricted = std::mem::replace(&mut session.vars.restricted_sql, true);
     let result = session.node_conn().execute_internal_fields(sql);
     session.vars.restricted_sql = restricted;
@@ -3967,12 +3965,16 @@ mod tests;
 mod login_policy;
 mod settings;
 
-/// Go `executeStmtImpl`: honor a canceled restricted SQL caller.
-pub(crate) fn prepare_restricted_caller(session: &mut Session, context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_sqlexec::Result<()> {
+/// Go `ExecuteInternal(ctx, ...)` before the statement: `ctx`'s request
+/// source, and its cancellation until the guard drops.
+pub(crate) fn prepare_restricted_caller(
+    session: &mut Session,
+    context: &dyn tidb_sqlexec::ExecutionContext,
+) -> tidb_sqlexec::Result<Option<tidb_variable::mem_quota::CallerContext>> {
     if let Some(source) = sessions::context_request_source(context) {
         session.set_internal_request_source(&source.source_type);
     }
-    sessions::honor_canceled_caller(context)
+    sessions::enter_caller(session, context)
 }
 
 /// A traced statement's record set as Go's `drainRecordSet` pulls it.

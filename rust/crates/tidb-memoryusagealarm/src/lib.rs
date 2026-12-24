@@ -659,22 +659,9 @@ fn write_heap_profile(record_dir: &Path) -> io::Result<()> {
         log_profile_error("create heap profile file fail", &err);
         return Err(err);
     }
-    #[cfg(feature = "jemalloc")]
-    {
-        return tidb_allocator_stats::dump(&profile).inspect_err(|err| {
-            log_profile_error("write heap profile file fail", err);
-        });
-    }
-
-    #[cfg(not(feature = "jemalloc"))]
-    {
-        let err = io::Error::new(
-            io::ErrorKind::Unsupported,
-            "heap profiling requires the production jemalloc build",
-        );
-        log_profile_error("write heap profile file fail", &err);
-        Err(err)
-    }
+    tidb_allocator_stats::dump(&profile).inspect_err(|err| {
+        log_profile_error("write heap profile file fail", err);
+    })
 }
 
 const GOROUTINE_PROFILE_BUFFER_SIZE: usize = 1 << 26;

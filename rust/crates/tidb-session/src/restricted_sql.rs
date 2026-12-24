@@ -160,7 +160,7 @@ impl Session {
         source: &str,
         sql: &str,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        let result = exec_restricted_sql_over(self.restricted_sql_executor().as_deref(), source, sql, &[]);
+        let result = exec_restricted_sql_over(&self.session_memory.context(), self.restricted_sql_executor().as_deref(), source, sql, &[]);
         self.append_restricted_sql_warnings();
         result
     }
@@ -218,7 +218,7 @@ impl Session {
             // owns the store loan and bound transaction. Compile and drain on
             // that same session instead of trying to borrow the store again.
             (|| {
-                crate::domain::cluster_session_node::prepare_restricted_caller(self, context)?;
+                let _caller = crate::domain::cluster_session_node::prepare_restricted_caller(self, context)?;
                 let output =
                     self.execute_statement(sql)
                         .map_err(|error| -> tidb_sqlexec::SqlExecError {

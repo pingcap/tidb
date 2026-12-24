@@ -477,7 +477,7 @@ impl MemTableRetriever for InstanceStateRetriever {
         if table.go_lower_eq("ANALYZE_STATUS") {
             return crate::show::stats::data_for_analyze_status_helper(
                 self.viewer.analyze_status.as_deref(),
-                &self.viewer.resource_group,
+                &ctx.statement_memory().execution_context(),
                 &self.viewer.visibility,
                 &ctx.location(),
                 ctx.stats_handle(),
@@ -515,6 +515,7 @@ impl MemTableRetriever for InstanceStateRetriever {
         // executor, under `kv.WithInternalSourceType(ctx, kv.InternalTxnMeta)`.
         let query_metrics = |sql: &str| {
             exec_restricted_sql_over(
+                &ctx.statement_memory().execution_context(),
                 self.viewer.restricted_sql.as_deref(),
                 tidb_kv::INTERNAL_TXN_META,
                 sql,
@@ -542,6 +543,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 &self.viewer.inspection_table_cache,
                 |sql, arguments| {
                     exec_restricted_sql_over(
+                        &ctx.statement_memory().execution_context(),
                         self.viewer.restricted_sql.as_deref(),
                         tidb_kv::INTERNAL_TXN_META,
                         sql,
@@ -614,6 +616,7 @@ pub type RestrictedSql = Option<Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>>;
 /// args...)` through the session's executor, which the node that opened the
 /// session installs; the rows, as Go's callers read them.
 pub fn exec_restricted_sql_over(
+    ctx: &tidb_gocontext::Context,
     executor: Option<&dyn tidb_sqlexec::RestrictedSqlExecutor>,
     source: &str,
     sql: &str,
@@ -622,10 +625,7 @@ pub fn exec_restricted_sql_over(
     let executor = executor.ok_or_else(|| {
         DriverError::unsupported("restricted SQL runs on the session's node".to_owned())
     })?;
-    let context = tikv_client::util::with_internal_source_type(
-        &tikv_client::trace::TraceContext::new(),
-        source,
-    );
+    let context = tidb_kv::with_internal_source_type(ctx, source);
     executor
         .exec_restricted_sql(&context, &[], sql, arguments)
         .map(|(rows, _)| rows)
@@ -637,6 +637,7 @@ pub fn exec_restricted_sql_over(
 /// # Errors
 /// No executor, or the statement's failure.
 pub fn exec_restricted_sql_with_options(
+    ctx: &tidb_gocontext::Context,
     executor: Option<&dyn tidb_sqlexec::RestrictedSqlExecutor>,
     source: &str,
     options: &[tidb_sqlexec::OptionFuncAlias],
@@ -645,10 +646,7 @@ pub fn exec_restricted_sql_with_options(
     let executor = executor.ok_or_else(|| {
         DriverError::unsupported("restricted SQL runs on the session's node".to_owned())
     })?;
-    let context = tikv_client::util::with_internal_source_type(
-        &tikv_client::trace::TraceContext::new(),
-        source,
-    );
+    let context = tidb_kv::with_internal_source_type(ctx, source);
     executor
         .exec_restricted_sql(&context, options, sql, &[])
         .map(|(rows, _)| rows)
@@ -1070,7 +1068,8 @@ mod restricted_sql_tests {
             }
             let source = context
                 .as_any()
-                .downcast_ref::<tikv_client::trace::TraceContext>()
+                .downcast_ref::<tidb_gocontext::Context>()
+                .and_then(tidb_kv::trace_context)
                 .and_then(tikv_client::util::request_source_value)
                 .expect("the caller's context carries a request source");
             Ok((
@@ -1091,6 +1090,7 @@ mod restricted_sql_tests {
     #[test]
     fn restricted_sql_runs_under_the_callers_internal_source_and_keeps_its_error() {
         let rows = exec_restricted_sql_over(
+            &tidb_gocontext::Context::background(),
             Some(&SourceEcho(None)),
             tidb_kv::INTERNAL_TXN_GC,
             "SELECT %?",
@@ -1112,6 +1112,7 @@ mod restricted_sql_tests {
             "Table 'mysql.tidb' doesn't exist",
         );
         let error = exec_restricted_sql_over(
+            &tidb_gocontext::Context::background(),
             Some(&SourceEcho(Some(missing))),
             tidb_kv::INTERNAL_TXN_GC,
             "SELECT 1",

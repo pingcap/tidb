@@ -652,6 +652,14 @@ impl ClusterStatsSessionState {
         });
     }
 
+    /// [`enter_caller`] on this session.
+    fn enter_caller(
+        &self,
+        context: &dyn tidb_sqlexec::ExecutionContext,
+    ) -> Result<Option<tidb_variable::mem_quota::CallerContext>, tidb_sqlexec::SqlExecError> {
+        self.with_session(|session| enter_caller(session.session, context))
+    }
+
     pub(crate) fn materialize(
         &self,
         sql: &str,
@@ -698,7 +706,7 @@ impl ClusterStatsSessionState {
             return result;
         }
         self.adopt_request_source(context);
-        honor_canceled_caller(context)?;
+        let _caller = self.enter_caller(context)?;
         let track_guard = if let Some(track) = option.track_sys_proc.as_ref() {
             let process = self.with_session(|session| {
                 session
@@ -819,7 +827,7 @@ impl tidb_sqlexec::SqlExecutor for ClusterStatsSqlExecutor {
         sql: &str,
     ) -> Result<Vec<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
         self.state.adopt_request_source(context);
-        honor_canceled_caller(context)?;
+        let _caller = self.state.enter_caller(context)?;
         Ok(self.materialized_record_set(sql)?.into_iter().collect())
     }
 
@@ -840,7 +848,7 @@ impl tidb_sqlexec::SqlExecutor for ClusterStatsSqlExecutor {
         statement: &tidb_ast::Stmt,
     ) -> Result<Option<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
         self.state.adopt_request_source(context);
-        honor_canceled_caller(context)?;
+        let _caller = self.state.enter_caller(context)?;
         let sql = String::from_utf8(statement.original_text().to_vec())?;
         self.materialized_record_set(&sql)
     }
@@ -1444,7 +1452,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         };
         // The end of the caller's context interrupts the statement, which
         // then answers the context's error, as Go's executors and requests do.
-        let cancellation = self.with_session(|session| Ok(session.session.begin_query_cancellation()))?;
+        let cancellation = self.with_session(|session| Ok(session.session.begin_command()))?;
         let result = tidb_goruntime::thread::scope(|scope| {
             let (_finished, running) = tidb_goruntime::chan::unbounded::<()>();
             let cancellation = &cancellation;
@@ -1844,14 +1852,20 @@ pub(super) fn context_request_source(context: &dyn tidb_sqlexec::ExecutionContex
         .and_then(tikv_client::util::request_source_value)
 }
 
-/// Go `executeStmtImpl`'s `if err := ctx.Err(); err != nil { return nil,
-/// err }`: a statement of a cancelled caller (a `tidb_gocontext` context;
-/// the other contexts are never done) does not run.
-pub(super) fn honor_canceled_caller(
+/// Runs `session`'s next statements under their caller's context (a
+/// `tidb_gocontext` one; the other contexts are never done) until the guard
+/// drops. Go `executeStmtImpl`'s `if err := ctx.Err(); err != nil { return
+/// nil, err }`: a statement of a cancelled caller does not run.
+pub(super) fn enter_caller(
+    session: &Session,
     context: &dyn tidb_sqlexec::ExecutionContext,
-) -> Result<(), tidb_sqlexec::SqlExecError> {
-    match context.as_any().downcast_ref::<tidb_gocontext::Context>().and_then(tidb_gocontext::Context::err) {
+) -> Result<Option<tidb_variable::mem_quota::CallerContext>, tidb_sqlexec::SqlExecError> {
+    let Some(context) = context.as_any().downcast_ref::<tidb_gocontext::Context>().filter(|context| context.can_end())
+    else {
+        return Ok(None);
+    };
+    match context.err() {
         Some(err) => Err(Box::new(err)),
-        None => Ok(()),
+        None => Ok(Some(session.session_memory.enter_caller(context))),
     }
 }

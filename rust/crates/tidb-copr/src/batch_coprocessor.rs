@@ -157,6 +157,7 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
             .unzip()
     };
     let mut bo = crate::cop_client::new_backoffer_with_vars(
+        cancellation.client().clone(),
         crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
         request.variables(),
     );
@@ -209,6 +210,7 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
         store: store.clone(),
         start_ts,
         cancellation,
+        vars: request.variables(),
         resp_chan: receiver,
         workers,
         closed: false,
@@ -219,7 +221,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
     /// The statement's stop, else `error`.
     fn after_stop(&self, error: QueryResponseError) -> QueryResponseError {
         if self.cancellation.is_cancelled() {
-            return QueryResponseError::Cancelled;
+            return crate::cop_client::cancelled_error(self.vars.as_deref());
         }
         error
     }
@@ -233,7 +235,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 bo_max_sleep = 2;
             }
         });
-        let mut bo = crate::cop_client::new_backoffer_with_vars(bo_max_sleep, self.vars.clone());
+        let mut bo = crate::cop_client::new_backoffer_with_vars(self.cancellation.client().clone(), bo_max_sleep, self.vars.clone());
         let mut tasks = vec![task];
         let mut idx = 0;
         while idx < tasks.len() {
@@ -483,6 +485,8 @@ pub struct BatchCopIterator<S: tikv_client::PdClient> {
     start_ts: u64,
     /// Go `ctx`'s `Done`.
     cancellation: Arc<CancelHandle>,
+    /// Go `b.vars`.
+    vars: Option<Arc<tikv_client::Variables>>,
     /// Go `respChan`: Batch results are stored in respChan.
     resp_chan: tokio::sync::mpsc::Receiver<Result<QueryResultSubset, QueryResponseError>>,
     /// Go `wg`'s goroutines, which `rpcCancel` stops.
@@ -499,10 +503,11 @@ impl<S: tikv_client::PdClient> BatchCopIterator<S> {
     ) -> Result<Option<Result<QueryResultSubset, QueryResponseError>>, QueryResponseError> {
         let cancellation = &self.cancellation;
         let resp_chan = &mut self.resp_chan;
+        let vars = self.vars.as_deref();
         self.store.block_on(async move {
             loop {
                 if cancellation.is_cancelled() {
-                    return Err(QueryResponseError::Cancelled);
+                    return Err(crate::cop_client::cancelled_error(vars));
                 }
                 tokio::select! {
                     biased;

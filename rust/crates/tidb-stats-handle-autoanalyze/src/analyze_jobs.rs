@@ -33,7 +33,7 @@ pub trait AnalyzeStatusProvider: Send + Sync {
     /// backend without PD both produce zero, as its caller ignores `hasPD`.
     fn approximate_table_count(
         &self,
-        resource_group: &str,
+        ctx: &tidb_gocontext::Context,
         physical_id: i64,
         database: &str,
         table: &str,

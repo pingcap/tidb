@@ -65,7 +65,7 @@ use super::{
 /// Why a read stopped: the task state machine's own errors keep their type,
 /// so the statement sees Go's error for them (`ErrMaxKeysReadExceeded`).
 #[derive(Debug)]
-enum NativeCopError {
+pub(crate) enum NativeCopError {
     Task(CopReadTaskError),
     /// client-go's error, `CheckVisibility`'s included.
     Client(tikv_client::Error),
@@ -90,6 +90,11 @@ impl From<String> for NativeCopError {
     fn from(error: String) -> Self {
         Self::Other(error)
     }
+}
+
+/// client-go `ErrQueryInterruptedWithSignal` of a pending kill.
+pub(crate) fn killed_error(signal: u32) -> NativeCopError {
+    tikv_client::Error::QueryInterruptedWithSignal(tikv_client::error::QueryInterruptedWithSignalError { signal }).into()
 }
 
 /// The response's `other_error`, which the client hands back as its single
@@ -260,9 +265,6 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
                 .request_cancellation()
                 .map_err(|e| format!("{e:?}"))?,
         );
-        if cancellation.is_cancelled() {
-            return Err("query cancelled by caller".to_owned());
-        }
         let metadata = request.metadata_for_send().map_err(|e| format!("{e:?}"))?;
         let supported = match operation {
             QueryOperation::Select | QueryOperation::SelectWithRuntimeStats => {
@@ -545,20 +547,17 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     }
 
     fn check_active(&self) -> Result<(), NativeCopError> {
+        // Go `copIteratorWorker.finished`: a worker sends nothing more once
+        // the statement is killed, and its reader answers the kill's error.
+        let signal = self.shared.variables.as_ref().map_or(0, |vars| vars.killed.load(std::sync::atomic::Ordering::Acquire));
+        if signal != 0 {
+            return Err(killed_error(signal));
+        }
         if self.closed || self.shared.cancellation.is_cancelled() {
             return Err("query cancelled by caller".to_owned().into());
         }
         if tidb_kv::rpc::time_until_deadline(&self.shared.call).is_zero() {
             return Err("query deadline exceeded".to_owned().into());
-        }
-        // Go `copIteratorWorker.finished`: a worker sends nothing more once
-        // the statement is killed, and its reader answers the kill's error.
-        let signal = self.shared.variables.as_ref().map_or(0, |vars| vars.killed.load(std::sync::atomic::Ordering::Acquire));
-        if signal != 0 {
-            return Err(tikv_client::Error::QueryInterruptedWithSignal(
-                tikv_client::error::QueryInterruptedWithSignalError { signal },
-            )
-            .into());
         }
         Ok(())
     }
@@ -571,6 +570,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             let trace_parent = shared.trace_parent.clone();
             let statement_ctx = shared.kv_context.trace_context();
             let variables = shared.variables.clone();
+            // The request's scope: closing the iterator, or a kill of the
+            // statement, ends the sends still waiting for a store (Go's
+            // `it.rpcCancel.CancelAll()` and the worker's ctx).
+            let client_scope = shared.cancellation.client().clone();
             // Go `distsql.WithSQLKvExecCounterInterceptor` on the request's
             // ctx: TopSQL's counter sees every RPC the task's sends issue,
             // the sender's retries and lock resolution included.
@@ -589,7 +592,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // whose `TxnStartKey` its `retry later` lines report.
             let mut backoffer =
                 tidb_kv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
-                    crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
+                    crate::cop_client::new_backoffer_with_vars(client_scope, crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
                     .with_rpc_interceptor(interceptors)
                 });
             // Go `copIteratorWorker.handleTaskOnce`'s backoffer: with a
@@ -1281,7 +1284,7 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
             if let Err(error) = self.dispatch(logical_task_id, attempt_id) {
                 self.closed = true;
                 if self.shared.cancellation.is_cancelled() {
-                    return Err(QueryResponseError::Cancelled);
+                    return Err(crate::cop_client::cancelled_error(self.shared.variables.as_deref()));
                 }
                 return Err(error.into());
             }
@@ -1394,6 +1397,10 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
 
     fn cancel_scope(&self) -> Arc<CancelHandle> {
         Arc::clone(&self.shared.cancellation)
+    }
+
+    fn variables(&self) -> Option<Arc<tikv_client::Variables>> {
+        self.shared.variables.clone()
     }
 
     fn use_task_worker(&mut self) {}
@@ -1552,11 +1559,11 @@ mod checksum_variables_tests {
         )
         .with_variables(variables.clone());
         let request = request.bind(tidb_kv::TransportBinding::new()).unwrap();
-        let backoffer = crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, request.variables());
+        let backoffer = crate::cop_client::new_backoffer_with_vars(Default::default(), crate::cop_client::COP_NEXT_MAX_BACKOFF, request.variables());
         assert!(std::sync::Arc::ptr_eq(backoffer.variables(), &variables));
         assert_eq!(backoffer.variables().backoff_weight, 30);
         assert_eq!(
-            crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, None).variables().backoff_weight,
+            crate::cop_client::new_backoffer_with_vars(Default::default(), crate::cop_client::COP_NEXT_MAX_BACKOFF, None).variables().backoff_weight,
             tikv_client::Variables::default().backoff_weight
         );
     }

@@ -282,6 +282,8 @@ impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
 pub struct ClusterApproximateTableCountProvider {
     /// The node's transactions, which reach PD.
     pub transactions: Arc<dyn ClusterTransactions>,
+    /// Go `domain.GetAnalyzeStatsHandle(sctx).SPool()`'s owner.
+    domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
     /// The cached counts.
     pub cache: Arc<Mutex<tidb_pdhelper::ApproximateTableCountCache>>,
     /// Wakes the cache cleanup worker.
@@ -291,7 +293,10 @@ pub struct ClusterApproximateTableCountProvider {
 }
 
 impl ClusterApproximateTableCountProvider {
-    pub(crate) fn new(transactions: Arc<dyn ClusterTransactions>) -> Self {
+    pub(crate) fn new(
+        transactions: Arc<dyn ClusterTransactions>,
+        domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
+    ) -> Self {
         let cache = Arc::new(Mutex::new(
             tidb_pdhelper::ApproximateTableCountCache::new(
                 1_048_576,
@@ -328,10 +333,42 @@ impl ClusterApproximateTableCountProvider {
             .expect("PD helper cleanup worker must start");
         Self {
             transactions,
+            domain,
             cache,
             cleanup_tx,
             cleanup_worker: Mutex::new(Some(cleanup_worker)),
         }
+    }
+
+    /// Go `countTableRows`.
+    fn count_table_rows(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        database: &str,
+        table: &str,
+        partition: &str,
+    ) -> Option<i64> {
+        use tidb_sqlescape::SqlArg;
+        let mut sql = "select count(*) from %n.%n".to_owned();
+        let mut arguments = vec![SqlArg::String(database.as_bytes()), SqlArg::String(table.as_bytes())];
+        if !partition.is_empty() {
+            sql.push_str(" partition(%n)");
+            arguments.push(SqlArg::String(partition.as_bytes()));
+        }
+        let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+        let session_pool = self.domain.get().and_then(Weak::upgrade).map(|domain| domain.advanced_sys_session_pool());
+        let mut count = None;
+        crate::sys_session::StatsPool { session_pool: session_pool.as_ref() }
+            .call_with_sctx(
+                &mut |sctx| {
+                    let (rows, _) = tidb_stats_handle_util::exec_rows_with_ctx(&ctx, sctx, &sql, &arguments)?;
+                    count = rows.first().and_then(|row| row.first()).map(tidb_datatype::Datum::get_int64);
+                    Ok(())
+                },
+                &[],
+            )
+            .ok()?;
+        count
     }
 }
 
@@ -354,7 +391,7 @@ impl tidb_pdhelper::ApproximateTableCountProvider
 {
     fn approximate_table_count(
         &self,
-        resource_group: &str,
+        ctx: &tidb_gocontext::Context,
         physical_id: i64,
         database: &str,
         table: &str,
@@ -379,7 +416,7 @@ impl tidb_pdhelper::ApproximateTableCountProvider
         }
         // Go's concurrent cache releases its lock before invoking PD or
         // restricted SQL, so concurrent misses may load the same key twice.
-        let mut region_stats = self.transactions.record_region_stats(physical_id);
+        let mut region_stats = self.transactions.record_region_stats(ctx, physical_id);
         // Go `getApproximateTableCountFromStorage`'s
         // `calcSampleRateByStorageCount`: PD answers one region of a million
         // keys.
@@ -389,7 +426,7 @@ impl tidb_pdhelper::ApproximateTableCountProvider
         let loaded = match region_stats {
             Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
             Ok(Some(_)) => {
-                exact_physical_row_count(self.transactions.as_ref(), resource_group, physical_id)
+                self.count_table_rows(ctx, database, table, partition)
                     .map_or((0.0, false), |count| (count as f64, true))
             }
             Ok(None) | Err(_) => (0.0, false),
@@ -472,7 +509,7 @@ impl tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider for Clus
 
     fn approximate_table_count(
         &self,
-        resource_group: &str,
+        ctx: &tidb_gocontext::Context,
         physical_id: i64,
         database: &str,
         table: &str,
@@ -480,39 +517,13 @@ impl tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider for Clus
     ) -> i64 {
         tidb_pdhelper::ApproximateTableCountProvider::approximate_table_count(
             self.approximate_counts.as_ref(),
-            resource_group,
+            ctx,
             physical_id,
             database,
             table,
             partition,
         )
         .0 as i64
-    }
-}
-
-pub(crate) fn exact_physical_row_count(
-    transactions: &dyn ClusterTransactions,
-    resource_group: &str,
-    physical_id: i64,
-) -> Result<i64, String> {
-    const PAGE_SIZE: usize = 1_024;
-    let prefix = tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::gen_table_record_prefix(
-        physical_id,
-    ));
-    let end = prefix.prefix_next();
-    let mut cursor = prefix;
-    let snapshot = transactions.open_snapshot(resource_group)?;
-    let mut count = 0_i64;
-    loop {
-        let page = snapshot
-            .scan(&cursor, &end, Some(PAGE_SIZE))
-            .map_err(|error| error.to_string())?;
-        count = count.saturating_add(i64::try_from(page.len()).unwrap_or(i64::MAX));
-        if page.len() < PAGE_SIZE {
-            return Ok(count);
-        }
-        cursor = tidb_kv::Key::from_bytes(page.last().expect("full page is nonempty").0.clone())
-            .next();
     }
 }
 
@@ -1162,6 +1173,7 @@ impl Domain {
         let (expensive_query_exit, expensive_query_exited) = tidb_goruntime::chan::unbounded();
         let approximate_table_counts = Arc::new(ClusterApproximateTableCountProvider::new(
             Arc::clone(&transactions),
+            Arc::clone(&schema_builder_domain),
         ));
         Self {
             store_keyspace: std::sync::OnceLock::new(),

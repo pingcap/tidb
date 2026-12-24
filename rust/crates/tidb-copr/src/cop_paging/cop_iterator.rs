@@ -44,6 +44,8 @@ pub trait CopTaskSource: tidb_kv::Response {
     /// The cancel scope `call` derives from, which closing the iterator
     /// cancels (Go `copIterator.Close`'s `cancel`).
     fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle>;
+    /// Go `copIterator.vars`, which holds the statement's kill signal.
+    fn variables(&self) -> Option<Arc<tikv_client::Variables>>;
     /// Switches the source to the task worker (Go `copIteratorWorker`)
     /// instead of the inline lite worker.
     fn use_task_worker(&mut self);
@@ -482,6 +484,8 @@ struct WorkerGroup<R> {
     joined: Condvar,
     call: tidb_gocontext::Context,
     cancel_scope: Arc<tidb_kv::CancelHandle>,
+    /// Go `copIterator.vars`.
+    variables: Option<Arc<tikv_client::Variables>>,
     ordered: bool,
     window: usize,
     closed: AtomicBool,
@@ -960,7 +964,7 @@ impl<R: CopTaskSource + Send + 'static> tidb_kv::Response for ConcurrentResponse
             // producer publishes between the queue check and this wait;
             // actual rows and task completions remain in the response queues.
             wait_with_call(self.group.ready.notified(), &self.group.call)
-                .map_err(completion_error)?;
+                .map_err(|error| completion_error(error, self.group.variables.as_deref()))?;
         })();
         if !matches!(&result, Ok(Some(_))) {
             self.group.close();
@@ -1013,6 +1017,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
 ) -> Box<dyn tidb_kv::Response + Send> {
     let call = source.call();
     let cancel_scope = source.cancel_scope();
+    let variables = source.variables();
     let limiter_wait = source.limiter_wait_stats();
     let ordered = source.keep_order();
     let request_source = source.request_source().clone();
@@ -1076,6 +1081,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         joined: Condvar::new(),
         call,
         cancel_scope,
+        variables,
         ordered,
         window: send_rate_capacity(ordered, &request_source, workers),
         closed: AtomicBool::new(false),
@@ -1114,9 +1120,12 @@ pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-pub(super) fn completion_error(error: tidb_gocontext::CtxError) -> QueryResponseError {
+pub(super) fn completion_error(
+    error: tidb_gocontext::CtxError,
+    variables: Option<&tikv_client::Variables>,
+) -> QueryResponseError {
     match error {
-        tidb_gocontext::CtxError::Canceled => QueryResponseError::Cancelled,
+        tidb_gocontext::CtxError::Canceled => crate::cop_client::cancelled_error(variables),
         tidb_gocontext::CtxError::DeadlineExceeded => {
             QueryResponseError::Source(super::cop_config::QUERY_DEADLINE_EXCEEDED.to_owned())
         }
@@ -1242,6 +1251,9 @@ mod tests {
         }
         fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle> {
             Arc::default()
+        }
+        fn variables(&self) -> Option<Arc<tikv_client::Variables>> {
+            None
         }
         fn use_task_worker(&mut self) {}
     }

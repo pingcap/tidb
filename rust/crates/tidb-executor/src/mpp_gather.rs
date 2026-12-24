@@ -406,7 +406,11 @@ impl Executor for MppGather {
         loop {
             if !resp_iter
                 .fill_chunk_with_required_rows(required, req)
-                .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))?
+                .map_err(|error| match (&error, self.ctx.statement_memory().check()) {
+                    // Go `NormalizeStmtCancellationError`.
+                    (tidb_copr::response_channel::ResponseChannelError::Cancelled, Err(stop)) => stop.into(),
+                    _ => ExecError::from(crate::cop_reader::select_response_error(error)),
+                })?
             {
                 self.exhausted = true;
                 req.reset();

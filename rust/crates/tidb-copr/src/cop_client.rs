@@ -31,12 +31,22 @@ pub const COP_NEXT_MAX_BACKOFF: u64 = 20_000;
 /// Go `backoff.NewBackofferWithVars(ctx, maxSleep, vars)`: nil vars are
 /// client-go's `kv.DefaultVars`.
 pub fn new_backoffer_with_vars(
+    cancellation: tikv_client::async_util::Cancellation,
     max_sleep: u64,
     vars: Option<Arc<tikv_client::Variables>>,
 ) -> tikv_client::tikv::Backoffer {
     match vars {
-        Some(vars) => tikv_client::tikv::Backoffer::with_variables(Default::default(), max_sleep, vars),
-        None => tikv_client::tikv::Backoffer::new(Default::default(), max_sleep),
+        Some(vars) => tikv_client::tikv::Backoffer::with_variables(cancellation, max_sleep, vars),
+        None => tikv_client::tikv::Backoffer::new(cancellation, max_sleep),
+    }
+}
+
+/// The error of a read whose scope was cancelled: the kill's own where one is
+/// pending (Go `NormalizeStmtCancellationError`), else `ctx.Err()`.
+pub(crate) fn cancelled_error(vars: Option<&tikv_client::Variables>) -> tidb_kv::QueryResponseError {
+    match vars.map_or(0, |vars| vars.killed.load(std::sync::atomic::Ordering::Acquire)) {
+        0 => tidb_kv::QueryResponseError::Cancelled,
+        signal => crate::cop_paging::killed_error(signal).into(),
     }
 }
 
@@ -134,13 +144,13 @@ mod backoffer_tests {
     /// a request's vars scale it by their own weight.
     #[test]
     fn nil_vars_are_client_go_default_vars() {
-        let bo = super::new_backoffer_with_vars(crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF, None);
+        let bo = super::new_backoffer_with_vars(Default::default(), crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF, None);
         assert_eq!(bo.max_sleep_ms(), 10_000);
         let vars = tikv_client::Variables {
             backoff_weight: 3,
             ..Default::default()
         };
-        let bo = super::new_backoffer_with_vars(super::COP_NEXT_MAX_BACKOFF, Some(std::sync::Arc::new(vars)));
+        let bo = super::new_backoffer_with_vars(Default::default(), super::COP_NEXT_MAX_BACKOFF, Some(std::sync::Arc::new(vars)));
         assert_eq!(bo.max_sleep_ms(), 60_000);
     }
 }

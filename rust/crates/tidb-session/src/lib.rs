@@ -1723,6 +1723,13 @@ impl Session {
         self.session_memory.begin_query_cancellation()
     }
 
+    /// Starts one wire command: its kill also ends the store requests the
+    /// command waits for (Go server `killQuery`).
+    #[must_use]
+    pub fn begin_command(&self) -> tidb_variable::mem_quota::CommandCancellation {
+        self.session_memory.begin_command()
+    }
+
     /// Captures the internal session's live process and a fresh cancellation scope.
     pub fn system_process(&self) -> Option<process::SystemProcess> {
         self.process
@@ -4155,6 +4162,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_planner_core_base::PlanError> {
         // Go `kv.InternalTxnStatsForegroundPriority`.
         tidb_executor::memtable_reader::exec_restricted_sql_over(
+            &tidb_gocontext::Context::background(),
             self.restricted_sql_executor().as_deref(),
             "StatsForegroundPriority",
             sql,

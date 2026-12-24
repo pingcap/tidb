@@ -157,7 +157,7 @@ fn build_analyze<'a>(
     vars: &AnalyzeStatement,
     stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,
     approximate_counts: &dyn ApproximateTableCountProvider,
-    resource_group: &str,
+    ctx: &tidb_gocontext::Context,
     stats_pool: &dyn StatsSessionPool,
     snapshot: u64,
     notes: &mut Vec<(bool, u16, String)>,
@@ -170,7 +170,7 @@ fn build_analyze<'a>(
             vars,
             stats,
             approximate_counts,
-            resource_group,
+            ctx,
             stats_pool,
             snapshot,
             notes,
@@ -205,7 +205,7 @@ fn build_analyze_sampling_pushdown<'a>(
     vars: &AnalyzeStatement,
     stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,
     approximate_counts: &dyn ApproximateTableCountProvider,
-    resource_group: &str,
+    ctx: &tidb_gocontext::Context,
     stats_pool: &dyn StatsSessionPool,
     snapshot: u64,
     notes: &mut Vec<(bool, u16, String)>,
@@ -236,7 +236,7 @@ fn build_analyze_sampling_pushdown<'a>(
         let (rate, reason) = automatic_sample_rate(
             Some(realtime_count),
             approximate_counts,
-            resource_group,
+            ctx,
             physical_id,
             &info.db_name,
             &info.table_name,
@@ -266,7 +266,7 @@ fn build_analyze_sampling_pushdown<'a>(
         || {
             approximate_counts
                 .approximate_table_count(
-                    resource_group,
+                    ctx,
                     info.table_id.get_statistics_id(),
                     &info.db_name,
                     &info.table_name,
@@ -511,14 +511,14 @@ fn prepare_analyze_columns_job_info(
 fn automatic_sample_rate(
     realtime_count: Option<i64>,
     approximate_counts: &dyn ApproximateTableCountProvider,
-    resource_group: &str,
+    ctx: &tidb_gocontext::Context,
     physical_id: i64,
     database: &str,
     table: &str,
     partition: &str,
 ) -> (f64, String) {
     let (approximate_count, has_pd) = approximate_counts.approximate_table_count(
-        resource_group,
+        ctx,
         physical_id,
         database,
         table,
@@ -884,7 +884,7 @@ pub fn analyze_exec_next<S: StoreClient>(
         vars,
         stats,
         approximate_counts,
-        resource_group,
+        &vars.eval_context.statement_memory().execution_context(),
         stats_pool,
         snapshot,
         &mut report.build_diagnostics,
@@ -1428,20 +1428,19 @@ mod tests {
     use std::time::Duration;
 
     struct RecordingApproximateCount {
-        call: tidb_goruntime::sync::Mutex<Option<(String, i64, String, String, String)>>,
+        call: tidb_goruntime::sync::Mutex<Option<(i64, String, String, String)>>,
     }
 
     impl ApproximateTableCountProvider for RecordingApproximateCount {
         fn approximate_table_count(
             &self,
-            resource_group: &str,
+            _ctx: &tidb_gocontext::Context,
             physical_id: i64,
             database: &str,
             table: &str,
             partition: &str,
         ) -> (f64, bool) {
             *self.call.lock().unwrap() = Some((
-                resource_group.to_owned(),
                 physical_id,
                 database.to_owned(),
                 table.to_owned(),
@@ -1457,13 +1456,12 @@ mod tests {
             call: tidb_goruntime::sync::Mutex::new(None),
         };
         assert_eq!(
-            automatic_sample_rate(Some(10_000), &provider, "oltp", 42, "test", "orders", "p0",).0,
+            automatic_sample_rate(Some(10_000), &provider, &tidb_gocontext::Context::background(), 42, "test", "orders", "p0",).0,
             0.15
         );
         assert_eq!(
             provider.call.into_inner().unwrap(),
             Some((
-                "oltp".to_owned(),
                 42,
                 "test".to_owned(),
                 "orders".to_owned(),
