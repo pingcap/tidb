@@ -836,16 +836,16 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		return nil
 	}
 
-	src := b.buildInput(v.Children()[0], v.TblID2Handle, nil, false)
-	if b.err != nil {
-		return nil
-	}
 	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
 		// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
 		// is disabled (either by beginning transaction with START TRANSACTION or by setting
 		// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
 		// See https://dev.mysql.com/doc/refman/5.7/en/innodb-locking-reads.html
-		return src
+		return b.build(v.Children()[0])
+	}
+	src := b.buildInput(v.Children()[0], v.TblID2Handle, nil, false)
+	if b.err != nil {
+		return nil
 	}
 	// If the `PhysicalLock` is not ignored by the above logic, set the `hasLock` flag.
 	b.hasLock = true
@@ -6880,22 +6880,27 @@ func (b *executorBuilder) buildCompareMaterializedView(v *plannercore.CompareMat
 }
 
 // buildInput collects handles for readers below DML and locking plans.
-// Cascades reuse the builder, and a statement can span several transactions.
 func (b *executorBuilder) buildInput(p base.PhysicalPlan, targets map[int64][]plannerutil.HandleCols, dml physicalop.TblColPosInfoSlice, stream bool) exec.Executor {
 	if !kv.EnableExpectedRowVersion {
 		return b.build(p)
 	}
+	sv := b.sctx.GetSessionVars()
+	// A cascade must not discard its parent's pending rows between batches.
+	stream = stream && sv.StmtCtx.RowInput == nil
 	if b.inputs == nil {
-		sv := b.sctx.GetSessionVars()
 		if sv.StmtCtx.RowInput == nil {
 			// A batch boundary can replace TxnCtx without rebuilding the reader.
-			sv.StmtCtx.RowInput = &inputVersions{
-				targets: make(map[int64][]plannerutil.HandleCols),
+			sv.StmtCtx.RowInput = &pendingVersions{
 				observe: func(key []byte, ts uint64) error { return sv.TxnCtx.RowVersions.Observe(key, ts) },
 				sc:      sv.StmtCtx,
 			}
 		}
-		b.inputs = sv.StmtCtx.RowInput.(*inputVersions)
+		// Parent lookup workers may still use their targets when a cascade reuses b.
+		b.inputs = &inputVersions{
+			pendingVersions: sv.StmtCtx.RowInput.(*pendingVersions),
+			targets:         make(map[int64][]plannerutil.HandleCols),
+		}
+		defer func() { b.inputs = nil }()
 	}
 	// Separate locking branches can read the same table through different aliases.
 	for id, handles := range targets {

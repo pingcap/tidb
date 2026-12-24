@@ -893,12 +893,13 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	tblScanIdxForRewritePartitionID := -1
 	if e.indexLookUpPushDown {
 		tps = e.RetFieldTypes()
+		// Apply can reopen the lookup. Extend a fresh request each time.
+		e.pushedVersions = nil
 		if e.inputs != nil {
 			v := &TableReaderExecutor{BaseExecutorV2: e.BaseExecutorV2, table: e.table, plans: e.tblPlans, versions: e.inputs, dagPB: e.dagPB}
 			v.addVersionColumn()
 			if v.versionTypes != nil {
 				e.pushedVersions = v
-				e.dagPB = v.dagPB
 				tps = v.versionTypes
 			}
 		}
@@ -1137,10 +1138,14 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	indexScanConcurrency int,
 	sharedCoprRequestLimiter *kv.CoprRequestLimiter,
 ) (distsql.SelectResult, error) {
+	dag := e.dagPB
+	if e.pushedVersions != nil {
+		dag = e.pushedVersions.dagPB
+	}
 	if tblScanIdxForRewritePartitionID >= 0 {
 		// We should set the TblScan's TableID to the partition physical ID to make sure
 		// the push-down index lookup can encode the table handle key correctly.
-		e.dagPB.Executors[tblScanIdxForRewritePartitionID].TblScan.TableId = e.prunedPartitions[rangeIdx].GetPhysicalID()
+		dag.Executors[tblScanIdxForRewritePartitionID].TblScan.TableId = e.prunedPartitions[rangeIdx].GetPhysicalID()
 	}
 
 	var builder distsql.RequestBuilder
@@ -1149,7 +1154,7 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	if indexScanConcurrency > 0 {
 		builder.SetConcurrency(indexScanConcurrency)
 	}
-	builder.SetDAGRequest(e.dagPB).
+	builder.SetDAGRequest(dag).
 		SetStartTS(e.startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).

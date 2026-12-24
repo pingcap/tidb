@@ -1473,8 +1473,9 @@ func (e *InsertValues) batchCheckAndInsert(
 	if err != nil {
 		return err
 	}
-	setOptionForTopSQL(e.Ctx().GetSessionVars().StmtCtx, txn)
-	sc := e.Ctx().GetSessionVars().StmtCtx
+	vars := e.Ctx().GetSessionVars()
+	sc := vars.StmtCtx
+	setOptionForTopSQL(sc, txn)
 	for _, fkc := range e.fkChecks {
 		err = fkc.checkRows(ctx, sc, txn, toBeCheckedRows)
 		if err != nil {
@@ -1495,20 +1496,24 @@ func (e *InsertValues) batchCheckAndInsert(
 		e.stats.Prefetch += time.Since(prefetchStart)
 	}
 
-	// append warnings and get no duplicated error rows
+	lockDuplicates := vars.TxnCtx.IsPessimistic && vars.LockUnchangedKeys
 	for i, r := range toBeCheckedRows {
 		if r.ignored {
 			continue
 		}
+		var onInsert kv.RowVersions
 		if r.handleKey != nil {
-			entry, err := tables.GetInputRow(ctx, txn, r.t, r.handleKey.newKey)
+			entry, versions, err := tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey)
 			if err == nil {
+				if versions != nil && (replace || lockDuplicates) {
+					if err := versions.Observe(r.handleKey.newKey, entry.CommitTS); err != nil {
+						return err
+					}
+				}
 				if !replace {
-					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(r.handleKey.dupErr)
-					if txnCtx := e.Ctx().GetSessionVars().TxnCtx; txnCtx.IsPessimistic &&
-						e.Ctx().GetSessionVars().LockUnchangedKeys {
-						// lock duplicated row key on insert-ignore
-						txnCtx.AddUnchangedKeyForLock(r.handleKey.newKey, false)
+					sc.AppendWarning(r.handleKey.dupErr)
+					if lockDuplicates {
+						vars.TxnCtx.AddUnchangedKeyForLock(r.handleKey.newKey, false)
 					}
 					continue
 				}
@@ -1528,6 +1533,8 @@ func (e *InsertValues) batchCheckAndInsert(
 				}
 			} else if !kv.IsErrNotFound(err) {
 				return err
+			} else {
+				onInsert = versions
 			}
 		}
 
@@ -1584,6 +1591,12 @@ func (e *InsertValues) batchCheckAndInsert(
 				continue
 			}
 			return err
+		}
+		// A unique key or constraint can skip a row even when its handle was absent.
+		if onInsert != nil {
+			if err := onInsert.Observe(r.handleKey.newKey, 0); err != nil {
+				return err
+			}
 		}
 	}
 	if e.stats != nil {

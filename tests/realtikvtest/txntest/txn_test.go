@@ -1157,6 +1157,37 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 
 	tk.MustExec("create table rv_join (v int)")
 	tk.MustExec("insert into rv_join values (5)")
+	t.Run("ignored lock", func(t *testing.T) {
+		rs, err := tk.Exec("select * from rv_join for update")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rs.Close()) }()
+		require.NoError(t, rs.Next(context.Background(), rs.NewChunk(nil)))
+		require.Nil(t, tk.Session().GetSessionVars().StmtCtx.RowInput)
+	})
+	t.Run("ignored duplicates", func(t *testing.T) {
+		tk.MustExec("insert into rv_inputs(id,i) values (1,11)")
+		tk.MustExec("begin optimistic")
+		defer tk.MustExec("rollback")
+		txn, err := tk.Session().Txn(true)
+		require.NoError(t, err)
+		before := txn.Mem()
+		peak := before
+		txn.SetMemoryFootprintChangeHook(func(n uint64) { peak = max(peak, n) })
+		tk.MustExec("insert ignore into rv_inputs(id,i) values (1,12),(2,11)")
+		require.Zero(t, tk.Session().AffectedRows())
+		require.Equal(t, before, peak)
+	})
+	t.Run("reopen lookup", func(t *testing.T) {
+		tk.MustExec("replace into rv_inputs(id,k,v) values (1,1,10),(2,2,20),(3,3,30)")
+		tk.MustExec("set tidb_enable_parallel_apply=0, tidb_enable_chunk_rpc=0")
+		defer tk.MustExec("set tidb_enable_parallel_apply=default, tidb_enable_chunk_rpc=default")
+		tk.MustExec("begin pessimistic")
+		defer tk.MustExec("rollback")
+		const sql = "select o.id, (select /*+ no_decorrelate() index_lookup_pushdown(i, by_k) */ i.v " +
+			"from rv_inputs i use index(by_k) where i.k=o.id for update) from rv_inputs o order by o.id"
+		tk.MustHavePlan(sql, "LocalIndexLookUp")
+		tk.MustQuery(sql).Check(testkit.Rows("1 10", "2 20", "3 30"))
+	})
 	tk.MustExec("set tidb_enable_shared_lock_promotion=1")
 	const partial = "update rv_inputs set v=v+(id=1)"
 	for _, tc := range []struct{ mode, sql string }{
@@ -1231,7 +1262,8 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 			current := tk.Session().GetSessionVars().LastCommitTS
 			require.Greater(t, current, old.CommitTS)
 			trace := traceRow(t, tk, "pessimistic", key, mode, old)
-			require.Greater(t, tk.Session().GetSessionVars().TxnCtx.StartTS, current)
+			// A 1PC commit at the next transaction's start TS is already visible.
+			require.GreaterOrEqual(t, tk.Session().GetSessionVars().TxnCtx.StartTS, current)
 			where := "id=1"
 			switch mode {
 			case "batch-stale":
@@ -1275,7 +1307,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		require.Nil(t, txnCtx.RowVersions)
 	})
 	tk.MustExec("set tidb_constraint_check_in_place=1, tidb_txn_assertion_level='OFF'")
-	for _, op := range []string{"insert", "replace"} {
+	for _, op := range []string{"insert", "insert ignore", "replace"} {
 		t.Run(op+" missing row", func(t *testing.T) {
 			tk.MustExec("delete from rv_inputs")
 			sql := op + " into rv_inputs(id,k) values (1,11)"
@@ -1304,7 +1336,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 	})
 	t.Run("foreign key cascade", func(t *testing.T) {
 		tk.MustExec("delete from rv_inputs")
-		tk.MustExec("alter table rv_join add unique key(v)")
+		tk.MustExec("alter table rv_join add unique key(v), add flag int default 1")
 		tk.MustExec("alter table rv_inputs add foreign key(k) references rv_join(v) on delete cascade")
 		tk.MustExec("insert into rv_inputs(id,i,k) values (1,11,5)")
 		ts := tk.Session().GetSessionVars().LastCommitTS
@@ -1312,6 +1344,19 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		tk.MustExec("delete from rv_join where v=5")
 		tk.MustExec("commit")
 		require.Equal(t, ts, trace.expected.GetCommitTs())
+
+		// LIMIT can start the cascade while the parent lookup is still reading.
+		tk.MustExec("set tidb_index_lookup_size=4, tidb_enable_adaptive_limit_scan=0, tidb_index_lookup_pushdown_policy='hint-only'")
+		tk.MustExec("insert into rv_join(v) with recursive s(n) as (select 1 union all select n+1 from s where n<256) select n from s")
+		tk.MustExec("insert into rv_inputs(id,k) select v,v from rv_join")
+		const sql = "delete /*+ use_index(rv_join,v) */ from rv_join where v>0 and flag=1 limit 1"
+		tk.MustHavePlan(sql, "IndexLookUp")
+		for range 8 {
+			tk.MustExec("begin optimistic")
+			tk.MustExec(sql)
+			tk.MustQuery("select count(*) from rv_inputs").Check(testkit.Rows("255"))
+			tk.MustExec("rollback")
+		}
 	})
 }
 

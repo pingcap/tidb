@@ -736,30 +736,40 @@ func checkTempTableSize(tmpTable tblctx.TemporaryTableHandler, sizeLimit int64) 
 }
 
 // GetInputRow records the snapshot version used by a duplicate-key check.
-// Only a snapshot miss means version zero. A buffered deletion must preserve
-// the version observed before the transaction deleted the row.
 func GetInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key) (kv.ValueEntry, error) {
-	if !kv.EnableExpectedRowVersion || t.Meta().TempTableType != model.TempTableNone {
-		return txn.Get(ctx, key)
-	}
-	versions := txn.GetOption(kv.ExpectedRowVersions)
-	if versions == nil {
-		return txn.Get(ctx, key)
-	}
-	entry, err := txn.GetMemBuffer().Get(ctx, key)
-	if !kv.IsErrNotFound(err) {
-		if err == nil && entry.IsValueEmpty() {
-			return kv.ValueEntry{}, kv.ErrNotExist
-		}
-		return entry, err
-	}
-	entry, err = txn.GetSnapshot().Get(ctx, key, kv.WithReturnCommitTS())
-	if (err == nil && entry.CommitTS != 0) || kv.IsErrNotFound(err) {
-		if recordErr := versions.(kv.RowVersions).Observe(key, entry.CommitTS); recordErr != nil {
+	entry, versions, err := ProbeInputRow(ctx, txn, t, key)
+	if versions != nil {
+		if recordErr := versions.Observe(key, entry.CommitTS); recordErr != nil {
 			return kv.ValueEntry{}, recordErr
 		}
 	}
 	return entry, err
+}
+
+// ProbeInputRow returns a tracker only for a snapshot hit or miss. INSERT IGNORE
+// decides whether to record the version after checking all unique keys.
+func ProbeInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key) (kv.ValueEntry, kv.RowVersions, error) {
+	var versions any
+	if kv.EnableExpectedRowVersion && t.Meta().TempTableType == model.TempTableNone {
+		versions = txn.GetOption(kv.ExpectedRowVersions)
+	}
+	if versions == nil {
+		entry, err := txn.Get(ctx, key)
+		return entry, nil, err
+	}
+	entry, err := txn.GetMemBuffer().Get(ctx, key)
+	if !kv.IsErrNotFound(err) {
+		// A buffered deletion must preserve the version read before the delete.
+		if err == nil && entry.IsValueEmpty() {
+			return kv.ValueEntry{}, nil, kv.ErrNotExist
+		}
+		return entry, nil, err
+	}
+	entry, err = txn.GetSnapshot().Get(ctx, key, kv.WithReturnCommitTS())
+	if (err == nil && entry.CommitTS != 0) || kv.IsErrNotFound(err) {
+		return entry, versions.(kv.RowVersions), err
+	}
+	return entry, nil, err
 }
 
 // AddRecord implements table.Table AddRecord interface.

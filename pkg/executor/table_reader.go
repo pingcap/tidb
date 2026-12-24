@@ -850,10 +850,14 @@ func (e *TableReaderExecutor) nextInput(ctx context.Context, req *chunk.Chunk) e
 	return nil
 }
 
-// inputVersions is shared by the storage reads of one statement attempt.
-// A remote version is claimed only for the exact locked or mutated record.
+// Readers in one executor tree share the same handle columns.
 type inputVersions struct {
+	*pendingVersions
 	targets map[int64][]util.HandleCols
+}
+
+// A statement attempt shares pending row versions across cascades and batches.
+type pendingVersions struct {
 	observe func([]byte, uint64) error
 	sc      *stmtctx.StatementContext
 	mu      sync.Mutex
@@ -861,7 +865,7 @@ type inputVersions struct {
 	used    int64
 }
 
-func (r *inputVersions) stage(key []byte, ts uint64) error {
+func (r *pendingVersions) stage(key []byte, ts uint64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pending == nil {
@@ -879,7 +883,7 @@ func (r *inputVersions) stage(key []byte, ts uint64) error {
 	return nil
 }
 
-func (r *inputVersions) Take(key []byte) error {
+func (r *pendingVersions) Take(key []byte) error {
 	r.mu.Lock()
 	if r.pending == nil {
 		r.mu.Unlock()
@@ -900,7 +904,7 @@ func (r *inputVersions) Take(key []byte) error {
 
 // A plain table reader feeding a single update or delete is pulled
 // synchronously. No keys from the previous chunk remain to be consumed.
-func (r *inputVersions) nextBatch() {
+func (r *pendingVersions) nextBatch() {
 	if r.pending == nil {
 		return
 	}
@@ -909,7 +913,7 @@ func (r *inputVersions) nextBatch() {
 	r.used = int64(r.pending.Bytes)
 }
 
-func (r *inputVersions) Release() {
+func (r *pendingVersions) Release() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pending = nil
