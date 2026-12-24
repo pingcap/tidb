@@ -1450,7 +1450,7 @@ func (record *baseRecord) fullyMatch(user, host string) bool {
 // MySQLPrivilege helper semantics, and host case handling in showGrants and
 // roleGraph), consider moving toward a stricter exact-account matching mode.
 func (record *baseRecord) exactMatch(user, host string) bool {
-	return record.User == user && strings.EqualFold(record.Host, host)
+	return record.User == user && stringutil.EqualFoldASCII(record.Host, host)
 }
 
 func (record *dbRecord) match(user, host, db string) bool {

@@ -276,6 +276,15 @@ func TestCheckPrivilegeWithRoles(t *testing.T) {
 		require.True(t, pcCase.RequestDynamicVerificationWithUser(context.Background(), "BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_case", Hostname: "EXAMPLE.COM"}))
 		require.False(t, pcCase.RequestDynamicVerificationWithUser(context.Background(), "ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_case", Hostname: "EXAMPLE.COM"}))
 
+		rootTk.MustExec("CREATE USER 'role_unicode'@'localhost', 'role_unicode'@'localho\u017ft'")
+		rootTk.MustExec("GRANT BACKUP_ADMIN ON *.* TO 'role_unicode'@'localho\u017ft'")
+		tkUnicode := testkit.NewTestKit(t, store)
+		require.NoError(t, tkUnicode.Session().Auth(&auth.UserIdentity{Username: "role_unicode", Hostname: "localhost"}, nil, nil, nil))
+		pcUnicode := privilege.GetPrivilegeManager(tkUnicode.Session())
+		require.False(t, pcUnicode.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcUnicode.RequestDynamicVerificationWithUser(context.Background(), "BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_unicode", Hostname: "localhost"}))
+		require.True(t, pcUnicode.RequestDynamicVerificationWithUser(context.Background(), "BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_unicode", Hostname: "localho\u017ft"}))
+
 		rootTk.MustExec(`CREATE DATABASE role_view_db`)
 		rootTk.MustExec(`CREATE TABLE role_view_db.t (a INT)`)
 		rootTk.MustExec(`INSERT INTO role_view_db.t VALUES (1)`)
