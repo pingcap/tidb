@@ -2647,11 +2647,15 @@ func TestConvertParentWithQueuedAddForeignKey(t *testing.T) {
 
 		submitted := make(chan struct{}, 2)
 		start := make(chan struct{})
+		release := sync.OnceFunc(func() { close(start) })
+		var wg sync.WaitGroup
+		// A failed assertion must not leave the scheduler blocked in the failpoint.
+		defer wg.Wait()
+		defer release()
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", func() { <-start })
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(chan *ddl.JobWrapper) {
 			submitted <- struct{}{}
 		})
-		var wg sync.WaitGroup
 		exec := func(sql string, err *error) {
 			wg.Add(1)
 			go func() {
@@ -2670,7 +2674,7 @@ func TestConvertParentWithQueuedAddForeignKey(t *testing.T) {
 			require.NoError(t, err)
 			return len(jobs) == 2
 		}, 10*time.Second, 50*time.Millisecond)
-		close(start)
+		release()
 		wg.Wait()
 		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs")
 		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh")
