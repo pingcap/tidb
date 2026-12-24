@@ -917,21 +917,23 @@ func checkIndexTableCache(tbl *model.TableInfo, op string) error {
 	return nil
 }
 
-func precheckRenameIndex(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
-	tbl, _, _, err := checkRenameIndex(jobCtx.metaMut, job)
-	if err != nil || tbl == nil {
-		return tbl == nil, err
+func validateRenameIndexJob(metaMut *meta.Mutator, job *model.Job) (*model.TableInfo, ast.CIStr, ast.CIStr, error) {
+	tbl, from, to, err := checkRenameIndex(metaMut, job)
+	if err == nil && tbl != nil {
+		err = checkIndexTableCache(tbl, "Rename Index")
 	}
-	return false, checkIndexTableCache(tbl, "Rename Index")
+	return tbl, from, to, err
+}
+
+func precheckRenameIndex(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	tbl, _, _, err := validateRenameIndexJob(jobCtx.metaMut, job)
+	return tbl == nil, err
 }
 
 func onRenameIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
-	tblInfo, from, to, err := checkRenameIndex(jobCtx.metaMut, job)
+	tblInfo, from, to, err := validateRenameIndexJob(jobCtx.metaMut, job)
 	if err != nil || tblInfo == nil {
 		return ver, errors.Trace(err)
-	}
-	if err := checkIndexTableCache(tblInfo, "Rename Index"); err != nil {
-		return ver, err
 	}
 
 	renameIndexes(tblInfo, from, to)
@@ -2371,25 +2373,29 @@ func runReorgJobAndHandleErr(
 	return true, ver, nil
 }
 
-func precheckDropIndex(w *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
-	tbl, indices, ifExists, err := checkDropIndex(w.sess.Session(), jobCtx.infoCache, jobCtx.metaMut, job)
+func validateDropIndexJob(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (*model.TableInfo, []*model.IndexInfo, bool, error) {
+	tbl, indices, ifExists, err := checkDropIndex(sctx, jobCtx.infoCache, jobCtx.metaMut, job)
 	if err != nil {
-		return handleDropIfExists(job, ifExists, err)
+		done, err := handleDropIfExists(job, ifExists, err)
+		return nil, nil, done, err
 	}
-	job.SchemaState = indices[0].State
-	return false, checkIndexTableCache(tbl, "Drop Index")
+	return tbl, indices, false, checkIndexTableCache(tbl, "Drop Index")
+}
+
+func precheckDropIndex(w *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	_, indices, done, err := validateDropIndexJob(w.sess.Session(), jobCtx, job)
+	if indices != nil {
+		job.SchemaState = indices[0].State
+	}
+	return done, err
 }
 
 func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
-	tblInfo, allIndexInfos, ifExists, err := checkDropIndex(sctx, jobCtx.infoCache, jobCtx.metaMut, job)
-	if err != nil {
-		done, err := handleDropIfExists(job, ifExists, err)
+	tblInfo, allIndexInfos, done, err := validateDropIndexJob(sctx, jobCtx, job)
+	if done || err != nil {
 		if done {
 			job.State = model.JobStateDone
 		}
-		return ver, err
-	}
-	if err := checkIndexTableCache(tblInfo, "Drop Index"); err != nil {
 		return ver, err
 	}
 

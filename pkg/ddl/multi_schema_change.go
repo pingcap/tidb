@@ -120,7 +120,7 @@ func stageMultiSchemaSubJob(w *worker, jobCtx *jobContext, job *model.Job) (int6
 	return spec.mscStep(w, jobCtx, job)
 }
 
-// Defer metadata changes to the atomic commit batch.
+// Defer metadata changes to the next runStep.
 func deferToCommit(_ *worker, _ *jobContext, job *model.Job) (int64, error) {
 	job.MarkNonRevertible()
 	return 0, nil
