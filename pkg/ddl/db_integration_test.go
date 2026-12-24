@@ -3103,7 +3103,7 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 		require.NoError(t, txn.Rollback())
 		return ids
 	}
-	scenarios := []string{"rollback", "cancel", "publish"}
+	scenarios := []string{"rollback", "cancel", "publish", "stale-random-id"}
 	if kerneltype.IsClassic() {
 		scenarios = append(scenarios, "publish-v1")
 	}
@@ -3119,6 +3119,15 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 			tk.MustExec("create table t (id bigint primary key clustered auto_increment, v int) auto_id_cache=2")
 			t.Cleanup(func() { tk.MustExec("drop table t") })
 			tk.MustExec("insert into t(v) values (1),(1)")
+			if scenario == "stale-random-id" {
+				tbl := external.GetTableByName(t, tk, "test", "t")
+				db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr("test"))
+				require.True(t, ok)
+				require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+					ids := meta.NewMutator(txn).GetAutoIDAccessors(db.ID, tbl.Meta().ID)
+					return ids.RandomID().Put(1 << 60)
+				}))
+			}
 			before := readIDs(t, tk)
 			const alter = "alter table t modify column id bigint auto_random(5)"
 			switch scenario {
@@ -3130,6 +3139,8 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 				tk.MustExec("insert into t(v,c) values (2,3)")
 				tk.MustQuery("select c from t where v=2").Check(testkit.Rows("3"))
 				return
+			case "stale-random-id":
+				tk.MustGetErrCode(alter, errno.ErrInvalidAutoRandom)
 			case "rollback":
 				tk.MustGetErrCode(alter+", add unique index uv(v)", errno.ErrDupEntry)
 			case "cancel":

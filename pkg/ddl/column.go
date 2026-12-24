@@ -1037,7 +1037,19 @@ func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(current)+1)
+	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(current)+1); err != nil {
+		return err
+	}
+	if mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
+		currentRand, err := ids.RandomID().Get()
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if currentRand != 0 {
+			return checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(currentRand)+1)
+		}
+	}
+	return nil
 }
 
 func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64) error {
@@ -1107,7 +1119,8 @@ func applyNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if (unsigned && uint64(current) < uint64(next)) || (!unsigned && current < next) {
 		return errors.Trace(dst.Put(next))
 	}
-	return nil
+	// The first allocation will advance the retained RandomID.
+	return checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(current)+1)
 }
 
 // checkForNullValue ensure there are no null values of the column of this table.
