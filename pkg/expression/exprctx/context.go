@@ -203,6 +203,29 @@ func (ctx *innerOverrideBuildContext) GetEvalCtx() EvalContext {
 	return ctx.evalCtx
 }
 
+type warnHandlerEvalContext struct {
+	innerOverrideEvalContext
+	contextutil.WarnHandler
+}
+
+// CtxWithWarnHandler returns a new BuildContext that sends evaluation warnings to
+// handler while retaining the original context's error policies and properties.
+func CtxWithWarnHandler(ctx BuildContext, handler contextutil.WarnHandler) BuildContext {
+	evalCtx := ctx.GetEvalCtx()
+	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
+	return &innerOverrideBuildContext{
+		BuildContext: ctx,
+		evalCtx: &warnHandlerEvalContext{
+			innerOverrideEvalContext: innerOverrideEvalContext{
+				EvalContext: evalCtx,
+				typeCtx:     types.NewContext(tc.Flags(), tc.Location(), handler),
+				errCtx:      errctx.NewContextWithLevels(ec.LevelMap(), handler),
+			},
+			WarnHandler: handler,
+		},
+	}
+}
+
 // CtxWithHandleTruncateErrLevel returns a new BuildContext with the specified level for handling truncate error.
 func CtxWithHandleTruncateErrLevel(ctx BuildContext, level errctx.Level) BuildContext {
 	truncateAsWarnings, ignoreTruncate := false, false
