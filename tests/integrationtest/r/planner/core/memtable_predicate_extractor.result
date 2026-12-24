@@ -113,3 +113,54 @@ create table bar (id int);
 show tables like '\_%';
 Tables_in_planner__core__memtable_predicate_extractor (\_%)
 _bar
+drop table if exists a_b, axb;
+set @@global.tidb_enable_check_constraint = on;
+create table a_b(a int, constraint ck_pattern check(a > 0));
+create table axb(a_c int, axc int, key i_x(a_c));
+select table_name, constraint_name, 'axb' like table_name from information_schema.table_constraints where table_schema = database() and constraint_type = 'CHECK';
+table_name	constraint_name	'axb' like table_name
+a_b	ck_pattern	1
+select table_name, constraint_name from information_schema.table_constraints where table_schema = database() and constraint_type = 'CHECK' and 'axb' like table_name;
+table_name	constraint_name
+a_b	ck_pattern
+select table_name, constraint_name from information_schema.table_constraints where table_schema = database() and constraint_type = 'CHECK' and 'axb' like concat(table_name, '');
+table_name	constraint_name
+a_b	ck_pattern
+select table_name from information_schema.tables where table_schema = database() and 'AXB' ilike table_name order by table_name;
+table_name
+a_b
+axb
+select table_name from information_schema.tables where table_schema = database() and 'AXB' ilike concat(table_name, '') order by table_name;
+table_name
+a_b
+axb
+select table_name from information_schema.tables where table_schema = database() and 'a%' ilike table_name;
+table_name
+select table_name from information_schema.tables where table_schema = database() and 'a%' ilike concat(table_name, '');
+table_name
+select table_name from information_schema.tables where table_schema = database() and 'zaxbz' regexp table_name;
+table_name
+axb
+select table_name from information_schema.tables where table_schema = database() and 'zaxbz' regexp concat(table_name, '');
+table_name
+axb
+select table_name from information_schema.tables where table_schema = database() and 'a.b' regexp table_name;
+table_name
+select table_name from information_schema.tables where table_schema = database() and regexp_like('a.b', table_name);
+table_name
+select column_name from information_schema.columns where table_schema = database() and 'axc' like column_name order by column_name;
+column_name
+a_c
+axc
+select index_name from information_schema.statistics where table_schema = database() and 'iyx' like index_name;
+index_name
+i_x
+select table_name from information_schema.tables where table_schema = database() and table_name like 'a_b' order by table_name;
+table_name
+a_b
+axb
+select table_name from information_schema.tables where table_schema = database() and 'axb' = table_name;
+table_name
+axb
+drop table a_b, axb;
+set @@global.tidb_enable_check_constraint = default;
