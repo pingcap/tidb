@@ -1633,48 +1633,8 @@ func (er *expressionRewriter) inSubqueryDistinctKeys(left expression.Expression,
 		}
 		args := eq.GetArgs()
 		key := args[1]
-		if !isInnerColumnOrCastOf(key, col) {
+		if !isInnerColumnOrCastOf(key, col) || !logicalop.CanDeduplicateJoinKey(eq, inner) {
 			return nil
-		}
-		tp := key.GetType(evalCtx)
-		// ENUM/SET labels can compare differently from their stored ordinals.
-		// BIT and YEAR lookups also require the probe to fit the column's domain.
-		leftTp := args[0].GetType(evalCtx)
-		for _, arg := range args {
-			switch arg.GetType(evalCtx).GetType() {
-			case mysql.TypeEnum, mysql.TypeSet:
-				return nil
-			case mysql.TypeBit, mysql.TypeYear:
-				if leftTp.GetType() != tp.GetType() || leftTp.GetFlen() != tp.GetFlen() {
-					return nil
-				}
-			}
-		}
-		// Equal JSON numbers or vector elements with opposite signed zeros can have distinct group keys.
-		et := tp.EvalType()
-		if et == types.ETJson || et.IsVectorKind() {
-			return nil
-		}
-		// Until #72931 is fixed, only deduplicate DECIMALs read directly
-		// from storage, where all values of the column have the same scale.
-		if et == types.ETDecimal {
-			source := inner
-			// A SELECT projection preserves the unique ID of a plain column reference.
-			if proj, ok := source.(*logicalop.LogicalProjection); ok {
-				source = proj.Children()[0]
-			}
-			ds, isDataSource := source.(*logicalop.DataSource)
-			keyCol, isCol := key.(*expression.Column)
-			if !isDataSource || !isCol || keyCol.VirtualExpr != nil || !ds.Schema().Contains(keyCol) {
-				return nil
-			}
-		}
-		if et == types.ETString {
-			_, cmpColl := eq.CharsetAndCollation()
-			// Some collators compare malformed strings equal despite different sort keys.
-			if !collate.CompatibleCollate(tp.GetCollate(), cmpColl) || (collate.NewCollationEnabled() && !collate.IsBinCollation(cmpColl)) {
-				return nil
-			}
 		}
 		keys[i] = key
 	}
@@ -1753,58 +1713,6 @@ func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
 			sliceutil.AllOf(join.OtherConditions, expression.IsImmutableFunc)
 	}
 	return true
-}
-
-// exposeInSubqueryOuterHandle passes the outer row handle through projections.
-// It returns nil if it cannot preserve row identity across repeated index lookups.
-func exposeInSubqueryOuterHandle(p base.LogicalPlan) []*expression.Column {
-	switch x := p.(type) {
-	case *logicalop.DataSource:
-		if !x.Table.Type().IsNormalTable() || x.TableInfo.GetPartitionInfo() != nil || x.SampleInfo != nil || x.HandleCols == nil {
-			return nil
-		}
-		// All components must group exactly as the storage handle does.
-		// A partition-local handle would additionally need the partition ID.
-		cols := make([]*expression.Column, 0, x.HandleCols.NumCols())
-		for col := range x.HandleCols.IterColumns() {
-			if !mysql.IsIntegerType(col.RetType.GetType()) || !x.Schema().Contains(col) {
-				return nil
-			}
-			cols = append(cols, col)
-		}
-		return cols
-	case *logicalop.LogicalSelection:
-		if sliceutil.AllOf(x.Conditions, expression.IsImmutableFunc) {
-			return exposeInSubqueryOuterHandle(x.Children()[0])
-		}
-	case *logicalop.LogicalUnionScan:
-		return exposeInSubqueryOuterHandle(x.Children()[0])
-	case *logicalop.LogicalProjection:
-		if x.Proj4Expand || !sliceutil.AllOf(x.Exprs, expression.IsImmutableFunc) {
-			return nil
-		}
-		keys := exposeInSubqueryOuterHandle(x.Children()[0])
-		var extended *expression.Schema
-		for i, key := range keys {
-			idx := slices.IndexFunc(x.Exprs, key.EqualColumn)
-			if idx >= 0 {
-				keys[i] = x.Schema().Columns[idx]
-				continue
-			}
-			// Keep the original output schema for the aggregation above the join.
-			if extended == nil {
-				extended = x.Schema().Clone()
-			}
-			extended.Append(key)
-			x.Exprs = append(x.Exprs, key)
-			x.SetOutputNames(append(x.OutputNames(), types.EmptyName))
-		}
-		if extended != nil {
-			x.SetSchema(extended)
-		}
-		return keys
-	}
-	return nil
 }
 
 // canCorrelateInInner checks expressions that an Apply would reevaluate for
@@ -2009,7 +1917,7 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			if keys == nil && allowCartesian && !planCtx.builder.buildingCTE && inSubqueryPredicatesAreImmutable(np) {
 				// Deduplicating after the join lets reorder introduce a Cartesian
 				// join between the outer table and a table from the subquery.
-				outerHandle = exposeInSubqueryOuterHandle(outer)
+				outerHandle = logicalop.ExposeOuterHandle(outer)
 			}
 		}
 	}
