@@ -218,6 +218,7 @@ go_test(
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/execdetails",
         "//pkg/util/intest",
+        "//pkg/util/logutil",
         "//pkg/util/metricsutil",
         "//pkg/util/plancodec",
         "//pkg/util/replayer",
@@ -244,5 +245,11 @@ go_test(
         "@org_golang_google_grpc//status",
         "@org_uber_go_atomic//:atomic",
         "@org_uber_go_goleak//:goleak",
+<<<<<<< HEAD
+=======
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zapcore",
+        "@org_uber_go_zap//zaptest/observer",
+>>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
     ],
 )
