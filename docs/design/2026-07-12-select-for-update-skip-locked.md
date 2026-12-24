@@ -190,8 +190,13 @@ Region errors are not affected, because the request was not executed. A first at
 that TiKV executes late, after the rollback, can still leave a lock the client does
 not know about. If the request had no primary, the lock refers to itself as the
 primary and is removed by other transactions when its TTL expires. If it had one,
-the lock stays until the transaction ends. This rule is not covered by the prototype
-and is to be verified in the TiKV and client-go PRs.
+the lock stays until the transaction ends and is then removed by the transaction
+that meets it (resolve-lock). Pessimistic lock requests behave like this today: a
+pessimistic rollback deletes the lock and writes no record, so TiKV cannot reject a
+lock request that is executed after it. What is different for skip-locked is the
+effect: other skip-locked statements skip the row during that time instead of
+waiting for it. The rule is not covered by the prototype and is to be verified in
+the TiKV and client-go PRs.
 
 Two contract details implementations must uphold:
 
@@ -627,6 +632,11 @@ implement the rule for sending a request without a primary a second time.
   it locks anything, looks for locks of the same transaction on the keys of the
   request, counts them towards the limit and uses their primary. It costs one read
   of the lock CF for each key of the request, including the keys after the limit.
+- Whether a lock request that is executed after its pessimistic rollback needs a
+  fence (see Protocol). Neither the rule nor the alternative above prevents the
+  lock it leaves when it is executed after the second attempt. A fence would change
+  every pessimistic lock request, not only skip-locked ones, so it is left to the
+  TiKV and client-go PRs.
 - `skip_locked` together with `is_shared_lock_upgrade` (added to the request for
   `SELECT ... FOR SHARE` after this document was written): a skip-locked statement
   on a row the transaction holds in shared mode. Not defined yet.
