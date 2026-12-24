@@ -75,12 +75,12 @@ func NewUserAttrFilter(
 	priv := userPriv.Handle.Get()
 
 	// If the viewer has SELECT or UPDATE privileges on the "user" table, return a filter that allows all rows.
-	if priv.requestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.SelectPriv, true) ||
-		priv.requestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.UpdatePriv, true) {
+	if priv.requestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.SelectPriv) ||
+		priv.requestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.UpdatePriv) {
 		return &userAttrFilter{priv: priv, mode: attrVisAll}
 	}
 
-	if priv.requestVerification(activeRoles, viewerUser, viewerHost, "", "", "", mysql.CreateUserPriv, true) {
+	if priv.requestVerification(activeRoles, viewerUser, viewerHost, "", "", "", mysql.CreateUserPriv) {
 		// If the viewer has CREATE_USER and SYSTEM_USER privileges, return a filter that allows all rows.
 		if priv.RequestDynamicVerification(activeRoles, viewerUser, viewerHost, "SYSTEM_USER", false) {
 			return &userAttrFilter{priv: priv, mode: attrVisAll}
