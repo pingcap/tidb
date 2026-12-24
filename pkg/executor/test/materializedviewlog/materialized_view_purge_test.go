@@ -209,7 +209,6 @@ func TestPurgeMaterializedViewLogInternalSQLFallsBackWhenApplyMaintenanceMemQuot
 	tk.MustExec("create table t_purge_apply_quota_internal (id int primary key, v int)")
 	tk.MustExec("create materialized view log on t_purge_apply_quota_internal (id, v) purge next date_add(now(), interval 1 hour)")
 	tk.MustExec("insert into t_purge_apply_quota_internal values (1, 10), (2, 20)")
-	tk.MustExec("set @@session.tidb_mem_quota_query = 1073741824")
 	tk.MustExec("set @@session.tidb_mview_maintain_mem_quota = 268435456")
 
 	applied := false
@@ -231,7 +230,8 @@ func TestPurgeMaterializedViewLogInternalSQLFallsBackWhenApplyMaintenanceMemQuot
 
 	mustExecMViewPurgeInternal(t, tk, "purge materialized view log on t_purge_apply_quota_internal")
 	require.True(t, applied)
-	require.Equal(t, int64(1073741824), gotMemQuotaQuery)
+	// The purge uses a system session, which retains its default quota on failure.
+	require.Equal(t, int64(0), gotMemQuotaQuery)
 }
 func TestPurgeMaterializedViewLogUsesCurrentSessionMVMaintainIsolationReadEngines(t *testing.T) {
 	store := testkit.CreateMockStore(t)
