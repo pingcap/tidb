@@ -193,13 +193,14 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	if err != nil {
 		return err
 	}
+	lookupCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
 	// Check which user is not exist.
 	for _, user := range e.Users {
 		if user.User.CurrentUser {
 			user.User.Username = e.Ctx().GetSessionVars().User.AuthUsername
 			user.User.Hostname = e.Ctx().GetSessionVars().User.AuthHostname
 		}
-		exists, _, _, err := userExistsInternalWithRetryVariants(internalCtx, internalSession.GetSQLExecutor(), &user.User.Username, user.User.Hostname)
+		exists, _, _, err := userExistsInternalWithRetryVariants(lookupCtx, internalSession.GetSQLExecutor(), &user.User.Username, user.User.Hostname)
 		if err != nil {
 			return err
 		}
