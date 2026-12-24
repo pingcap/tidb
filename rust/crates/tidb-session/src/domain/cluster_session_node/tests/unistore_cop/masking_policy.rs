@@ -786,3 +786,19 @@ fn test_masking_policy_modify_column_guard_charset_legacy_metadata() {
         tk.must_exec("admin check table t_legacy_charset");
     }
 }
+
+/// Go's domain loads its first schema through `Loader.LoadWithTS`, whose
+/// `preloadMaskingPolicies` runs before the schema is published: the first
+/// statement of a new server finds the policies loaded, so
+/// `RecordFastPlanMaskingPolicyReads` keeps its point plan (`Point_Get_1`)
+/// instead of sending it through the whole optimizer.
+#[test]
+fn the_first_statement_of_a_node_keeps_its_fast_plan() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2990)).unwrap();
+    let plan = displayed(rows(
+        &mut session,
+        "explain select variable_value from mysql.tidb where variable_name = 'bootstrapped'",
+    ));
+    assert_eq!(plan[0][0], "Point_Get_1", "{plan:?}");
+}

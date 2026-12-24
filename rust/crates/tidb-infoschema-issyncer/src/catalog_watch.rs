@@ -258,6 +258,21 @@ impl InfoCache {
     /// Go Loader.LoadWithTS cache hit: refresh the V2 reader timestamp even
     /// when no DDL changed its schema version.
     pub fn refresh_snapshot_ts(&self, ts: u64) {
+        self.advance_v2_schema_ts(ts);
+        // Go `Syncer.Reload`: `if hitCache { preloadMaskingPolicies(is) }`,
+        // which retries a warm-up that failed.
+        self.warm_latest();
+    }
+
+    /// Runs the [`PublishHook`] on the schema in force: Go's first load runs
+    /// `preloadMaskingPolicies` before the server takes a statement, but this
+    /// cache holds the start-up schema before the domain, whose sessions the
+    /// warm-up runs on, exists. The start-up calls this once it does.
+    pub fn warm_latest(&self) {
+        self.after_publish(&self.get_latest());
+    }
+
+    fn advance_v2_schema_ts(&self, ts: u64) {
         let mut versions = self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let published = self.published.load();
         if !published.is_v2() { return; }
@@ -1168,6 +1183,21 @@ mod tests {
         let historic = cache.get_by_snapshot_ts(70).unwrap();
         assert_eq!(historic.schema_ts(), 70);
         assert_eq!(cache.get_latest().schema_ts(), newer);
+    }
+
+    /// Go `Syncer.Reload` preloads the masking policies on a cache hit too:
+    /// a warm-up that failed is retried by the next reload, though the
+    /// schema version did not move.
+    #[test]
+    fn a_reload_that_finds_the_schema_unchanged_warms_it_again() {
+        let cache = InfoCache::new(catalog_at(7));
+        let warmed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&warmed);
+        cache.install_publish_hook(Box::new(move |schema| {
+            seen.lock().unwrap().push(schema.schema_meta_version());
+        }));
+        cache.refresh_snapshot_ts(42);
+        assert_eq!(*warmed.lock().unwrap(), [7]);
     }
 
     /// Go `TestGCOldVersionTruncateAndResident` case 9 (6cc2b24dd98):
