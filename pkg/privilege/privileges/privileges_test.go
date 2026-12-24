@@ -2810,6 +2810,16 @@ func TestShowGrantsRoleMixedCaseHost(t *testing.T) {
 		"GRANT USAGE ON *.* TO `u_sg_ci`@`localhost`",
 		"GRANT `r_sg_1`@`%`, `r_sg_2`@`%` TO `u_sg_ci`@`localhost`",
 	))
+
+	// Duplicate role edges differing in both FROM_HOST and TO_HOST case must list the role only once deterministically.
+	rootTk.MustExec(`CREATE ROLE 'r_sg_local'@'localhost'`)
+	rootTk.MustExec(`INSERT INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ('localhost', 'r_sg_local', 'localhost', 'u_sg_ci')`)
+	rootTk.MustExec(`INSERT INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ('LOCALHOST', 'r_sg_local', 'LOCALHOST', 'u_sg_ci')`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+	rootTk.MustQuery(`SHOW GRANTS FOR 'u_sg_ci'@'localhost'`).Check(testkit.Rows(
+		"GRANT USAGE ON *.* TO `u_sg_ci`@`localhost`",
+		"GRANT `r_sg_1`@`%`, `r_sg_2`@`%`, `r_sg_local`@`localhost` TO `u_sg_ci`@`localhost`",
+	))
 }
 
 func TestRequestVerificationWithUserAuthIdentity(t *testing.T) {
