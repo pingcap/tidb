@@ -118,6 +118,47 @@ func NewUserPrivileges(handle *Handle, extension *extension.Extensions) *UserPri
 	}
 }
 
+// resolveUserForVerification resolves the account used by *WithUser checks.
+//
+// MySQL behavior and drawbacks:
+//   - Authenticated UserIdentity values carry AuthUsername/AuthHostname (either
+//     of which may be empty for `”@'host'` or `'user'@”`, so we check `!= "" || != ""`).
+//   - Unauthenticated UserIdentity values may represent either an explicit SQL
+//     account (DEFINER, ALTER/DROP USER, SEM DDL) or a client address (e.g. KILL
+//     via ProcessInfo.Host). Falling back to host-pattern matching preserves
+//     MySQL 8.x wildcard DEFINER fallback when no exact account exists and keeps
+//     client-host callers working, but has the drawback that checks targeting a
+//     non-existent exact account (e.g. DROP USER IF EXISTS 'u'@'127.0.0.1') can
+//     still match a wildcard sibling ('u'@'%').
+//
+// Our choice:
+//   - Conservatively use AuthUsername/AuthHostname when set; otherwise prefer an
+//     exact account lookup (matchExactUser) so existing exact accounts never fall
+//     through to wildcard siblings, and only fall back to matchUser when no exact
+//     account exists.
+//
+// TODO: After propagating resolved AuthUsername/AuthHostname into client-host
+// callers (such as ProcessInfo for KILL) and finalizing non-existent account
+// and explicit DEFINER semantics, consider moving *WithUser verification to a
+// stricter exact-account mode without wildcard fallback.
+func (p *UserPrivileges) resolveUserForVerification(ctx context.Context, user *auth.UserIdentity) (*MySQLPrivilege, string, string, []*auth.RoleIdentity) {
+	u, h := user.Username, user.Hostname
+	hasAuth := user.AuthUsername != "" || user.AuthHostname != ""
+	if hasAuth {
+		u, h = user.AuthUsername, user.AuthHostname
+	}
+	terror.Log(p.Handle.ensureActiveUser(ctx, u))
+	mysqlPriv := p.Handle.Get()
+	if !hasAuth {
+		if rec := mysqlPriv.matchExactUser(u, h); rec != nil {
+			u, h = rec.User, rec.Host
+		} else if rec := mysqlPriv.matchUser(u, h); rec != nil {
+			u, h = rec.User, rec.Host
+		}
+	}
+	return mysqlPriv, u, h, mysqlPriv.getDefaultRoles(u, h)
+}
+
 // RequestDynamicVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context, privName string, grantable bool, user *auth.UserIdentity) bool {
 	if SkipWithGrant {
@@ -128,10 +169,8 @@ func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context,
 		return false
 	}
 
-	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))
-	mysqlPriv := p.Handle.Get()
-	roles := mysqlPriv.getDefaultRoles(user.Username, user.Hostname)
-	return mysqlPriv.RequestDynamicVerification(roles, user.Username, user.Hostname, privName, grantable)
+	mysqlPriv, u, h, roles := p.resolveUserForVerification(ctx, user)
+	return mysqlPriv.RequestDynamicVerification(roles, u, h, privName, grantable)
 }
 
 // HasExplicitlyGrantedDynamicPrivilege checks if a user has a DYNAMIC privilege
@@ -221,7 +260,7 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	}
 
 	mysqlPriv := p.Handle.Get()
-	if !mysqlPriv.RequestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
+	if !mysqlPriv.requestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
 		return false
 	}
 	return p.authPluginRequestVerification == nil || p.authPluginRequestVerification(p.user, p.host, activeRoles, db, table, column, priv)
@@ -245,10 +284,8 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 		return true
 	}
 
-	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))
-	mysqlPriv := p.Handle.Get()
-	roles := mysqlPriv.getDefaultRoles(user.Username, user.Hostname)
-	return mysqlPriv.RequestVerification(roles, user.Username, user.Hostname, db, table, column, priv)
+	mysqlPriv, u, h, roles := p.resolveUserForVerification(ctx, user)
+	return mysqlPriv.requestVerification(roles, u, h, db, table, column, priv)
 }
 
 func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authentication, salt []byte, sessionVars *variable.SessionVars, authConn conn.AuthConn, authPlugin *extension.AuthPlugin, pwd string) error {
@@ -1025,12 +1062,12 @@ func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string
 		}
 	}
 	mysqlPriv := p.Handle.Get()
-	if mysqlPriv.DBIsVisible(p.user, p.host, db) {
+	if mysqlPriv.dbIsVisible(p.user, p.host, db, true) {
 		return true
 	}
 	allRoles := mysqlPriv.FindAllUserEffectiveRoles(p.user, p.host, activeRoles)
 	for _, role := range allRoles {
-		if mysqlPriv.DBIsVisible(role.Username, role.Hostname, db) {
+		if mysqlPriv.dbIsVisible(role.Username, role.Hostname, db, true) {
 			return true
 		}
 	}

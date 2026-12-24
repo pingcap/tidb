@@ -416,10 +416,14 @@ func (e *memtableRetriever) setDataForUserAttributes(ctx context.Context, sctx s
 	var filter privileges.UserAttrFilter
 	viewer := sctx.GetSessionVars().User
 	if viewer != nil {
+		user, host := viewer.Username, viewer.Hostname
+		if viewer.AuthUsername != "" || viewer.AuthHostname != "" {
+			user, host = viewer.AuthUsername, viewer.AuthHostname
+		}
 		filter = privileges.NewUserAttrFilter(
 			sctx.GetSessionVars().ActiveRoles,
-			viewer.Username,
-			viewer.Hostname,
+			user,
+			host,
 			privilege.GetPrivilegeManager(sctx),
 		)
 	}
@@ -2020,7 +2024,14 @@ func (e *memtableRetriever) setDataForProcessList(ctx sessionctx.Context) {
 func (e *memtableRetriever) setDataFromUserPrivileges(ctx sessionctx.Context) {
 	pm := privilege.GetPrivilegeManager(ctx)
 	// The results depend on the user querying the information.
-	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, ctx.GetSessionVars().User.Username, ctx.GetSessionVars().User.Hostname)
+	var user, host string
+	if u := ctx.GetSessionVars().User; u != nil {
+		user, host = u.Username, u.Hostname
+		if u.AuthUsername != "" || u.AuthHostname != "" {
+			user, host = u.AuthUsername, u.AuthHostname
+		}
+	}
+	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, user, host)
 }
 
 func (e *memtableRetriever) setDataForMetricTables() {
