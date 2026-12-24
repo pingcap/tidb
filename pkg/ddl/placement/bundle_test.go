@@ -30,31 +30,31 @@ import (
 )
 
 func TestEmpty(t *testing.T) {
-	bundle := &Bundle{ID: GroupID(1)}
+	bundle := &Bundle{ID: GroupID(nil, 1)}
 	require.True(t, bundle.IsEmpty())
 
-	bundle = &Bundle{ID: GroupID(1), Index: 1}
+	bundle = &Bundle{ID: GroupID(nil, 1), Index: 1}
 	require.False(t, bundle.IsEmpty())
 
-	bundle = &Bundle{ID: GroupID(1), Override: true}
+	bundle = &Bundle{ID: GroupID(nil, 1), Override: true}
 	require.False(t, bundle.IsEmpty())
 
-	bundle = &Bundle{ID: GroupID(1), Rules: []*pd.Rule{{ID: "434"}}}
+	bundle = &Bundle{ID: GroupID(nil, 1), Rules: []*pd.Rule{{ID: "434"}}}
 	require.False(t, bundle.IsEmpty())
 
-	bundle = &Bundle{ID: GroupID(1), Index: 1, Override: true}
+	bundle = &Bundle{ID: GroupID(nil, 1), Index: 1, Override: true}
 	require.False(t, bundle.IsEmpty())
 }
 
 func TestCloneBundle(t *testing.T) {
-	bundle := &Bundle{ID: GroupID(1), Rules: []*pd.Rule{{ID: "434"}}}
+	bundle := &Bundle{ID: GroupID(nil, 1), Rules: []*pd.Rule{{ID: "434"}}}
 
 	newBundle := bundle.Clone()
-	newBundle.ID = GroupID(2)
+	newBundle.ID = GroupID(nil, 2)
 	newBundle.Rules[0] = &pd.Rule{ID: "121"}
 
-	require.Equal(t, &Bundle{ID: GroupID(1), Rules: []*pd.Rule{{ID: "434"}}}, bundle)
-	require.Equal(t, &Bundle{ID: GroupID(2), Rules: []*pd.Rule{{ID: "121"}}}, newBundle)
+	require.Equal(t, &Bundle{ID: GroupID(nil, 1), Rules: []*pd.Rule{{ID: "434"}}}, bundle)
+	require.Equal(t, &Bundle{ID: GroupID(nil, 2), Rules: []*pd.Rule{{ID: "121"}}}, newBundle)
 }
 
 func TestObjectID(t *testing.T) {
@@ -93,7 +93,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "only leader",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "12",
@@ -114,7 +114,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "no leader",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "12",
@@ -135,7 +135,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "voter and leader",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "11",
@@ -168,7 +168,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "wrong label key",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "11",
@@ -189,7 +189,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "wrong operator",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "11",
@@ -210,7 +210,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "leader have multi values",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "11",
@@ -231,7 +231,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "irrelvant rules",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "15",
@@ -276,7 +276,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "multi leaders 1",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "16",
@@ -297,7 +297,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 		{
 			name: "multi leaders 2",
 			bundle: &Bundle{
-				ID: GroupID(1),
+				ID: GroupID(nil, 1),
 				Rules: []*pd.Rule{
 					{
 						ID:   "17",
@@ -341,7 +341,7 @@ func TestGetLeaderDCByBundle(t *testing.T) {
 
 func TestString(t *testing.T) {
 	bundle := &Bundle{
-		ID: GroupID(1),
+		ID: GroupID(nil, 1),
 	}
 
 	rules1, err := newRules(pd.Voter, 3, `["+zone=sh", "+zone=sh"]`)
@@ -362,8 +362,8 @@ func TestString(t *testing.T) {
 }
 
 func TestNewBundle(t *testing.T) {
-	require.Equal(t, &Bundle{ID: GroupID(3)}, NewBundle(3))
-	require.Equal(t, &Bundle{ID: GroupID(-1)}, NewBundle(-1))
+	require.Equal(t, &Bundle{ID: GroupID(nil, 3)}, NewBundle(nil, 3))
+	require.Equal(t, &Bundle{ID: GroupID(nil, -1)}, NewBundle(nil, -1))
 	_, err := NewBundleFromConstraintsOptions(nil)
 	require.Error(t, err)
 	_, err = NewBundleFromSugarOptions(nil)
@@ -820,15 +820,15 @@ func TestNewBundleFromOptions(t *testing.T) {
 
 func TestResetBundleWithSingleRule(t *testing.T) {
 	bundle := &Bundle{
-		ID: GroupID(1),
+		ID: GroupID(nil, 1),
 	}
 
 	rules, err := newRules(pd.Voter, 3, `["+zone=sh", "+zone=sh"]`)
 	require.NoError(t, err)
 	bundle.Rules = rules
 
-	bundle.Reset(RuleIndexTable, []int64{3})
-	require.Equal(t, GroupID(3), bundle.ID)
+	bundle.Reset(nil, RuleIndexTable, []int64{3})
+	require.Equal(t, GroupID(nil, 3), bundle.ID)
 	require.Equal(t, true, bundle.Override)
 	require.Equal(t, RuleIndexTable, bundle.Index)
 	require.Len(t, bundle.Rules, 1)
@@ -855,8 +855,8 @@ func TestResetBundleWithMultiRules(t *testing.T) {
 	require.Equal(t, 3, len(bundle.Rules))
 
 	// test if all the three rules are basic rules even the start key are not set.
-	bundle.Reset(RuleIndexTable, []int64{1, 2, 3})
-	require.Equal(t, GroupID(1), bundle.ID)
+	bundle.Reset(nil, RuleIndexTable, []int64{1, 2, 3})
+	require.Equal(t, GroupID(nil, 1), bundle.ID)
 	require.Equal(t, RuleIndexTable, bundle.Index)
 	require.Equal(t, true, bundle.Override)
 	require.Equal(t, 3*3, len(bundle.Rules))
@@ -892,8 +892,8 @@ func TestResetBundleWithMultiRules(t *testing.T) {
 	// for now, the bundle has 9 rules, each table id or partition id has the three with them.
 	// once we reset this bundle for another ids, for example, adding partitions. we should
 	// extend the basic rules(3 of them) to the new partition id.
-	bundle.Reset(RuleIndexTable, []int64{1, 3, 4, 5})
-	require.Equal(t, GroupID(1), bundle.ID)
+	bundle.Reset(nil, RuleIndexTable, []int64{1, 3, 4, 5})
+	require.Equal(t, GroupID(nil, 1), bundle.ID)
 	require.Equal(t, RuleIndexTable, bundle.Index)
 	require.Equal(t, true, bundle.Override)
 	require.Equal(t, 3*4, len(bundle.Rules))
@@ -937,7 +937,7 @@ func TestResetBundleWithMultiRules(t *testing.T) {
 
 func TestTidy(t *testing.T) {
 	bundle := &Bundle{
-		ID: GroupID(1),
+		ID: GroupID(nil, 1),
 	}
 
 	rules0, err := newRules(pd.Voter, 1, `["+zone=sh", "+zone=sh"]`)
@@ -1462,7 +1462,7 @@ func TestTidy2(t *testing.T) {
 }
 
 func TestGetRangeStartAndEndKeyHex(t *testing.T) {
-	startKey, endKey := GetRangeStartAndEndKeyHex(TiDBBundleRangePrefixForMeta)
+	startKey, endKey := GetRangeStartAndEndKeyHex(nil, TiDBBundleRangePrefixForMeta)
 
 	// Check that startKey is properly encoded in table mode
 	startKeyBytes, err := hex.DecodeString(startKey)

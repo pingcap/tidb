@@ -3737,10 +3737,10 @@ func (e *SimpleExec) executeAlterRange(s *ast.AlterRangeStmt) error {
 			return err
 		}
 		// reset according range
-		bundle = tmpBundle.RebuildForRange(s.RangeName.L, policyName.L)
+		bundle = tmpBundle.RebuildForRange(e.Ctx().GetStore().GetCodec(), s.RangeName.L, policyName.L)
 	} else {
 		// delete all rules
-		bundle = bundle.RebuildForRange(s.RangeName.L, policyName.L)
+		bundle = bundle.RebuildForRange(e.Ctx().GetStore().GetCodec(), s.RangeName.L, policyName.L)
 		bundle = &placement.Bundle{ID: bundle.ID}
 	}
 

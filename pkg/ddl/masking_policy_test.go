@@ -1339,7 +1339,7 @@ func TestMaskingPolicyTruncateRollbackIsAtomic(t *testing.T) {
 				if job.Job.Type == model.ActionTruncateTable && job.Job.ErrorCount > 0 && !observed.Swap(true) {
 					args, err := model.GetTruncateTableArgs(job.Job)
 					require.NoError(t, err)
-					bundle, err := infosync.GetRuleBundle(context.Background(), placement.GroupID(args.NewTableID))
+					bundle, err := infosync.GetRuleBundle(context.Background(), placement.GroupID(store.GetCodec(), args.NewTableID))
 					require.NoError(t, err)
 					leakedBundle.Store(len(bundle.Rules) > 0)
 					txn, err := store.Begin()

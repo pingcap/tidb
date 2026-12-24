@@ -2517,6 +2517,7 @@ func (e *ShowExec) fetchShowTableRegions(ctx context.Context) error {
 }
 
 func (e *ShowExec) fetchSchedulingInfo(ctx context.Context, regions []regionMeta, tbInfo *model.TableInfo) ([]showTableRegionRowItem, error) {
+	tikvCodec := e.Ctx().GetStore().GetCodec()
 	scheduleState := make(map[int64]infosync.PlacementScheduleState)
 	schedulingConstraints := make(map[int64]*model.PlacementSettings)
 	regionRowItem := make([]showTableRegionRowItem, 0)
@@ -2528,7 +2529,7 @@ func (e *ShowExec) fetchSchedulingInfo(ctx context.Context, regions []regionMeta
 	if tbInfo.GetPartitionInfo() != nil {
 		// partitioned table
 		for _, part := range tbInfo.GetPartitionInfo().Definitions {
-			_, err = fetchScheduleState(ctx, scheduleState, part.ID)
+			_, err = fetchScheduleState(ctx, tikvCodec, scheduleState, part.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -2545,7 +2546,7 @@ func (e *ShowExec) fetchSchedulingInfo(ctx context.Context, regions []regionMeta
 	} else {
 		// un-partitioned table or index
 		schedulingConstraints[tbInfo.ID] = tblPlacement
-		_, err = fetchScheduleState(ctx, scheduleState, tbInfo.ID)
+		_, err = fetchScheduleState(ctx, tikvCodec, scheduleState, tbInfo.ID)
 		if err != nil {
 			return nil, err
 		}
