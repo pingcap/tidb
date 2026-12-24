@@ -62,7 +62,7 @@ func init() {
 type Checker struct {
 	realDDL      ddl.DDL
 	tracker      SchemaTracker
-	createViewMu sync.Mutex
+	viewMu       sync.Mutex
 	mviewLogMu   sync.Mutex
 	closed       atomic.Bool
 	realExecutor ddl.Executor
@@ -278,9 +278,9 @@ func (d *Checker) CreateTable(ctx sessionctx.Context, stmt *ast.CreateTableStmt)
 // CreateView implements the DDL interface.
 func (d *Checker) CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) error {
 	// Keep real DDL and tracker updates in the same order when concurrent
-	// CREATE VIEW statements specify different definitions for the same view.
-	d.createViewMu.Lock()
-	defer d.createViewMu.Unlock()
+	// CREATE VIEW and DROP VIEW statements target the same view.
+	d.viewMu.Lock()
+	defer d.viewMu.Unlock()
 
 	err := d.realExecutor.CreateView(ctx, stmt)
 	if err != nil {
@@ -431,6 +431,10 @@ func (*Checker) FlashbackCluster(_ sessionctx.Context, _ uint64) (err error) {
 
 // DropView implements the DDL interface.
 func (d *Checker) DropView(ctx sessionctx.Context, stmt *ast.DropTableStmt) (err error) {
+	// See CreateView.
+	d.viewMu.Lock()
+	defer d.viewMu.Unlock()
+
 	err = d.realExecutor.DropView(ctx, stmt)
 	if err != nil {
 		return err

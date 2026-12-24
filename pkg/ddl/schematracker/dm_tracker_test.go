@@ -1271,3 +1271,62 @@ func TestCreateViewIfNotExistsConcurrentWithDDLChecker(t *testing.T) {
 	second.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.v' already exists"))
 	first.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = 'v'").Check(testkit.Rows("a"))
 }
+
+func TestCreateViewIfNotExistsConcurrentWithDropViewAndDDLChecker(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	realDDL, realExecutor := dom.DDL(), dom.DDLExecutor()
+	ignored, release := make(chan struct{}), make(chan struct{})
+	executor := &createViewExecutor{
+		Executor: realExecutor,
+		afterCreate: func(stmt *ast.CreateViewStmt) {
+			if stmt.IfNotExists {
+				close(ignored)
+				<-release
+			}
+		},
+	}
+	checker := schematracker.NewChecker(realDDL, executor, dom.InfoCache())
+	checker.CreateTestDB(nil)
+	dom.SetDDL(realDDL, checker)
+	t.Cleanup(func() { dom.SetDDL(realDDL, realExecutor) })
+
+	creator, dropper := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+	creator.MustExec("use test")
+	dropper.MustExec("use test")
+	creator.MustExec("create view v (a) as select 1")
+
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	var wg sync.WaitGroup
+	defer func() { unblock(); wg.Wait() }()
+	var createErr, dropErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		createErr = creator.ExecToErr("create view if not exists v (b) as select 2")
+	}()
+	select {
+	case <-ignored:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for the real CREATE VIEW to finish")
+	}
+
+	dropDone := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(dropDone)
+		dropErr = dropper.ExecToErr("drop view v")
+	}()
+	// Without serialization, the drop can finish before the ignored create reaches
+	// the tracker, which then adds a view that the real schema no longer has.
+	select {
+	case <-dropDone:
+	case <-time.After(time.Second):
+	}
+	unblock()
+	wg.Wait()
+	require.NoError(t, createErr)
+	require.NoError(t, dropErr)
+	creator.MustQuery("show tables like 'v'").Check(testkit.Rows())
+}

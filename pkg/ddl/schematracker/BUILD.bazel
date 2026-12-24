@@ -51,7 +51,7 @@ go_test(
     ],
     embed = [":schematracker"],
     flaky = True,
-    shard_count = 28,
+    shard_count = 29,
     deps = [
         "//pkg/ddl",
         "//pkg/executor",
