@@ -6127,6 +6127,9 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 	case *ast.CreateResourceGroupStmt, *ast.DropResourceGroupStmt, *ast.AlterResourceGroupStmt:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RESOURCE_GROUP_ADMIN")
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESOURCE_GROUP_ADMIN"}, false, err)
+	case *ast.CreateAffinityTableGroupStmt, *ast.DropAffinityTableGroupStmt:
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or AFFINITY_TABLE_GROUP_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"AFFINITY_TABLE_GROUP_ADMIN"}, false, err)
 	case *ast.CreateMaterializedViewStmt:
 		err := checkForUserVariables(v.Select)
 		if err != nil {
@@ -6236,11 +6239,6 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 		}
 	case *ast.OptimizeTableStmt:
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("OPTIMIZE TABLE is not supported")
-	// TODO: replace these two cases when the affinity table group DDL is implemented.
-	case *ast.CreateAffinityTableGroupStmt:
-		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("CREATE AFFINITY TABLE GROUP")
-	case *ast.DropAffinityTableGroupStmt:
-		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("DROP AFFINITY TABLE GROUP")
 	}
 	p := &DDL{Statement: node}
 	return p, nil

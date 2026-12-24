@@ -80,7 +80,7 @@ with the job in one transaction, before any external group creation. Retries
 and cancellation reload these IDs from the committed job arguments.
 
 Rolling back the DDL transaction does not undo changes a step has made in PD.
-Affinity groups follow two rules:
+Affinity groups of tables and partitions follow two rules:
 
 - Groups that the new metadata replaces stay until the job commits as done.
   `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
@@ -129,6 +129,24 @@ Affinity groups follow two rules:
   context. If deletion fails or times out, the worker logs the failure and
   continues cancellation; any leftover orphan groups in PD are later reclaimed
   by the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
+
+The affinity groups of an affinity table group (`pkg/ddl/affinity_table_group.go`)
+belong to no table, so the reconciler and GC do not touch them. The jobs clean up
+themselves:
+
+- `CREATE AFFINITY TABLE GROUP` reserves its physical IDs when the job is
+  submitted. The owner creates the PD groups in one step, reads them back, and
+  then publishes the metadata. `skip_exist_check` only compares IDs, so the owner
+  compares the key ranges from the region label rules. Cancellation, the error
+  count limit, a range conflict, or a request that PD rejects moves the job to
+  `JobStateRollingback`, because a cancelled job never runs again. The rollback
+  step deletes only groups whose ID and range both match. It retries transient PD
+  errors without a limit and keeps the error that started the rollback as the
+  job result.
+- `DROP AFFINITY TABLE GROUP` can be cancelled while the group is public. Its
+  second step runs in the delete-only state: it deletes the PD groups by ID,
+  checks that they are gone, and removes the metadata. Errors in this state are
+  retried until the job finishes.
 
 ## Schema version + diff and cluster-wide synchronization
 

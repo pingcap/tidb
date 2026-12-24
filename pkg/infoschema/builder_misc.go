@@ -16,6 +16,7 @@ package infoschema
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -92,6 +93,22 @@ func applyDropResourceGroup(b *Builder, m meta.Reader, diff *model.SchemaDiff) [
 	b.infoSchema.deleteResourceGroup(group.Name.L)
 	// TODO: return the related information.
 	return []int64{}
+}
+
+// applyAffinityTableGroup reloads the group from meta. A group being dropped
+// stays visible with its state until its meta is removed.
+func applyAffinityTableGroup(b *Builder, m meta.Reader, diff *model.SchemaDiff) error {
+	group, err := m.GetAffinityTableGroup(diff.SchemaID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	maps.DeleteFunc(b.infoSchema.affinityTableGroupMap, func(_ string, g *model.AffinityTableGroupInfo) bool {
+		return g.ID == diff.SchemaID
+	})
+	if group != nil {
+		b.infoSchema.affinityTableGroupMap[group.Name.L] = group
+	}
+	return nil
 }
 
 func (b *Builder) addTemporaryTable(tblID int64) {

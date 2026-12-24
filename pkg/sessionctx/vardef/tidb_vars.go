@@ -1393,6 +1393,11 @@ const (
 	TiDBGOGCTunerMinValue = "tidb_gogc_tuner_min_value"
 	// TiDBExternalTS is the ts to read through when the `TiDBEnableExternalTsRead` is on
 	TiDBExternalTS = "tidb_external_ts"
+	// TiDBEnableAffinityTableGroup controls whether affinity table groups can be created.
+	TiDBEnableAffinityTableGroup = "tidb_enable_affinity_table_group"
+	// TiDBAffinityTableGroupMaxGlobalID is the largest global ID that a new affinity table group can reserve.
+	// Dropping a group does not return its IDs, so this keeps repeated creations from using up the IDs of other DDL.
+	TiDBAffinityTableGroupMaxGlobalID = "tidb_affinity_table_group_max_global_id"
 	// TiDBTTLJobEnable is used to enable/disable scheduling ttl job
 	TiDBTTLJobEnable = "tidb_ttl_job_enable"
 	// TiDBTTLScanBatchSize is used to control the batch size in the SELECT statement for TTL jobs
@@ -1925,6 +1930,9 @@ const (
 	DefTiDBEnablePlanReplayerCapture                  = true
 	DefTiDBPlanReplayerFileRetentionTime              = 7 * 24 * time.Hour
 	DefTiDBIndexMergeIntersectionConcurrency          = ConcurrencyUnset
+	DefTiDBEnableAffinityTableGroup                   = false
+	DefTiDBAffinityTableGroupMaxGlobalID              = 1 << 31 // BR does not reuse table IDs from 1<<32 - 1. Leave half of the IDs below it to other DDL.
+	MaxTiDBAffinityTableGroupMaxGlobalID              = 1 << 47 // Leave half of the global IDs to other DDL.
 	DefTiDBTTLJobEnable                               = true
 	DefTiDBTTLScanBatchSize                           = 500
 	DefTiDBTTLScanBatchMaxSize                        = 10240
@@ -2137,6 +2145,8 @@ var (
 	PasswordValidationMixedCaseCount   = atomic.NewInt32(1)
 	PasswordValidtaionNumberCount      = atomic.NewInt32(1)
 	PasswordValidationSpecialCharCount = atomic.NewInt32(1)
+	EnableAffinityTableGroup           = atomic.NewBool(DefTiDBEnableAffinityTableGroup)
+	AffinityTableGroupMaxGlobalID      = atomic.NewInt64(DefTiDBAffinityTableGroupMaxGlobalID)
 	EnableTTLJob                       = atomic.NewBool(DefTiDBTTLJobEnable)
 	TTLEnableIndexScan                 = atomic.NewBool(DefTiDBTTLEnableIndexScan)
 	TTLScanBatchSize                   = atomic.NewInt64(DefTiDBTTLScanBatchSize)

@@ -659,8 +659,6 @@ func TestAffinityTableGroupSyntaxUnsupported(t *testing.T) {
 		sql  string
 		name string
 	}{
-		{"create affinity table group g partitions 4", "CREATE AFFINITY TABLE GROUP"},
-		{"drop affinity table group if exists g", "DROP AFFINITY TABLE GROUP"},
 		{"admin repair affinity table group g", "ADMIN REPAIR AFFINITY TABLE GROUP"},
 		{"admin repair affinity table group g force", "ADMIN REPAIR AFFINITY TABLE GROUP"},
 		{"/*T![affinity_table_group] admin repair affinity table group g */", "ADMIN REPAIR AFFINITY TABLE GROUP"},

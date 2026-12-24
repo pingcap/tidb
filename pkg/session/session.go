@@ -1511,6 +1511,11 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 			return err
 		}
 	}
+	if sv.Name == vardef.TiDBEnableAffinityTableGroup && variable.TiDBOptOn(value) {
+		if err = infosync.CheckAffinityTableGroupSupported(ctx); err != nil {
+			return err
+		}
+	}
 	if err = sv.SetGlobalFromHook(ctx, s.sessionVars, value, false); err != nil {
 		return err
 	}
