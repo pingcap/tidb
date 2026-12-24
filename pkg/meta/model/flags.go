@@ -49,4 +49,6 @@ const (
 	FlagInRestrictedSQL = 1 << 11
 	// FlagEnableTiKVShortCircuitExpression indicates whether short-circuit expression evaluation is enabled in TiKV.
 	FlagEnableTiKVShortCircuitExpression = 1 << 12
+	// FlagDisableTiFlashNGramBloom disables N-gram Bloom pruning in TiFlash.
+	FlagDisableTiFlashNGramBloom = 1 << 13
 )

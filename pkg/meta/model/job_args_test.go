@@ -24,6 +24,25 @@ import (
 	pdhttp "github.com/tikv/pd/client/http"
 )
 
+func TestModifyTiFlashNgramBloomArgs(t *testing.T) {
+	for _, version := range []JobVersion{JobVersion1, JobVersion2} {
+		for _, size := range []uint64{0, 2, 3, 258} {
+			input := &ModifyTiFlashNgramBloomArgs{ColumnID: 1<<40 + 7, GramSize: size}
+			job := &Job{}
+			require.NoError(t, job.Decode(getJobBytes(t, input, version, ActionModifyTiFlashNgramBloom)))
+			require.Equal(t, ActionType(97), job.Type)
+			require.True(t, job.Type.IsActive())
+			require.False(t, job.MayNeedReorg())
+			args, err := GetModifyTiFlashNgramBloomArgs(job)
+			require.NoError(t, err)
+			require.Equal(t, input, args)
+			require.True(t, job.IsRollbackable())
+			job.SchemaState = StatePublic
+			require.False(t, job.IsRollbackable())
+		}
+	}
+}
+
 func TestGetOrDecodeArgsV2(t *testing.T) {
 	j := &Job{
 		Version: JobVersion2,

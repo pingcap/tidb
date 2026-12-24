@@ -303,6 +303,33 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
+		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
+	if job.SchemaState == model.StateNone {
+		for _, cfg := range tblInfo.TiFlashNgramBloom {
+			if cfg.ColumnID != oldCol.ID {
+				continue
+			}
+			// BR skips replica DDL, so a range check here can require a rebuild on restore.
+			// Check the conversion separately from the saved plan and NOT NULL validation.
+			if !noReorg || !isMetaOnlyChange(tblInfo, oldCol, args.Column) ||
+				!isNgramBloomColumn(args.Column) || ngramBloomColumnTooShort(args.Column, cfg.GramSize) {
+				// A previous owner may already have installed temporary write guards.
+				if hasModifyFlag(oldCol) {
+					job.State = model.JobStateRollingback
+				} else {
+					job.State = model.JobStateCancelled
+				}
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(
+					"UNSET TIFLASH NGRAM_BLOOM before a type change that requires data checks, rebuilds the column or an index, or makes the column ineligible")
+			}
+			if args.Column.GetCollate() != oldCol.GetCollate() {
+				warnNgramBloomCollation(job, args.Column.Name.O, args.Column.GetCollate())
+			}
+			break
+		}
+	}
+
 	// Do some checks for all modify column types.
 	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
 	if err != nil {
@@ -310,8 +337,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
-	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
-		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
 	if !resolvedModifyType {
 		change, err := analyzeModifyColumn(tblInfo, oldCol, args.Column)
 		if err == nil && noReorg && !canResumeWithoutReorg(oldCol, args.ModifyColumnType, change) {

@@ -140,6 +140,9 @@ const (
 	// ActionRecalculateStorageClassInterval is reserved for storage class interval recalculation.
 	ActionRecalculateStorageClassInterval ActionType = 96
 
+	// ActionModifyTiFlashNgramBloom configures a column's TiFlash pack summaries.
+	ActionModifyTiFlashNgramBloom ActionType = 97
+
 	// range [200, 256) is reserved for a downstream fork
 )
 
@@ -176,6 +179,7 @@ var ActionMap = map[ActionType]string{
 	ActionLockTable:                             "lock table",
 	ActionUnlockTable:                           "unlock table",
 	ActionRepairTable:                           "repair table",
+	ActionModifyTiFlashNgramBloom:               "modify tiflash ngram bloom",
 	ActionSetTiFlashReplica:                     "set tiflash replica",
 	ActionUpdateTiFlashReplicaStatus:            "update tiflash replica status",
 	ActionAddPrimaryKey:                         "add primary key",

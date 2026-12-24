@@ -1555,6 +1555,15 @@ func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.J
 	tblInfo.Collate = toCollate
 
 	if needsOverwriteCols {
+		// CONVERT changes every character column to the same collation.
+		// One warning suffices even when several configured columns are affected.
+		for _, cfg := range tblInfo.TiFlashNgramBloom {
+			col := tblInfo.FindColumnByID(cfg.ColumnID)
+			if col != nil && field_types.HasCharset(&col.FieldType) && col.GetCollate() != toCollate {
+				warnNgramBloomCollation(job, col.Name.O, toCollate)
+				break
+			}
+		}
 		// update column charset.
 		for _, col := range tblInfo.Columns {
 			if field_types.HasCharset(&col.FieldType) {

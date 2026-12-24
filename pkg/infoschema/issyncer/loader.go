@@ -683,7 +683,7 @@ func shouldUseV2(enableV2 bool, old infoschema.InfoSchema, isSnapshot bool) (use
 
 func canSkipSchemaCheckerDDL(tp model.ActionType) bool {
 	switch tp {
-	case model.ActionUpdateTiFlashReplicaStatus, model.ActionSetTiFlashReplica:
+	case model.ActionUpdateTiFlashReplicaStatus, model.ActionSetTiFlashReplica, model.ActionModifyTiFlashNgramBloom:
 		return true
 	}
 	return false

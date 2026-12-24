@@ -582,6 +582,18 @@ func TestMeta(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, schemaDiff, readDiff)
 
+	// TiFlash reads the same SchemaDiff JSON directly from TiKV.
+	bloomDiff := &model.SchemaDiff{Version: 101, SchemaID: 5, TableID: 42, Type: model.ActionModifyTiFlashNgramBloom}
+	expected, err := json.Marshal(bloomDiff)
+	require.NoError(t, err)
+	require.NoError(t, m.SetSchemaDiff(bloomDiff))
+	data, err := kv.GetValue(t.Context(), txn, m.EncodeSchemaDiffKey(bloomDiff.Version))
+	require.NoError(t, err)
+	require.Equal(t, expected, data)
+	readDiff, err = m.GetSchemaDiff(bloomDiff.Version)
+	require.NoError(t, err)
+	require.Equal(t, bloomDiff, readDiff)
+
 	// Test for BDR role
 	role, err := m.GetBDRRole()
 	require.NoError(t, err)
@@ -1001,6 +1013,17 @@ func TestIsTableInfoMustLoad(t *testing.T) {
 	b, err = json.Marshal(tableInfo)
 	require.NoError(t, err)
 	require.True(t, meta.IsTableInfoMustLoad(b))
+
+	// Replica removal must not evict the independent pruning settings on full reload.
+	tableInfo.TiFlashReplica = nil
+	tableInfo.TiFlashNgramBloom = []model.TiFlashNgramBloomColumn{{ColumnID: 2, GramSize: 3}}
+	b, err = json.Marshal(tableInfo)
+	require.NoError(t, err)
+	require.True(t, meta.IsTableInfoMustLoad(b))
+	tableInfo.TiFlashNgramBloom = nil
+	b, err = json.Marshal(tableInfo)
+	require.NoError(t, err)
+	require.False(t, meta.IsTableInfoMustLoad(b))
 
 	tableInfo = &model.TableInfo{
 		PlacementPolicyRef: &model.PolicyRefInfo{ID: 1},

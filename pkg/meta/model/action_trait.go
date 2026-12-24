@@ -124,6 +124,7 @@ var actionTraits = [256]actionTrait{
 	ActionLockTable:                             activeActionTrait(reorgNever, rollbackAlways),
 	ActionUnlockTable:                           activeActionTrait(reorgNever, rollbackAlways),
 	ActionRepairTable:                           activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionModifyTiFlashNgramBloom:               activeActionTrait(reorgNever, rollbackAtStateNone),
 	ActionSetTiFlashReplica:                     activeActionTrait(reorgNever, rollbackAlways),
 	ActionUpdateTiFlashReplicaStatus:            activeActionTrait(reorgNever, rollbackAlways),
 	ActionAddPrimaryKey:                         activeActionTrait(reorgAlways, rollbackAlways),

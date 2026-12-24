@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/docker/go-units"
 	"github.com/gogo/protobuf/proto"
@@ -22,16 +23,23 @@ import (
 	"github.com/pingcap/tidb/br/pkg/metautil"
 	"github.com/pingcap/tidb/br/pkg/mock"
 	"github.com/pingcap/tidb/br/pkg/repo"
+	snapclient "github.com/pingcap/tidb/br/pkg/restore/snap_client"
 	"github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/br/pkg/restore/tiflashrec"
 	"github.com/pingcap/tidb/br/pkg/stream"
 	"github.com/pingcap/tidb/br/pkg/task"
 	"github.com/pingcap/tidb/br/pkg/utiltest"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
 	"github.com/stretchr/testify/assert"
@@ -41,6 +49,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc/keepalive"
 )
 
 const pb uint64 = units.PB
@@ -314,6 +323,154 @@ func TestCheckNewCollationEnable(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.Equal(t, ca.newCollationEnableInCluster == "True", enabled)
+	}
+}
+
+func TestTiFlashNgramBloomIncrementalRestore(t *testing.T) {
+	ctx := t.Context()
+	t.Cleanup(config.RestoreFunc())
+	lease := vardef.GetSchemaLease()
+	t.Cleanup(func() { vardef.SetSchemaLease(lease) })
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (id int, s text)")
+	sc, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	table := func() *model.TableInfo {
+		t.Helper()
+		tbl, err := dom.InfoSchema().TableByName(ctx, sc.Name, ast.NewCIStr("t"))
+		require.NoError(t, err)
+		return tbl.Meta()
+	}
+	history := func(n int) []*model.Job {
+		t.Helper()
+		jobs, err := ddl.GetLastNHistoryDDLJobs(meta.NewReader(store.GetSnapshot(kv.MaxVersion)), n)
+		require.NoError(t, err)
+		jobs = task.FilterDDLJobs(jobs, []*metautil.Table{{DB: sc, Info: table()}})
+		require.Len(t, jobs, n)
+		return task.FilterDDLJobByRules(jobs, task.DDLJobBlockListRule)
+	}
+	// Capture real incremental jobs before recreating the target with different IDs and offsets.
+	increment := func(stmts ...string) []*model.Job {
+		t.Helper()
+		for _, stmt := range stmts {
+			tk.MustExec("alter table test.t " + stmt)
+		}
+		return history(len(stmts))
+	}
+	const set = "set tiflash ngram_bloom on column s gram_size "
+	first := increment("set tiflash replica 1", set+"3")
+	require.Len(t, first, 1)
+	require.Equal(t, model.ActionModifyTiFlashNgramBloom, first[0].Type)
+	require.Equal(t, "alter table test.t "+set+"3", first[0].Query)
+	change := increment(set+"2", "rename column s to renamed")
+	remove := increment("unset tiflash ngram_bloom on column renamed", "modify renamed int")
+	replace := increment("drop column renamed", "add column s text", set+"3", "drop column s", "add column s text")
+
+	client := snapclient.NewRestoreClient(nil, nil, nil, keepalive.ClientParameters{})
+	require.NoError(t, client.InitConnections(gluetidb.New(), store))
+	defer client.Close()
+	const configs = "select column_name,gram_size from information_schema.tiflash_ngram_bloom where table_schema='test' and table_name='t'"
+	for _, replica := range []bool{false, true} {
+		tk.MustExec("drop table test.t")
+		tk.MustExec("create table test.t (s text, id int)")
+		target := table()
+		require.NotEqual(t, first[0].TableID, target.ID)
+		require.NotEqual(t, first[0].BinlogInfo.TableInfo.Columns[1].ID, target.Columns[0].ID)
+		if replica {
+			tk.MustExec("alter table test.t set tiflash replica 1")
+		}
+		require.NoError(t, client.ExecDDLs(ctx, first))
+		v := dom.InfoSchema().SchemaMetaVersion()
+		require.NoError(t, client.ExecDDLs(ctx, first))
+		require.Equal(t, v+1, dom.InfoSchema().SchemaMetaVersion())
+		require.Equal(t, []model.TiFlashNgramBloomColumn{{ColumnID: target.Columns[0].ID, GramSize: 3}}, table().TiFlashNgramBloom)
+		tk.MustQuery(configs).Check(testkit.Rows("s 3"))
+		if !replica {
+			require.Nil(t, table().TiFlashReplica)
+			tk.MustContainErrMsg("alter table test.t "+set+"2", "TiFlash replica")
+		}
+		require.NoError(t, client.ExecDDLs(ctx, change))
+		tk.MustQuery(configs).Check(testkit.Rows("renamed 2"))
+		require.Equal(t, []model.TiFlashNgramBloomColumn{{ColumnID: target.Columns[0].ID, GramSize: 2}}, table().TiFlashNgramBloom)
+		require.NoError(t, client.ExecDDLs(ctx, remove))
+		require.Empty(t, table().TiFlashNgramBloom)
+		require.Equal(t, mysql.TypeLong, table().Columns[0].GetType())
+		require.NoError(t, client.ExecDDLs(ctx, replace))
+		require.NotEqual(t, target.Columns[0].ID, table().Columns[1].ID)
+		require.Empty(t, table().TiFlashNgramBloom)
+		tk.MustQuery(configs).Check(testkit.Rows())
+		require.Equal(t, replica, table().TiFlashReplica != nil)
+	}
+
+	// Hold RENAME until the second session has resolved s to its original ID
+	// and submitted its job. BR must replay the owner's effective column name.
+	for _, tc := range []struct {
+		name, stmt string
+		want       [][]any
+	}{
+		{"SET", set + "3", testkit.Rows("n`ew% 3")},
+		{"UNSET", `unset tiflash ngram_bloom on column "s"`, testkit.Rows()},
+	} {
+		t.Run(tc.name+"AfterRename", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			other := testkit.NewTestKit(t, store)
+			other.MustExec("set session sql_mode='ANSI_QUOTES'")
+			reset := func() {
+				tk.MustExec("drop table test.t")
+				tk.MustExec("create table test.t (id int, s text)")
+				tk.MustExec("alter table test.t set tiflash replica 1")
+				tk.MustExec("alter table test.t " + set + "2")
+			}
+			reset()
+			const hold = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+			const submitted = "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted"
+			gate, release := context.WithTimeout(t.Context(), 20*time.Second)
+			defer release()
+			queued := make(chan struct{}, 2)
+			testfailpoint.EnableCall(t, hold, func(job *model.Job) {
+				if job.Type == model.ActionModifyColumn {
+					<-gate.Done()
+				}
+			})
+			testfailpoint.EnableCall(t, submitted, func() { queued <- struct{}{} })
+			done := make(chan error, 2)
+			enqueue := func(session *testkit.TestKit, stmt string) {
+				t.Helper()
+				go func() { done <- session.ExecToErr("alter table test.t " + stmt) }()
+				select {
+				case <-queued:
+				case err := <-done:
+					t.Fatalf("%s finished before both jobs were queued: %v", stmt, err)
+				case <-gate.Done():
+					t.Fatalf("timed out submitting %s", stmt)
+				}
+			}
+			const column = "`n``ew%`"
+			enqueue(tk, "rename column s to "+column)
+			enqueue(other, tc.stmt)
+			release()
+			require.NoError(t, <-done)
+			require.NoError(t, <-done)
+			testfailpoint.Disable(t, submitted)
+			testfailpoint.Disable(t, hold)
+			tk.MustQuery(configs).Check(tc.want)
+			jobs := history(2)
+			require.Len(t, jobs, 2)
+			bloom := jobs[0] // FilterDDLJobs returns the newest job first.
+			require.Equal(t, model.ActionModifyTiFlashNgramBloom, bloom.Type)
+			require.Equal(t, model.ActionModifyColumn, jobs[1].Type)
+			assert.Contains(t, bloom.Query, column)
+
+			reset()
+			require.NoError(t, client.ExecDDLs(ctx, jobs))
+			tk.MustQuery(configs).Check(tc.want)
+			// A retry must leave a replacement column with the old name alone.
+			tk.MustExec("alter table test.t add column s text")
+			tk.MustExec("alter table test.t " + set + "2")
+			require.NoError(t, client.ExecDDLs(ctx, []*model.Job{bloom}))
+			tk.MustQuery(configs + " order by column_name").Check(append(tc.want, []any{"s", "2"}))
+		})
 	}
 }
 

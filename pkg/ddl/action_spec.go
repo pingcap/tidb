@@ -292,6 +292,11 @@ func buildActionSpecs() *[256]actionSpec {
 			cancelStep: cancelAtStateNone,
 			needGC:     noGC,
 		},
+		model.ActionModifyTiFlashNgramBloom: {
+			runStep:    statelessStep(onModifyTiFlashNgramBloom),
+			cancelStep: cancelAtStateNone,
+			needGC:     noGC,
+		},
 		model.ActionSetTiFlashReplica: {
 			runStep:    (*worker).onSetTableFlashReplica,
 			cancelStep: cancelDirectly,

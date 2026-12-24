@@ -224,6 +224,15 @@ select @@global.tiflash_fastscan;
 set global tiflash_fastscan=default;
 set @@tiflash_fastscan=default;
 
+# TestTiFlashNgramBloomSwitch
+select @@global.tidb_enable_tiflash_ngram_bloom, @@session.tidb_enable_tiflash_ngram_bloom;
+set @@session.tidb_enable_tiflash_ngram_bloom=off;
+select /*+ set_var(tidb_enable_tiflash_ngram_bloom=on) */ @@session.tidb_enable_tiflash_ngram_bloom;
+-- error 1231
+set @@session.tidb_enable_tiflash_ngram_bloom=2;
+select @@global.tidb_enable_tiflash_ngram_bloom, @@session.tidb_enable_tiflash_ngram_bloom;
+set @@session.tidb_enable_tiflash_ngram_bloom=default;
+
 # TestSetPlanCacheMemoryMonitor
 select @@session.tidb_enable_prepared_plan_cache_memory_monitor;
 select @@global.tidb_enable_prepared_plan_cache_memory_monitor;
