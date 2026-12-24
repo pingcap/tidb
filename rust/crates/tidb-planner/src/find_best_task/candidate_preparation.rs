@@ -20,11 +20,15 @@ use tidb_planner_util::path::AccessPath;
 use tidb_planner_core_operator_logicalop::{data_source::index_path_is_single_scan, DataSource};
 use tidb_planner_property::{PhysicalProperty, TaskType};
 
+/// The paths a data source costs, in place: few tables have more than a
+/// handful of indexes.
+pub(super) type CostedPaths<'a> = smallvec::SmallVec<[&'a AccessPath; 8]>;
+
 pub(super) struct PreparedOrdinaryPaths<'a> {
-    pub paths: Vec<&'a AccessPath>,
+    pub paths: CostedPaths<'a>,
     /// Per path, in `paths` order: Go `skylinePruning`'s preferRange inputs,
     /// `(is a preferred range scan, is kept regardless)`.
-    pub range_flags: Vec<(bool, bool)>,
+    pub range_flags: smallvec::SmallVec<[(bool, bool); 8]>,
     pub idx_missing_stats: bool,
     /// Go `skylinePruning`'s early answer: a path whose ranges are empty is
     /// the only candidate, whatever came before it.
@@ -58,8 +62,8 @@ pub(super) fn prepare_ordinary_paths<'a>(
         // return a TableDual".
         if path.ranges.is_empty() {
             return Some(PreparedOrdinaryPaths {
-                paths: vec![path],
-                range_flags: vec![(false, false)],
+                paths: smallvec::smallvec![path],
+                range_flags: smallvec::smallvec![(false, false)],
                 idx_missing_stats: false,
                 empty_range: true,
             });

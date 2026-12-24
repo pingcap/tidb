@@ -4026,7 +4026,9 @@ fn find_best_task_4_logical_data_source_paths(
             // Go `skylinePruning`: a skip-scan request keeps the matching paths.
             && (skip_scan_ndv.is_none() || super::skip_scan::matches_skip_scan_path(ds, path, prop))
     };
-    let mut ordinary_paths: Vec<_> = if for_update_filter {
+    // Declared first: `ordinary_paths` borrows from it.
+    let pruned_paths;
+    let mut ordinary_paths: super::candidate_preparation::CostedPaths<'_> = if for_update_filter {
         possible_paths.into_iter().filter(ordinary).collect()
     } else {
         ds.possible_paths_or_all_iter().filter(ordinary).collect()
@@ -4058,7 +4060,6 @@ fn find_best_task_4_logical_data_source_paths(
     let mut empty_range = false;
     // Go `appendPrunedRangeCandidates` (1c0793ea576): the skyline survivors'
     // shorter-prefix alternatives follow them.
-    let pruned_paths;
     if let Some(preparation) = preparation {
         ordinary_paths = preparation.paths;
         empty_range = preparation.empty_range;
@@ -4077,7 +4078,7 @@ fn find_best_task_4_logical_data_source_paths(
         partial_order.map_or(false, |info| info.all_same_order().1)
     };
     let mut best = Task::invalid_task();
-    let mut ordinary_candidates = Vec::new();
+    let mut ordinary_candidates = smallvec::SmallVec::<[Task; 4]>::new();
     // Go `getBestIndexJoinInnerTaskByProp`: an index-join probe prices only
     // the path its rules choose -- the common handle path or the integer
     // handle for a table-range probe, the `indexJoinPathCompare` winner of

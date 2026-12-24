@@ -281,7 +281,7 @@ pub fn required_table_privileges(
 
 /// The static privileges a `mysql.PrivilegeType` mask names; any one of them
 /// grants the visit, as `RequestVerification` asks `priv & mask > 0`.
-pub fn global_privileges_of(privilege: tidb_mysql::PrivilegeType) -> Vec<PrivilegeType> {
+pub fn global_privileges_of(privilege: tidb_mysql::PrivilegeType) -> smallvec::SmallVec<[PrivilegeType; 4]> {
     tidb_mysql::ALL_GLOBAL_PRIVS
         .iter()
         .copied()

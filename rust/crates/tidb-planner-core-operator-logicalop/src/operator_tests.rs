@@ -133,7 +133,7 @@ fn agg(name: &str, args: Vec<Expression>) -> AggFuncDesc {
 fn get_used_list_marks_only_referenced_columns() {
     let output = schema(&[1, 2, 3]);
     let used = schema_producer::get_used_list(&[column(3), column(1)], &output);
-    assert_eq!(used, vec![true, false, true]);
+    assert_eq!(used.as_slice(), [true, false, true]);
 }
 
 /// Go 93855ad9651: from `usedListSetThreshold` (32) used columns,
@@ -146,7 +146,7 @@ fn get_used_list_over_a_wide_used_set_matches_the_scan() {
     let used_cols: Vec<_> = (1..=80).filter(|id| id % 2 == 0).map(column).collect();
     assert!(used_cols.len() >= 32);
     let used = schema_producer::get_used_list(&used_cols, &output);
-    assert_eq!(used, ids.iter().map(|id| id % 2 == 0).collect::<Vec<_>>());
+    assert_eq!(used.to_vec(), ids.iter().map(|id| id % 2 == 0).collect::<Vec<_>>());
 }
 
 /// Go `LogicalSchemaProducer.Schema()` (`logical_schema_producer.go:80`).
