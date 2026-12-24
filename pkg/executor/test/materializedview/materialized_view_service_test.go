@@ -36,6 +36,7 @@ import (
 func TestMaterializedViewServiceAutomaticMaintenance(t *testing.T) {
 	t.Run("refresh_and_purge", testMaterializedViewServiceAutomaticRefreshAndPurge)
 	t.Run("repair_missing_next", testMaterializedViewServiceRepairMissingNext)
+	t.Run("terminal_next", testMaterializedViewServiceTerminalNext)
 	t.Run("mlog_analyze", testMaterializedViewServiceMLogAnalyze)
 }
 
@@ -51,6 +52,7 @@ func testMaterializedViewServiceRepairMissingNext(t *testing.T) {
 	const purge = "select NEXT_PURGE_UNIX_SECONDS from mysql.tidb_mlog_purge_info"
 	const refresh = "select NEXT_REFRESH_UNIX_SECONDS from mysql.tidb_mview_refresh_info"
 	wantPurge := tk.MustQuery(purge).Rows()
+	require.NotEqual(t, testkit.Rows("<nil>"), wantPurge)
 	tk.MustExec("update mysql.tidb_mlog_purge_info set NEXT_PURGE_UNIX_SECONDS=NULL")
 	tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=NULL")
 
@@ -58,20 +60,51 @@ func testMaterializedViewServiceRepairMissingNext(t *testing.T) {
 	locker := newMViewTestKit(t, store)
 	locker.MustExec("begin pessimistic")
 	locker.MustQuery(purge + " for update").Check(testkit.Rows("<nil>"))
+	require.NoError(t, dom.GetMVService().SetFetchInterval(time.Second))
 	require.NoError(t, dom.StartMVService())
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		rows := tk.MustQuery("select NEXT_REFRESH_UNIX_SECONDS - unix_timestamp() between 3500 and 3600 from mysql.tidb_mview_refresh_info").Rows()
 		assert.Equal(c, [][]any{{"1"}}, rows)
 	}, 10*time.Second, 100*time.Millisecond)
 
-	// Retry on reload, preserving both START WITH and an already populated NEXT.
+	// Unlocking the row sends no DDL notification. The next periodic reload
+	// must restore START WITH and preserve the already populated refresh time.
 	tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=4102444800")
 	locker.MustExec("rollback")
-	dom.GetMVService().NotifyDDLChange()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, wantPurge, tk.MustQuery(purge).Rows())
 	}, 10*time.Second, 100*time.Millisecond)
 	tk.MustQuery(refresh).Check(testkit.Rows("4102444800"))
+}
+
+func testMaterializedViewServiceTerminalNext(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set global tidb_mview_task_max=4")
+	tk.MustExec("set global tidb_mview_task_threshold_cpu=0")
+	tk.MustExec("set global tidb_mview_task_threshold_memory=0")
+	tk.MustExec("create table t (a int not null)")
+	tk.MustExec("create materialized view log on t (a) purge start with date_add(now(), interval 1 hour) next cast(null as datetime)")
+	tk.MustExec("create materialized view mv (a, cnt) refresh fast start with date_add(now(), interval 1 hour) next cast(null as datetime) as select a, count(*) from t group by a")
+
+	// Make both initial runs due immediately. Only the automatic runs should clear their times.
+	const schedules = "select NEXT_REFRESH_UNIX_SECONDS, NEXT_PURGE_UNIX_SECONDS from mysql.tidb_mview_refresh_info cross join mysql.tidb_mlog_purge_info"
+	tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=0")
+	tk.MustExec("update mysql.tidb_mlog_purge_info set NEXT_PURGE_UNIX_SECONDS=0")
+	require.NoError(t, dom.GetMVService().SetFetchInterval(time.Second))
+	require.NoError(t, dom.StartMVService())
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, testkit.Rows("<nil> <nil>"), tk.MustQuery(schedules).Rows())
+	}, 10*time.Second, 100*time.Millisecond)
+
+	// The counter increments before the fetch. By the next tick a full reload has completed.
+	fetches := metrics.MVServiceRunEventCounterVec.WithLabelValues("service", "fetch_meta_by_interval")
+	before := testutil.ToFloat64(fetches)
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(fetches) >= before+2
+	}, 10*time.Second, 100*time.Millisecond)
+	tk.MustQuery(schedules).Check(testkit.Rows("<nil> <nil>"))
 }
 
 func testMaterializedViewServiceAutomaticRefreshAndPurge(t *testing.T) {

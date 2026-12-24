@@ -759,6 +759,19 @@ func TestPurgeMVLogSkipWhenAutoPurge(t *testing.T) {
 	}
 }
 
+func TestWithLockedMVScheduleRollbackAfterCancellation(t *testing.T) {
+	se := newRecordingSessionContext()
+	se.restrictedRows[testSQLLockMVNextTime] = []chunk.Row{chunk.MutRowFromValues(int64(1)).ToRow()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _, err := withLockedMVSchedule(ctx, se, 101, testSQLLockMVNextTime, func(chunk.Row) (time.Time, error) {
+		cancel()
+		return time.Time{}, ctx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []string{"BEGIN PESSIMISTIC", "ROLLBACK"}, se.executedSQL)
+}
+
 func TestServerHelperTryBackoffRefreshManualCancel(t *testing.T) {
 	t.Run("applied", func(t *testing.T) {
 		se := newRecordingSessionContext()

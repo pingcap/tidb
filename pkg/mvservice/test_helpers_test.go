@@ -180,7 +180,11 @@ func (s *recordingSessionContext) GetRestrictedSQLExecutor() sqlexec.RestrictedS
 	return s
 }
 
-func (s *recordingSessionContext) ExecuteInternal(_ context.Context, sql string, _ ...any) (sqlexec.RecordSet, error) {
+func (s *recordingSessionContext) ExecuteInternal(ctx context.Context, sql string, _ ...any) (sqlexec.RecordSet, error) {
+	// Match session.ExecuteStmt, which rejects canceled contexts before executing SQL.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.executedSQL = append(s.executedSQL, sql)
 	if err, ok := s.execErrs[sql]; ok {
 		return nil, err
