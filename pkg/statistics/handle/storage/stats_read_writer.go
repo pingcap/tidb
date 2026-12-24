@@ -49,6 +49,61 @@ type StatsCache interface {
 	statstypes.StatsCacheLoader
 }
 
+// AnalyzeStorage reads and saves the stats of ANALYZE in the storage, for a session that has no
+// stats cache.
+type AnalyzeStorage struct {
+	*statsMetaReader
+	*statsSaver
+}
+
+// NewAnalyzeStorage creates an AnalyzeStorage that runs its SQL in the sessions of pool.
+func NewAnalyzeStorage(pool util.SessionPool, lease util.LeaseGetter) *AnalyzeStorage {
+	return &AnalyzeStorage{
+		statsMetaReader: newStatsMetaReader(pool),
+		statsSaver:      newStatsSaver(pool, lease),
+	}
+}
+
+// GetPhysicalTableStats implements types.PhysicalTableStatsGetter. It returns pseudo stats when the
+// storage has none, like handle.Handle, and when the read fails, as the interface has no error.
+func (s *AnalyzeStorage) GetPhysicalTableStats(physicalTableID int64, tblInfo *model.TableInfo) *statistics.Table {
+	var tbl *statistics.Table
+	err := util.CallWithSCtx(s.statsSaver.pool.SPool(), func(sctx sessionctx.Context) error {
+		var err error
+		tbl, err = TableStatsFromStorage(sctx, 0, tblInfo, physicalTableID, false, s.statsSaver.lease.Lease(), nil)
+		return err
+	}, util.FlagWrapTxn)
+	if err != nil {
+		statslogutil.StatsLogger().Warn("failed to read table stats", zap.Int64("physicalID", physicalTableID), zap.Error(err))
+	}
+	if tbl == nil {
+		tbl = statistics.PseudoTable(tblInfo, false, true)
+		tbl.PhysicalID = physicalTableID
+	}
+	return tbl
+}
+
+// AnalyzeVersionMatches implements types.AnalyzeVersionChecker. It reads all the versions in two
+// queries: GetPhysicalTableStats runs two or more queries for each ID. A failed read is an error, because
+// a false match can keep stats of another version in the partitions or columns that ANALYZE skips.
+func (s *AnalyzeStorage) AnalyzeVersionMatches(physicalIDs statstypes.PhysicalIDsOfTable, requestedVersion int) (bool, error) {
+	var versions map[int64]int64
+	err := util.CallWithSCtx(s.statsSaver.pool.SPool(), func(sctx sessionctx.Context) error {
+		var err error
+		versions, err = AnalyzedStatsVersions(sctx, physicalIDs)
+		return err
+	}, util.FlagWrapTxn)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	for _, physicalID := range physicalIDs {
+		if version, ok := versions[physicalID]; ok && version != int64(requestedVersion) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // statsSaver saves analyze results and the stats of columns and indexes in the sessions of a
 // pool. The lease tells when a save is so slow that other TiDB nodes can miss it.
 type statsSaver struct {

@@ -29,9 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
-	"github.com/pingcap/tidb/pkg/util/intest"
 	"go.uber.org/zap"
 )
 
@@ -106,19 +104,6 @@ func discardRevertibleSubJobFailure(
 			preserveRetryableSubJobProgress(restored, subIdx, prevSnapshotVer, postSubSnapshot, res.err)
 		}
 		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil {
-			if subIdx < len(restored.MultiSchemaInfo.SubJobs) {
-				dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
-				if postSubSnapshot.State == model.JobStateCancelled ||
-					(postSubSnapshot.State == model.JobStateRollingback && dstSub.SchemaState != model.StateNone) {
-					// Keep Rollingback when the failed sub-job already published
-					// non-public metadata in an earlier step (e.g. ActionAddForeignKey
-					// in StateWriteOnly, whose cancel handler rolls forward instead of
-					// dropping the FK). Sub-jobs still at StateNone fall through to
-					// Cancelling so convertJob2RollbackJob can cancel them directly
-					// without publishing a no-op rollback schema version.
-					dstSub.State = postSubSnapshot.State
-				}
-			}
 			handleRevertibleException(restored, &model.SubJob{State: postSubSnapshot.State}, failedSubErr)
 		}
 	})
@@ -473,12 +458,7 @@ func handleRollbackException(runJobErr error, proxyJobErr *terror.Error) error {
 	return nil
 }
 
-func appendToSubJobs(m *model.MultiSchemaInfo, jobW *JobWrapper) error {
-	err := fillMultiSchemaInfo(m, jobW)
-	if err != nil {
-		return err
-	}
-	m.InvolvingSchemaInfo = appendInvolvingSchemaInfo(m.InvolvingSchemaInfo, jobW.Job.InvolvingSchemaInfo...)
+func collectSubJob(m *model.MultiSchemaInfo, jobW *JobWrapper) {
 	var reorgTp model.ReorgType
 	if jobW.ReorgMeta != nil {
 		reorgTp = jobW.ReorgMeta.ReorgTp
@@ -494,7 +474,6 @@ func appendToSubJobs(m *model.MultiSchemaInfo, jobW *JobWrapper) error {
 		ReorgTp:             reorgTp,
 		InvolvingSchemaInfo: jobW.Job.InvolvingSchemaInfo,
 	})
-	return nil
 }
 
 func appendInvolvingSchemaInfo(dst []model.InvolvingSchemaInfo, src ...model.InvolvingSchemaInfo) []model.InvolvingSchemaInfo {
@@ -520,132 +499,6 @@ func appendInvolvingSchemaInfo(dst []model.InvolvingSchemaInfo, src ...model.Inv
 	return dst
 }
 
-func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
-	switch job.Type {
-	case model.ActionAddColumn:
-		args := job.JobArgs.(*model.TableColumnArgs)
-		col, pos := args.Col, args.Pos
-		info.AddColumns = append(info.AddColumns, col.Name)
-		for colName := range col.Dependences {
-			info.RelativeColumns = append(info.RelativeColumns, ast.CIStr{L: colName, O: colName})
-		}
-		if pos != nil && pos.Tp == ast.ColumnPositionAfter {
-			info.PositionColumns = append(info.PositionColumns, pos.RelativeColumn.Name)
-		}
-	case model.ActionDropColumn:
-		colName := job.JobArgs.(*model.TableColumnArgs).Col.Name
-		info.DropColumns = append(info.DropColumns, colName)
-	case model.ActionDropIndex, model.ActionDropPrimaryKey:
-		args := job.JobArgs.(*model.ModifyIndexArgs)
-		info.DropIndexes = append(info.DropIndexes, args.IndexArgs[0].IndexName)
-	case model.ActionAddIndex, model.ActionAddPrimaryKey:
-		args := job.JobArgs.(*model.ModifyIndexArgs)
-		// This job has not been merged, len(args) should be one.
-		intest.Assert(len(args.IndexArgs) == 1, "len(args.IndexArgs) != 1")
-		indexArg := args.IndexArgs[0]
-		info.AddIndexes = append(info.AddIndexes, indexArg.IndexName)
-		for _, indexPartSpecification := range indexArg.IndexPartSpecifications {
-			info.RelativeColumns = append(info.RelativeColumns, indexPartSpecification.Column.Name)
-		}
-		for _, c := range indexArg.HiddenCols {
-			for depColName := range c.Dependences {
-				info.RelativeColumns = append(info.RelativeColumns, ast.NewCIStr(depColName))
-			}
-		}
-	case model.ActionRenameIndex:
-		args := job.JobArgs.(*model.ModifyIndexArgs)
-		from, to := args.GetRenameIndexes()
-		info.AddIndexes = append(info.AddIndexes, from)
-		info.DropIndexes = append(info.DropIndexes, to)
-	case model.ActionModifyColumn:
-		args := job.JobArgs.(*model.ModifyColumnArgs)
-		newCol, oldColName, pos := args.Column, args.OldColumnName, args.Position
-		if newCol.Name.L != oldColName.L {
-			info.AddColumns = append(info.AddColumns, newCol.Name)
-			info.DropColumns = append(info.DropColumns, oldColName)
-		} else {
-			info.ModifyColumns = append(info.ModifyColumns, newCol.Name)
-		}
-		if pos != nil && pos.Tp == ast.ColumnPositionAfter {
-			info.PositionColumns = append(info.PositionColumns, pos.RelativeColumn.Name)
-		}
-	case model.ActionSetDefaultValue:
-		args := job.JobArgs.(*model.SetDefaultValueArgs)
-		col := args.Col
-		info.ModifyColumns = append(info.ModifyColumns, col.Name)
-	case model.ActionAlterIndexVisibility:
-		idxName := job.JobArgs.(*model.AlterIndexVisibilityArgs).IndexName
-		info.AlterIndexes = append(info.AlterIndexes, idxName)
-	case model.ActionRebaseAutoID, model.ActionModifyTableComment, model.ActionModifyTableCharsetAndCollate, model.ActionModifyEngineAttribute:
-	case model.ActionAddForeignKey:
-		fkInfo := job.JobArgs.(*model.AddForeignKeyArgs).FkInfo
-		info.AddForeignKeys = append(info.AddForeignKeys, model.AddForeignKeyInfo{
-			Name: fkInfo.Name,
-			Cols: fkInfo.Cols,
-		})
-	case model.ActionDropForeignKey:
-		// there is nothing to verify for `DROP FOREIGN KEY`
-	default:
-		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(job.Type.String())
-	}
-	return nil
-}
-
-func checkOperateSameColAndIdx(info *model.MultiSchemaInfo) error {
-	modifyCols := make(map[string]struct{})
-	modifyIdx := make(map[string]struct{})
-
-	checkColumns := func(colNames []ast.CIStr, addToModifyCols bool) error {
-		for _, colName := range colNames {
-			name := colName.L
-			if _, ok := modifyCols[name]; ok {
-				return dbterror.ErrOperateSameColumn.GenWithStackByArgs(name)
-			}
-			if addToModifyCols {
-				modifyCols[name] = struct{}{}
-			}
-		}
-		return nil
-	}
-
-	checkIndexes := func(idxNames []ast.CIStr, addToModifyIdx bool) error {
-		for _, idxName := range idxNames {
-			name := idxName.L
-			if _, ok := modifyIdx[name]; ok {
-				return dbterror.ErrOperateSameIndex.GenWithStackByArgs(name)
-			}
-			if addToModifyIdx {
-				modifyIdx[name] = struct{}{}
-			}
-		}
-		return nil
-	}
-
-	if err := checkColumns(info.AddColumns, true); err != nil {
-		return err
-	}
-	if err := checkColumns(info.DropColumns, true); err != nil {
-		return err
-	}
-	if err := checkColumns(info.PositionColumns, false); err != nil {
-		return err
-	}
-	if err := checkColumns(info.ModifyColumns, true); err != nil {
-		return err
-	}
-	if err := checkColumns(info.RelativeColumns, false); err != nil {
-		return err
-	}
-
-	if err := checkIndexes(info.AddIndexes, true); err != nil {
-		return err
-	}
-	if err := checkIndexes(info.DropIndexes, true); err != nil {
-		return err
-	}
-	return checkIndexes(info.AlterIndexes, true)
-}
-
 func mergeAddIndex(info *model.MultiSchemaInfo) {
 	var mergedSubJob *model.SubJob
 	var mergeCnt int
@@ -668,21 +521,25 @@ func mergeAddIndex(info *model.MultiSchemaInfo) {
 		return
 	}
 
-	newSubJobs := make([]*model.SubJob, 0, len(info.SubJobs))
-	newAddIndexesArgs := &model.ModifyIndexArgs{OpType: model.OpAddIndex}
-
+	newSubJobs := make([]*model.SubJob, 0, len(info.SubJobs)-mergeCnt+1)
+	args := &model.ModifyIndexArgs{OpType: model.OpAddIndex}
+	mergedSubJob.JobArgs = args
 	for _, subJob := range info.SubJobs {
 		if subJob.Type == model.ActionAddIndex {
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			newAddIndexesArgs.IndexArgs = append(newAddIndexesArgs.IndexArgs, args.IndexArgs...)
-		} else {
-			newSubJobs = append(newSubJobs, subJob)
+			args.IndexArgs = append(args.IndexArgs, subJob.JobArgs.(*model.ModifyIndexArgs).IndexArgs...)
+			mergeCnt--
+			continue
 		}
+		// Keep the merged index last unless a dependent rename must follow it.
+		if mergeCnt == 0 && subJob.Type == model.ActionModifyColumn && mergedSubJob != nil {
+			newSubJobs = append(newSubJobs, mergedSubJob)
+			mergedSubJob = nil
+		}
+		newSubJobs = append(newSubJobs, subJob)
 	}
-
-	// place the merged add index job at the end of the sub-jobs.
-	mergedSubJob.JobArgs = newAddIndexesArgs
-	newSubJobs = append(newSubJobs, mergedSubJob)
+	if mergedSubJob != nil {
+		newSubJobs = append(newSubJobs, mergedSubJob)
+	}
 	info.SubJobs = newSubJobs
 }
 
@@ -716,97 +573,13 @@ func checkNeedAnalyze(job *model.Job, tblInfo *model.TableInfo) bool {
 	return false
 }
 
-func checkOperateDropIndexUseByForeignKey(info *model.MultiSchemaInfo, t table.Table) error {
-	var remainIndexes, droppingIndexes []*model.IndexInfo
-	tbInfo := t.Meta()
-	for _, idx := range tbInfo.Indices {
-		dropping := false
-		for _, name := range info.DropIndexes {
-			if name.L == idx.Name.L {
-				dropping = true
-				break
-			}
-		}
-		if dropping {
-			droppingIndexes = append(droppingIndexes, idx)
-		} else {
-			remainIndexes = append(remainIndexes, idx)
-		}
-	}
-
-	for _, fk := range info.AddForeignKeys {
-		if droppingIdx := model.FindIndexByColumnsForForeignKey(tbInfo, droppingIndexes, fk.Cols...); droppingIdx != nil && model.FindIndexByColumnsForForeignKey(tbInfo, remainIndexes, fk.Cols...) == nil {
-			return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(droppingIdx.Name)
-		}
-	}
-	return nil
-}
-
-func buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints(baseTableInfo *model.TableInfo, info *model.MultiSchemaInfo) *model.TableInfo {
-	effectiveBaseTableInfo := baseTableInfo.Clone()
-	for _, subJob := range info.SubJobs {
-		switch subJob.Type {
-		case model.ActionAddIndex, model.ActionAddPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			for _, idxArg := range args.IndexArgs {
-				idxInfo := &model.IndexInfo{Name: idxArg.IndexName, State: model.StatePublic}
-				if idxArg.IndexOption != nil && idxArg.IndexOption.Visibility == ast.IndexVisibilityInvisible {
-					idxInfo.Invisible = true
-				}
-				for _, spec := range idxArg.IndexPartSpecifications {
-					if spec == nil || spec.Column == nil || spec.Expr != nil {
-						idxInfo = nil
-						break
-					}
-					colInfo := model.FindColumnInfo(effectiveBaseTableInfo.Columns, spec.Column.Name.L)
-					if colInfo == nil {
-						idxInfo = nil
-						break
-					}
-					idxInfo.Columns = append(idxInfo.Columns, &model.IndexColumn{Name: spec.Column.Name, Offset: colInfo.Offset, Length: spec.Length})
-				}
-				if idxInfo != nil {
-					effectiveBaseTableInfo.Indices = append(effectiveBaseTableInfo.Indices, idxInfo)
-				}
-			}
-		case model.ActionDropIndex, model.ActionDropPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			for _, idxArg := range args.IndexArgs {
-				filtered := effectiveBaseTableInfo.Indices[:0]
-				for _, idx := range effectiveBaseTableInfo.Indices {
-					if idx.Name.L != idxArg.IndexName.L {
-						filtered = append(filtered, idx)
-					}
-				}
-				effectiveBaseTableInfo.Indices = filtered
-			}
-			if subJob.Type == model.ActionDropPrimaryKey {
-				effectiveBaseTableInfo.PKIsHandle = false
-			}
-		case model.ActionRenameIndex:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			from, to := args.GetRenameIndexes()
-			if idxInfo := effectiveBaseTableInfo.FindIndexByName(from.L); idxInfo != nil {
-				idxInfo.Name = to
-			}
-		case model.ActionAlterIndexVisibility:
-			args := subJob.JobArgs.(*model.AlterIndexVisibilityArgs)
-			if idxInfo := effectiveBaseTableInfo.FindIndexByName(args.IndexName.L); idxInfo != nil {
-				idxInfo.Invisible = args.Invisible
-			}
-		}
-	}
-	return effectiveBaseTableInfo
-}
-
-func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
+func checkMViewMinMaxIndexes(
 	is infoschema.InfoSchema,
 	sctx sessionctx.Context,
 	schemaName ast.CIStr,
-	t table.Table,
+	baseTableInfo, effectiveBaseTableInfo *model.TableInfo,
 	info *model.MultiSchemaInfo,
 ) error {
-	baseTableInfo := t.Meta()
 	if baseTableInfo.MaterializedViewBase == nil || len(baseTableInfo.MaterializedViewBase.MViewIDs) == 0 {
 		return nil
 	}
@@ -829,7 +602,6 @@ func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
 		return nil
 	}
 
-	effectiveBaseTableInfo := buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints(baseTableInfo, info)
 	for _, subJob := range info.SubJobs {
 		switch subJob.Type {
 		case model.ActionDropIndex, model.ActionDropPrimaryKey:
@@ -904,41 +676,6 @@ func checkFKCollationsAfterSubJobs(info *model.MultiSchemaInfo, is infoschema.In
 	return checkFKCollationsAfterAlter(is, dbName, tblInfo, newCols, droppedFKs, addedFKs, fkCheck)
 }
 
-func checkMultiSchemaInfo(
-	info *model.MultiSchemaInfo,
-	t table.Table,
-	is infoschema.InfoSchema,
-	sctx sessionctx.Context,
-	schemaName ast.CIStr,
-) error {
-	err := checkOperateSameColAndIdx(info)
-	if err != nil {
-		return err
-	}
-
-	err = checkVisibleColumnCnt(t, len(info.AddColumns), len(info.DropColumns))
-	if err != nil {
-		return err
-	}
-
-	err = checkOperateDropIndexUseByForeignKey(info, t)
-	if err != nil {
-		return err
-	}
-
-	//nolint:forbidigo
-	err = checkFKCollationsAfterSubJobs(info, is, t.Meta(), schemaName.L, sctx.GetSessionVars().ForeignKeyChecks)
-	if err != nil {
-		return err
-	}
-
-	if err := checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schemaName, t, info); err != nil {
-		return err
-	}
-
-	return checkAddColumnTooManyColumns(len(t.Cols()) + len(info.AddColumns) - len(info.DropColumns))
-}
-
 func appendMultiChangeWarningsToOwnerCtx(ctx sessionctx.Context, job *model.Job) {
 	if job.MultiSchemaInfo == nil || job.Type != model.ActionMultiSchemaChange {
 		return
@@ -982,6 +719,6 @@ func finishMultiSchemaJob(job *model.Job, t *meta.Mutator) (ver int64, err error
 	if err != nil {
 		return 0, err
 	}
-	job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
+	finishTableJobWithMViewChanges(job, model.StateNone, ver, tblInfo, nil)
 	return 0, err
 }

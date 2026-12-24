@@ -479,6 +479,104 @@ func TestRenameTableWithForeignKeyMetaInfo(t *testing.T) {
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
 }
 
+func TestRenameReferredTableToAnotherDatabaseWithSameName(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("create database db0")
+	tk.MustExec("create database db1")
+	tk.MustExec("use db0")
+	tk.MustExec("create table parent (id int primary key)")
+	tk.MustExec("create table child (id int, constraint fk0 foreign key (id) references parent(id))")
+	tk.MustExec("insert into parent values (1)")
+	tk.MustExec("rename table parent to db1.parent")
+
+	childInfo := getTableInfo(t, dom, "db0", "child")
+	require.Equal(t, 1, len(childInfo.ForeignKeys))
+	require.Equal(t, "db1", childInfo.ForeignKeys[0].RefSchema.L)
+	require.Equal(t, "parent", childInfo.ForeignKeys[0].RefTable.L)
+	tk.MustQuery("select unique_constraint_schema, referenced_table_name from information_schema.referential_constraints " +
+		"where constraint_schema = 'db0' and constraint_name = 'fk0'").Check(testkit.Rows("db1 parent"))
+	require.Equal(t, 1, len(getTableInfoReferredForeignKeys(t, dom, "db1", "parent")))
+	require.Equal(t, 0, len(getTableInfoReferredForeignKeys(t, dom, "db0", "parent")))
+
+	tk.MustExec("insert into child values (1)")
+	tk.MustGetDBError("insert into child values (2)", plannererrors.ErrNoReferencedRow2)
+	tk.MustGetDBError("delete from db1.parent where id = 1", plannererrors.ErrRowIsReferenced2)
+
+	tk.MustExec("create table db1.other (id int)")
+	tk.MustExec("rename table db1.parent to db0.parent, db1.other to db0.other")
+	childInfo = getTableInfo(t, dom, "db0", "child")
+	require.Equal(t, "db0", childInfo.ForeignKeys[0].RefSchema.L)
+	tk.MustGetDBError("insert into child values (2)", plannererrors.ErrNoReferencedRow2)
+}
+
+func TestRenameReferredTableInSameDatabase(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+	tk.MustExec("create table parent (id int primary key)")
+	tk.MustExec("create table child (id int, constraint fk0 foreign key (id) references parent(id))")
+	tk.MustExec("insert into parent values (1)")
+	tk.MustExec("rename table parent to parent2")
+
+	childInfo := getTableInfo(t, dom, "test", "child")
+	require.Equal(t, "test", childInfo.ForeignKeys[0].RefSchema.L)
+	require.Equal(t, "parent2", childInfo.ForeignKeys[0].RefTable.L)
+	require.Equal(t, 1, len(getTableInfoReferredForeignKeys(t, dom, "test", "parent2")))
+	tk.MustExec("insert into child values (1)")
+	tk.MustGetDBError("insert into child values (2)", plannererrors.ErrNoReferencedRow2)
+}
+
+func TestRenameTablesMovesChildBetweenReferredTables(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	testkit.NewTestKit(t, store).MustExec("set @@global.tidb_enable_foreign_key=1")
+
+	cases := []struct {
+		rename string
+		schema string
+		child  string
+		p, r   string
+	}{
+		{"rename table d0.p to d1.p, d0.c to d1.c, d0.r to d1.r", "d1", "c", "p", "r"},
+		{"rename table d0.p to d0.p2, d0.c to d0.c2, d0.r to d0.r2", "d0", "c2", "p2", "r2"},
+		{"rename table d0.p to d1.p, d0.c to d1.c, d1.c to d1.c2, d0.r to d1.r", "d1", "c2", "p", "r"},
+	}
+	for _, ca := range cases {
+		t.Run(ca.rename, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("set @@foreign_key_checks=1")
+			tk.MustExec("drop database if exists d0")
+			tk.MustExec("drop database if exists d1")
+			tk.MustExec("create database d0")
+			tk.MustExec("create database d1")
+			tk.MustExec("create table d0.p (id int primary key)")
+			tk.MustExec("create table d0.r (id int primary key)")
+			tk.MustExec("create table d0.c (a int, b int, " +
+				"constraint fk_p foreign key (a) references d0.p(id), constraint fk_r foreign key (b) references d0.r(id))")
+			tk.MustExec(ca.rename)
+
+			childInfo := getTableInfo(t, dom, ca.schema, ca.child)
+			require.Equal(t, ca.child, childInfo.Name.L)
+			require.Equal(t, 2, len(childInfo.ForeignKeys))
+			for _, fk := range childInfo.ForeignKeys {
+				require.Equal(t, ca.schema, fk.RefSchema.L)
+			}
+			require.Equal(t, ca.p, model.FindFKInfoByName(childInfo.ForeignKeys, "fk_p").RefTable.L)
+			require.Equal(t, ca.r, model.FindFKInfoByName(childInfo.ForeignKeys, "fk_r").RefTable.L)
+
+			tk.MustExec(fmt.Sprintf("insert into %s.%s values (1)", ca.schema, ca.p))
+			tk.MustExec(fmt.Sprintf("insert into %s.%s values (1)", ca.schema, ca.r))
+			tk.MustExec(fmt.Sprintf("insert into %s.%s values (1, 1)", ca.schema, ca.child))
+			tk.MustGetDBError(fmt.Sprintf("insert into %s.%s values (2, 1)", ca.schema, ca.child), plannererrors.ErrNoReferencedRow2)
+			tk.MustGetDBError(fmt.Sprintf("insert into %s.%s values (1, 2)", ca.schema, ca.child), plannererrors.ErrNoReferencedRow2)
+		})
+	}
+}
+
 func TestCreateTableWithForeignKeyError(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -2267,6 +2365,10 @@ func TestDropForeignKeyAndModifyColumnCollation(t *testing.T) {
 			"insert into parent values ('a')",
 			"insert into child values (1, 'a')",
 		},
+		"selfutf8": {
+			"create table t (id int primary key, p varchar(20), c varchar(20), unique key(p), constraint fk foreign key (c) references t(p)) charset utf8 collate utf8_bin",
+			"insert into t values (1, 'a', null), (2, 'b', 'a')",
+		},
 		"crossutf8": {
 			"create table parent (k varchar(20) primary key) charset utf8 collate utf8_bin",
 			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k)) charset utf8 collate utf8_bin",
@@ -2336,7 +2438,7 @@ func TestDropForeignKeyAndModifyColumnCollation(t *testing.T) {
 		// fk2 does not use the changed column.
 		{"selfp", "alter table t drop foreign key fk, modify c " + modifyC, []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_unicode_ci", "t.c2=utf8mb4_bin"}, []string{"t.fk2"}},
 		// A foreign key added by the same statement is checked against the new definitions.
-		{"self", "alter table t drop foreign key fk, modify c " + modifyC + ", modify p " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", []string{"t.p=utf8mb4_unicode_ci", "t.c=utf8mb4_unicode_ci"}, []string{"t.fk3"}},
+		{"selfutf8", "alter table t drop foreign key fk, convert to character set utf8mb4 collate utf8mb4_bin, add constraint fk3 foreign key (c) references t(p)", []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_bin"}, []string{"t.fk3"}},
 	} {
 		reset(tc.setup)
 		tk.MustExec(tc.alter)
@@ -2363,9 +2465,12 @@ func TestDropForeignKeyAndModifyColumnCollation(t *testing.T) {
 		// The child's foreign key references the modified parent column.
 		{"crossp", "alter table parent drop foreign key fkp, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk' are incompatible"},
 		// A foreign key added by the same statement must match the new definitions.
-		{"cross", "alter table child drop foreign key fk, modify k " + modifyC + ", add constraint fk3 foreign key (k) references parent(k)", "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
-		{"cross", "alter table child add constraint fk3 foreign key (k) references parent(k), drop foreign key fk, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
-		{"self", "alter table t drop foreign key fk, modify c " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk3' are incompatible"},
+		{"crossutf8", "alter table child drop foreign key fk, convert to character set utf8mb4 collate utf8mb4_bin, add constraint fk3 foreign key (k) references parent(k)", "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
+		{"crossutf8", "alter table child add constraint fk3 foreign key (k) references parent(k), drop foreign key fk, convert to character set utf8mb4 collate utf8mb4_bin", "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
+		{"self", "alter table t drop foreign key fk, modify p " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk3' are incompatible"},
+		// One statement cannot modify a column and add a foreign key on it.
+		{"cross", "alter table child drop foreign key fk, modify k " + modifyC + ", add constraint fk3 foreign key (k) references parent(k)", "Unsupported operate same column 'k'"},
+		{"self", "alter table t drop foreign key fk, modify c " + modifyC + ", modify p " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", "Unsupported operate same column 'c'"},
 	} {
 		reset(tc.setup)
 		cols, fks := collations(), foreignKeys()
@@ -2375,10 +2480,10 @@ func TestDropForeignKeyAndModifyColumnCollation(t *testing.T) {
 		require.Equal(t, fks, foreignKeys(), tc.alter)
 	}
 	// Like ADD FOREIGN KEY, an added foreign key is checked even with foreign_key_checks off.
-	reset("cross")
+	reset("crossutf8")
 	tk.MustExec("set @@foreign_key_checks=0")
-	tk.MustGetErrCode("alter table child drop foreign key fk, modify k "+modifyC+", add constraint fk3 foreign key (k) references parent(k)", errno.ErrFKIncompatibleColumns)
-	require.Equal(t, []string{"child.k=utf8mb4_bin", "parent.k=utf8mb4_bin"}, collations())
+	tk.MustGetErrCode("alter table child drop foreign key fk, convert to character set utf8mb4 collate utf8mb4_bin, add constraint fk3 foreign key (k) references parent(k)", errno.ErrFKIncompatibleColumns)
+	require.Equal(t, []string{"child.k=utf8_bin", "parent.k=utf8_bin"}, collations())
 	require.Equal(t, []string{"child.fk"}, foreignKeys())
 	tk.MustExec("set @@foreign_key_checks=1")
 	// Once the child's foreign key is dropped, the parent column can change.
@@ -2479,15 +2584,17 @@ func TestConvertSelfReferencingForeignKeyKeepsMatches(t *testing.T) {
 		// utf8mb4_bin ignores trailing spaces and utf8mb4_0900_ai_ci does not.
 		{"utf8mb4_bin", "utf8mb4_0900_ai_ci", "a "},
 	} {
-		for _, alter := range []string{
-			"alter table s convert to character set utf8mb4 collate " + tc.to,
-			"alter table s modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to,
+		selfRefErr := "Unsupported modifying collation of column 'c' to '" + tc.to + "' when self-referencing foreign key"
+		for _, stmt := range []struct{ alter, err string }{
+			{"alter table s convert to character set utf8mb4 collate " + tc.to, selfRefErr},
+			{"alter table s modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to, selfRefErr},
 			// ADD FOREIGN KEY checks the rows before the columns change.
-			"alter table s drop foreign key fk, modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to + ", add constraint fk2 foreign key (c) references s(p)",
+			{"alter table s drop foreign key fk, modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to + ", add constraint fk2 foreign key (c) references s(p)",
+				"Unsupported operate same column 'c'"},
 		} {
 			reset(tc.from)
 			tk.MustExec("insert into s values (2, 'b', ?)", tc.child)
-			tk.MustContainErrMsg(alter, "Unsupported modifying collation of column 'c' to '"+tc.to+"' when self-referencing foreign key")
+			tk.MustContainErrMsg(stmt.alter, stmt.err)
 			tk.MustQuery("select distinct collation_name from information_schema.columns where table_schema='test' and table_name='s' and collation_name is not null").Check(testkit.Rows(tc.from))
 			tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='s'").Check(testkit.Rows("fk"))
 			tk.MustQuery(orphans).Check(testkit.Rows())

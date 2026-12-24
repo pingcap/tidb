@@ -74,6 +74,15 @@ func cancelAtStateNone(_ *worker, _ *jobContext, job *model.Job) (int64, error) 
 	return cancelOnlyNotHandledJob(job, model.StateNone)
 }
 
+func cancelAddForeignKey(_ *worker, _ *jobContext, job *model.Job) (int64, error) {
+	// MSC rolls back in reverse order. Remove the staged FK before its supporting index.
+	if job.MultiSchemaInfo != nil && (job.SchemaState == model.StateWriteOnly || job.SchemaState == model.StateWriteReorganization) {
+		job.State = model.JobStateRollingback
+		return 0, dbterror.ErrCancelledDDLJob
+	}
+	return cancelOnlyNotHandledJob(job, model.StateNone)
+}
+
 func cancelAtStatePublic(_ *worker, _ *jobContext, job *model.Job) (int64, error) {
 	return cancelOnlyNotHandledJob(job, model.StatePublic)
 }
@@ -180,7 +189,7 @@ func buildActionSpecs() *[256]actionSpec {
 		},
 		model.ActionAddForeignKey: {
 			runStep:    (*worker).onCreateForeignKey,
-			cancelStep: cancelAtStateNone,
+			cancelStep: cancelAddForeignKey,
 			needGC:     noGC,
 		},
 		model.ActionDropForeignKey: {
@@ -244,7 +253,7 @@ func buildActionSpecs() *[256]actionSpec {
 			needGC:     noGC,
 		},
 		model.ActionModifyTableCharsetAndCollate: {
-			runStep:    statelessStep(onModifyTableCharsetAndCollate),
+			runStep:    (*worker).onModifyTableCharsetAndCollate,
 			cancelStep: cancelAtStateNone,
 			needGC:     noGC,
 		},

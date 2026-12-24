@@ -23,10 +23,13 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 )
 
@@ -66,22 +69,28 @@ func (p *PDHelper) Stop() {
 	p.wg.Wait()
 }
 
-func approximateTableCountKey(tid int64, dbName, tableName, partitionName string) string {
-	return strings.Join([]string{strconv.FormatInt(tid, 10), dbName, tableName, partitionName}, "_")
-}
-
 // GetApproximateTableCountFromStorage gets the approximate count of the table.
 func (p *PDHelper) GetApproximateTableCountFromStorage(
 	ctx context.Context, sctx sessionctx.Context,
 	tid int64, dbName, tableName, partitionName string,
 ) (float64, bool) {
-	key := approximateTableCountKey(tid, dbName, tableName, partitionName)
+	failpoint.Inject("calcSampleRateByStorageCount", func() {
+		// Force the TiDB thinking that there's PD and the count of region is small.
+		failpoint.Return(countTableRows(ctx, sctx, dbName, tableName, partitionName))
+	})
+	key := approximateTableCountKey(sctx.GetStore().GetKeyspace(), tid, dbName, tableName, partitionName)
 	if item := p.cacheForApproximateTableCountFromStorage.Get(key); item != nil {
 		return item.Value(), true
 	}
 	result, hasPD := p.getApproximateTableCountFromStorageFunc(ctx, sctx, tid, dbName, tableName, partitionName)
 	p.cacheForApproximateTableCountFromStorage.Set(key, result, ttlcache.DefaultTTL)
 	return result, hasPD
+}
+
+// Table IDs are unique only within a keyspace, and a next-gen service node analyzes many keyspaces.
+// Keyspace names can contain "_", so the separator is NUL.
+func approximateTableCountKey(keyspace string, tid int64, dbName, tableName, partitionName string) string {
+	return strings.Join([]string{keyspace, strconv.FormatInt(tid, 10), dbName, tableName, partitionName}, "\x00")
 }
 
 func getApproximateTableCountFromStorage(
@@ -93,13 +102,6 @@ func getApproximateTableCountFromStorage(
 		return 0, false
 	}
 	regionStats, err := helper.NewHelper(tikvStore).GetPDRegionStats(ctx, tid, true)
-	failpoint.Inject("calcSampleRateByStorageCount", func() {
-		// Force the TiDB thinking that there's PD and the count of region is small.
-		err = nil
-		regionStats.Count = 1
-		// Set a very large approximate count.
-		regionStats.StorageKeys = 1000000
-	})
 	if err != nil {
 		return 0, false
 	}
@@ -110,13 +112,29 @@ func getApproximateTableCountFromStorage(
 		return float64(regionStats.StorageKeys), true
 	}
 	// Otherwise, we use count(*) to calc it's size, since it's very small, the table data can be filled in no more than 2 regions.
+	return countTableRows(ctx, sctx, dbName, tableName, partitionName)
+}
+
+func countTableRows(ctx context.Context, sctx sessionctx.Context, dbName, tableName, partitionName string) (float64, bool) {
 	sql := new(strings.Builder)
 	sqlescape.MustFormatSQL(sql, "select count(*) from %n.%n", dbName, tableName)
 	if partitionName != "" {
 		sqlescape.MustFormatSQL(sql, " partition(%n)", partitionName)
 	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)
-	rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql.String())
+	var rows []chunk.Row
+	err := statsutil.CallWithSCtx(domain.GetAnalyzeStatsHandle(sctx).SPool(), func(internalSctx sessionctx.Context) error {
+		if sctx.IsCrossKS() {
+			// A cross keyspace session loads only system tables, so use the schema of the statement.
+			// Clear it at the end, because the pool lends the session to queries on system tables.
+			vars := internalSctx.GetSessionVars()
+			vars.SnapshotInfoschema = sctx.GetSessionVars().SnapshotInfoschema
+			defer func() { vars.SnapshotInfoschema = nil }()
+		}
+		var err error
+		rows, _, err = statsutil.ExecRowsWithCtx(ctx, internalSctx, sql.String())
+		return err
+	})
 	if err != nil {
 		return 0, false
 	}
@@ -124,5 +142,7 @@ func getApproximateTableCountFromStorage(
 	if len(rows) == 0 || rows[0].Len() == 0 {
 		return 0, false
 	}
-	return float64(rows[0].GetInt64(0)), true
+	count := rows[0].GetInt64(0)
+	failpoint.InjectCall("afterCountTableRows", partitionName, count)
+	return float64(count), true
 }

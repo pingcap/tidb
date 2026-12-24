@@ -34,7 +34,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
@@ -108,13 +107,18 @@ const (
 
 var telemetryAddIndexIngestUsage = metrics.TelemetryAddIndexIngestCnt
 
-// DefaultCumulativeTimeout is the default cumulative timeout for analyze operation.
-// exported for testing.
-var DefaultCumulativeTimeout = 1 * time.Minute
-
 // DefaultAnalyzeCheckInterval is the interval for checking analyze status.
 // exported for testing.
 var DefaultAnalyzeCheckInterval = 10 * time.Second
+
+func normalizeIndexColumnLength(col *model.ColumnInfo, length int) int {
+	if length != types.UnspecifiedLength &&
+		types.IsTypeChar(col.FieldType.GetType()) &&
+		length == col.FieldType.GetFlen() {
+		return types.UnspecifiedLength
+	}
+	return length
+}
 
 func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, indexPartSpecifications []*ast.IndexPartSpecification, columnarIndexType model.ColumnarIndexType) ([]*model.IndexColumn, bool, error) {
 	// Build offsets.
@@ -151,12 +155,7 @@ func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, inde
 			}
 			mvIndex = true
 		}
-		indexColLen := ip.Length
-		if indexColLen != types.UnspecifiedLength &&
-			types.IsTypeChar(col.FieldType.GetType()) &&
-			indexColLen == col.FieldType.GetFlen() {
-			indexColLen = types.UnspecifiedLength
-		}
+		indexColLen := normalizeIndexColumnLength(col, ip.Length)
 		indexColumnLength, err := getIndexColumnLength(col, indexColLen, columnarIndexType)
 		if err != nil {
 			return nil, false, err
@@ -193,9 +192,20 @@ func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, inde
 
 // CheckPKOnGeneratedColumn checks the specification of PK is valid.
 func CheckPKOnGeneratedColumn(tblInfo *model.TableInfo, indexPartSpecifications []*ast.IndexPartSpecification) (*model.ColumnInfo, error) {
+	return checkPKColumns(tblInfo, indexPartSpecifications, false)
+}
+
+// An earlier ADD COLUMN sub-job stops at write reorganization until the
+// multi-schema change publishes all of its sub-jobs together.
+func checkPKColumns(tblInfo *model.TableInfo, parts []*ast.IndexPartSpecification, allowAdding bool) (*model.ColumnInfo, error) {
 	var lastCol *model.ColumnInfo
-	for _, colName := range indexPartSpecifications {
-		lastCol = tblInfo.FindPublicColumnByName(colName.Column.Name.L)
+	for _, colName := range parts {
+		lastCol = model.FindColumnInfo(tblInfo.Columns, colName.Column.Name.L)
+		if lastCol != nil && lastCol.State != model.StatePublic {
+			if !allowAdding || lastCol.State != model.StateWriteReorganization || lastCol.ChangeStateInfo != nil || lastCol.Hidden {
+				lastCol = nil
+			}
+		}
 		if lastCol == nil {
 			return nil, dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(colName.Column.Name)
 		}
@@ -254,6 +264,15 @@ func checkIndexColumn(col *model.ColumnInfo, indexColumnLen int, suppressTooLong
 			return dbterror.ErrFunctionalIndexOnJSONOrGeometryFunction
 		}
 		return errors.Trace(dbterror.ErrJSONUsedAsKey.GenWithStackByArgs(col.Name.O))
+	}
+
+	// MySQL turns any index with a geometry column into a spatial index, which TiDB does
+	// not support yet.
+	if col.FieldType.GetType() == mysql.TypeGeometry {
+		if col.Hidden {
+			return dbterror.ErrSpatialFunctionalIndex
+		}
+		return errors.Trace(dbterror.ErrUnsupportedIndexType.GenWithStack("SPATIAL index is not supported"))
 	}
 
 	if col.FieldType.GetType() == mysql.TypeTiDBVectorFloat32 {
@@ -626,22 +645,12 @@ func buildInvertedInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecific
 	return model.FieldTypeToInvertedIndexInfo(colInfo.FieldType, colInfo.ID), nil
 }
 
-func checkFullTextSupportedInStarter() error {
-	if !deploymode.IsStarter() {
-		return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index is only supported in starter deployment mode")
-	}
-	return nil
-}
-
 func buildFullTextInfoWithCheck(
 	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
 	indexPartSpecifications []*ast.IndexPartSpecification,
 	indexOption *ast.IndexOption,
 	tblInfo *model.TableInfo,
 ) (*ast.FullTextIndexInfo, error) {
-	if err := checkFullTextSupportedInStarter(); err != nil {
-		return nil, err
-	}
 	indexOption.NormalizeLegacyFullTextParserName()
 	if len(fullTextIndexPartSpecifications) == 0 {
 		// Accept callers that only provide the generic, column-only projection.
@@ -927,7 +936,7 @@ func onRenameIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	return ver, nil
 }
 
-func validateAlterIndexVisibility(ctx sessionctx.Context, indexName ast.CIStr, invisible bool, tbl *model.TableInfo) (bool, error) {
+func validateAlterIndexVisibility(multi bool, indexName ast.CIStr, invisible bool, tbl *model.TableInfo) (bool, error) {
 	if invisible {
 		if err := checkMaterializedViewGroupKeyIndexConstraints(tbl, indexName, "ALTER INDEX INVISIBLE"); err != nil {
 			return false, errors.Trace(err)
@@ -937,7 +946,7 @@ func validateAlterIndexVisibility(ctx sessionctx.Context, indexName ast.CIStr, i
 	if idx = tbl.FindIndexByName(indexName.L); idx == nil || idx.State != model.StatePublic {
 		return false, errors.Trace(infoschema.ErrKeyNotExists.GenWithStackByArgs(indexName.O, tbl.Name))
 	}
-	if ctx == nil || ctx.GetSessionVars() == nil || ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+	if !multi {
 		// Early return.
 		if idx.Invisible == invisible {
 			return true, nil
@@ -1025,28 +1034,19 @@ func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
 // moves the hidden columns to proper offsets, so that Table.Columns' states meet the assumption of
 // [public, public, ..., public, non-public, non-public, ..., non-public].
 func moveAndUpdateHiddenColumnsToPublic(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
-	hiddenColOffset := make(map[int]struct{}, 0)
+	firstNonPublicPos := 0
 	for _, col := range idxInfo.Columns {
-		if tblInfo.Columns[col.Offset].Hidden {
-			hiddenColOffset[col.Offset] = struct{}{}
+		colInfo := tblInfo.Columns[col.Offset]
+		if !colInfo.Hidden || colInfo.State == model.StatePublic {
+			continue
 		}
-	}
-	if len(hiddenColOffset) == 0 {
-		return
-	}
-	// Find the first non-public column.
-	firstNonPublicPos := len(tblInfo.Columns) - 1
-	for i, c := range tblInfo.Columns {
-		if c.State != model.StatePublic {
-			firstNonPublicPos = i
-			break
+		// Moving a hidden column also changes offsets of later key parts.
+		for firstNonPublicPos < col.Offset && tblInfo.Columns[firstNonPublicPos].State == model.StatePublic {
+			firstNonPublicPos++
 		}
-	}
-	for _, col := range idxInfo.Columns {
-		tblInfo.Columns[col.Offset].State = model.StatePublic
-		if _, needMove := hiddenColOffset[col.Offset]; needMove {
-			tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
-		}
+		colInfo.State = model.StatePublic
+		tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
+		firstNonPublicPos++
 	}
 }
 
@@ -1099,8 +1099,18 @@ func checkAndBuildIndexInfo(
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	// The condition AST is not marshaled, so restore the predicate before
+	// checking whether this index is an implicit primary key.
+	if len(args.ConditionString) > 0 {
+		indexInfo.ConditionExprString = args.ConditionString
+		indexInfo.AffectColumn, err = buildAffectColumn(indexInfo, tblInfo)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
 	if isPK {
-		if _, err = CheckPKOnGeneratedColumn(tblInfo, args.IndexPartSpecifications); err != nil {
+		_, err = checkPKColumns(tblInfo, args.IndexPartSpecifications, job.MultiSchemaInfo != nil)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -1436,16 +1446,6 @@ func (w *worker) onCreateIndex(jobCtx *jobContext, job *model.Job, isPK bool) (v
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
-		// The condition in the index option is not marshaled, so we need to set it here.
-		if len(arg.ConditionString) > 0 {
-			indexInfo.ConditionExprString = arg.ConditionString
-			// As we've updated the `ConditionExprString`, we need to rebuild the AffectColumn.
-			indexInfo.AffectColumn, err = buildAffectColumn(indexInfo, tblInfo)
-			if err != nil {
-				job.State = model.JobStateCancelled
-				return ver, errors.Trace(err)
-			}
-		}
 		allIndexInfos = append(allIndexInfos, indexInfo)
 	}
 
@@ -1756,45 +1756,30 @@ func (w *worker) queryAnalyzeStatusSince(startTS uint64, dbName, tblName string)
 // the analyze status for a table. It returns three booleans:
 //
 //	done: whether the caller should consider analyze finished (true) and continue DDL;
-//	timedOut: whether the analyze has exceeded cumulative timeout and caller should proceed with timeout handling;
 //	failed: whether the analyze has failed;
 //	proceed: whether the caller should proceed to start ANALYZE locally (true for unknown status).
-func (w *worker) analyzeStatusDecision(job *model.Job, dbName, tblName string, status analyzeStatus, cumulativeTimeout time.Duration) (done, timedOut, failed, proceed bool) {
+func (w *worker) analyzeStatusDecision(job *model.Job, dbName, tblName string, status analyzeStatus) (done, failed, proceed bool) {
 	switch status {
 	case analyzeFinished:
 		logutil.DDLLogger().Info("analyze already finished by other owner", zap.Int64("jobID", job.ID), zap.String("db", dbName), zap.String("table", tblName))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, false, false
+		return true, false, false
 	case analyzeFailed:
 		logutil.DDLLogger().Warn("analyze previously failed on another owner, continue finishing DDL", zap.Int64("jobID", job.ID), zap.String("db", dbName), zap.String("table", tblName))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, true, false
+		return true, true, false
 	case analyzeRunning:
-		// If analyze is running, respect cumulative timeout. If expired, return timeout to let caller proceed.
-		if start, ok := w.ddlCtx.getAnalyzeStartTime(job.ID); ok {
-			if time.Since(start) > cumulativeTimeout {
-				logutil.DDLLogger().Warn("analyze table is running but exceeded cumulative timeout, proceeding to finish DDL", zap.Int64("jobID", job.ID), zap.Duration("elapsed", time.Since(start)))
-				w.ddlCtx.clearAnalyzeStartTime(job.ID)
-				w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-				return false, true, false, false
-			}
-		} else {
-			w.ddlCtx.setAnalyzeStartTime(job.ID, time.Now())
-		}
+		// Wait with no time limit, as analyzeTableInner does. If the TiDB instance
+		// that runs this ANALYZE is gone, the stats owner marks its row failed after
+		// 10 minutes (CleanupCorruptedAnalyzeJobsOnDeadInstances), which ends the wait.
 		select {
 		case <-w.ctx.Done():
 			logutil.DDLLogger().Info("analyze table after create index context done", zap.Int64("jobID", job.ID), zap.Error(w.ctx.Err()))
-			w.ddlCtx.clearAnalyzeStartTime(job.ID)
-			w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-			return true, false, false, false
+			return true, false, false
 		case <-time.After(DefaultAnalyzeCheckInterval):
-			return false, false, false, false
+			return false, false, false
 		}
 	default:
 		// analyzeUnknown: caller should proceed to start ANALYZE locally.
-		return false, false, false, true
+		return false, false, true
 	}
 }
 
@@ -1821,37 +1806,22 @@ func (w *worker) doAnalyzeWithoutReorg(job *model.Job, tblInfo *model.TableInfo)
 }
 
 func (w *worker) startAnalyzeAndWait(job *model.Job, tblInfo *model.TableInfo) {
-	done, timedOut, failed := w.analyzeTableInner(job, tblInfo, job.SchemaName)
-	failpoint.InjectCall("analyzeTableDone", job)
-	if done || timedOut || failed {
-		if done {
-			job.ReorgMeta.AnalyzeState = model.AnalyzeStateDone
-		}
-		if timedOut {
-			job.ReorgMeta.AnalyzeState = model.AnalyzeStateTimeout
-		}
-		if failed {
-			job.ReorgMeta.AnalyzeState = model.AnalyzeStateFailed
-		}
+	done, failed := w.analyzeTableInner(job, tblInfo, job.SchemaName)
+	if done {
+		job.ReorgMeta.AnalyzeState = model.AnalyzeStateDone
 	}
+	if failed {
+		job.ReorgMeta.AnalyzeState = model.AnalyzeStateFailed
+	}
+	failpoint.InjectCall("analyzeTableDone", job)
 }
 
 // analyzeTableInner analyzes the table after creating index/modify column.
-func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbName string) (done, timedOut, failed bool) {
+// The wait has no time limit, so that the new index has statistics when it
+// becomes public.
+func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbName string) (done, failed bool) {
 	doneCh := w.ddlCtx.getAnalyzeDoneCh(job.ID)
 	tblName := tblInfo.Name.L
-	cumulativeTimeout, found := w.ddlCtx.getAnalyzeCumulativeTimeout(job.ID)
-	if !found {
-		cumulativeTimeout = DefaultCumulativeTimeout
-		if job.RealStartTS != 0 {
-			addStart := model.TSConvert2Time(job.RealStartTS)
-			elapsed := time.Since(addStart)
-			if elapsed*2 > cumulativeTimeout {
-				cumulativeTimeout = elapsed * 2
-			}
-		}
-		w.ddlCtx.setAnalyzeCumulativeTimeout(job.ID, cumulativeTimeout)
-	}
 
 	if doneCh == nil {
 		status, err := w.queryAnalyzeStatusSince(job.StartTS, dbName, tblName)
@@ -1860,23 +1830,27 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 			status = analyzeUnknown
 		}
 
-		done, timedOut, failed, proceed := w.analyzeStatusDecision(job, dbName, tblName, status, cumulativeTimeout)
-		if done || timedOut || failed {
-			return done, timedOut, failed
+		done, failed, proceed := w.analyzeStatusDecision(job, dbName, tblName, status)
+		if done || failed {
+			return done, failed
 		}
 		if !proceed {
 			// We decided not to proceed to start ANALYZE locally (i.e. it's running and we waited),
 			// so simply return and retry later.
-			return false, false, false
+			return false, false
 		}
 
-		if _, ok := w.ddlCtx.getAnalyzeStartTime(job.ID); !ok {
-			w.ddlCtx.setAnalyzeStartTime(job.ID, time.Now())
+		// Jobs from earlier versions do not record the scan concurrency.
+		scanConcurrency := vardef.DefDistSQLScanConcurrency
+		if val, ok := job.GetSystemVars(vardef.TiDBDistSQLScanConcurrency); ok {
+			scanConcurrency = variable.TidbOptInt(val, scanConcurrency)
 		}
-
-		// Use a buffered channel so analyze goroutine can always report an error
-		// even after caller has timed out and moved on.
+		// Use a buffered channel so that the analyze goroutine can always report an
+		// error, also after its job finished, for example after a cancel.
 		doneCh = make(chan error, 1)
+		// removeJobCtx cancels analyzeCtx if the job finishes first, so that the
+		// ANALYZE does not scan the whole table for nothing.
+		analyzeCtx, cancelAnalyze := context.WithCancel(w.ctx)
 		eg := util.NewErrorGroupWithRecover()
 		eg.Go(func() error {
 			sessCtx, err := w.sessPool.Get()
@@ -1899,8 +1873,13 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 				return err
 			}
 			defer restoreStatsVars()
+			// The DDL waits for this ANALYZE, so it scans with the concurrency of the DDL
+			// session. Restore the old value before the session goes back to the pool.
+			sessVars := sessCtx.GetSessionVars() //nolint:forbidigo
+			defer sessVars.SetAnalyzeDistSQLScanConcurrency(sessVars.AnalyzeDistSQLScanConcurrency())
+			sessVars.SetAnalyzeDistSQLScanConcurrency(scanConcurrency)
 			failpoint.InjectCall("beforeAnalyzeTable")
-			_, _, err = exec.ExecRestrictedSQL(w.ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession, sqlexec.ExecOptionEnableDDLAnalyze}, "ANALYZE TABLE "+dbTable+";", "ddl analyze table")
+			_, _, err = exec.ExecRestrictedSQL(analyzeCtx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession, sqlexec.ExecOptionEnableDDLAnalyze}, "ANALYZE TABLE "+dbTable+";", "ddl analyze table")
 			failpoint.InjectCall("afterAnalyzeTable", &err)
 			if err != nil {
 				logutil.DDLLogger().Warn("analyze table failed",
@@ -1914,39 +1893,18 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 			}
 			return nil
 		})
-		w.ddlCtx.setAnalyzeDoneCh(job.ID, doneCh)
+		w.ddlCtx.setRunningAnalyze(job.ID, doneCh, cancelAnalyze)
 	}
 	select {
 	case err := <-doneCh:
 		logutil.DDLLogger().Info("analyze table after create index done", zap.Int64("jobID", job.ID))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, err != nil
+		return true, err != nil
 	case <-w.ctx.Done():
 		logutil.DDLLogger().Info("analyze table after create index context done",
 			zap.Int64("jobID", job.ID), zap.Error(w.ctx.Err()))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, false
+		return true, false
 	case <-time.After(DefaultAnalyzeCheckInterval):
-		failpoint.Inject("mockAnalyzeTimeout", func(val failpoint.Value) {
-			if v, ok := val.(int); ok {
-				cumulativeTimeout = time.Duration(v) * time.Millisecond
-			}
-		})
-		if start, ok := w.ddlCtx.getAnalyzeStartTime(job.ID); ok {
-			if time.Since(start) > cumulativeTimeout {
-				logutil.DDLLogger().Warn("analyze table after create index exceed cumulative timeout, proceeding to finish DDL",
-					zap.Int64("jobID", job.ID), zap.Duration("elapsed", time.Since(start)))
-				// Do not persist job here. Let the caller mark AnalyzeStateTimeout and persist.
-				w.ddlCtx.clearAnalyzeStartTime(job.ID)
-				w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-				return false, true, false
-			}
-		} else {
-			w.ddlCtx.setAnalyzeStartTime(job.ID, time.Now())
-		}
-		return false, false, false
+		return false, false
 	}
 }
 
@@ -2505,8 +2463,9 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 			for i, indexID := range indexIDs {
 				addIndexArgs.IndexArgs = append(addIndexArgs.IndexArgs,
 					&model.IndexArg{
-						IndexID: indexID,
-						IfExist: dropArgs.IndexArgs[i].IfExist,
+						IndexID:  indexID,
+						IfExist:  dropArgs.IndexArgs[i].IfExist,
+						IsGlobal: allIndexInfos[i].Global,
 					})
 			}
 			job.FillFinishedArgs(addIndexArgs)
@@ -2624,9 +2583,12 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, false, errors.Trace(err)
 		}
 
-		// Double check for drop index needed in foreign key.
-		if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
-			return nil, nil, false, errors.Trace(err)
+		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
+		// Check the supporting index when its drop starts, skipping cancellation.
+		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
+			if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
+				return nil, nil, false, errors.Trace(err)
+			}
 		}
 		indexInfos = append(indexInfos, indexInfo)
 	}
@@ -2776,7 +2738,7 @@ func checkAlterIndexVisibility(sctx sessionctx.Context, infoCache *infoschema.In
 	}
 	indexName, invisible = args.IndexName, args.Invisible
 
-	skip, err := validateAlterIndexVisibility(nil, indexName, invisible, tblInfo)
+	skip, err := validateAlterIndexVisibility(false, indexName, invisible, tblInfo)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return nil, indexName, invisible, errors.Trace(err)

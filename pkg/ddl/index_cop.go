@@ -65,7 +65,7 @@ func wrapInBeginRollback(se *sess.Session, f func(startTS uint64) error) error {
 }
 
 func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, startTS uint64, start, end kv.Key, selectExpr expression.Expression) (distsql.SelectResult, bool, error) {
-	dagPB, conditionPushed, err := buildDAGPB(ctx, c.ExprCtx, distSQLCtx, c.PushDownFlags, c.TableInfo, c.ColumnInfos, selectExpr)
+	dagPB, conditionPushed, err := buildDAGPB(ctx, c, distSQLCtx, selectExpr)
 	if err != nil {
 		return nil, false, err
 	}
@@ -78,7 +78,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 		SetKeepOrder(true).
 		SetFromSessionVars(distSQLCtx).
 		SetConcurrency(1)
-	if selectExpr != nil {
+	if selectExpr != nil || len(c.ProjectionPBExprs) > 0 {
 		// DDL will not push down to TiFlash currently, so we can just specify `kv.TiKV` here to make it clearer.
 		builder.SetStoreType(kv.TiKV)
 	}
@@ -106,7 +106,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 	// Executor2: tableScanCopID + 2
 	// ...
 	// ExecutorN: tableScanCopID + N
-	copPlanIDs := make([]int, 0, 2)
+	copPlanIDs := make([]int, 0, len(dagPB.Executors))
 	copPlanIDs = append(copPlanIDs, tableScanCopID)
 	rootPlanID := tableScanCopID
 	for i := range dagPB.Executors {
@@ -173,54 +173,29 @@ func getRestoreData(useNewCollate bool, tblInfo *model.TableInfo, targetIdx, pkI
 	return dtToRestored
 }
 
-func buildDAGPB(ctx context.Context, exprCtx exprctx.BuildContext, distSQLCtx *distsqlctx.DistSQLContext, pushDownFlags uint64, tblInfo *model.TableInfo, colInfos []*model.ColumnInfo, selectExpr expression.Expression) (*tipb.DAGRequest, bool, error) {
-	conditionPushed := false
-	useNewCollate := exprCtx.NewCollationEnabled()
-
+func buildDAGPB(ctx context.Context, base *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, selectExpr expression.Expression) (*tipb.DAGRequest, bool, error) {
 	dagReq := &tipb.DAGRequest{}
-	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(exprCtx.GetEvalCtx().Location())
-	dagReq.Flags = pushDownFlags
-	for i := range colInfos {
+	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(base.ExprCtx.GetEvalCtx().Location())
+	dagReq.Flags = base.PushDownFlags
+	for i := range base.FieldTypes {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
 	}
-	tblScanPB, err := constructTableScanPB(exprCtx, tblInfo, colInfos)
+	tblScanPB, err := constructTableScanPB(base.ExprCtx, base.TableInfo, base.ScanColumnInfos)
 	if err != nil {
 		return nil, false, err
 	}
 
-	var selectionPB *tipb.Executor
-	// TODO: Remove this fallback after expression-to-PB conversion can use the
-	// collation mode captured by the reorg task.
-	// Pushdown cannot preserve the reorg task's captured collation mode when it
-	// differs from the executor's global mode. Evaluate the condition in TiDB instead.
-	if selectExpr != nil && useNewCollate == collate.NewCollationEnabled() {
-		selectionPB, err = constructSelectionPB(exprCtx, selectExpr, distSQLCtx, tblScanPB)
+	dagReq.Executors = append(dagReq.Executors, tblScanPB)
+	conditionPushed := TryPushDownSelection(ctx, base, distSQLCtx, dagReq, selectExpr)
+	if len(base.ProjectionPBExprs) > 0 {
+		dagReq.Executors = append(dagReq.Executors, &tipb.Executor{
+			Tp: tipb.ExecType_TypeProjection,
+			Projection: &tipb.Projection{
+				Exprs: base.ProjectionPBExprs,
+				Child: dagReq.Executors[len(dagReq.Executors)-1],
+			},
+		})
 	}
-
-	// Now, the partial index doesn't support pushing down part of the condition.
-	// So if we cannot push down the whole condition, we just ignore it.
-	if err == nil && selectionPB != nil {
-		conditionPushed = true
-		dagReq.Executors = append(dagReq.Executors, tblScanPB, selectionPB)
-	} else {
-		if selectExpr != nil {
-			selectExprStr := selectExpr.StringWithCtx(exprCtx.GetEvalCtx(), errors.RedactLogDisable)
-			if useNewCollate != collate.NewCollationEnabled() {
-				logutil.Logger(ctx).Info("skip pushing down the selection expression for index condition due to collation mode mismatch",
-					zap.String("table", tblInfo.Name.O),
-					zap.String("expr", selectExprStr),
-					zap.Bool("useNewCollate", useNewCollate),
-					zap.Bool("globalUseNewCollate", collate.NewCollationEnabled()))
-			} else {
-				logutil.Logger(ctx).Info("fail to push down the selection expression for index condition",
-					zap.String("table", tblInfo.Name.O),
-					zap.String("expr", selectExprStr),
-					zap.Error(err))
-			}
-		}
-		dagReq.Executors = append(dagReq.Executors, tblScanPB)
-	}
-
 	distsql.SetEncodeType(distSQLCtx, dagReq)
 	collExec := true
 	dagReq.CollectExecutionSummaries = &collExec
@@ -232,6 +207,33 @@ func constructTableScanPB(ctx exprctx.BuildContext, tblInfo *model.TableInfo, co
 	tblScan.TableId = tblInfo.ID
 	err := tables.SetPBColumnsDefaultValue(ctx, tblScan.Columns, colInfos)
 	return &tipb.Executor{Tp: tipb.ExecType_TypeTableScan, TblScan: tblScan}, err
+}
+
+// TryPushDownSelection appends a selection to a table scan DAG if TiKV can evaluate the entire index condition.
+func TryPushDownSelection(ctx context.Context, base *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, dag *tipb.DAGRequest, expr expression.Expression) bool {
+	if expr == nil || expression.ContainVirtualColumn([]expression.Expression{expr}) {
+		return false
+	}
+	exprCtx := base.ExprCtx
+	// PB conversion uses the global collation mode, which can differ from the reorg task's captured mode.
+	if useNewCollate, globalMode := exprCtx.NewCollationEnabled(), collate.NewCollationEnabled(); useNewCollate != globalMode {
+		logutil.Logger(ctx).Info("skip pushing down the selection expression for index condition due to collation mode mismatch",
+			zap.String("table", base.TableInfo.Name.O),
+			zap.String("expr", expr.StringWithCtx(exprCtx.GetEvalCtx(), errors.RedactLogDisable)),
+			zap.Bool("useNewCollate", useNewCollate),
+			zap.Bool("globalUseNewCollate", globalMode))
+		return false
+	}
+	selection, err := constructSelectionPB(exprCtx, expr, distSQLCtx, dag.Executors[0])
+	if err != nil {
+		logutil.Logger(ctx).Info("fail to push down the selection expression for index condition",
+			zap.String("table", base.TableInfo.Name.O),
+			zap.String("expr", expr.StringWithCtx(exprCtx.GetEvalCtx(), errors.RedactLogDisable)),
+			zap.Error(err))
+		return false
+	}
+	dag.Executors = append(dag.Executors, selection)
+	return true
 }
 
 func constructSelectionPB(ctx exprctx.BuildContext, expr expression.Expression, distSQLCtx *distsqlctx.DistSQLContext, child *tipb.Executor) (*tipb.Executor, error) {

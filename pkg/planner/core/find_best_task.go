@@ -47,11 +47,13 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -87,6 +89,17 @@ type enumerateState struct {
 }
 
 func buildPhysPlanPartInfo(ds *logicalop.DataSource) *physicalop.PhysPlanPartInfo {
+	// ColumnNames is only read by partition pruning. Reconstructing it allocates
+	// one FieldName per table column, and this runs for every access path turned
+	// into a task, which is costly for wide tables. Skip it for non-partitioned
+	// tables.
+	if ds.TableInfo.GetPartitionInfo() == nil {
+		return &physicalop.PhysPlanPartInfo{
+			PruningConds:   ds.AllConds,
+			PartitionNames: ds.PartitionNames,
+			Columns:        ds.TblCols,
+		}
+	}
 	columnNames, err := rule.ReconstructTableColNames(ds)
 	if err != nil {
 		// Keep planning resilient. If reconstructing names fails, fall back to output
@@ -660,10 +673,16 @@ func findBestTask(super base.LogicalPlan, prop *property.PhysicalProperty) (best
 	if ge != nil {
 		exhaustObj = ge
 	}
-	// make sure call ExhaustPhysicalPlans over GE or Self, rather than the BaseLogicalPlan.
-	plansFitsProp, hintWorksWithProp, err = exhaustPhysicalPlans(exhaustObj, newProp)
-	if err != nil {
-		return nil, err
+	if newProp.HasNullsHigh() && !canPassNullsHighProp(self) {
+		// Only a DataSource can provide NULLs-high order without a Sort, through
+		// the operators that canPassNullsHighProp allows in between.
+		hintWorksWithProp = true
+	} else {
+		// make sure call ExhaustPhysicalPlans over GE or Self, rather than the BaseLogicalPlan.
+		plansFitsProp, hintWorksWithProp, err = exhaustPhysicalPlans(exhaustObj, newProp)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !hintWorksWithProp && !newProp.IsSortItemEmpty() && newProp.IndexJoinProp == nil && newProp.SkipScanInfo == nil {
 		// If there is a hint in the plan and the hint cannot satisfy the property,
@@ -743,6 +762,18 @@ END:
 		p.StoreTask(prop, bestTask)
 	}
 	return bestTask, nil
+}
+
+// canPassNullsHighProp reports whether p passes a NULLs-high sort property (see
+// property.SortItem.NullsHigh) to its child unchanged. Operators that order or
+// merge rows themselves (merge join, stream agg, union scan...) only know the
+// default NULL order, so they must not receive such a property.
+func canPassNullsHighProp(p base.LogicalPlan) bool {
+	switch p.(type) {
+	case *logicalop.LogicalSelection, *logicalop.LogicalProjection:
+		return true
+	}
+	return false
 }
 
 // tryToGetDualTask will check if the push down predicate has false constant. If so, it will return table dual.
@@ -918,6 +949,7 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 	// riskResult: comparison result of risk factor (1=LHS better, -1=RHS better, 0=equal)
 	riskResult, _ := compareRiskRatio(lhs, rhs)
 	// eqOrInResult: comparison result of equal/IN predicate coverage (1=LHS better, -1=RHS better, 0=equal)
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRangeMaxCount)
 	eqOrInResult := compareEqOrIn(lhs, rhs, sctx.GetSessionVars().RangeMaxCount)
 
 	// predicateResult is separated out. An index may "win" because it has a better
@@ -967,7 +999,7 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 		len(lhs.path.PartialIndexPaths) == 0 && len(rhs.path.PartialIndexPaths) == 0 && // not IndexMerge since its row count estimation is not accurate enough
 		prop.ExpectedCnt == math.MaxFloat64 { // Limit may affect access row count
 		threshold := float64(fixcontrol.GetIntWithDefault(sctx.GetSessionVars().OptimizerFixControl, fixcontrol.Fix45132, 1000))
-		sctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix45132)
+		sctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix45132, "1000")
 		if threshold > 0 { // set it to 0 to disable this rule
 			// corrResult is included to ensure we don't preference to a higher risk plan given that
 			// this rule does not check the other criteria included below.
@@ -1141,7 +1173,11 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// left by a previous match before checking this property.
 	path.GroupedRanges = nil
 	path.GroupByColIdxs = nil
+	path.NullsHighColIdxs = nil
 
+	if path.FTSQueryInfo != nil {
+		return property.PropNotMatched, nil
+	}
 	if ds.Table.Type().IsClusterTable() && !prop.IsSortItemEmpty() {
 		// TableScan with cluster table can't keep order.
 		return property.PropNotMatched, nil
@@ -1241,11 +1277,16 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// Moreover, we also need to consider the situation when some columns of `path.IdxCols` are a list of constant
 	// values. For example, for query `SELECT * FROM t WHERE a IN (1,2,3) ORDER BY b, c`, we can use `idx_a_b_c` to
 	// access 3 ranges and use a merge sort to satisfy `ORDER BY b, c`. This corresponds to Case 3 in the code below.
+	//
+	// A sort item with NullsHigh on a nullable column is special: the index returns NULLs first. For the first
+	// matched sort item, we split the ranges into a NULL part and a non-NULL part and merge sort them, which puts
+	// the NULLs last. See GroupRangesByCols.
 	matchedCols := make([]*expression.Column, 0, len(prop.SortItems))
 	groupByColIdxs := make([]int, 0)
+	var nullsHighColIdxs []int
 	colIdx := 0
 	evalCtx := ds.SCtx().GetExprCtx().GetEvalCtx()
-	for _, sortItem := range prop.SortItems {
+	for i, sortItem := range prop.SortItems {
 		found := false
 		for ; colIdx < len(idxCols); colIdx++ {
 			// Case 1: this sort item is satisfied by the index column, go to match the next sort item.
@@ -1261,7 +1302,16 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 					mysql.HasNotNullFlag(sortItem.Col.RetType.GetFlag()) == mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) &&
 						sortItem.Col.EqualByExprAndID(evalCtx, idxCol)) {
 				found = true
-				matchedCols = append(matchedCols, idxCols[colIdx])
+				if sortItem.NullsHigh && !mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) {
+					// Splitting only works when the index columns before this one are constant in each range,
+					// and the merge sort only supports index scans.
+					if i > 0 || path.Index == nil || path.IsCommonHandlePath {
+						found = false
+						break
+					}
+					nullsHighColIdxs = append(nullsHighColIdxs, colIdx)
+				}
+				matchedCols = append(matchedCols, idxCol)
 				colIdx++
 				break
 			}
@@ -1306,11 +1356,32 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 			return property.PropNotMatched, nil
 		}
 	}
-	if len(groupByColIdxs) > 0 {
+	if len(groupByColIdxs) > 0 || len(nullsHighColIdxs) > 0 {
 		if prop.SkipScanInfo != nil {
 			return property.PropNotMatched, nil
 		}
-		groups, err := GroupRangesByCols(path.Ranges, groupByColIdxs)
+		// Ranges on correlated columns are placeholders here and are not single values yet. They are rebuilt
+		// from the outer row, and checked by GroupRangesByCols, when the executor opens the scan.
+		checkPoints := true
+		for _, cond := range path.AccessConds {
+			if len(expression.ExtractCorColumns(cond)) == 0 {
+				continue
+			}
+			checkPoints = false
+			// A correlated TIMESTAMP bound can be calendar-invalid for some outer rows. The rebuilt range then
+			// falls back to a wider one with the predicate kept as a filter (see
+			// SplitCorColAccessCondFromFilters), so the columns before a NULLs-high column are no longer
+			// single values and the NULLs cannot be split off.
+			condCols := expression.ExtractColumns(cond)
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for _, idxCol := range idxCols[:nullsHighColIdx] {
+					if idxCol.RetType.GetType() == mysql.TypeTimestamp && slices.ContainsFunc(condCols, func(c *expression.Column) bool { return c.EqualColumn(idxCol) }) {
+						return property.PropNotMatched, nil
+					}
+				}
+			}
+		}
+		groups, err := groupRangesByCols(path.Ranges, groupByColIdxs, nullsHighColIdxs, checkPoints)
 		if err != nil {
 			return property.PropNotMatched, nil
 		}
@@ -1322,9 +1393,12 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 		if len(groups) > maxGroupCount {
 			return property.PropNotMatched, nil
 		}
-		if len(groups) > 0 {
+		// With nullsHighColIdxs we always merge sort, even when the ranges contain no NULLs, because rebuilt
+		// ranges (plan cache, correlated columns) may contain them.
+		if len(groups) > 0 || len(nullsHighColIdxs) > 0 {
 			path.GroupedRanges = groups
 			path.GroupByColIdxs = groupByColIdxs
+			path.NullsHighColIdxs = nullsHighColIdxs
 			return property.PropMatchedNeedMergeSort, matchedCols
 		}
 	}
@@ -1431,8 +1505,121 @@ func matchPartialOrderProperty(path *util.AccessPath, partialOrderInfo *property
 	return emptyResult
 }
 
-// GroupRangesByCols groups the ranges by the values of the columns specified by groupByColIdxs.
-func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs []int) ([][]*ranger.Range, error) {
+// GroupRangesByCols groups the ranges by the values of the columns specified by groupByColIdxs. Then, for each
+// column in nullsHighColIdxs, every group is split into the ranges where that column is NULL and the ranges where
+// it is not. A keep-order scan returns NULLs first, so a merge sort that orders NULLs high needs them in separate
+// groups. The index columns before a nullsHighColIdxs column must be constant within each range.
+//
+// The grouping is only valid when those columns hold a single value in each range. That is checked when the plan is
+// built, but ranges rebuilt later (plan cache parameters, correlated columns) can lose it: `c = ? OR c = ?` gives
+// two point ranges for (1, 3) and one range [1,2] for (1, 2). An error is returned then, so a cached plan is
+// abandoned and the statement is optimized again.
+func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int) ([][]*ranger.Range, error) {
+	return groupRangesByCols(ranges, groupByColIdxs, nullsHighColIdxs, true)
+}
+
+// groupRangesByCols is GroupRangesByCols with the single-value check made optional. Only matchProperty turns it
+// off, for the placeholder ranges of correlated columns.
+func groupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int, checkPoints bool) ([][]*ranger.Range, error) {
+	if checkPoints {
+		for _, ran := range ranges {
+			for _, colIdx := range groupByColIdxs {
+				if !rangeColIsPoint(ran, colIdx) {
+					return nil, errors.Errorf("unexpected range %v when grouping by index column %d", ran, colIdx)
+				}
+			}
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for colIdx := range nullsHighColIdx {
+					if !rangeColIsPoint(ran, colIdx) {
+						return nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, nullsHighColIdx)
+					}
+				}
+			}
+		}
+	}
+	groups := [][]*ranger.Range{ranges}
+	if len(groupByColIdxs) > 0 {
+		var err error
+		groups, err = groupRangesByColValues(ranges, groupByColIdxs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, colIdx := range nullsHighColIdxs {
+		split := make([][]*ranger.Range, 0, 2*len(groups))
+		for _, group := range groups {
+			nonNull, null, err := splitRangesByNull(group, colIdx)
+			if err != nil {
+				return nil, err
+			}
+			if len(nonNull) > 0 {
+				split = append(split, nonNull)
+			}
+			if len(null) > 0 {
+				split = append(split, null)
+			}
+		}
+		groups = split
+	}
+	return groups, nil
+}
+
+// rangeColIsPoint reports whether the range restricts the index column colIdx to a single value.
+func rangeColIsPoint(ran *ranger.Range, colIdx int) bool {
+	if len(ran.LowVal) <= colIdx || len(ran.HighVal) <= colIdx {
+		return false
+	}
+	cmpResult, err := ran.LowVal[colIdx].Compare(types.DefaultStmtNoWarningContext, &ran.HighVal[colIdx], ran.Collators[colIdx])
+	return err == nil && cmpResult == 0
+}
+
+// splitRangesByNull splits the ranges into the parts where the index column colIdx is NULL and is not NULL. The
+// columns before colIdx must be constant within each range.
+func splitRangesByNull(ranges []*ranger.Range, colIdx int) (nonNull, null []*ranger.Range, _ error) {
+	for _, ran := range ranges {
+		width := len(ran.LowVal)
+		if len(ran.HighVal) != width || width < colIdx {
+			return nil, nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, colIdx)
+		}
+		switch {
+		case width > colIdx && !ran.LowVal[colIdx].IsNull():
+			nonNull = append(nonNull, ran)
+		case width > colIdx && ran.HighVal[colIdx].IsNull():
+			null = append(null, ran)
+		default:
+			// The range spans NULL and non-NULL values of the column: either the column is not constrained
+			// (width == colIdx), or the range is [NULL, x] on the last column.
+			if width > colIdx+1 || (width == colIdx && (ran.LowExclude || ran.HighExclude)) {
+				return nil, nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, colIdx)
+			}
+			prefix := ran.LowVal[:colIdx]
+			collators := slices.Clone(ran.Collators[:colIdx])
+			collators = append(collators, collate.GetBinaryCollator())
+			if !ran.LowExclude {
+				null = append(null, &ranger.Range{
+					LowVal:    append(slices.Clone(prefix), types.Datum{}),
+					HighVal:   append(slices.Clone(prefix), types.Datum{}),
+					Collators: collators,
+				})
+			}
+			nonNullRange := &ranger.Range{
+				LowVal:    append(slices.Clone(prefix), types.MinNotNullDatum()),
+				HighVal:   append(slices.Clone(prefix), types.MaxValueDatum()),
+				Collators: slices.Clone(collators),
+			}
+			if width > colIdx {
+				nonNullRange.HighVal[colIdx] = ran.HighVal[colIdx]
+				nonNullRange.HighExclude = ran.HighExclude
+				nonNullRange.Collators[colIdx] = ran.Collators[colIdx]
+			}
+			nonNull = append(nonNull, nonNullRange)
+		}
+	}
+	return nonNull, null, nil
+}
+
+// groupRangesByColValues groups the ranges by the values of the columns specified by groupByColIdxs.
+func groupRangesByColValues(ranges []*ranger.Range, groupByColIdxs []int) ([][]*ranger.Range, error) {
 	groups := make(map[string][]*ranger.Range)
 	for _, ran := range ranges {
 		var datums []types.Datum
@@ -1518,7 +1705,8 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 	//	3: If neither, generate a random index partial combination path from all alternatives.
 
 	// Execution part doesn't support the merge operation for intersection case yet.
-	if path.IndexMergeIsIntersection {
+	// The index merge reader's merge sort does not support NULLs-high order either.
+	if path.IndexMergeIsIntersection || prop.HasNullsHigh() {
 		return nil, nil, false, property.PropNotMatched
 	}
 
@@ -1758,7 +1946,8 @@ func expressionContainsHash(exprs []expression.Expression, hash []byte) bool {
 
 func isMatchPropForIndexMerge(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) ([]indexMergePathMatch, property.PhysicalPropMatchResult) {
 	// Execution part doesn't support the merge operation for intersection case yet.
-	if path.IndexMergeIsIntersection {
+	// The index merge reader's merge sort does not support NULLs-high order either.
+	if path.IndexMergeIsIntersection || prop.HasNullsHigh() {
 		return nil, property.PropNotMatched
 	}
 	allSame, _ := prop.AllSameOrder()
@@ -1810,8 +1999,10 @@ func getIndexCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *pr
 }
 
 // buildPrunedRangeAccessPath creates a new AccessPath that uses only the first `cutoff` index columns
-// for range construction. This reduces the number of ranges when IN-list columns are dropped.
-func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.AccessPath, cutoff int) (*util.AccessPath, error) {
+// for range construction, reducing the number of ranges when IN-list columns are dropped.
+// uniquePointLookup indicates originalPath probes single unique keys whose CountAfterAccess reflects
+// probe count (at most one row per key, including misses) rather than matching rows.
+func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.AccessPath, cutoff int, uniquePointLookup bool) (*util.AccessPath, error) {
 	if cutoff >= len(originalPath.IdxCols) || cutoff < 1 {
 		return nil, nil
 	}
@@ -1890,12 +2081,24 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 	if needPruneEstimateRange {
 		count = cardinality.AdjustRowCountForAppendedHandleColumns(sctx, ds.TableStats.HistColl, prunedPath.Ranges, prunedPath.IdxCols, len(indexCols), count)
 	}
-	// The pruned ranges are a superset of the original ranges, so they cannot return fewer rows.
-	// Bound the estimate by the original path's CountAfterAccess, which has already been through
-	// adjustCountAfterAccess. Calling adjustCountAfterAccess here instead would charge the
-	// SelectionFactor penalty a second time whenever the original multi-range estimate exceeds
-	// the coarser prefix estimate, which is common because per-range estimates are summed.
-	prunedPath.CountAfterAccess = max(count.Est, originalPath.CountAfterAccess)
+	filteredLowerBound := ds.StatsInfo().RowCount
+	if uniquePointLookup {
+		// For a unique point lookup, originalPath.CountAfterAccess counts probes
+		// (including missing keys) rather than actual matches. A sparse prefix can
+		// scan fewer rows than probes (where max would inflate scan cost), while a
+		// dense prefix can scan many more (where min would undercount it). Use the
+		// prefix estimate directly and cap the post-filter floor so CountAfterIndex
+		// cannot exceed CountAfterAccess.
+		prunedPath.CountAfterAccess = count.Est
+		filteredLowerBound = min(filteredLowerBound, count.Est)
+	} else {
+		// Prefix ranges are a superset of the original ranges, so they cannot return
+		// fewer rows. Floor by originalPath.CountAfterAccess, which already passed
+		// through adjustCountAfterAccess; calling adjustCountAfterAccess here would
+		// charge the SelectionFactor penalty twice whenever summed per-range estimates
+		// exceed the coarser prefix estimate.
+		prunedPath.CountAfterAccess = max(count.Est, originalPath.CountAfterAccess)
+	}
 	prunedPath.MinCountAfterAccess = count.MinEst
 	prunedPath.MaxCountAfterAccess = max(count.MaxEst, prunedPath.CountAfterAccess)
 	if prunedPath.IndexFilters != nil {
@@ -1903,7 +2106,7 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 		if sErr != nil {
 			selectivity = cost.SelectionFactor
 		}
-		prunedPath.CountAfterIndex = max(prunedPath.CountAfterAccess*selectivity, ds.StatsInfo().RowCount)
+		prunedPath.CountAfterIndex = max(prunedPath.CountAfterAccess*selectivity, filteredLowerBound)
 	} else {
 		prunedPath.CountAfterIndex = prunedPath.CountAfterAccess
 	}
@@ -1946,15 +2149,20 @@ func appendPrunedRangeCandidates(ds *logicalop.DataSource, prop *property.Physic
 		if (path.EqCondCount <= 1 && inListCount < 2) || !indexHasAnalyzedStats(ds, path) {
 			continue
 		}
-		// Full-key ranges on a unique index read at most one row each and can become a
-		// [Batch]PointGet; shortening them saves no meaningful work.
-		if path.Index.Unique && rangesCoverAllIndexColumns(path) {
+		// Full-key ranges on a unique index match at most one row each and can become a
+		// [Batch]PointGet, so shortening them normally adds scan work for no benefit.
+		// Above a positive RangeMaxCount, still consider shorter prefixes in case
+		// probing many missing keys costs more than scanning a prefix.
+		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRangeMaxCount)
+		threshold := ds.SCtx().GetSessionVars().RangeMaxCount
+		if path.Index.Unique && rangesCoverAllIndexColumns(path) && (threshold == 0 || int64(len(path.Ranges)) <= threshold) {
 			continue
 		}
+		uniquePointLookup := isPointGetPath(ds, path)
 		for cutoff := max(1, path.EqCondCount); cutoff < path.EqOrInCondCount; cutoff++ {
 			// The pruned path is only an optional alternative: if building it fails, log it and
 			// skip it, keeping the original path.
-			prunedPath, err := buildPrunedRangeAccessPath(ds, path, cutoff)
+			prunedPath, err := buildPrunedRangeAccessPath(ds, path, cutoff, uniquePointLookup)
 			if err != nil {
 				logSkippedPrunedRangePath(path, cutoff, err)
 				continue
@@ -2234,8 +2442,9 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			}
 		}
 		if hasMultiRange {
-			// Only log the fix control if we had multiple ranges
-			ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869)
+			// Only log the fix control if we had multiple ranges. The default is the one
+			// ShouldPreferIndexMerge reads it with.
+			ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869, "OFF")
 		}
 		if hasRangeScanPath {
 			return preferredPaths
@@ -2380,6 +2589,7 @@ func accessesExtraCommitTSColumn(ds *logicalop.DataSource) bool {
 // See #46177 for more information.
 func exploreEnforcedPlan(ds *logicalop.DataSource) bool {
 	// default value is true which is different than original implementation.
+	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix46177, "ON")
 	return fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix46177, true)
 }
 
@@ -2981,7 +3191,10 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 			}
 		}
 		if partPath.IsTablePath() {
-			scan = convertToPartialTableScan(ds, effectiveProp, partPath, partMatchPropResult, byItems)
+			scan, err = convertToPartialTableScan(ds, effectiveProp, partPath, partMatchPropResult, byItems)
+			if err != nil {
+				return base.InvalidTask, err
+			}
 		} else {
 			var remainingFilters []expression.Expression
 			scan, remainingFilters, err = physicalop.ConvertToPartialIndexScan(ds, cop.PhysPlanPartInfo, effectiveProp, partPath, partMatchPropResult, byItems)
@@ -3089,8 +3302,11 @@ func checkColinSchema(cols []*expression.Column, schema *expression.Schema) bool
 	return true
 }
 
-func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, matchProp property.PhysicalPropMatchResult, byItems []*util.ByItems) (tablePlan base.PhysicalPlan) {
-	ts, rowCount := physicalop.GetOriginalPhysicalTableScan(ds, prop, path, matchProp.Matched())
+func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, matchProp property.PhysicalPropMatchResult, byItems []*util.ByItems) (tablePlan base.PhysicalPlan, err error) {
+	ts, rowCount, err := physicalop.GetOriginalPhysicalTableScan(ds, prop, path, matchProp.Matched())
+	if err != nil {
+		return nil, err
+	}
 	overwritePartialTableScanSchema(ds, ts)
 	// remove ineffetive filter condition after overwriting physicalscan schema
 	newFilterConds := make([]expression.Expression, 0, len(path.TableFilters))
@@ -3121,10 +3337,10 @@ func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.Physical
 		}
 		tablePlan = physicalop.PhysicalSelection{Conditions: ts.FilterCondition}.Init(ts.SCtx(), ts.StatsInfo().ScaleByExpectCnt(ds.SCtx().GetSessionVars(), selectivity*rowCount), ds.QueryBlockOffset())
 		tablePlan.SetChildren(ts)
-		return tablePlan
+		return tablePlan, nil
 	}
 	tablePlan = ts
-	return tablePlan
+	return tablePlan, nil
 }
 
 // overwritePartialTableScanSchema change the schema of partial table scan to handle columns.
@@ -3288,8 +3504,9 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 					col = candidate.matchedSortCols[i]
 				}
 				byItems = append(byItems, &util.ByItems{
-					Expr: col,
-					Desc: si.Desc,
+					Expr:      col,
+					Desc:      si.Desc,
+					NullsHigh: si.NullsHigh,
 				})
 			}
 			cop.IndexPlan.(*physicalop.PhysicalIndexScan).ByItems = byItems
@@ -3297,6 +3514,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		if candidate.matchPropResult == property.PropMatchedNeedMergeSort {
 			is.GroupedRanges = candidate.path.GroupedRanges
 			is.GroupByColIdxs = candidate.path.GroupByColIdxs
+			is.NullsHighColIdxs = candidate.path.NullsHighColIdxs
 		}
 		if ds.TableInfo.GetPartitionInfo() != nil {
 			if cop.TablePlan != nil && ds.SCtx().GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
@@ -3390,8 +3608,13 @@ func addPushedDownSelection4PhysicalIndexScan(is *physicalop.PhysicalIndexScan, 
 func splitIndexFilterConditions(ds *logicalop.DataSource, conditions []expression.Expression, indexColumns []*expression.Column,
 	idxColLens []int) (indexConds, tableConds []expression.Expression) {
 	var indexConditions, tableConditions []expression.Expression
+	// tidb_opt_prefix_index_single_scan only matters when the index has a prefix column.
+	hasPrefixLen := slices.ContainsFunc(idxColLens, func(l int) bool { return l != types.UnspecifiedLength })
 	for _, cond := range conditions {
 		var covered bool
+		if hasPrefixLen {
+			ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPrefixIndexSingleScan)
+		}
 		if ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan {
 			covered = ds.IsIndexCoveringCondition(cond, indexColumns, idxColLens)
 		} else {
@@ -3457,7 +3680,10 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	hasTiFlash := ds.HasTiFlash()
 	mppAllowed := ds.SCtx().GetSessionVars().IsMPPAllowed()
 	hasTiFlashForMPP := hasTiFlash && mppAllowed
-	ts, _ := physicalop.GetOriginalPhysicalTableScan(ds, prop, candidate.path, candidate.matchPropResult.Matched())
+	ts, _, err := physicalop.GetOriginalPhysicalTableScan(ds, prop, candidate.path, candidate.matchPropResult.Matched())
+	if err != nil {
+		return base.InvalidTask, err
+	}
 	// In disaggregated tiflash mode, only MPP is allowed, cop and batchCop is deprecated.
 	// So if prop.TaskTp is RootTaskType, have to use mppTask then convert to rootTask.
 	isTiFlashPath := hasTiFlash && ts.StoreType == kv.TiFlash

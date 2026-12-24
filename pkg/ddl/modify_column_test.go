@@ -650,6 +650,18 @@ func TestModifyColumnWithSkipReorg(t *testing.T) {
 	require.Nil(t, newMeta.Columns[1].ChangingFieldType)
 	tk.MustExec("admin check table t")
 
+	tk.MustExec("create table t_varchar (c varchar(4))")
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck", func() {
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("insert into test.t_varchar values ('')")
+		if err := tk2.ExecToErr("insert into test.t_varchar values (' ')"); err == nil {
+			t.Error("expected VARCHAR(0) to reject a space after the length check")
+		}
+	})
+	tk.MustExec("alter table t_varchar modify c varchar(0)")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck")
+	tk.MustQuery("select length(c) from t_varchar").Check(testkit.Rows("0"))
+
 	// insert should succeed before adding flag, and this will make modify column fail.
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck", func() {
 		tk2 := testkit.NewTestKit(t, store)
@@ -814,6 +826,31 @@ func TestGetModifyColumnType(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
+	for _, tc := range []struct {
+		source, target, value, wantHex string
+		wantType                       model.ModifyColumnType
+	}{
+		{"tinytext", "char(255)", "'a '", "61", model.ModifyTypeReorg},
+		{"tinyblob", "binary(255)", "'a'", "61" + strings.Repeat("00", 254), model.ModifyTypeReorg},
+		{"binary(4)", "binary(4)", "'a'", "61000000", model.ModifyTypeNoReorg},
+	} {
+		t.Run(tc.source+" to "+tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table padding (c " + tc.source + ")")
+			defer tk.MustExec("drop table padding")
+			tk.MustExec("insert into padding values (" + tc.value + ")")
+			var gotType model.ModifyColumnType
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
+				gotType = tp
+			})
+			tk.MustExec("alter table padding modify c " + tc.target)
+			require.Equal(t, tc.wantType, gotType)
+			tk.MustExec("insert into padding values (" + tc.value + ")")
+			tk.MustQuery("select hex(c) from padding").Check(testkit.Rows(tc.wantHex, tc.wantHex))
+		})
+	}
+
 	tcs := []testCase{
 		// integer
 		{
@@ -852,6 +889,23 @@ func TestGetModifyColumnType(t *testing.T) {
 			beforeType: "int unsigned",
 			afterType:  "bigint",
 			index:      true,
+			tp:         model.ModifyTypeReorg,
+		},
+		// floating point
+		{
+			beforeType: "float(5,2)",
+			afterType:  "float(6,4)",
+			index:      true,
+			tp:         model.ModifyTypeReorg,
+		},
+		{
+			beforeType: "double(5,2)",
+			afterType:  "double(7,4)",
+			tp:         model.ModifyTypeNoReorg,
+		},
+		{
+			beforeType: "double",
+			afterType:  "double(25,2)",
 			tp:         model.ModifyTypeReorg,
 		},
 		// string
@@ -990,6 +1044,11 @@ func TestGetModifyColumnType(t *testing.T) {
 	}
 
 	tk.MustExec("set sql_mode='STRICT_ALL_TABLES'")
+	tk.MustExec("create table d (v double(5,2))")
+	tk.MustExec("insert into d values (123.45)")
+	tk.MustGetErrCode("alter table d modify v double(5,4)", mysql.ErrDataOutOfRange)
+	tk.MustQuery("select v from d").Check(testkit.Rows("123.45"))
+
 	for _, tc := range tcs {
 		runSingle(t, tc)
 	}
@@ -1023,6 +1082,8 @@ func TestGetModifyColumnType(t *testing.T) {
 	}
 
 	tk.MustExec("set sql_mode=''")
+	tk.MustExec("alter table d modify v double(5,4)")
+	tk.MustQuery("select v from d").Check(testkit.Rows("9.9999"))
 	for _, tc := range tcsNonStrict {
 		runSingle(t, tc)
 	}
@@ -1781,25 +1842,98 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
-	t.Run("indexReorgPreservesOriginDefault", func(t *testing.T) {
+	const charSource = "char(10) collate utf8mb4_bin"
+	for _, tc := range []struct {
+		source, target, wantHex string
+		indexed                 bool
+		wantType                model.ModifyColumnType
+	}{
+		{charSource, "varchar(20) collate utf8mb4_bin default 'future'", "7361766564", true, model.ModifyTypeIndexReorg},
+		{charSource, "tinytext collate utf8mb4_bin", "7361766564", false, model.ModifyTypeNoReorg},
+		{"binary(8)", "varbinary(10) default 'future'", "7361766564200000", true, model.ModifyTypeNoReorg},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (id int primary key)")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("alter table t add column c " + tc.source + " default 'saved '")
+			tk.MustExec("insert into t values (2, 'saved ')")
+			if tc.indexed {
+				tk.MustExec("alter table t add index idx(c)")
+			}
+			var gotType model.ModifyColumnType
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
+				gotType = tp
+			})
+			tk.MustExec("alter table t modify column c " + tc.target)
+			require.Equal(t, tc.wantType, gotType)
+			want := testkit.Rows("1 "+tc.wantHex, "2 "+tc.wantHex)
+			if tc.indexed {
+				tk.MustQuery("select id, hex(c) from t force index(idx) order by id").Check(want)
+				tk.MustQuery("select id, hex(c) from t ignore index(idx) order by id").Check(want)
+				tk.MustExec("insert into t (id) values (3)")
+				tk.MustQuery("select c from t where id=3").Check(testkit.Rows("future"))
+			} else {
+				tk.MustQuery("select id, hex(c) from t order by id").Check(want)
+			}
+			tk.MustExec("admin check table t")
+		})
+	}
+
+	for _, tc := range []struct{ source, target string }{
+		{"char(4)", "char(0)"},
+		{"char(4)", "varchar(0)"},
+		{"varchar(4)", "varchar(0)"},
+		{"binary(4)", "varbinary(0)"},
+		{"varbinary(4)", "varbinary(0)"},
+	} {
+		t.Run(tc.source+" to "+tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (id int primary key)")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("alter table t add c " + tc.source + " default 'a'")
+			tk.MustExec("insert into t values (2, 'a')")
+			before := tk.MustQuery("select id, hex(c) from t order by id").Rows()
+			tk.MustGetErrCode("alter table t modify c "+tc.target, mysql.WarnDataTruncated)
+			require.Equal(t, before, tk.MustQuery("select id, hex(c) from t order by id").Rows())
+		})
+	}
+
+	t.Run("emptyOriginDefaultFitsZeroLength", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
 		tk.MustExec("drop table if exists t")
-		tk.MustExec("create table t (id int)")
+		tk.MustExec("create table t (id int primary key)")
 		tk.MustExec("insert into t values (1)")
-		tk.MustExec("alter table t add column c char(10) collate utf8mb4_bin default 'saved'")
-		tk.MustExec("alter table t add index idx(c)")
+		tk.MustExec("alter table t add c varchar(4) default ''")
+		tk.MustExec("insert into t values (2, ''), (3, null)")
+		tk.MustExec("alter table t modify c varchar(0)")
+		tk.MustQuery("select id, length(c) from t order by id").Check(testkit.Rows("1 0", "2 0", "3 <nil>"))
+	})
 
-		var gotType model.ModifyColumnType
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
-			gotType = tp
-		})
-		tk.MustExec("alter table t modify column c varchar(20) collate utf8mb4_bin")
-		require.Equal(t, model.ModifyTypeIndexReorg, gotType)
-
-		tk.MustExec("insert into t (id) values (2)")
-		tk.MustQuery("select id, c from t order by id").Check(testkit.Rows("1 saved", "2 <nil>"))
-		tk.MustExec("admin check table t")
+	t.Run("widenLegacyZeroLengthColumn", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key)")
+		tk.MustExec("insert into t values (1)")
+		tk.MustExec("alter table t add c varchar(0)")
+		// Older versions could narrow to VARCHAR(0) without updating the origin default.
+		info := external.GetTableByName(t, tk, "test", "t").Meta().Clone()
+		require.NoError(t, info.Columns[1].SetOriginDefaultValue("a"))
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).UpdateTable(info.DBID, info)
+		}))
+		tk.MustExec("alter table t comment = 'reload'")
+		require.Equal(t, "a", external.GetTableByName(t, tk, "test", "t").Meta().Columns[1].GetOriginDefaultValue())
+		tk.MustQuery("select length(c) from t where id=1").Check(testkit.Rows("0"))
+		tk.MustExec("alter table t modify c varchar(10)")
+		tk.MustQuery("select length(c) from t where id=1").Check(testkit.Rows("0"))
 	})
 
 	t.Run("emptyTableClearsOutOfRangeOriginDefault", func(t *testing.T) {

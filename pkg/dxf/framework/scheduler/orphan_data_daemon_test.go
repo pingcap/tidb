@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/mock"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
-	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -44,11 +43,16 @@ func TestOrphanDataDaemon(t *testing.T) {
 	t.Cleanup(func() { vardef.CloudStorageURI.Store(originalURI) })
 	t.Cleanup(func() { metrics.GlobalSortOrphanDataSize.Reset() })
 	taskMgr := mock.NewMockTaskManager(gomock.NewController(t))
+	// Auto-analyze tasks write no global-sort data, so they do not stop the cleanup.
+	taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return([]*proto.TaskBase{{Type: proto.AutoAnalyze}}, nil)
+	active, err := orphanDataActiveProducerChecker{taskMgr: taskMgr}.HasActiveProducers(context.Background())
+	require.NoError(t, err)
+	require.False(t, active)
 	started := make(chan struct{})
-	taskMgr.EXPECT().GetActiveTaskCountsByKeyspace(gomock.Any()).DoAndReturn(func(context.Context) (*storage.ActiveTaskSummary, error) {
+	taskMgr.EXPECT().GetAllTasks(gomock.Any()).DoAndReturn(func(context.Context) ([]*proto.TaskBase, error) {
 		close(started)
 		// Tasks awaiting normal cleanup must prevent orphan deletion too.
-		return &storage.ActiveTaskSummary{Total: 1}, nil
+		return []*proto.TaskBase{{Type: proto.AutoAnalyze}, {Type: proto.Backfill}}, nil
 	})
 	RegisterDaemon("orphan-data-cleaner", func(param DaemonParam) Daemon {
 		return &orphanDataDaemon{param: param}
