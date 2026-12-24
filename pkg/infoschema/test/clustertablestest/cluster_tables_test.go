@@ -2087,6 +2087,7 @@ func TestPlanCacheViewPrivilege(t *testing.T) {
 
 	root := s.newTestKitWithRoot(t)
 	root.MustExec(`set global tidb_enable_instance_plan_cache=1`)
+	defer root.MustExec(`set global tidb_enable_instance_plan_cache=0`)
 	root.MustExec(`create table t (a int)`)
 	executeAndWaitForPlan := func(tk *testkit.TestKit, executeSQL, sqlText string) {
 		require.Eventually(t, func() bool {

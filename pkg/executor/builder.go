@@ -4370,17 +4370,12 @@ func buildNoRangeTableReader(b *executorBuilder, v *physicalop.PhysicalTableRead
 
 	if v.StoreType == kv.TiDB && b.sctx.GetSessionVars().User != nil {
 		// User info is used to do privilege check. It is only used in TiDB cluster memory table.
-		userName := b.sctx.GetSessionVars().User.AuthUsername
-		if userName == "" {
-			userName = b.sctx.GetSessionVars().User.Username
-		}
-		userHost := b.sctx.GetSessionVars().User.AuthHostname
-		if userHost == "" {
-			userHost = b.sctx.GetSessionVars().User.Hostname
-		}
 		e.dagPB.User = &tipb.UserIdentity{
-			UserName: userName,
-			UserHost: userHost,
+			// Keep the legacy wire semantics. Older TiDB peers interpret UserHost
+			// as the client hostname and rematch it against their privilege table.
+			// AuthHostname is an account host pattern and must not be sent here.
+			UserName: b.sctx.GetSessionVars().User.Username,
+			UserHost: b.sctx.GetSessionVars().User.Hostname,
 		}
 	}
 
