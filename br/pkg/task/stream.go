@@ -1261,18 +1261,26 @@ func RunStreamTruncate(c context.Context, g glue.Glue, cmdName string, cfg *Stre
 		}
 	}
 
-	// begin to remove log restore table IDs blocklist files
-	removeLogRestoreTableIDsMarkerFilesDone := console.ShowTask("Removing log restore table IDs blocklist files...", glue.WithTimeCost())
-	defer func() {
-		if removeLogRestoreTableIDsMarkerFilesDone != nil {
-			removeLogRestoreTableIDsMarkerFilesDone()
+	if !cfg.DryRun {
+		// begin to remove log restore table IDs blocklist files
+		removeLogRestoreTableIDsMarkerFilesDone := console.ShowTask(
+			"Removing log restore table IDs blocklist files...",
+			glue.WithTimeCost(),
+		)
+		defer func() {
+			if removeLogRestoreTableIDsMarkerFilesDone != nil {
+				removeLogRestoreTableIDsMarkerFilesDone()
+			}
+		}()
+		err = restore.TruncateLogRestoreTableIDsBlocklistFiles(
+			ctx, extStorage, cfg.Until,
+		)
+		if err != nil {
+			return errors.Trace(err)
 		}
-	}()
-	if err := restore.TruncateLogRestoreTableIDsBlocklistFiles(ctx, extStorage, cfg.Until); err != nil {
-		return errors.Trace(err)
+		removeLogRestoreTableIDsMarkerFilesDone()
+		removeLogRestoreTableIDsMarkerFilesDone = nil
 	}
-	removeLogRestoreTableIDsMarkerFilesDone()
-	removeLogRestoreTableIDsMarkerFilesDone = nil
 
 	// begin to remove
 	p := console.StartProgressBar(
