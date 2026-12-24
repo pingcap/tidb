@@ -807,11 +807,12 @@ func AuthAccountKey(user *auth.UserIdentity) string {
 	if user == nil {
 		return ""
 	}
-	u, h := user.AuthUsername, user.AuthHostname
-	if u == "" && h == "" {
+	var u, h string
+	if len(user.AuthUsername) > 0 || len(user.AuthHostname) > 0 {
+		u, h = user.AuthUsername, user.AuthHostname
+	} else if len(user.Username) > 0 || len(user.Hostname) > 0 {
 		u, h = user.Username, user.Hostname
-	}
-	if u == "" {
+	} else {
 		return ""
 	}
 	return fmt.Sprintf("%d:%s@%s", len(u), u, strings.ToLower(h))
