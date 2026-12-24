@@ -729,6 +729,9 @@ const (
 	// TiDBEnableVectorizedExpression is used to control whether to enable the vectorized expression evaluation.
 	TiDBEnableVectorizedExpression = "tidb_enable_vectorized_expression"
 
+	// TiDBEnableOnDuplicateExpressionReuse enables reusing common expressions in ON DUPLICATE KEY UPDATE assignments.
+	TiDBEnableOnDuplicateExpressionReuse = "tidb_enable_on_duplicate_expression_reuse"
+
 	// TiDBEnableTiKVShortCircuitExpression controls whether to enable short-circuit expression evaluation in TiKV.
 	TiDBEnableTiKVShortCircuitExpression = "tidb_enable_tikv_short_circuit_expression"
 
@@ -1092,8 +1095,9 @@ const (
 	// ranges would exceed the limit, it chooses less accurate ranges such as full range. 0 indicates that there is no memory
 	// limit for ranges.
 	TiDBOptRangeMaxSize = "tidb_opt_range_max_size"
-	// TiDBOptRangeMaxCount is the range-count threshold above which skyline pruning does not prefer an access path
-	// for having more equality/IN predicates. It does not limit range construction. 0 disables the threshold.
+	// TiDBOptRangeMaxCount is the range-count threshold above which skyline pruning stops preferring an access path
+	// solely for having more equality/IN predicates, and full-key unique index lookups may consider shorter prefix-scan
+	// alternatives. It does not limit range construction. 0 disables the threshold.
 	TiDBOptRangeMaxCount = "tidb_opt_range_max_count"
 
 	// TiDBOptAdvancedJoinHint indicates whether the join method hint is compatible with join order hint.
@@ -1710,6 +1714,7 @@ const (
 	DefTiDBEnableStrictNotNullCheck         = true
 	DefEnableStrictDoubleTypeCheck          = true
 	DefEnableVectorizedExpression           = true
+	DefTiDBEnableOnDuplicateExpressionReuse = false
 	DefTiDBEnableTiKVShortCircuitExpression = false
 	DefTiDBOptJoinReorderThreshold          = 0
 	DefTiDBOptEnableAdvancedJoinReorder     = true
@@ -1887,7 +1892,7 @@ const (
 	DefTiDBOptAdvancedJoinHint                = true
 	DefTiDBAnalyzePartitionConcurrency        = 2
 	DefTiDBOptRangeMaxSize                    = 64 * int64(size.MB) // 64 MB
-	// DefTiDBOptRangeMaxCount is the default range-count threshold for equality/IN preference in skyline pruning.
+	// DefTiDBOptRangeMaxCount is the default range-count threshold for equality/IN access path selection.
 	DefTiDBOptRangeMaxCount             int64 = 1000
 	DefTiDBCostModelVer                       = 2
 	DefTiDBServerMemoryLimitSessMinSize       = 128 << 20

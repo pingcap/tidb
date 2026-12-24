@@ -19,12 +19,14 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	base2 "github.com/pingcap/tidb/pkg/planner/cascades/base"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/partidx"
 	ruleutil "github.com/pingcap/tidb/pkg/planner/core/rule/util"
@@ -34,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/domainmisc"
 	"github.com/pingcap/tidb/pkg/planner/util/tablesampler"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/table"
@@ -43,16 +46,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
-	"github.com/pingcap/tipb/go-tipb"
 	"go.uber.org/zap"
 )
-
-// FTSPushDown is the logical full-text search metadata extracted from
-// FTS_MATCH_WORD() before physical access path selection.
-type FTSPushDown struct {
-	IndexInfo *model.IndexInfo
-	QueryInfo *tipb.FTSQueryInfo
-}
 
 // DataSource represents a tableScan without condition push down.
 type DataSource struct {
@@ -71,8 +66,13 @@ type DataSource struct {
 	TableAsName *ast.CIStr `hash64-equals:"true"`
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
-	// PushedDownConds are filters handled by the access path. Physical planning
-	// keeps filters unsupported by the selected store in the root task.
+	// Skip Scan hints constrain only ordered Skip Scan requests.
+	SkipScanHint      string      // Lowercase index name, or empty if no SKIP_SCAN hint is bound.
+	NoSkipScan        bool        // NO_SKIP_SCAN(t) disables Skip Scan for all access paths of this data source.
+	NoSkipScanIndexes []ast.CIStr // NO_SKIP_SCAN(t, idx, ...) disables Skip Scan on the named indexes.
+	// PushedDownConds are logical filters handled by the access path, including
+	// predicates executed by a columnar index. Physical planning keeps filters
+	// unsupported by the selected store in the root task.
 	PushedDownConds []expression.Expression `hash64-equals:"true"`
 	// TiFlashLMFilterColumnIDs are columns forced as TiFlash late-materialization filter columns by hints.
 	TiFlashLMFilterColumnIDs []int64 `hash64-equals:"true"`
@@ -156,9 +156,9 @@ type DataSource struct {
 	// index pruning early in the planning phase - which is an approximate heuristic.
 	InterestingColumns []*expression.Column
 
-	// FtsPushDown stores extracted FTS query metadata, when FTS_MATCH_WORD() can
-	// be planned as a TiFlash full-text search scan.
-	FtsPushDown *FTSPushDown
+	// ftsResolveErr is recorded at the DataSource-local predicate-pushdown
+	// boundary and reported by the final FTS rejection rule.
+	ftsResolveErr error
 }
 
 // Init initializes DataSource.
@@ -208,7 +208,16 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 		return predicates, ds, nil
 	}
 	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
+	if ds.SCtx().GetSessionVars().StmtCtx.FTSFunctionIsUsed {
+		ds.ftsResolveErr = ds.resolveFTSWherePredicate()
+	}
 	return predicates, ds, nil
+}
+
+// FTSResolveError returns an error captured while resolving the local FTS
+// predicate after ordinary predicate pushdown.
+func (ds *DataSource) FTSResolveError() error {
+	return ds.ftsResolveErr
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
@@ -361,6 +370,11 @@ func (ds *DataSource) PredicateSimplification() base.LogicalPlan {
 	p := ds.Self().(*DataSource)
 	p.PushedDownConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), p.PushedDownConds, true, nil)
 	p.AllConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), p.AllConds, true, nil)
+	if p.FTSQueryInfo() != nil {
+		path := p.PossibleAccessPaths[0]
+		path.AccessConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), path.AccessConds, true, nil)
+		p.ftsResolveErr = p.resolveFTSWherePredicate()
+	}
 	return p
 }
 
@@ -407,6 +421,30 @@ func (ds *DataSource) PreparePossibleProperties(_ *expression.Schema, _ ...*base
 		Orders:     result,
 		HasTiFlash: ds.hasTiFlash,
 	}
+}
+
+// MarkSkipScanHintPath marks the named TiKV path and reports whether it was found.
+func (ds *DataSource) MarkSkipScanHintPath(paths []*util.AccessPath) bool {
+	if ds.SkipScanHint != "" && !ds.NoSkipScan {
+		for _, path := range paths {
+			if path.StoreType == kv.TiKV && path.Index != nil && path.Index.Name.L == ds.SkipScanHint {
+				path.ForceSkipScan = true
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// WarnUnavailableSkipScanHint reports and clears an unavailable SKIP_SCAN target.
+func (ds *DataSource) WarnUnavailableSkipScanHint() {
+	tableName := ds.TableInfo.Name
+	if ds.TableAsName != nil && ds.TableAsName.L != "" {
+		tableName = *ds.TableAsName
+	}
+	ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning(fmt.Sprintf(
+		"skip_scan(%s.%s, %s) is inapplicable because the named index is unavailable", ds.DBName, tableName, ds.SkipScanHint))
+	ds.SkipScanHint = ""
 }
 
 // ExhaustPhysicalPlans inherits BaseLogicalPlan.LogicalPlan.<14th> implementation.
@@ -789,6 +827,10 @@ func preferKeyColumnFromTable(dataSource *DataSource, originColumns []*expressio
 
 // IsSingleScan checks whether all the needed columns and conditions can be covered by the index.
 func (ds *DataSource) IsSingleScan(indexColumns []*expression.Column, idxColLens []int) bool {
+	if slices.ContainsFunc(idxColLens, func(l int) bool { return l != types.UnspecifiedLength }) {
+		// The variable only matters when the index has a prefix column.
+		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPrefixIndexSingleScan)
+	}
 	if !ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan || ds.ColsRequiringFullLen == nil {
 		// ds.ColsRequiringFullLen is set at (*DataSource).PruneColumns. In some cases we don't reach (*DataSource).PruneColumns
 		// and ds.ColsRequiringFullLen is nil, so we fall back to ds.isIndexCoveringColumns(ds.schema.Columns, indexColumns, idxColLens).
@@ -1109,4 +1151,23 @@ func UsedHypoTiFlashReplicas(ctx *variable.SessionVars, dbName ast.CIStr, tblInf
 		}
 	}
 	return false
+}
+
+// hashFTSQuery includes the selected FTS query in the generated DataSource hash.
+func (ds *DataSource) hashFTSQuery(h base2.Hasher) {
+	if ds.FTSQueryInfo() == nil {
+		h.HashByte(base2.NilFlag)
+		return
+	}
+	h.HashByte(base2.NotNilFlag)
+	encoded, err := proto.Marshal(ds.FTSQueryInfo())
+	if err != nil {
+		h.HashString(ds.FTSQueryInfo().String())
+	} else {
+		h.HashBytes(encoded)
+	}
+}
+
+func (ds *DataSource) equalFTSQuery(other *DataSource) bool {
+	return proto.Equal(ds.FTSQueryInfo(), other.FTSQueryInfo())
 }
