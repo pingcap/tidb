@@ -251,9 +251,7 @@ fn rounded_duration(
 fn invalid_duration(hour: std::fmt::Arguments<'_>, minute: i64, seconds: &[u8]) -> EvalError {
     let seconds = std::str::from_utf8(seconds).expect("formatted float is ASCII");
     EvalError::Conversion(
-        tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
-            "Truncated incorrect time value: '{hour}:{minute:02}:{seconds}'"
-        )),
+        tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", format_args!("{hour}:{minute:02}:{seconds}"))),
     )
 }
 

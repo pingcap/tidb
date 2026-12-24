@@ -147,7 +147,7 @@ impl<'a> StrToDate<'a> {
 #[cold]
 fn invalid_time(ctx: &dyn Columns, time: Time) -> Result<(), EvalError> {
     ctx.handle_truncate_error(
-        types_errors::ERR_WRONG_VALUE.generate(format!("Incorrect datetime value: '{time}'",)),
+        types_errors::ERR_WRONG_VALUE.generate(tidb_datatype::types_errors::wrong_value_text("datetime", &time)),
     )
 }
 
@@ -157,7 +157,7 @@ fn warn_trailing_input(ctx: &dyn Columns, date: &[u8]) {
     let end = date.char_indices().nth(128).map_or(date.len(), |(i, _)| i);
     ctx.append_go_warning(
         &types_errors::ERR_TRUNCATED_WRONG_VAL,
-        &format!("Truncated incorrect datetime value: '{}'", &date[..end]),
+        &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &date[..end]),
     );
 }
 

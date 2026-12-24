@@ -736,7 +736,7 @@ fn append_boundary_key(
     {
         Ok(()) => Ok(()),
         Err(tidb_codec::CodecError::InvalidMysqlTimestamp(value)) => {
-            tidb_expr::expression_errors::handle_truncate(ctx, &format!("Incorrect time value: '{}'", value.core_time()))?;
+            tidb_expr::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::wrong_value_text("time", value.core_time()))?;
             // EncodeMySQLTime returns nil on conversion failure, discarding
             // even an already encoded prefix. ErrCtx may keep the statement.
             output.clear();

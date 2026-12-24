@@ -1025,6 +1025,49 @@ fn admin_check_index_reports_each_corruption_like_go() {
     );
 }
 
+/// Go `TestAdminCheckTableWithMultiValuedIndex` (#71890): a multi-valued
+/// index names a row once for each of its values, and every one of those
+/// entries is compared, a corrupt one between valid ones included.
+#[test]
+fn admin_check_compares_every_entry_of_a_multi_valued_index() {
+    let mut session = Session::new();
+    session.run("create table t(pk int primary key, a json, index idx((cast(a as signed array))))").unwrap();
+    session
+        .run("insert into t values (0, '[0,2,4]'), (1, '[1,2,3]'), (2, '[2,3,4]'), (3, '[3,4,5]'), (4, '[4,5,6]')")
+        .unwrap();
+    session.run("admin check table t").unwrap();
+
+    let store = session.transaction_store().expect("a node session has a store");
+    let entries = session
+        .with_committed_catalog_mut(|catalog| {
+            let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t") else {
+                panic!("t is not stored as bytes");
+            };
+            let table = std::sync::Arc::make_mut(table);
+            let id = table.index_list_for_check()[0].read().id;
+            Ok(table.index_entries_for_check(&*store, id).expect("entries"))
+        })
+        .unwrap();
+    let entry = entries
+        .iter()
+        .find(|(_, handle)| *handle == tidb_table::tables::TableHandle::Int(0))
+        .map(|(key, _)| key.clone())
+        .expect("an entry of row 0");
+    let entry_value = session.get_store_key_for_test(&entry).unwrap().expect("the entry's value");
+    // `t{table}_i{index}` takes 19 bytes and the value's flag one; its eight
+    // big-endian bytes end here.
+    let value_end = 27;
+    for value in [1_u8, 5] {
+        let mut corrupt = entry.clone();
+        corrupt[value_end] = value;
+        session.put_store_key_for_test(&corrupt, &entry_value).unwrap();
+        let (code, message) = error_of(&mut session, "admin check table t");
+        assert_eq!(code, 8134, "{value}: {message}");
+        session.delete_store_key_for_test(&corrupt).unwrap();
+        session.run("admin check table t").unwrap();
+    }
+}
+
 /// DELETE and UPDATE maintain a prefix index's cut entries, so both checks
 /// pass after each write (captured: every `admin check table` passes on
 /// TiDB), and a multi-byte charset cuts by characters.

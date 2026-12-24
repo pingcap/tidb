@@ -26,7 +26,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::Session;
 
 impl Session {
-    fn domain_handle(&self) -> Option<Arc<tidb_domain_core::domain::Domain>> {
+    pub(crate) fn domain_handle(&self) -> Option<Arc<tidb_domain_core::domain::Domain>> {
         self.domain_services().and_then(|services| services.domain.upgrade())
     }
 }

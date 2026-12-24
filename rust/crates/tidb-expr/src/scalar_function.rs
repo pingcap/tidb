@@ -434,7 +434,7 @@ fn arithmetic_symbol(op: tidb_ast::BinaryOp) -> Option<&'static str> {
 
 /// Go `Expression.StringWithCtx(ctx, errors.RedactLogDisable)`: the text a
 /// signature's error names its arguments with.
-pub(crate) fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
+pub fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
     crate::explain::physical_expression_text_with_columns(
         ctx,
         expression,
@@ -2043,11 +2043,8 @@ fn cast_numeric_argument_in_mode(
                 if ctx.truncate_level() == tidb_exprctx::context::ErrorLevel::Error {
                     return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()));
                 }
-                crate::expression_errors::handle_truncate(ctx, &format!(
-                    "Truncated incorrect DECIMAL value: '{}'",
-                    string_with_ctx(expression, ctx)
-                        .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(*real))
-                ))?;
+                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", string_with_ctx(expression, ctx)
+                        .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(*real))))?;
             }
             Some(tidb_datatype::DecimalError::Truncated) | None => {}
             Some(_) => return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())),
@@ -2106,7 +2103,7 @@ fn cast_string_as_decimal(
         {
             crate::expression_errors::handle_truncate(
                 ctx,
-                &format!("Truncated incorrect DECIMAL value: '{text}'"),
+                &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text),
             )?;
         } else {
             let error = match error {

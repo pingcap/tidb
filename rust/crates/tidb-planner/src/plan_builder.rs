@@ -2670,7 +2670,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // hits an ambiguous column; the Option-only resolve contract instead
         // falls through to the 1054 miss, so swap it back when the resolver
         // recorded this very column as ambiguous.
-        let mut rewritten = match rewrite_expr_resolved(expr, &resolver) {
+        match rewrite_expr_resolved(expr, &resolver) {
             Ok(rewritten) => Ok(rewritten),
             Err(EvalError::UnknownColumnInClause(column, _))
                 if resolver.ambiguous_column.borrow().as_deref() == Some(column.as_str()) =>
@@ -2681,23 +2681,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 ))
             }
             Err(error) => Err(PlanError::from(error)),
-        }?;
-        // The resolver's structural pass intentionally preserves warning-
-        // producing casts while it has only a zone-only no-column context.
-        // Go's `NewFunction` still folds those closed casts with the live
-        // statement context, so warnings from constants such as `'abc' + 1`
-        // and `1 / 0` belong to this construction boundary, not execution.
-        // The boundary's warning reset clears the live list after planning,
-        // so the fold's diagnostics RE-HOME into the thread stash, which the
-        // record-set drains after execution.
-        let fold_bookmark = self.ctx.warning_count();
-        tidb_expr::fold_constant_in_mode(
-            &mut rewritten,
-            self.ctx,
-            tidb_expr::ConstantFoldMode::Normal,
-        );
-        tidb_expr::constant_fold::move_live_warnings_to_stash(self.ctx, fold_bookmark);
-        Ok(rewritten)
+        }
     }
 
     /// Go's `handleScalarSubquery` / `handleExistSubquery` tail
@@ -6543,14 +6527,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 (LockKind::Update, LockWait::Default) => SelectLockType::ForUpdate,
                 (LockKind::Update, LockWait::NoWait) => SelectLockType::ForUpdateNoWait,
                 (LockKind::Update, LockWait::Wait(_)) => SelectLockType::ForUpdateWaitN,
-                // go `ast.SelectLockForUpdateSkipLocked`/`ForShareSkipLocked`
-                // reach the same Lock operator; the skip-on-conflict is the
-                // runtime locking behaviour, not a distinct plan node.
-                (LockKind::Update, LockWait::SkipLocked) => SelectLockType::ForUpdate,
+                // Go `IsSupportedSelectLockType` lists neither SKIP LOCKED
+                // type: the statement takes no lock.
+                (LockKind::Update, LockWait::SkipLocked) => SelectLockType::ForUpdateSkipLocked,
                 (LockKind::Share, LockWait::Default) => SelectLockType::ForShare,
                 (LockKind::Share, LockWait::NoWait) => SelectLockType::ForShareNoWait,
                 (LockKind::Share, LockWait::Wait(_)) => SelectLockType::ForShareWaitN,
-                (LockKind::Share, LockWait::SkipLocked) => SelectLockType::ForShare,
+                (LockKind::Share, LockWait::SkipLocked) => SelectLockType::ForShareSkipLocked,
             };
             let wait_sec = match lock.wait {
                 LockWait::Wait(seconds) => seconds,

@@ -478,6 +478,10 @@ impl Shardable for TxnRequest {
         with_command!(self, request => request.absorbs_forked_backoff())
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        with_command!(self, request => request.failure_cancels_others())
+    }
+
     fn primary_goes_first(&self, shard: &TxnShard) -> bool {
         match (self, shard) {
             (Self::PessimisticLock(request), TxnShard::PessimisticLock(shard)) => request.primary_goes_first(shard),

@@ -606,7 +606,8 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         &mut self,
         is_successful: bool,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
-    /// Go `handleNoDelayExecutor`'s run of the statement's executor.
+    /// Go `handleNoDelayExecutor`'s run of the statement's executor, which
+    /// may end the statement's transaction and enter another (batch DML).
     ///
     /// # Errors
     ///
@@ -614,6 +615,8 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     fn run_execution<T>(
         &mut self,
         run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>,
+        resource_group: &str,
+        read_ts: &Self::ReadTs,
     ) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// What a run leaves the session: an autocommit statement's activated
     /// transaction's start (`setLastTxnInfoBeforeTxnEnd`), an explicit one's
@@ -745,7 +748,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
             // point source with `Lock` (`tryUpdatePointPlan`) and locks it
             // inside execution with the session's `LockWaitTimeout`.
             let autocommit_write =
-                !self.explicit_txn_open() && shape == crate::access_path::StatementReadShape::AutocommitWrite;
+                !self.explicit_txn_open() && shape == crate::access_path::StatementReadShape::Write;
             let autocommit_pessimistic = autocommit_write && self.decide_autocommit_pessimistic(retrying);
             if autocommit_write {
                 self.begin_autocommit_locks(autocommit_pessimistic);
@@ -765,7 +768,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                 let _ = self.finish_statement_snapshot();
                 break Err(error);
             }
-            let outcome = self.run_execution(run);
+            let outcome = self.run_execution(run, resource_group, read_ts);
             self.end_execution_attempt(read_ts, autocommit_write);
             let finished = self.finish_statement_snapshot();
             match outcome {

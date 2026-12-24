@@ -29,7 +29,14 @@ impl tidb_executor::compiler::CompilerSession for Session {
         ),
         DriverError,
     > {
-        Session::prepare_stale_read(self, statement, preprocessed)
+        // The markers have no value yet: Go's `ParamMarkerExpr` holds NULL.
+        let markers = vec![Datum::Null; tidb_executor::parsed_parameter_count(statement)];
+        let previous = self.prepared_params.replace(markers.into());
+        let evaluated = self.prepare_begin_as_of(statement).and_then(|()| {
+            Session::prepare_stale_read(self, statement, preprocessed)
+        });
+        self.prepared_params = previous;
+        evaluated
     }
 
 
@@ -107,6 +114,16 @@ impl tidb_executor::compiler::CompilerSession for Session {
 
     fn with_staged_catalog<T>(&mut self, body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>, ) -> Result<T, DriverError> {
         Session::with_staged_catalog(self, body)
+    }
+
+    fn with_batch_dml_catalog<T>(
+        &mut self,
+        body: impl FnOnce(
+            &mut SessionExtendedInfoSchema,
+            Option<&mut tidb_executor::driver::batch_dml::BatchDml<'_>>,
+        ) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        Session::with_batch_dml_catalog(self, body)
     }
 
     fn require_explain_statement_privileges(

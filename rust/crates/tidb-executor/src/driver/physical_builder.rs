@@ -4744,6 +4744,11 @@ fn select_lock_executor(
     };
     use tidb_planner_core_operator_logicalop::SelectLockType;
     use tidb_kv::transaction::LockWaitTime;
+    // Go `SelectLockExec.Next`: `if !logicalop.IsSupportedSelectLockType(e.Lock.LockType)`
+    // it returns the child's rows and locks nothing (SKIP LOCKED).
+    if !tidb_planner_core_operator_logicalop::lock::is_supported_select_lock_type(lock.lock.lock_type) {
+        return Ok(child);
+    }
     if matches!(
         lock.lock.lock_type,
         SelectLockType::ForShare | SelectLockType::ForShareNoWait

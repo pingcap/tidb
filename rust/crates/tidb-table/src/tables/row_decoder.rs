@@ -1088,7 +1088,7 @@ mod tests {
         let mut chunk = Chunk::new_chunk_with_capacity(&types, 1);
         table.chunk_decoder(outputs).unwrap().decode_to_chunk(table, row, handle, &context, &mut chunk).unwrap();
         let mut by_datums = Chunk::new_chunk_with_capacity(&types, 1);
-        let datums = PointRowDecoder::new(table).decode(table, handle, row, &context).unwrap();
+        let datums = PointRowDecoder::new(table, 0..table.columns().len()).decode(table, handle, row, &context).unwrap();
         for (index, datum) in datums.iter().enumerate() {
             by_datums.append_datum(index, datum);
         }
@@ -1178,7 +1178,7 @@ mod tests {
         let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
         let error =
             table.chunk_decoder([Some(0)].into()).unwrap().decode_to_chunk(&table, &damaged, &handle, &context, &mut chunk).unwrap_err();
-        let expected = PointRowDecoder::new(&table).decode(&table, &handle, &damaged, &context).unwrap_err();
+        let expected = PointRowDecoder::new(&table, 0..table.columns().len()).decode(&table, &handle, &damaged, &context).unwrap_err();
         assert_eq!(format!("{error:?}"), format!("{expected:?}"));
         assert_eq!(chunk.num_rows(), 0);
     }

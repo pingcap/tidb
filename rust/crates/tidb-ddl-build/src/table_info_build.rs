@@ -1101,14 +1101,16 @@ pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
 }
 
 /// Go `checkTableInfoValid`: Go also loads the table (`TableFromMeta`), which
-/// this port's loader does when the table is opened; the observable half is
+/// this port's loader does when the table is opened. What the DDL sees of it
+/// is that the CHECK constraints of missing columns leave `tbl_info`, and
 /// `checkInvisibleIndexOnPK`, since a change can turn an invisible unique
 /// index into the implicit primary key.
 ///
 /// # Errors
 ///
 /// 3522 for an invisible primary key.
-pub fn check_table_info_valid(tbl_info: &TableInfo) -> Refusal<()> {
+pub fn check_table_info_valid(tbl_info: &mut TableInfo) -> Refusal<()> {
+    tidb_table::table_from_meta::remove_invalid_check_constraints_info(tbl_info);
     check_invisible_index_on_pk(tbl_info)
 }
 

@@ -579,7 +579,7 @@ pub(crate) fn time_conversion_for_gl(
             if parsed.truncated {
                 ctx.append_warning(
                     tidb_errno::errcode::ErrTruncatedWrongValue,
-                    &format!("Truncated incorrect datetime value: '{value}'"),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &value),
                 );
             }
             Ok(parsed.time.to_string().into_bytes())
@@ -610,7 +610,7 @@ pub(crate) fn time_conversion_for_gl(
             crate::cast::handle_invalid_time_error(
                 ctx,
                 tidb_errno::errcode::ErrTruncatedWrongValue,
-                &format!("Incorrect datetime value: '{shown}'"),
+                &tidb_datatype::types_errors::wrong_value_text("datetime", &shown),
             )?;
             Ok(original)
         }

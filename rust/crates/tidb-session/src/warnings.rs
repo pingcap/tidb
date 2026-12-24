@@ -644,6 +644,7 @@ fn decimal_literal_warnings(sql: &str, stmt: &mut Stmt) -> Vec<String> {
             if let Some(tidb_ast::Expr::Decimal(text)) = node.downcast_ref::<tidb_ast::Expr>() {
                 let (value, error) = tidb_datatype::Decimal::parse_mysql(text);
                 if matches!(error, Some(tidb_datatype::DecimalParseError::Overflow)) {
+                    // The parser's catalog masks no argument.
                     self.0
                         .push(format!("Truncated incorrect DECIMAL value: '{value}'"));
                 }

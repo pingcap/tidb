@@ -5440,12 +5440,19 @@ mod tests {
         let mut config = crate::config::TiKvClient::default();
         config.max_batch_size = 8;
         let worker = dispatcher.clone().spawn_worker(&config);
-        // The server closes this stream after its answer; the epoch another
-        // stream advanced by then makes this one the sibling.
+        // The server closes this stream after its answer. The epoch keeps
+        // moving meanwhile, so another stream always won the recovery.
+        let epoch = dispatcher.connection_epoch(0);
+        let winner = tokio::spawn(async move {
+            loop {
+                epoch.fetch_add(1, Ordering::AcqRel);
+                tokio::task::yield_now().await;
+            }
+        });
         let mut first = worker.submit(empty(11), 0, "").await;
-        dispatcher.connection_epoch(0).fetch_add(1, Ordering::AcqRel);
         let _ = tokio::time::timeout(Duration::from_secs(5), first.recv()).await.expect("answered");
         tokio::time::sleep(Duration::from_millis(100)).await;
+        winner.abort();
         for id in 12..15 {
             let mut again = worker.submit(empty(id), 0, "").await;
             assert!(

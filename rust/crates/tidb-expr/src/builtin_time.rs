@@ -1291,7 +1291,7 @@ pub(crate) fn literal_value(function: &crate::scalar_function::ScalarFunction, _
         SigFields::TimeLiteral { value, date } => {
             let mode = ctx.date_modes();
             if date && ((mode.no_zero_date && value.is_zero()) || (mode.no_zero_in_date && value.invalid_zero() && !value.is_zero())) {
-                return Err(EvalError::WrongTemporalLiteral { code: 1292, message: format!("Incorrect date value: '{}'", value) });
+                return Err(EvalError::WrongTemporalLiteral { code: 1292, message: tidb_datatype::types_errors::wrong_value_text("date", &value) });
             }
             Ok(Datum::Time(value))
         }

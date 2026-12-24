@@ -1726,20 +1726,23 @@ fn execute_table_task(
     task: LookupTask,
 ) -> Result<TaskRows, ExecError> {
     let LookupTask { id, mut handles, handles_cap, partition, idx_rows, done: _ } = task;
-    // Go `buildTableTask` under `checkIndexValue`: each handle's first index
-    // position, and the later positions of a repeated one, taken in the
-    // index's order before the table reader sorts the handles.
+    // Go `buildTableTask` under `checkIndexValue`: every index position of
+    // each handle, taken in the index's order before the table reader sorts
+    // the handles, of which it reads each once -- a multi-valued index
+    // repeats them, and the region splitter needs ranges that do not overlap.
     let check_index_order = shared.check_index_value.as_ref().map(|_| {
-        let mut index_order = tidb_kv::HandleMap::new();
-        let mut duplicated_index_order = tidb_kv::HandleMap::new();
-        for (i, handle) in handles.iter().enumerate() {
-            if index_order.get(handle).is_some() {
-                duplicated_index_order.set(handle.clone(), i);
-            } else {
-                index_order.set(handle.clone(), i);
+        let mut index_order = tidb_kv::HandleMap::<Vec<usize>>::new();
+        let mut distinct = Vec::with_capacity(handles.len());
+        for (i, handle) in std::mem::take(&mut handles).into_iter().enumerate() {
+            let mut offsets = index_order.delete(&handle).unwrap_or_default();
+            offsets.push(i);
+            if offsets.len() == 1 {
+                distinct.push(handle.clone());
             }
+            index_order.set(handle, offsets);
         }
-        (index_order, duplicated_index_order)
+        handles = distinct;
+        index_order
     });
     // Go `execTableTask`: the task's tracker under `memTracker`.
     let mem_tracker = tidb_memory::Tracker::new(id, -1);
@@ -1770,15 +1773,12 @@ fn execute_table_task(
         },
         &mut handles,
     )?;
-    if let (Some(check), Some((index_order, duplicated_index_order))) =
-        (shared.check_index_value.as_ref(), check_index_order)
-    {
+    if let (Some(check), Some(index_order)) = (shared.check_index_value.as_ref(), check_index_order) {
         let compared = compare_data(
             shared,
             check,
             &mut reader,
             index_order,
-            &duplicated_index_order,
             idx_rows.as_ref(),
         );
         let _ = reader.close();
@@ -1861,14 +1861,13 @@ fn execute_table_task(
 }
 
 /// Go `tableWorker.compareData`: each table row of the task against the
-/// index row that named it -- a handle no row answers, or an indexed column
+/// index rows that named it -- a handle no row answers, or an indexed column
 /// whose stored value differs from the row's, is an inconsistency.
 fn compare_data(
     shared: &Shared,
     check: &CheckIndexValue,
     reader: &mut crate::table_reader::TableReaderExecutor,
-    mut index_order: tidb_kv::HandleMap<usize>,
-    duplicated_index_order: &tidb_kv::HandleMap<usize>,
+    mut index_order: tidb_kv::HandleMap<Vec<usize>>,
     idx_rows: Option<&Chunk>,
 ) -> Result<(), ExecError> {
     let idx_row_values = |offset: usize| -> Vec<Datum> {
@@ -1883,8 +1882,8 @@ fn compare_data(
         if chk.num_rows() == 0 {
             // Go `task.indexOrder.Range`: the first handle no row answered.
             let mut first = None;
-            index_order.range(|handle, offset| {
-                first = Some((handle.clone(), *offset));
+            index_order.range(|handle, offsets| {
+                first = Some((handle.clone(), offsets[0]));
                 false
             });
             if let Some((handle, offset)) = first {
@@ -1899,12 +1898,7 @@ fn compare_data(
         for i in 0..chk.num_rows() {
             let row = chk.get_row(i);
             let handle = get_handle(shared, row, &shared.handle_idx, GetHandleType::FromTable)?;
-            let offset = index_order
-                .get(&handle)
-                .or_else(|| duplicated_index_order.get(&handle))
-                .copied()
-                .unwrap_or(0);
-            index_order.delete(&handle);
+            let offsets = index_order.delete(&handle).unwrap_or_default();
             let mut vals: Vec<Datum> = check
                 .idx_tbl_cols
                 .iter()
@@ -1920,46 +1914,48 @@ fn compare_data(
                     &check.idx_tbl_cols[i].read().field_type,
                 );
             }
-            let idx_row = idx_rows.map(|rows| rows.get_row(offset));
-            for (i, val) in vals.iter().enumerate() {
-                let col = check.idx_tbl_cols[i].read();
-                let mut idx_val = idx_row.map_or(Datum::Null, |row| row.get_datum(i, &check.idx_col_tps[i]));
-                tidb_tablecodec::cut_datum_by_prefix_len(
-                    &mut idx_val,
-                    shared.index.read().columns.get(i).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |c| c.read().length),
-                    &col.field_type,
-                );
-                let cmp_mv_index = col.field_type.is_array() && matches!(val, Datum::Json(_));
-                let compared = tidb_table::tables::mutation_checker::compare_index_and_val(
-                    val,
-                    &idx_val,
-                    check.idx_col_tps[i].collation(),
-                    cmp_mv_index,
-                );
-                let mismatch = |compare_error: Option<String>, reported: &Datum| {
-                    let idx_row = tidb_logutil_consistency::RecordData {
-                        handle: handle.clone(),
-                        values: idx_row_values(offset),
+            for offset in offsets {
+                let idx_row = idx_rows.map(|rows| rows.get_row(offset));
+                for (i, val) in vals.iter().enumerate() {
+                    let col = check.idx_tbl_cols[i].read();
+                    let mut idx_val = idx_row.map_or(Datum::Null, |row| row.get_datum(i, &check.idx_col_tps[i]));
+                    tidb_tablecodec::cut_datum_by_prefix_len(
+                        &mut idx_val,
+                        shared.index.read().columns.get(i).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |c| c.read().length),
+                        &col.field_type,
+                    );
+                    let cmp_mv_index = col.field_type.is_array() && matches!(val, Datum::Json(_));
+                    let compared = tidb_table::tables::mutation_checker::compare_index_and_val(
+                        val,
+                        &idx_val,
+                        check.idx_col_tps[i].collation(),
+                        cmp_mv_index,
+                    );
+                    let mismatch = |compare_error: Option<String>, reported: &Datum| {
+                        let idx_row = tidb_logutil_consistency::RecordData {
+                            handle: handle.clone(),
+                            values: idx_row_values(offset),
+                        };
+                        ExecError::from(with_reporter(shared, Some(check), &|reporter| {
+                            reporter.report_admin_check_inconsistent_with_col_info(
+                                &handle,
+                                col.name.original(),
+                                &reported.string(),
+                                &val.string(),
+                                compare_error.as_deref(),
+                                Some(&idx_row),
+                            )
+                        }))
                     };
-                    ExecError::from(with_reporter(shared, Some(check), &|reporter| {
-                        reporter.report_admin_check_inconsistent_with_col_info(
-                            &handle,
-                            col.name.original(),
-                            &reported.string(),
-                            &val.string(),
-                            compare_error.as_deref(),
-                            Some(&idx_row),
-                        )
-                    }))
-                };
-                match compared {
-                    // Go prints the comparison's error (`%v`).
-                    Err(tidb_table::tables::KvTableError::Decode(message)) => return Err(mismatch(Some(message), &idx_val)),
-                    Err(error) => return Err(mismatch(Some(format!("{error:?}")), &idx_val)),
-                    Ok(std::cmp::Ordering::Equal) => {}
-                    Ok(_) => {
-                        let reported = idx_row.map_or(Datum::Null, |row| row.get_datum(i, &check.idx_col_tps[i]));
-                        return Err(mismatch(None, &reported));
+                    match compared {
+                        // Go prints the comparison's error (`%v`).
+                        Err(tidb_table::tables::KvTableError::Decode(message)) => return Err(mismatch(Some(message), &idx_val)),
+                        Err(error) => return Err(mismatch(Some(format!("{error:?}")), &idx_val)),
+                        Ok(std::cmp::Ordering::Equal) => {}
+                        Ok(_) => {
+                            let reported = idx_row.map_or(Datum::Null, |row| row.get_datum(i, &check.idx_col_tps[i]));
+                            return Err(mismatch(None, &reported));
+                        }
                     }
                 }
             }

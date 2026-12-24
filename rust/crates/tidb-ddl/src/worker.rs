@@ -39,7 +39,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_ddl_serverstate::{EtcdSyncer, MemSyncer, Syncer};
 use tidb_gocontext::Context as GoContext;
-use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, InfoCache};
+use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use crate::cluster_ddl::ExchangePartitionValidation;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
@@ -3752,17 +3752,12 @@ where
         let current = self.catalog.get_latest();
         let at = reload(&self.opener, self.timeout, &current, &self.catalog)
             .map_err(|error| error.to_string())?;
-        match tidb_infoschema_issyncer::real_tikv_catalog::note_reload(
+        tidb_infoschema_issyncer::real_tikv_catalog::note_reload(
+            &self.catalog,
             &self.schema_validator,
             current.schema_meta_version(),
             at,
-        ) {
-            CatalogReloadPass::Unchanged => {}
-            CatalogReloadPass::UnchangedAt(ts) => self.catalog.refresh_snapshot_ts(ts),
-            CatalogReloadPass::Diffs(catalog) | CatalogReloadPass::Full(catalog) => {
-                self.catalog.upsert(catalog);
-            }
-        }
+        );
         Ok(())
     }
 }

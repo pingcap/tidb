@@ -369,6 +369,26 @@ mod tests {
         split_keys: &[&[u8]],
         locks: &[&[u8]],
     ) -> (Client<crate::mock::mocktikv::MockPdClient>, u64) {
+        let (store, _, start_ts) = store_with_locks_of(split_keys, locks, None).await;
+        (store, start_ts)
+    }
+
+    async fn region_context(pd: &crate::mock::mocktikv::MockPdClient, key: &[u8]) -> kvrpcpb::Context {
+        let region = pd.region_for_key(&key.to_vec().into()).await.unwrap();
+        kvrpcpb::Context {
+            region_id: region.region.id,
+            region_epoch: region.region.region_epoch.clone(),
+            peer: region.leader.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The locks of one transaction with `primary`, or each its own primary.
+    async fn store_with_locks_of(
+        split_keys: &[&[u8]],
+        locks: &[&[u8]],
+        primary: Option<&[u8]>,
+    ) -> (Client<crate::mock::mocktikv::MockPdClient>, crate::mock::mocktikv::RpcClient, u64) {
         let (rpc, cluster, pd) = new_tikv_and_pd_client("", None).unwrap();
         bootstrap_with_multi_regions(
             &cluster,
@@ -383,28 +403,22 @@ mod tests {
             .unwrap();
         let start_ts = pd.clone().get_timestamp().await.unwrap().version();
         for key in locks {
-            let region = pd.region_for_key(&key.to_vec().into()).await.unwrap();
             let prewrite = kvrpcpb::PrewriteRequest {
-                context: Some(kvrpcpb::Context {
-                    region_id: region.region.id,
-                    region_epoch: region.region.region_epoch.clone(),
-                    peer: region.leader.clone(),
-                    ..Default::default()
-                }),
+                context: Some(region_context(&pd, key).await),
                 mutations: vec![kvrpcpb::Mutation {
                     op: kvrpcpb::Op::Put as i32,
                     key: key.to_vec(),
                     value: b"v".to_vec(),
                     ..Default::default()
                 }],
-                primary_lock: key.to_vec(),
+                primary_lock: primary.unwrap_or(key).to_vec(),
                 start_version: start_ts,
                 lock_ttl: 60_000,
                 ..Default::default()
             };
             rpc.dispatch(&prewrite).await.unwrap();
         }
-        (store, start_ts)
+        (store, rpc, start_ts)
     }
 
     async fn remaining_locks(
@@ -457,9 +471,18 @@ mod tests {
             Key::from(key.to_vec()).encode_keyspace(keyspace, KeyMode::Txn).into()
         };
         let (a, x) = (stored(b"a"), stored(b"x"));
-        let (store, start_ts) = store_with_locks(&[&stored(b"m")], &[&a, &x]).await;
+        let (store, rpc, start_ts) = store_with_locks_of(&[&stored(b"m")], &[&a, &x], Some(&a)).await;
+        let pd = store.pd_client();
+        let commit = kvrpcpb::CommitRequest {
+            context: Some(region_context(&pd, &a).await),
+            start_version: start_ts,
+            keys: vec![a.clone()],
+            commit_version: start_ts + 1,
+            ..Default::default()
+        };
+        rpc.dispatch(&commit).await.unwrap();
         let resolver = BaseRegionLockResolver::new("test", store.with_keyspace_for_test(keyspace));
-        assert_eq!(remaining_locks(&resolver).await, 2);
+        assert_eq!(remaining_locks(&resolver).await, 1);
         let (_, result) = resolve_locks_for_range(
             Cancellation::default(),
             &resolver,
@@ -472,6 +495,14 @@ mod tests {
         .await;
         result.unwrap();
         assert_eq!(remaining_locks(&resolver).await, 0);
+        let get = kvrpcpb::GetRequest {
+            context: Some(region_context(&pd, &x).await),
+            key: x.clone(),
+            version: start_ts + 1,
+            ..Default::default()
+        };
+        let value = rpc.dispatch(&get).await.unwrap().downcast::<kvrpcpb::GetResponse>().unwrap();
+        assert_eq!(value.value, b"v", "the committed transaction's other key is committed too");
     }
 
     /// A region holding `scan_limit` locks or more is scanned again from its

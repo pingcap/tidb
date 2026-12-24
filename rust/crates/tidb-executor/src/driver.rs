@@ -52,6 +52,7 @@ mod casetest_mview_tests;
 mod catalog_statistics_tests;
 mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
+pub mod batch_dml;
 mod dml;
 #[cfg(any(test, feature = "test-util"))]
 pub use dml::{insert_target_layout_builds, update_table_meta_builds};

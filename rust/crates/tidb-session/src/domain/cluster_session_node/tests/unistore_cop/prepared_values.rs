@@ -84,13 +84,13 @@ fn binary_time_parameters_bind_typed_values() {
     assert_eq!(q(&mut tk, "select v from tv where id=3"), [["2020-01-02 00:00:00"]]);
 
     // A value that is no date fails a strict write and warns in a read.
-    for bad in ["2020-02-30", "2020-13-02"] {
+    for (bad, named) in [("2020-02-30", "2020-2-30"), ("2020-13-02", "2020-13-2")] {
         let error = binary(&mut tk, "insert into tv(id,v) values (4,?)", &[date(bad)]).unwrap_err();
-        assert!(error.contains(&format!("Incorrect datetime value: '{bad}'")), "{error}");
+        assert!(error.contains(&format!("Incorrect datetime value: '{named}'")), "{error}");
         assert_eq!(binary(&mut tk, "select ?", &[date(bad)]).unwrap(), [["0000-00-00"]]);
         assert_eq!(
             value_warnings(&mut tk),
-            [["Warning", "1292", &format!("Incorrect datetime value: '{bad}'")]]
+            [["Warning", "1292", &format!("Incorrect datetime value: '{named}'")]]
         );
     }
     assert_eq!(q(&mut tk, "select count(*) from tv where id=4"), [["0"]]);

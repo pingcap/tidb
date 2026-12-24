@@ -29,5 +29,4 @@ These do change what a user sees. Remove a row when it is ported.
 
 | Go behaviour | Where in Go | What Rust does | What it needs |
 | --- | --- | --- | --- |
-| Batch DML: with `tidb_enable_batch_dml` and `tidb_batch_insert` / `tidb_batch_delete` on (all off by default), an autocommit INSERT ... SELECT or DELETE commits every `tidb_dml_batch_size` rows; a later failure is error 8119 and leaves the finished batches. | `doBatchInsert`, `doBatchDelete` | Accepts the variables and runs the statement as one transaction: all or nothing, and it can meet the transaction size limit. | A statement that can commit and reopen its transaction while its executor runs; today the executor holds the session exclusively. |
 | ADD INDEX run by a NextGen service node reads through a session of the task's keyspace. | `backfillDistExecutor`, `TaskRuntime.SysSessionPool()` | Reads and writes the task's store, but takes the scan's start timestamp from a session of its own keyspace; timestamps are cluster-wide. | The task's session pool passed to the scan operator. |

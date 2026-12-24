@@ -45,6 +45,7 @@ mod admin_alter_ddl_job;
 mod affinity_tests;
 mod aggregates;
 mod analyzetest;
+mod batch_dml;
 mod chunk_allocator;
 mod column_defaults;
 mod column_type_flags;
@@ -64,6 +65,7 @@ mod dxf_integrationtests;
 mod dxf_scheduler;
 mod dxf_taskexecutor;
 mod executor_joins_inserts;
+mod expression_answers;
 mod explain_explore;
 mod forbidden_ddl_next_gen;
 mod fts_resolve_index;
@@ -123,6 +125,7 @@ mod table_tables;
 mod tiflash_partition;
 mod transaction_tests;
 mod starter_bootstrap_file;
+mod statement_locks;
 mod upgrade;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.

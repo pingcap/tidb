@@ -71,10 +71,7 @@ impl RequestEvalContext {
                 Datum::Bytes(value) => std::str::from_utf8(value).map_err(|err| err.to_string())?,
                 _ => return Err("unsupported condition conversion event".to_owned().into()),
             };
-            tidb_expr::expression_errors::handle_truncate(self, &format!(
-                "Truncated incorrect DOUBLE value: '{}'",
-                tidb_datatype::float_warning_input(text)
-            ))?;
+            tidb_expr::expression_errors::handle_truncate(self, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(text)))?;
         }
         Ok(i128::from(converted.value))
     }

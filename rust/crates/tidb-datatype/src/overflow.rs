@@ -60,13 +60,10 @@ impl OverflowError {
 
 impl fmt::Display for OverflowError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} value is out of range in '({}, {})'",
+        formatter.write_str(&crate::types_errors::overflow_text(
             self.kind.name(),
-            self.lhs,
-            self.rhs
-        )
+            format_args!("({}, {})", self.lhs, self.rhs),
+        ))
     }
 }
 

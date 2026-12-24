@@ -247,13 +247,14 @@ pub trait ExplainCompile: super::CompilerSession {
                 Stmt::Dml(dml) => {
                     let analyzed = match &**dml {
                     tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(&ctx, |session| {
-                        session.with_staged_catalog(|catalog| {
+                        session.with_batch_dml_catalog(|catalog, batch| {
                             crate::explain_analyze_insert_stmt(
                                 insert,
                                 catalog,
                                 &current_db,
                                 &ctx,
                                 format,
+                                batch,
                             )
                         })
                     })?,
@@ -269,13 +270,14 @@ pub trait ExplainCompile: super::CompilerSession {
                         })
                     })?,
                     tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(&ctx, |session| {
-                        session.with_staged_catalog(|catalog| {
+                        session.with_batch_dml_catalog(|catalog, batch| {
                             crate::explain_analyze_delete_stmt(
                                 delete,
                                 catalog,
                                 &current_db,
                                 &ctx,
                                 format,
+                                batch,
                             )
                         })
                     })?,

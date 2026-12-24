@@ -818,7 +818,7 @@ pub(super) fn set_tidb_external_ts(vars: &mut SessionVars, value: &str) -> Resul
         return Err(tidb_terror::MysqlError::from_sql_error(tidb_mysql::errors::SqlError::new_f(
             tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
             "Incorrect datetime value: '%s'",
-            &[],
+            &[0],
             &[tidb_mysql::errors::FormatArg::from(value)],
         )));
     }

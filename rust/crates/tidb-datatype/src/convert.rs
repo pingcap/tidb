@@ -782,7 +782,7 @@ pub(crate) fn str_to_uint_reported(
             Err((value, error)) => {
                 diagnostics.error(|| {
                     crate::types_errors::ERR_OVERFLOW
-                        .generate(format!("BIGINT value is out of range in '{input}'"))
+                        .generate(crate::types_errors::overflow_text("BIGINT", &input))
                 });
                 prefix_error = Some(ScalarConversionEvent::Overflow(error));
                 value
@@ -793,9 +793,7 @@ pub(crate) fn str_to_uint_reported(
     if let Some(magnitude) = unsigned.strip_prefix('-') {
         if magnitude.bytes().any(|byte| byte != b'0') {
             diagnostics.replace_error(|| {
-                crate::types_errors::ERR_OVERFLOW.generate(format!(
-                    "BIGINT UNSIGNED value is out of range in '{integer}'"
-                ))
+                crate::types_errors::ERR_OVERFLOW.generate(crate::types_errors::overflow_text("BIGINT UNSIGNED", &integer))
             });
             return Converted {
                 value: 0,
@@ -824,9 +822,7 @@ pub(crate) fn str_to_uint_reported(
         },
         Err(error) => {
             diagnostics.replace_error(|| {
-                crate::types_errors::ERR_OVERFLOW.generate(format!(
-                    "BIGINT UNSIGNED value is out of range in '{unsigned}'"
-                ))
+                crate::types_errors::ERR_OVERFLOW.generate(crate::types_errors::overflow_text("BIGINT UNSIGNED", &unsigned))
             });
             Converted {
                 value: if matches!(error.kind(), std::num::IntErrorKind::PosOverflow) {
@@ -928,10 +924,7 @@ pub fn parse_duration_in_context<TZ: chrono::TimeZone>(
         flags.ignore_invalid_date_err(),
     )?;
     if parsed.datetime_truncated() {
-        append_warning(&format!(
-            "Truncated incorrect datetime value: '{}'",
-            input.trim()
-        ));
+        append_warning(&crate::types_errors::truncated_wrong_value_text("datetime", input.trim()));
     }
     let value = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp())
         .map_err(crate::DurationParseError::InvalidFsp)
@@ -1078,7 +1071,7 @@ pub(crate) fn json_to_int_reported(
     {
         diagnostics.truncate(|| {
             tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                .generate(format!("Truncated incorrect INTEGER value: '{json}'"))
+                .generate(crate::types_errors::truncated_wrong_value_text("INTEGER", &json))
         });
         return Converted::truncated(0);
     }
@@ -1192,7 +1185,7 @@ pub(crate) fn json_to_float_reported(
     {
         diagnostics.truncate(|| {
             tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                .generate(format!("Truncated incorrect FLOAT value: '{json}'"))
+                .generate(crate::types_errors::truncated_wrong_value_text("FLOAT", &json))
         });
         return Converted::truncated(0.0);
     }
@@ -1289,7 +1282,7 @@ pub(crate) fn json_to_decimal_reported(
             Decimal::from_int(0),
             Some(
                 tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                    .generate(format!("Truncated incorrect DECIMAL value: '{json}'")),
+                    .generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", &json)),
             ),
         ),
     };
@@ -1324,10 +1317,7 @@ pub(crate) fn decimal_conversion_error(
             } else {
                 input
             };
-            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(format!(
-                "Truncated incorrect DECIMAL value: '{}'",
-                String::from_utf8_lossy(input)
-            ))
+            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", String::from_utf8_lossy(input)))
         }
     }
 }

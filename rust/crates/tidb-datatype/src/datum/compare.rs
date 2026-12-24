@@ -436,7 +436,7 @@ fn string_comparison_event(left: &Datum, right: &Datum) -> Option<String> {
     // Go `ParseDuration` answers a clamped or cut value beside its error.
     if matches!(left, Datum::Duration(_)) || matches!(right, Datum::Duration(_)) {
         return parse_duration(bytes, 6).ok().and_then(|parsed| parsed.event()).map(|_| {
-            format!("Truncated incorrect time value: '{}'", String::from_utf8_lossy(bytes))
+            crate::types_errors::truncated_wrong_value_text("time", String::from_utf8_lossy(bytes))
         });
     }
     let is_decimal = matches!(left, Datum::Decimal(_)) || matches!(right, Datum::Decimal(_));
@@ -445,10 +445,7 @@ fn string_comparison_event(left: &Datum, right: &Datum) -> Option<String> {
             .ok()
             .and_then(|converted| converted.event)
             .map(|_| {
-                format!(
-                    "Truncated incorrect DECIMAL value: '{}'",
-                    String::from_utf8_lossy(bytes)
-                )
+                crate::types_errors::truncated_wrong_value_text("DECIMAL", String::from_utf8_lossy(bytes))
             });
     }
     let numeric_domain = matches!(
@@ -467,10 +464,7 @@ fn string_comparison_event(left: &Datum, right: &Datum) -> Option<String> {
     if numeric_domain {
         let text = String::from_utf8_lossy(bytes);
         return str_to_float(&text, false).event.map(|_| {
-            format!(
-                "Truncated incorrect DOUBLE value: '{}'",
-                String::from_utf8_lossy(bytes)
-            )
+            crate::types_errors::truncated_wrong_value_text("DOUBLE", String::from_utf8_lossy(bytes))
         });
     }
     None

@@ -166,7 +166,7 @@ pub(in crate::scalar_function) fn timestamp_add(values: &[Datum], ctx: &dyn Colu
     let Ok(start) = time.go_time(&chrono::Local) else {
         ctx.append_error_warning(
             &types_errors::ERR_WRONG_VALUE
-                .generate(format!("Incorrect time value: '{}'", time.core_time()))
+                .generate(tidb_datatype::types_errors::wrong_value_text("time", time.core_time()))
                 .to_sql_error(),
         );
         return Ok(Datum::Null);
@@ -267,7 +267,7 @@ fn add_unit_to_time<TZ: TimeZone>(
         "YEAR" => valid_month(amount * 12.0).then(|| add_date(12 * amount as i64, 0)),
         _ => {
             return Err(EvalError::Conversion(
-                types_errors::ERR_WRONG_VALUE.generate(format!("Incorrect time value: '{unit}'")),
+                types_errors::ERR_WRONG_VALUE.generate(tidb_datatype::types_errors::wrong_value_text("time", &unit)),
             ))
         }
     };
@@ -437,15 +437,15 @@ fn parse_timestamp(
             if parsed.truncated {
                 ctx.append_go_warning(
                     &types_errors::ERR_TRUNCATED_WRONG_VAL,
-                    &format!("Truncated incorrect datetime value: '{text}'"),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &text),
                 );
             }
             Ok(Some(parsed.time))
         }
         Err(TimeError::Syntax(error)) => Err(EvalError::Raw(error)),
-        Err(error) => {
+        Err(_) => {
             ctx.handle_truncate_error(text::datetime_parse_error(
-                &text, error, fsp, is_float, zone,
+                &text, fsp, is_float, flags, zone,
             ))?;
             Ok(None)
         }

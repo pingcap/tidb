@@ -1242,12 +1242,13 @@ pub(crate) fn handle_stmt_foreign_key_trigger(
     plan_id: i32,
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
+    batch: Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
 ) -> Result<(), DriverError> {
     if fk.fk_checks.is_empty() && fk.fk_cascades.is_empty() {
         return Ok(());
     }
     let plan_ids = PlanIdAllocator::continuing_from(plan_id);
-    handle_foreign_key_trigger(fk, triggers, &plan_ids, catalog, ctx, 1)
+    handle_foreign_key_trigger(fk, triggers, &plan_ids, catalog, ctx, 1, batch)
 }
 
 /// Go `ExecStmt.handleForeignKeyTrigger`: every check, then every cascade.
@@ -1258,13 +1259,14 @@ fn handle_foreign_key_trigger(
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     depth: usize,
+    mut batch: Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
 ) -> Result<(), DriverError> {
     for fk_check in &mut fk.fk_checks {
         fk_check.do_check(catalog, ctx)?;
     }
     for fk_cascade in &mut fk.fk_cascades {
         let handled =
-            handle_foreign_key_cascade(fk_cascade, plan_ids, catalog, ctx, depth);
+            handle_foreign_key_cascade(fk_cascade, plan_ids, catalog, ctx, depth, batch.as_deref_mut());
         // Go appends each cascade plan to `FKCascade.CascadePlans` as it
         // builds it.
         if let Some(trigger) = triggers.iter_mut().find(|trigger| trigger.id == fk_cascade.plan.id) {
@@ -1284,6 +1286,7 @@ fn handle_foreign_key_cascade(
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     depth: usize,
+    mut batch: Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
 ) -> Result<(), DriverError> {
     let source = ctx.executor_runtime_stats_source().cloned();
     if source.is_some() {
@@ -1315,7 +1318,7 @@ fn handle_foreign_key_cascade(
             let planned = crate::driver::optimize_for_foreign_key_cascade(&crate::driver::planner_bridge::driver_hooks(catalog), &stmt, catalog, ctx, plan_ids);
             ctx.set_plans_fk_cascade(false);
             let mut plan = Box::new(planned?);
-            let mut sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx);
+            let mut sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx, batch.as_deref_mut());
             // Go: after the cascade executor's `Next`.
             if sub.is_ok()
                 && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleForeignKeyCascadeError")
@@ -1334,6 +1337,7 @@ fn handle_foreign_key_cascade(
                 catalog,
                 ctx,
                 depth + 1,
+                batch.as_deref_mut(),
             );
             // Go `FKCascadeExec.buildExecutor`: every cascade plan stays on
             // the trigger's plan.

@@ -32,7 +32,7 @@ impl<'a> FoldModeResolver<'a> {
             (ConstantFoldMode::Try, _) | (_, ConstantFoldMode::Try) => ConstantFoldMode::Try,
             _ => ConstantFoldMode::Normal,
         };
-        Self { base, mode }
+        Self { base: base.fold_mode_base().unwrap_or(base), mode }
     }
 
     pub(crate) fn for_function(base: &'a dyn ColumnResolver, name: &str) -> Self {
@@ -165,6 +165,10 @@ impl ColumnResolver for FoldModeResolver<'_> {
 
     fn current_database(&self) -> Option<String> {
         self.base.current_database()
+    }
+
+    fn fold_mode_base(&self) -> Option<&dyn ColumnResolver> {
+        Some(self.base)
     }
 
     fn fold_mode(&self) -> ConstantFoldMode {

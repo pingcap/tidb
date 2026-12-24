@@ -157,7 +157,7 @@ pub(crate) fn convert_string_to_duration(
                 if converted.event.is_some() {
                     cols.append_go_warning(
                         &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                        &format!("Truncated incorrect datetime value: '{trimmed}'"),
+                        &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &trimmed),
                     );
                 }
                 Ok(Operand::Time(time))
@@ -183,9 +183,7 @@ pub(crate) fn convert_string_to_duration(
 }
 
 fn truncated_time(text: &str, cols: &dyn Columns) -> Result<(), EvalError> {
-    cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
-        "Truncated incorrect time value: '{}'", tidb_datatype::warning_subject_byte_cap(text),
-    )))
+    cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", &text)))
 }
 
 /// The tail of `calculateTimeDiff` / `calculateDurationTimeDiff`:
@@ -233,6 +231,6 @@ pub(crate) fn truncate_duration_difference(nanos: i64, ctx: &dyn Columns) -> Res
 fn time_difference_overflow(nanos: i64, ctx: &dyn Columns) -> Result<(), EvalError> {
     let value = tidb_model::go_duration::format_go_duration(nanos);
     ctx.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(
-        format!("Truncated incorrect time value: '{value}'"),
+        tidb_datatype::types_errors::truncated_wrong_value_text("time", &value),
     ))
 }

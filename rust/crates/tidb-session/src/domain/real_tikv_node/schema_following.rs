@@ -403,6 +403,7 @@ where
                 &loader,
             ) {
                 Ok(at) => Ok(note_reload(
+                    &loader,
                     &pass_validator,
                     current.schema_meta_version(),
                     at,

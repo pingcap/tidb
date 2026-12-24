@@ -753,14 +753,14 @@ impl Datum {
                 event,
             })
         };
+        use crate::types_errors::wrong_value_text;
         let failure =
-            |fallback: Time, label: &str, text: &str, diagnostics: &mut Diagnostics<'_, '_>| {
+            |fallback: Time, text: &dyn Fn() -> String, diagnostics: &mut Diagnostics<'_, '_>| {
                 if !diagnostics.enabled() {
                     return Err(DatumValueError::IncorrectTemporal(fallback));
                 }
                 diagnostics.error(|| {
-                    crate::types_errors::ERR_WRONG_VALUE
-                        .generate(format!("Incorrect {label} value: '{text}'"))
+                    crate::types_errors::ERR_WRONG_VALUE.generate(text())
                 });
                 finish(fallback, Some(ScalarConversionEvent::Truncated))
             };
@@ -775,16 +775,12 @@ impl Datum {
                     Err(_) => {
                         let mut fallback = *value;
                         fallback.set_kind(kind);
-                        return failure(
-                            fallback,
-                            if kind == TimeType::Timestamp {
-                                "timestamp"
-                            } else {
-                                "datetime"
-                            },
-                            &fallback.to_string(),
-                            diagnostics,
-                        );
+                        let label = if kind == TimeType::Timestamp {
+                            "timestamp"
+                        } else {
+                            "datetime"
+                        };
+                        return failure(fallback, &|| wrong_value_text(label, fallback), diagnostics);
                     }
                 };
             if adjusted {
@@ -792,7 +788,7 @@ impl Datum {
             }
             let mut rounded = match converted.round_frac(fsp, zone) {
                 Ok(value) => value,
-                Err(_) => return failure(converted, "datetime", &value.to_string(), diagnostics),
+                Err(_) => return failure(converted, &|| wrong_value_text("datetime", value), diagnostics),
             };
             // convertToMysqlTimestamp reimposes its target after Convert,
             // including Convert's adjusted DATETIME result.
@@ -810,7 +806,7 @@ impl Datum {
                 .and_then(|time| time.round_frac(fsp, zone));
             return match time {
                 Ok(time) => finish(time, None),
-                Err(_) => failure(zero, "datetime", &value.to_string(), diagnostics),
+                Err(_) => failure(zero, &|| wrong_value_text("datetime", value), diagnostics),
             };
         }
         let text = match self {
@@ -837,7 +833,7 @@ impl Datum {
                 if *value > i64::MAX as u64 {
                     let zero_date = Time::new(CoreTime::default(), TimeType::Date, 0)
                         .map_err(conversion_error)?;
-                    return failure(zero_date, "time", &text, diagnostics);
+                    return failure(zero_date, &|| wrong_value_text("time", &text), diagnostics);
                 }
                 parse_time_from_num(
                     *value as i64,
@@ -861,23 +857,28 @@ impl Datum {
         let parsed = match parsed {
             Ok(parsed) => parsed,
             Err(_) => {
-                return failure(
-                    zero,
-                    if matches!(self, Self::Int(_) | Self::UInt(_)) {
-                        "time"
-                    } else {
-                        "datetime"
-                    },
-                    &text,
-                    diagnostics,
-                )
+                let message = || match self {
+                    Self::Int(value) => crate::parse_time_num_error_text(*value, kind, flags, zone),
+                    Self::UInt(value) => {
+                        crate::parse_time_num_error_text(*value as i64, kind, flags, zone)
+                    }
+                    _ => crate::parse_time_error_text(
+                        &text,
+                        kind,
+                        fsp,
+                        matches!(self, Self::Decimal(_)),
+                        flags,
+                        zone,
+                    ),
+                };
+                return failure(zero, &message, diagnostics);
             }
         };
         if parsed.truncated {
             // parseDatetime appends this directly, including in strict mode.
             diagnostics.warn(|| {
                 ERR_TRUNCATED_WRONG_VALUE
-                    .generate(format!("Truncated incorrect datetime value: '{text}'"))
+                    .generate(crate::types_errors::truncated_wrong_value_text("datetime", &text))
             });
         }
         if parsed.dst_adjusted {
@@ -952,7 +953,7 @@ impl Datum {
                 {
                     diagnostics.error(|| {
                         crate::types_errors::ERR_WRONG_VALUE
-                            .generate(format!("Incorrect time value: '{text}'"))
+                            .generate(crate::types_errors::wrong_value_text("time", &text))
                     });
                     return Ok(Converted {
                         value: if number.value > 0 {
@@ -985,7 +986,7 @@ impl Datum {
             // applies HandleTruncate and each write caller completes its text.
             diagnostics.error(|| {
                 ERR_TRUNCATED_WRONG_VALUE
-                    .generate(format!("Truncated incorrect time value: '{text}'"))
+                    .generate(crate::types_errors::truncated_wrong_value_text("time", &text))
             });
         }
         Ok(map_converted(Self::new_duration)(converted))
@@ -1308,7 +1309,7 @@ fn produce_decimal_reported(
                 if value != original {
                     diagnostics.warn(|| {
                         ERR_TRUNCATED_WRONG_VALUE
-                            .generate(format!("Truncated incorrect DECIMAL value: '{original}'"))
+                            .generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", &original))
                     });
                     event = Some(ScalarConversionEvent::RoundedToScale);
                 }
@@ -1516,11 +1517,7 @@ fn float_target_overflow(value: f64, target: &FieldType) -> tidb_terror::TerrorE
 }
 
 fn decimal_target_overflow(target: &FieldType) -> tidb_terror::TerrorError {
-    ERR_OVERFLOW.generate(format!(
-        "DECIMAL value is out of range in '({}, {})'",
-        target.flen(),
-        target.decimal(),
-    ))
+    ERR_OVERFLOW.generate(crate::types_errors::overflow_text("DECIMAL", format_args!("({}, {})", target.flen(), target.decimal())))
 }
 
 /// Source `GetMaxValue`.

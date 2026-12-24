@@ -930,10 +930,7 @@ pub fn get_stmt_timestamp(sctx: &Arc<dyn SessionContext>) -> Result<DateTime<Utc
             ConversionLocation::named(zone_name(&vars.location())),
             &tidb_context::IGNORE_CONVERSION_WARNINGS,
         );
-        let truncated = tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.gen_with_stack(format!(
-            "Truncated incorrect DOUBLE value: '{}'",
-            tidb_datatype::float_warning_input(&timestamp_str)
-        ));
+        let truncated = tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.gen_with_stack(tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&timestamp_str)));
         if let Some(err) = type_ctx.handle_truncate(Some(truncated)) {
             return Err(EvalCtxError::new(err.to_string()));
         }

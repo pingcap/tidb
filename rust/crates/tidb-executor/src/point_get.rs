@@ -57,6 +57,14 @@ pub(crate) fn match_partition_names(allowed: Option<&[i64]>, partition: Option<i
     }
 }
 
+/// The stored columns the plan reads.
+pub(crate) fn stored_columns(output_columns: &[HandleOutputColumn]) -> impl Iterator<Item = usize> + '_ {
+    output_columns.iter().filter_map(|column| match column {
+        HandleOutputColumn::Stored(offset) => Some(*offset),
+        _ => None,
+    })
+}
+
 /// Go `DecodeRowValToChunk` + `fillRowChecksum` for one row: the physical
 /// plan's output columns of `row`, the row `handle` names on `physical_id`.
 #[allow(clippy::too_many_arguments)]
@@ -644,7 +652,7 @@ impl PointOutput {
             return decoder.decode_to_chunk(table, value, handle, context, req).map_err(ExecError::from);
         }
         let row = datums
-            .get_or_insert_with(|| tidb_table::tables::PointRowDecoder::new(table))
+            .get_or_insert_with(|| tidb_table::tables::PointRowDecoder::new(table, stored_columns(&self.columns)))
             .decode(table, handle, value, context)
             .map_err(ExecError::from)?;
         append_point_row(table, &self.columns, physical_id, context, req, handle, &row, value)

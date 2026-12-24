@@ -931,7 +931,7 @@ pub(super) fn max_allowed_packet(
             warn(
                 lookup,
                 Some(&crate::variable_errors::ERR_TRUNCATED_WRONG_VALUE),
-                &format!("Truncated incorrect {} value: '{original}'", def.name),
+                &tidb_datatype::types_errors::truncated_wrong_value_text(&def.name, &original),
             );
         }
         return Err(ValidationError::SqlError(
@@ -1447,7 +1447,7 @@ pub(super) fn tidb_snapshot(
             return Err(ValidationError::SqlError(SqlError::new_f(
                 tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
                 "Incorrect datetime value: '%s'",
-                &[],
+                &[0],
                 &[FormatArg::from(original)],
             )));
         }

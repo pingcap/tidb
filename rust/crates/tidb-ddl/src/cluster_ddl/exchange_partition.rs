@@ -364,9 +364,9 @@ pub(super) fn on_exchange_table_partition(
             partition.ddl_action = active.job.type_;
         }
         // `updateVersionAndTableInfoWithCheck`.
-        check_table_info_or_cancel(active, &standalone)?;
+        check_table_info_or_cancel(active, &mut standalone)?;
         if constrained {
-            check_table_info_or_cancel(active, &partitioned)?;
+            check_table_info_or_cancel(active, &mut partitioned)?;
         }
         let write = exchange_step(
             txn,
@@ -590,7 +590,7 @@ pub(super) fn on_exchange_table_partition(
         .map_err(|error| pd_step_error(Some("failed to get PD the label rules"), error))?;
     label_rules.push(label_write, Some(LABEL_RULES_NOTIFY_ERROR))?;
     active.job.schema_state = SchemaState::PUBLIC;
-    check_table_info_or_cancel(active, &standalone)?;
+    check_table_info_or_cancel(active, &mut standalone)?;
     let mut write = exchange_step(txn, active, &args, &standalone, None)?;
     if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string()) {
         append_schema_change_mutations(txn, active.job.id, &[(

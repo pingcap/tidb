@@ -644,10 +644,7 @@ fn current_time_fn_from_string_val(val: &str) -> CurrentTimeFn {
         if converted.event.is_some() {
             return Err(EvalCtxError::new(
                 tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-                    .generate(format!(
-                        "Truncated incorrect DOUBLE value: '{}'",
-                        tidb_datatype::float_warning_input(&val)
-                    ))
+                    .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&val)))
                     .to_string(),
             ));
         }

@@ -696,7 +696,7 @@ pub(super) fn on_add_table_partition(
     if active.job.is_rollingback() {
         return rollback_like_drop_partition(txn, active, start_ts);
     }
-    let info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, true)?.read().clone_like_go();
     let partition = job_partition(active, &info)?;
     let part_info = args
         .read()
@@ -734,7 +734,7 @@ pub(super) fn on_add_table_partition(
                 partition.ddl_action = active.job.type_;
             }
             // `updateVersionAndTableInfoWithCheck`.
-            check_table_info_or_cancel(active, &info)?;
+            check_table_info_or_cancel(active, &mut info)?;
             let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             for definition in &adding {
                 placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(

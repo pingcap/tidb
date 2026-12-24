@@ -1217,6 +1217,16 @@ impl SwappableSnapshot {
         }
     }
 
+    /// Binds the statement's snapshot into the read view too, so its source
+    /// keeps reading it after [`Self::bind`] moves the slot on.
+    pub fn share_read_view(&self) {
+        let bound = self.bound.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let (Some(read_view), Some(snapshot)) = (&self.read_view, bound) {
+            drop(read_view.bind_shared(snapshot));
+            self.read_view_bound.store(true, Ordering::Release);
+        }
+    }
+
     /// Binds this statement's snapshot, returning whatever the slot held.
     ///
     /// A returned `Some` means the previous statement never unbound; the

@@ -638,6 +638,7 @@ where
     schema_lease_checker: Option<Arc<dyn SchemaLeaseChecker>>,
     /// Go `kv.CommitTSUpperBoundCheck` (`SetOptionsBeforeCommit`).
     commit_ts_upper_bound_check: Option<crate::session_commit_protocol::CommitTsUpperBoundCheck>,
+    prewrite_encounter_lock_policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
     /// Go `kv.TxnSource`, 0 when nobody set it.
     txn_source: u64,
 }
@@ -952,6 +953,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             pessimistic,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
+            prewrite_encounter_lock_policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy::default(),
             txn_source: 0,
         }
     }
@@ -1227,6 +1229,14 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.txn_source = source;
     }
 
+    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`.
+    pub fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        self.prewrite_encounter_lock_policy = policy;
+    }
+
     /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`.
     pub fn set_commit_ts_upper_bound_check(
         &mut self,
@@ -1316,6 +1326,7 @@ impl<S: StoreClient> SessionTransaction<S> {
                     }
                     transaction.set_schema_lease(lease);
                 }
+                transaction.set_prewrite_encounter_lock_policy(self.prewrite_encounter_lock_policy);
                 if let Some(check) = self.commit_ts_upper_bound_check.clone() {
                     transaction.set_commit_ts_upper_bound_check(check);
                 }

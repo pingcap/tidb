@@ -6232,6 +6232,10 @@ fn ddl_admission_and_switch_mdl_read_the_job_table_on_a_pooled_session_as_go() {
         (error.code, error.message.as_str()),
         (1105, "Can't add ddl job, have flashback cluster job")
     );
+    // A statement that submits no job answers as it would without one.
+    let error = probe.node_conn().execute("drop table test.fb_none").map(|_| ()).unwrap_err();
+    assert_eq!((error.code, error.message.as_str()), (1051, "Unknown table 'test.fb_none'"));
+    rows(&mut probe, "create table if not exists test.fb1 (a int)");
     rows(
         &mut probe,
         &format!("update mysql.tidb_ddl_job set type = {}", job_type[0][0]),

@@ -1008,7 +1008,7 @@ impl<'a, 'w> Diagnostics<'a, 'w> {
     pub(crate) fn truncated_numeric_input(&mut self, input: &str) {
         self.truncate(|| {
             ERR_TRUNCATED_WRONG_VALUE
-                .generate(format!("Truncated incorrect DOUBLE value: '{input}'",))
+                .generate(crate::types_errors::truncated_wrong_value_text("DOUBLE", input))
         });
     }
 

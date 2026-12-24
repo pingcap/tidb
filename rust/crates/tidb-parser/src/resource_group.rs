@@ -114,6 +114,10 @@ impl<'sql> Parser<'sql> {
             }
             options.push(option);
         }
+        // Go `parser.y`'s `ResourceGroupOptionList` holds at least one option.
+        if options.is_empty() {
+            return Err(self.err_here("expected a resource group option"));
+        }
         Ok(options)
     }
 

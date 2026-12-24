@@ -4394,6 +4394,8 @@ fn find_best_task_4_logical_data_source_paths(
                     // Go: a point get cannot read the commit timestamp.
                     && !accesses_extra_commit_ts_column(ds)
                     && point_handle_ok
+                    // Go `convertToPointGet`: `metadef.IsMemDB(ds.DBName.L)`.
+                    && !tidb_metadef::is_mem_db(&tidb_hack::go_to_lower_cow(&ds.db_name))
                     // Go disallows ordinary partitioned batches in dynamic
                     // prune mode, including an explicit PARTITION(p), and
                     // without a HASH/KEY column under static pruning.
@@ -5284,6 +5286,8 @@ fn find_best_task_4_logical_data_source_paths(
                 // as the ordinary root Selection above it.
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
+                    // Go `convertToPointGet`: `metadef.IsMemDB(ds.DBName.L)`.
+                    && !tidb_metadef::is_mem_db(&tidb_hack::go_to_lower_cow(&ds.db_name))
                     && is_point_get_convertable_schema(ds, ranges.len() == 1)
                     && order_match.allows_point_get(ranges.len())
                     // Go `convertToPointGet`: a partitioned table converts

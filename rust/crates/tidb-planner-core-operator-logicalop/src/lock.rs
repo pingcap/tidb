@@ -51,12 +51,14 @@ pub enum SelectLockType {
     ForShareNoWait,
     /// Go `ast.SelectLockForShareWaitN`.
     ForShareWaitN,
+    /// Go `ast.SelectLockForUpdateSkipLocked`.
+    ForUpdateSkipLocked,
+    /// Go `ast.SelectLockForShareSkipLocked`.
+    ForShareSkipLocked,
 }
 
 impl std::fmt::Display for SelectLockType {
-    /// Go `ast.SelectLockType.String()` (`parser/ast/dml.go:724`), over the
-    /// ported variants; the source's two SkipLocked variants are not
-    /// distinguished by `logical_lock.go` and are absent here with them.
+    /// Go `ast.SelectLockType.String()` (`parser/ast/dml.go:724`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             Self::None => "none",
@@ -66,6 +68,8 @@ impl std::fmt::Display for SelectLockType {
             Self::ForUpdateWaitN => "for update wait",
             Self::ForShareNoWait => "for share nowait",
             Self::ForShareWaitN => "for share wait",
+            Self::ForUpdateSkipLocked => "for update skip locked",
+            Self::ForShareSkipLocked => "for share skip locked",
         };
         f.write_str(text)
     }

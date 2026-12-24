@@ -56,6 +56,10 @@ fn ddl_error(error: &tidb_ddl_build::plan_error::DdlPlanError) -> DriverError {
     DriverError::Mysql(error.to_statement_error())
 }
 
+/// Go `oracle.Future` for a transaction's start timestamp: requested already,
+/// waited on only when it is needed.
+pub type StartTsFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
+
 /// The connection Go's `DDLExec` runs over: the session (Go `sctx`) and the
 /// store-side steps its node takes for it.
 pub trait DdlExec {
@@ -65,7 +69,7 @@ pub trait DdlExec {
     /// job to the job queue" -- then `toErr` answers `ErrInfoSchemaChanged`
     /// when the statement's schema (`stmt_schema_ver`) is outdated. A
     /// connection without a schema validator answers the error as it is.
-    fn ddl_to_err(&mut self, error: SqlQueryError, _stmt_schema_ver: i64) -> SqlQueryError {
+    fn ddl_to_err(&mut self, error: SqlQueryError, _start_ts: StartTsFuture, _stmt_schema_ver: i64) -> SqlQueryError {
         error
     }
 
@@ -155,6 +159,8 @@ pub trait DdlExec {
     fn statement_insert_id(&self) -> u64;
     /// Go `sessiontxn.NewTxnInStmt`: commits the open transaction.
     fn new_txn_in_stmt(&mut self) -> Result<(), SqlQueryError>;
+    /// The start timestamp of the transaction `NewTxnInStmt` opened.
+    fn new_txn_start_ts(&mut self) -> StartTsFuture;
     /// Records the transaction `NewTxnInStmt` opened as `@@tidb_last_txn_info`.
     fn record_new_txn_in_stmt(&mut self);
     /// Go `executor.AddResourceGroup` and its siblings' checks, run over a
@@ -467,13 +473,16 @@ pub trait DdlExec {
         // Go `DDLExec.Next`'s `NewTxnInStmt` (`executor/ddl.go:151`).
         self.new_txn_in_stmt()?;
         self.record_new_txn_in_stmt();
+        // The start timestamp of the transaction it opened, which `toErr`
+        // checks the schema at.
+        let start_ts = self.new_txn_start_ts();
         // Go `exec.Next`'s recover (`executor/internal/exec/executor.go:451`):
         // a panic in `DDLExec.Next` answers `util.GetRecoverError`, after
         // Next's deferred `IsDDLJobInQueue` reset and without `toErr`.
         let executed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.execute_ddl(sql, parsed)
         })) {
-            Ok(executed) => executed.map_err(|error| self.ddl_to_err(error, stmt_schema_ver)),
+            Ok(executed) => executed.map_err(|error| self.ddl_to_err(error, start_ts, stmt_schema_ver)),
             Err(payload) => Err(map_error(DriverError::from(
                 tidb_driver_error::panic_recovery::get_recover_error(payload.as_ref()),
             ))),

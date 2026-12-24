@@ -328,6 +328,13 @@ pub trait ColumnResolver {
         false
     }
 
+    /// The resolver a fold-mode decorator wraps, so a nested one wraps that
+    /// and not the decorator (Go's rewriter has one pair of counters however
+    /// deep the expression is); `None` for any other resolver.
+    fn fold_mode_base(&self) -> Option<&dyn ColumnResolver> {
+        None
+    }
+
     /// Construction mode inherited from the current AST parent.
     fn fold_mode(&self) -> ConstantFoldMode {
         ConstantFoldMode::Normal

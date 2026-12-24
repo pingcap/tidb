@@ -454,6 +454,14 @@ pub trait OpenClusterTransaction: Send {
     /// without a TiKV client has nobody to tell.
     fn set_txn_source(&mut self, _source: u64) {}
 
+    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`. A tier
+    /// without a TiKV client prewrites nothing.
+    fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        _policy: tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+    }
+
     /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`: the
     /// commit fails on a commit ts the check refuses. A tier with no commit
     /// ts commits unchecked.
@@ -1299,6 +1307,13 @@ where
 
     fn set_txn_source(&mut self, source: u64) {
         SessionTransaction::set_txn_source(self, source);
+    }
+
+    fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        SessionTransaction::set_prewrite_encounter_lock_policy(self, policy);
     }
 
     fn set_commit_ts_upper_bound_check(

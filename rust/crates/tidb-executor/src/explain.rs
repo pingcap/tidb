@@ -1157,6 +1157,7 @@ pub fn explain_analyze_insert_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
+    batch: Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
@@ -1172,6 +1173,7 @@ pub fn explain_analyze_insert_stmt(
         ctx,
         Some(&mut physical),
         Some(planned),
+        batch,
     )?;
     // The write ran and closed (Go `handleNoDelayExecutor`).
     Ok(AnalyzedWrite {
@@ -1312,6 +1314,7 @@ pub fn explain_analyze_delete_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
+    batch: Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
@@ -1343,6 +1346,7 @@ pub fn explain_analyze_delete_stmt(
         current_db,
         ctx,
         Some(&mut physical),
+        batch,
     )?;
     // The write ran and closed (Go `handleNoDelayExecutor`).
     Ok(AnalyzedWrite {

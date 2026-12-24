@@ -534,7 +534,7 @@ pub(crate) fn eval_binary_full(
                 Err(_) => {
                     ctx.append_go_warning(
                         &tidb_datatype::types_errors::ERR_WRONG_VALUE,
-                        &format!("Incorrect time value: '{text}'"),
+                        &tidb_datatype::types_errors::wrong_value_text("time", &text),
                     );
                     return Ok(if op == NullEq {
                         Datum::Int(0)
@@ -640,10 +640,7 @@ pub(crate) fn eval_binary_full(
                         .to_decimal()
                         .map_err(|_| EvalError::Unsupported("string operand"))?;
                     if converted.event.is_some() {
-                        crate::expression_errors::handle_truncate(ctx, &format!(
-                            "Truncated incorrect DECIMAL value: '{}'",
-                            string_operand_text(&d)
-                        ))?;
+                        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", string_operand_text(&d)))?;
                     }
                     Ok(Datum::Decimal(converted.value))
                 };
@@ -724,10 +721,7 @@ pub(crate) fn eval_binary_full(
                         // `StrToDecimal`'s truncation through
                         // `Context.HandleTruncate`, and the message names
                         // DECIMAL rather than the DOUBLE the real cast names.
-                        crate::expression_errors::handle_truncate(ctx, &format!(
-                            "Truncated incorrect DECIMAL value: '{}'",
-                            string_operand_text(&d)
-                        ))?;
+                        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", string_operand_text(&d)))?;
                     }
                     Ok(Datum::Decimal(converted.value))
                 }
@@ -800,7 +794,7 @@ pub(crate) fn eval_binary_full(
             // package's `errTruncatedWrongValue`.
             ctx.handle_truncate_error(
                 crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE
-                    .generate(format!("Truncated incorrect DECIMAL value: '{quotient}'")),
+                    .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &quotient)),
             )?;
         }
         let (precision, fraction) = quotient.precision_and_frac();
@@ -945,7 +939,7 @@ pub(crate) fn decimal_integer_division(
         // package's `errTruncatedWrongValue`.
         ctx.handle_truncate_error(
             crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE
-                .generate(format!("Truncated incorrect DECIMAL value: '{quotient}'")),
+                .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &quotient)),
         )?;
     }
     if unsigned {
@@ -1082,7 +1076,7 @@ fn decimal_bit_operand(
     if let Some(exact) = value.round_to_i64() {
         return Ok(exact);
     }
-    crate::expression_errors::handle_truncate(ctx, &format!("Truncated incorrect DECIMAL value: '{value}'"))?;
+    crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &value))?;
     Ok(value.round_to_i64_saturating())
 }
 
@@ -1184,7 +1178,7 @@ fn time_compare_ordering(
         Err(_) => {
             ctx.append_go_warning(
                 &tidb_datatype::types_errors::ERR_WRONG_VALUE,
-                &format!("Incorrect datetime value: '{text}'"),
+                &tidb_datatype::types_errors::wrong_value_text("datetime", &text),
             );
             Ok(None)
         }

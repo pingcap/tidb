@@ -27,6 +27,7 @@
 //! the catalog a write-conflict message is rewritten against -- as
 //! [`CommitHooks`], the way Go's commit reads them off the session.
 
+use tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy;
 use tidb_sessiontxn::isolation::{optimistic::is_optimistic_txn_retryable, ProviderSessionVars};
 use tidb_sessiontxn::isolation::optimistic::OptimisticTxnContextProvider;
 use tidb_sessiontxn::isolation::readcommitted::PessimisticRCTxnContextProvider;
@@ -299,6 +300,8 @@ pub struct TxnManager {
     lazy_uniqueness_check_enabled: bool,
     /// Held from `BEGIN` to `COMMIT`/`ROLLBACK`.
     pin: Option<Box<dyn Send>>,
+    /// Held while a statement runs.
+    statement_pin: Option<Box<dyn Send>>,
     /// Go `TxnCtx.CouldRetry`: decided by the optimistic provider when the
     /// transaction is entered (`isOptimisticTxnRetryable`); a pessimistic or
     /// stale-read transaction never sets it.
@@ -360,6 +363,7 @@ impl TxnManager {
             txn: None,
             lazy_uniqueness_check_enabled: false,
             pin: None,
+            statement_pin: None,
             could_retry: false,
             autocommit_txn_bytes: 0,
             implicit_txn_pipelined: false,
@@ -687,6 +691,37 @@ impl TxnManager {
     #[must_use]
     pub fn hold_schema_pin(&self, schema_version: i64) -> Box<dyn Send> {
         self.schema_pins.hold(self.connection_id, schema_version)
+    }
+
+    /// [`Self::hold_schema_pin`] for the running statement, replacing the pin
+    /// of the transaction it ran in before.
+    pub(crate) fn pin_statement_schema(&mut self, schema_version: i64) {
+        self.statement_pin = Some(self.hold_schema_pin(schema_version));
+    }
+
+    /// The statement ended.
+    pub(crate) fn unpin_statement_schema(&mut self) {
+        self.statement_pin = None;
+    }
+
+    /// This manager for the running statement's session to hold; the empty
+    /// one left behind is overwritten when the statement returns it.
+    pub(crate) fn take_for_statement(&mut self) -> Self {
+        let empty = Self::new(
+            Arc::clone(&self.transactions),
+            Arc::clone(&self.schema_pins),
+            self.connection_id,
+            self.buffer.clone(),
+        );
+        std::mem::replace(self, empty)
+    }
+
+    /// Go `ActivateTxn` of the entered transaction.
+    pub(crate) fn activate_current(&mut self) -> Result<(), SqlQueryError> {
+        match self.txn.as_mut() {
+            Some(entered) => entered.provider.activate_txn().map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// Go `doCommitWithRetry`'s `txnSize` of the last autocommit commit.
@@ -1072,6 +1107,12 @@ impl TxnManager {
             transaction.set_txn_source(Self::txn_source(session)?);
             if let Some(renew) = &renew {
                 transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
+            }
+            // Go: "If an auto-commit optimistic transaction can retry in
+            // pessimistic mode, do not resolve locks when prewrite": the
+            // retry waits for them, within `innodb_lock_wait_timeout`.
+            if self.could_retry {
+                transaction.set_prewrite_encounter_lock_policy(PrewriteEncounterLockPolicy::NoResolve);
             }
         }
         let temporary = session

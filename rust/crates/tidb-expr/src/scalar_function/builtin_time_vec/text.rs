@@ -263,10 +263,7 @@ pub(super) fn read_duration_text(text: &str, fsp: i64, ctx: &dyn Columns) -> Opt
 
 #[cold]
 pub(super) fn duration_parse_error(text: &str) -> tidb_terror::TerrorError {
-    types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
-        "Truncated incorrect time value: '{}'",
-        tidb_datatype::warning_subject_byte_cap(text),
-    ))
+    types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", &text))
 }
 
 pub(super) fn string_arithmetic(
@@ -378,65 +375,40 @@ pub(super) fn append_datetime(time: Time, fsp: u8, output: &mut String) {
 
 fn parse_arithmetic_date(text: &str, zone: &SessionTimeZone, ctx: &dyn Columns) -> Option<Time> {
     let flags = ctx.type_flags();
-    match tidb_datatype::parse_time(
-        text,
-        TimeType::DateTime,
-        6,
-        false,
-        flags.ignore_zero_in_date_err(),
-        flags.ignore_invalid_date_err(),
-        zone,
-    ) {
+    match tidb_datatype::parse_time_with_flags(text, TimeType::DateTime, 6, false, flags, zone) {
         Ok(parsed) => {
             if parsed.truncated {
                 ctx.append_go_warning(
                     &types_errors::ERR_TRUNCATED_WRONG_VAL,
-                    &format!("Truncated incorrect datetime value: '{text}'"),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &text),
                 );
             }
             Some(parsed.time)
         }
-        Err(error) => {
-            let error = datetime_parse_error(text, error, 6, false, zone);
+        Err(_) => {
+            let error = datetime_parse_error(text, 6, false, flags, zone);
             ctx.append_error_warning(&error.to_sql_error());
             None
         }
     }
 }
 
+/// Go `types.ParseTime`'s refusal of `text`.
 #[cold]
 pub(super) fn datetime_parse_error(
     text: &str,
-    error: tidb_datatype::TimeError,
     fsp: i64,
     is_float: bool,
+    flags: tidb_datatype::ConversionFlags,
     zone: &SessionTimeZone,
 ) -> tidb_terror::TerrorError {
-    if error == tidb_datatype::TimeError::InvalidDate {
-        // checkMonthDay reports the parsed calendar fields without padding.
-        if let Ok(parsed) =
-            tidb_datatype::parse_time(text, TimeType::DateTime, fsp, is_float, true, true, zone)
-        {
-            let core = parsed.time.core_time();
-            return types_errors::ERR_WRONG_VALUE.generate(format!(
-                "Incorrect datetime value: '{}-{}-{}'",
-                core.year(),
-                core.month(),
-                core.day(),
-            ));
-        }
-    }
-    let trimmed = text.trim();
-    let numeric_error = !is_float
-        && !trimmed.is_empty()
-        && trimmed.bytes().all(|byte| byte.is_ascii_digit())
-        && trimmed
-            .parse::<i64>()
-            .map_or(true, |value| value > 99_991_231);
-    let kind = if numeric_error { "time" } else { "datetime" };
-    types_errors::ERR_WRONG_VALUE.generate(format!(
-        "Incorrect {kind} value: '{}'",
-        tidb_datatype::warning_subject_byte_cap(text),
+    types_errors::ERR_WRONG_VALUE.generate(tidb_datatype::parse_time_error_text(
+        text,
+        TimeType::DateTime,
+        fsp,
+        is_float,
+        flags,
+        zone,
     ))
 }
 

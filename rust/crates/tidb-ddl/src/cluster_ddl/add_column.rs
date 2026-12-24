@@ -398,7 +398,7 @@ pub(super) fn on_add_column(
     }
     // Go `updateVersionAndTableInfoWithCheck` on the first and last steps.
     if matches!(next, SchemaState::DELETE_ONLY | SchemaState::PUBLIC) {
-        check_table_info_or_cancel(active, &info)?;
+        check_table_info_or_cancel(active, &mut info)?;
     }
     let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
     if next != SchemaState::PUBLIC {

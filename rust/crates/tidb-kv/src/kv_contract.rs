@@ -34,6 +34,9 @@ pub const UNCOMMITTED_INDEX_KV_FLAG: u8 = b'1';
 pub const DEFAULT_TXN_ENTRY_SIZE_LIMIT: u64 = 6 * 1024 * 1024;
 /// Default total transaction size limit.
 pub const DEFAULT_TXN_TOTAL_SIZE_LIMIT: u64 = 100 * 1024 * 1024;
+/// Go `config.SuperLargeTxnSize`: 100 TB, "we expect a txn can never be this
+/// large".
+pub const SUPER_LARGE_TXN_SIZE: u64 = 100 * 1024 * 1024 * 1024 * 1024;
 
 static TXN_ENTRY_SIZE_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_TXN_ENTRY_SIZE_LIMIT);
 static TXN_TOTAL_SIZE_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_TXN_TOTAL_SIZE_LIMIT);

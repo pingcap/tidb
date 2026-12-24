@@ -363,10 +363,10 @@ fn test_remove_placement_restore() {
 
 #[test]
 fn source_zero_values_name_slots_and_list_boundaries_remain_visible() {
-    assert_eq!(
-        r("create placement policy p"),
-        "CREATE PLACEMENT POLICY `p`"
-    );
+    // `parser.y`'s `PlacementOptionList` holds at least one option.
+    for sql in ["create placement policy p", "alter placement policy p"] {
+        assert!(parse(sql).is_err(), "unexpectedly accepted: {sql}");
+    }
     assert_eq!(
         r("create placement policy 'policy one' voters=0 learners=0,"),
         "CREATE PLACEMENT POLICY `policy one` VOTERS = 0 LEARNERS = 0"

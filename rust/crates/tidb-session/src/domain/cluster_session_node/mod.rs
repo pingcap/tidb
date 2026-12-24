@@ -953,7 +953,7 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<T, SqlQueryError> {
         self.prepare_statement_context(
             resource_group,
-            shape != StatementReadShape::AutocommitWrite,
+            shape != StatementReadShape::Write,
         )?;
         self.lifecycle()
             .with_bound_statement(shape, resource_group, true, is_dml, run)
@@ -982,22 +982,6 @@ impl<'s> ClusterServerSession<'s> {
             .with_bound_statement(shape, resource_group, false, false, run)
     }
 
-    /// [`StatementReadShape::AutocommitWrite`] for an autocommit INSERT,
-    /// UPDATE or DELETE (Go `isDMLStatement`): it runs in the implicit
-    /// transaction (Go's `LazyTxn`) that `decideTxnMode` makes optimistic or
-    /// pessimistic and `handlePessimisticDML` locks.
-    fn autocommit_dml_shape(&self, stmt: &Stmt) -> Option<StatementReadShape> {
-        let dml = matches!(
-            stmt,
-            Stmt::Dml(dml) if matches!(
-                dml.as_ref(),
-                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
-            )
-        );
-        (dml && self.node.txn.explicit().is_none() && !self.session.in_transaction())
-            .then_some(StatementReadShape::AutocommitWrite)
-    }
-
     /// Runs an ordinary write statement (INSERT, UPDATE, DELETE and the like)
     /// through the statement lifecycle and answers its affected-row count and
     /// last insert id.
@@ -1008,19 +992,12 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<(u64, u64), SqlQueryError> {
         let owned = sql.to_owned();
         let resource_group = self.session.statement_resource_group(stmt).into_owned();
-        // An INSERT / UPDATE / DELETE whose implicit transaction Go's
-        // `decideTxnMode` makes pessimistic runs as an autocommit write, as
-        // the binary protocol's does. Otherwise a write declares nothing: its
-        // read-before-write reaches the snapshot as the same `get` a
-        // point-get SELECT issues, which is exactly why the declaration is
-        // made from the statement rather than from the read.
-        //
         // Go's pessimistic point write folds its row read INTO its lock inside
         // execution (`PointGetExecutor.getAndLock`,
         // `pkg/executor/point_get.go:612-624`): the executor locks the keys its
-        // plan names through `TableStorage::lock_keys`, so nothing is
-        // classified or locked here before the statement compiles.
-        let shape = self.autocommit_dml_shape(stmt).unwrap_or(StatementReadShape::Unknown);
+        // plan names through `TableStorage::lock_keys`, so nothing is locked
+        // here before the statement compiles.
+        let shape = self.session.statement_read_shape_bound(stmt);
         // Go `executorBuilder.getSnapshotTS`: an INSERT / UPDATE / DELETE,
         // and Go master's materialized view merge and delta apply
         // (`inMViewDeltaMergeStmt`, `inMViewCompleteDeltaApplyStmt`), read at
@@ -1652,7 +1629,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     }
 
     /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
-    fn ddl_to_err(&mut self, error: SqlQueryError, stmt_schema_ver: i64) -> SqlQueryError {
+    fn ddl_to_err(&mut self, error: SqlQueryError, start_ts: tidb_executor::ddl_exec::StartTsFuture, stmt_schema_ver: i64) -> SqlQueryError {
         let in_queue = self
             .session
             .process_plan_info
@@ -1664,12 +1641,12 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             return error;
         }
         // Go `e.Ctx().Txn(true)`'s start timestamp.
-        let check_ts = match self.node.transactions.fresh_timestamp() {
+        let start_ts = match start_ts() {
             Ok(ts) => ts,
             Err(active_error) => {
                 tidb_logutil::bg_logger().error(
                     "active txn failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error.to_string()))],
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error))],
                 );
                 return error;
             }
@@ -1677,7 +1654,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         let Some(checker) = self.commit_hooks().schema_lease_checker(&[]) else {
             return error;
         };
-        match checker.check_schema_ver(check_ts, stmt_schema_ver) {
+        match checker.check_schema_ver(start_ts, stmt_schema_ver) {
             Err(schema_info_err) => SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema_info_err.error)),
             Ok(()) => error,
         }
@@ -1834,6 +1811,10 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
 
     fn new_txn_in_stmt(&mut self) -> Result<(), SqlQueryError> {
         ClusterServerSession::new_txn_in_stmt(self)
+    }
+
+    fn new_txn_start_ts(&mut self) -> tidb_executor::ddl_exec::StartTsFuture {
+        self.node.transactions.timestamp_future()
     }
 
     fn record_new_txn_in_stmt(&mut self) {
@@ -2495,19 +2476,18 @@ impl<'s> ClusterServerSession<'s> {
             // fresh for-update snapshot and lock-value cache on every replay.
             // The shape is structural: the unbound template has the bound
             // statement's.
-            bound_template.as_ref().or(effective.filter(|_| checked_unbound)).map_or(
-                StatementReadShape::Unknown,
-                |bound| self.session.statement_read_shape_bound(bound),
-            )
+            match prepared_ast.filter(|_| checked_unbound) {
+                Some(prepared) => prepared.lock_clauses().query_shape(self.session.vars().shared_lock_promotion()),
+                None => bound_template.as_ref().map_or(StatementReadShape::Unknown, |bound| {
+                    self.session.statement_read_shape_bound(bound)
+                }),
+            }
         } else if direct_dml {
-            StatementReadShape::AutocommitWrite
+            StatementReadShape::Write
         } else {
             bound_template.as_ref().map_or_else(
                 || self.session.statement_read_shape(&sql, &params),
-                |bound| {
-                    self.autocommit_dml_shape(bound)
-                        .unwrap_or_else(|| self.session.statement_read_shape_bound(bound))
-                },
+                |bound| self.session.statement_read_shape_bound(bound),
             )
         };
         if effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))) {

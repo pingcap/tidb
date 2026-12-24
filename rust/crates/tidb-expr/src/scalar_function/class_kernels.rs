@@ -470,7 +470,7 @@ pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Co
     if !(0..=MAX_ADVISORY_LOCK_TIMEOUT_SECS).contains(&timeout) {
         ctx.append_go_warning(
             &crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE,
-            &format!("Truncated incorrect get_lock value: '{timeout}'"),
+            &tidb_datatype::types_errors::truncated_wrong_value_text("get_lock", &timeout),
         );
         timeout = MAX_ADVISORY_LOCK_TIMEOUT_SECS;
     }

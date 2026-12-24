@@ -845,6 +845,14 @@ impl<S: PdClient> TikvTxn<S> {
         self.kv_txn.inner_mut().set_transaction_source(source);
     }
 
+    /// Go `txn.SetOption(kv.PrewriteEncounterLockPolicy, policy)`.
+    pub fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        self.kv_txn.inner_mut().set_prewrite_encounter_lock_policy(policy);
+    }
+
     /// Go `txn.SetOption(kv.CommitTSUpperBoundCheck, check)`.
     pub fn set_commit_ts_upper_bound_check(
         &mut self,

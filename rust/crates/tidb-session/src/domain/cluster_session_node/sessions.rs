@@ -302,7 +302,7 @@ impl DomainSessions for Domain {
                 loaded.schema_meta_version(),
                 loaded.skipped_tables().to_vec(),
             ),
-            commit_hooks: Box::new({
+            commit_hooks: Arc::new({
                 let shared = Arc::new(super::NodeCommitShared {
                     schema_validator: self.schema_validator.clone(),
                     schema_pins: Arc::clone(&self.schema_pins),

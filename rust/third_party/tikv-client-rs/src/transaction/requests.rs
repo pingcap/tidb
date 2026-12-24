@@ -1128,6 +1128,10 @@ impl Shardable for kvrpcpb::CommitRequest {
         false
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        false
+    }
+
     // A primary batch whose region split since it was grouped: a secondary
     // committed ahead of the primary could outlive a transaction whose
     // primary is then refused.
@@ -1243,6 +1247,10 @@ impl Shardable for kvrpcpb::BatchRollbackRequest {
         false
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        false
+    }
+
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.keys = shard;
     }
@@ -1329,6 +1337,10 @@ impl Shardable for kvrpcpb::PessimisticRollbackRequest {
 
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
     fn absorbs_forked_backoff(&self) -> bool {
+        false
+    }
+
+    fn failure_cancels_others(&self) -> bool {
         false
     }
 
@@ -1492,6 +1504,10 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         false
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        false
+    }
+
     fn primary_goes_first(&self, (mutations, _): &Self::Shard) -> bool {
         mutations.iter().any(|mutation| mutation.key == self.primary_lock)
     }
@@ -1589,8 +1605,9 @@ pub(super) fn collect_pessimistic_lock(
     >,
 ) -> Result<PessimisticLockOutput> {
     if input.iter().any(Result::is_err) {
+        // The fan-out puts the first shard that failed first.
         let (success, mut errors): (Vec<_>, Vec<_>) = input.into_iter().partition(Result::is_ok);
-        let first_err = errors.pop().unwrap();
+        let first_err = errors.swap_remove(0);
         let success_keys = success
             .into_iter()
             .map(Result::unwrap)

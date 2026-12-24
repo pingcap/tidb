@@ -687,18 +687,24 @@ pub enum PointReadValues {
 pub struct PointRowDecoder {
     ordinary_columns: bool,
     v2: Option<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
+    /// The columns to decode when some column is generated: Go
+    /// `table.FillVirtualColumnValue` evaluates only the virtual columns in
+    /// the plan's schema. `None` decodes every column.
+    wanted: Option<Vec<usize>>,
     general: Option<RowDecoder>,
 }
 
 impl PointRowDecoder {
-    /// A decoder for `table`'s rows.
-    pub fn new(table: &TableCommon) -> Self {
+    /// A decoder for the `wanted` columns of `table`'s rows.
+    pub fn new(table: &TableCommon, wanted: impl IntoIterator<Item = usize>) -> Self {
+        let ordinary_columns = !table
+            .public_columns
+            .iter()
+            .any(|column| column.generated.is_some());
         Self {
-            ordinary_columns: !table
-                .public_columns
-                .iter()
-                .any(|column| column.generated.is_some()),
+            ordinary_columns,
             v2: None,
+            wanted: (!ordinary_columns).then(|| wanted.into_iter().collect()),
             general: None,
         }
     }
@@ -786,7 +792,7 @@ impl PointRowDecoder {
                 table.pk_handle_offset,
                 table.common_handle_offsets.clone(),
                 table.common_handle_prefix_lengths.clone(),
-                None,
+                self.wanted.as_deref(),
                 table.use_new_collation,
                 context.clone(),
             )?);
@@ -4380,7 +4386,7 @@ impl TableCommon {
         entry: &[u8],
         context: &RowDecodeContext,
     ) -> Result<Vec<Datum>, KvTableError> {
-        PointRowDecoder::new(self).decode(self, handle, entry, context)
+        PointRowDecoder::new(self, 0..self.public_columns.len()).decode(self, handle, entry, context)
     }
 
     /// Replaces the row stored under `handle` (Go's `UPDATE` writes the new

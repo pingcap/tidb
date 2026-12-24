@@ -332,7 +332,7 @@ fn bounded_staleness(
                 if time.invalid_zero() {
                     error = crate::expression_errors::handle_truncate(
                         ctx,
-                        &format!("Incorrect datetime value: '{time}'"),
+                        &tidb_datatype::types_errors::wrong_value_text("datetime", &time),
                     );
                 }
             }

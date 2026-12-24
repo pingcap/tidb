@@ -256,10 +256,7 @@ pub(crate) fn weight_string(
             if length < bytes.len() {
                 ctx.append_go_warning(
                     &crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE,
-                    &format!(
-                        "Truncated incorrect BINARY({length}) value: '{}'",
-                        tidb_datatype::warning_subject_byte_cap(&String::from_utf8_lossy(&bytes))
-                    ),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text(format_args!("BINARY({length})"), &String::from_utf8_lossy(&bytes)),
                 );
                 (bytes[..length].to_vec(), tidb_charset::Collation::Binary)
             } else {

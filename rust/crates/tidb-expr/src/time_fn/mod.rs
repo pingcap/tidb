@@ -73,7 +73,7 @@ pub(crate) fn tidb_bounded_staleness(vals: &[Datum], cols: &dyn Columns) -> Resu
     // lower-bound read timestamp.
     for value in [left, right] {
         if value.invalid_zero() {
-            crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{value}'"))?;
+            crate::expression_errors::handle_truncate(cols, &tidb_datatype::types_errors::wrong_value_text("datetime", &value))?;
             return Ok(Datum::Null);
         }
     }
@@ -152,7 +152,7 @@ pub(crate) fn date(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalErro
     if (value.is_zero() && modes.no_zero_date)
         || (!value.is_zero() && value.invalid_zero() && modes.no_zero_in_date)
     {
-        crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{value}'"))?;
+        crate::expression_errors::handle_truncate(cols, &tidb_datatype::types_errors::wrong_value_text("datetime", &value))?;
         return Ok(Datum::Null);
     }
 
@@ -313,7 +313,7 @@ pub(crate) fn time_text(value: &str, cols: &dyn Columns) -> Result<tidb_datatype
     };
     if truncated {
         cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(
-            format!("Truncated incorrect time value: '{}'", tidb_datatype::warning_subject_byte_cap(value)),
+            tidb_datatype::types_errors::truncated_wrong_value_text("time", &value),
         ))?;
     }
     Ok(duration)
@@ -459,7 +459,7 @@ pub(crate) fn checked_date_arg(
     match value {
         Datum::Null => Ok(None),
         Datum::Time(time) if rejects(*time) => {
-            crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{time}'"))?;
+            crate::expression_errors::handle_truncate(cols, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))?;
             Ok(None)
         }
         Datum::Time(time) => Ok(Some(*time)),
@@ -859,7 +859,7 @@ pub(crate) fn sec_to_time_overflow(magnitude: f64, ctx: &dyn Columns) -> Result<
     seconds.truncate(128);
     ctx.handle_truncate_error(
         crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE
-            .generate(format!("Truncated incorrect time value: '{seconds}'")),
+            .generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", &seconds)),
     )
 }
 

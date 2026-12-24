@@ -2760,7 +2760,7 @@ pub fn parse_read_timestamp(
         tidb_terror::MysqlError::from_sql_error(tidb_mysql::errors::SqlError::new_f(
             tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
             "Incorrect datetime value: '%s'",
-            &[],
+            &[0],
             &[tidb_mysql::errors::FormatArg::from(value)],
         ))
     };

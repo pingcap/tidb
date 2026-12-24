@@ -942,6 +942,9 @@ pub struct Session {
     /// The statement's provider has had its `OnStmtStart` (Go calls it once,
     /// in `ExecuteStmt`, before `Compile`).
     stmt_provider_started: bool,
+    /// The running statement's transaction, lent by its lifecycle when the
+    /// statement may commit in batches (see [`batch_dml`]).
+    lent_txn: Option<Box<batch_dml::LentTxn>>,
     /// Go `SessionVars.LastCommitTS` as the transaction openers read it at
     /// activation (`ActivateTxn`'s start-ts check).
     last_commit_ts_cell: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1345,6 +1348,7 @@ impl Session {
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
             stmt_provider_started: false,
+            lent_txn: None,
             last_commit_ts_cell: std::sync::Arc::default(),
             stmt_weak_consistency: false,
             row_id_shards: Arc::default(),
@@ -1518,6 +1522,7 @@ impl Drop for Session {
 mod account;
 mod account_password;
 use tidb_bindinfo::binding;
+mod batch_dml;
 mod binding_arm;
 mod compiler_session;
 mod stmt_ctx_session;
@@ -3559,7 +3564,9 @@ impl Session {
         &self,
         in_stmt_buf_cleanup: Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<Arc<dyn Fn(u64) + Send + Sync>> {
-        if tidb_kv::txn_total_size_limit() != tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT {
+        if tidb_config::config_tree::config::get_global_config().performance.txn_total_size_limit
+            != tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT
+        {
             return None;
         }
         let footprint = Arc::clone(&self.mem_db_footprint);

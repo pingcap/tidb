@@ -151,15 +151,18 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     let mut differences = Vec::new();
     while let Some(sql) = lines.next_if(|line| !line.starts_with("## ")) {
         let expected = lines.next_if(|line| line.starts_with("=> "));
-        let mut got = answer(&mut tk, sql);
-        if sql == "show warnings" {
-            // The recorder sorts them.
-            let mut warnings: Vec<&str> = got.split(';').collect();
-            warnings.sort_unstable();
-            got = warnings.join(";");
-        }
+        let got = answer(&mut tk, sql);
         let same = match expected {
-            Some(expected) => expected.strip_prefix("=> RS ").or(expected.strip_prefix("=> ")) == Some(&got),
+            Some(expected) if expected.starts_with("=> RS ") => {
+                // The recorder sorts the rows.
+                let rows = |text: &str| {
+                    let mut rows: Vec<String> = text.split(';').map(str::to_owned).collect();
+                    rows.sort_unstable();
+                    rows
+                };
+                rows(&expected["=> RS ".len()..]) == rows(&got)
+            }
+            Some(expected) => expected[3..] == got,
             None => !got.starts_with("ERR "),
         };
         if !same {

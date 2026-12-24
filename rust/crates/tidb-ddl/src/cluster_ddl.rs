@@ -2024,7 +2024,7 @@ fn check_table_info_valid_extra(
 }
 
 /// Go `checkTableInfoValid` (see [`tidb_ddl_build::table_info_build::check_table_info_valid`]).
-fn check_table_info_valid(info: &TableInfo) -> Result<(), DdlPlanError> {
+fn check_table_info_valid(info: &mut TableInfo) -> Result<(), DdlPlanError> {
     Ok(tidb_ddl_build::table_info_build::check_table_info_valid(info)?)
 }
 
@@ -2032,7 +2032,7 @@ fn check_table_info_valid(info: &TableInfo) -> Result<(), DdlPlanError> {
 /// cancels the job, which would otherwise retry the same metadata for ever.
 fn check_table_info_or_cancel(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
+    info: &mut TableInfo,
 ) -> Result<(), DdlPlanError> {
     check_table_info_valid(info).map_err(|error| cancel_ddl_job(active, error))
 }
@@ -2923,6 +2923,7 @@ fn dispatch_persisted_action(
         | ActionType::ACTION_REMOVE_PARTITIONING => {
             reorganize_partition::on_reorganize_partition(
                 txn,
+                catalog,
                 active,
                 start_ts,
                 reorg_outcome,

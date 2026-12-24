@@ -36,10 +36,6 @@ fn admin_alter_ddl_jobs_restores_go_option_rows() {
             "admin alter ddl jobs 1 max_write_speed = _UTF8MB4'4MiB'",
             "ADMIN ALTER DDL JOBS 1 max_write_speed = _UTF8MB4'4MiB'",
         ),
-        ("admin alter ddl", "ADMIN ALTER DDL JOBS 0"),
-        ("admin alter ddl foo", "ADMIN ALTER DDL JOBS 0"),
-        ("admin alter ddl foo 1", "ADMIN ALTER DDL JOBS 1"),
-        ("admin alter ddl jobs x", "ADMIN ALTER DDL JOBS 0"),
         (
             "admin alter ddl jobs 1 'Foo'=2",
             "ADMIN ALTER DDL JOBS 1 foo = 2",
@@ -85,8 +81,12 @@ fn admin_alter_ddl_jobs_keeps_option_order_and_lowercases_names() {
 }
 
 #[test]
-fn admin_alter_ddl_jobs_rejects_missing_literals() {
+fn admin_alter_ddl_jobs_rejects_missing_options_and_literals() {
     for sql in [
+        // `parser.y`'s `AlterJobOptionList` holds at least one option.
+        "admin alter ddl",
+        "admin alter ddl jobs x",
+        "admin alter ddl jobs 1",
         "admin alter ddl jobs 1 thread",
         "admin alter ddl jobs 1 thread =",
     ] {

@@ -900,7 +900,7 @@ pub fn evaluate(
             unreachable!("a default is settled or computed")
         };
         let zone = ctx.time_zone();
-        return materialize_stored_literal(
+        let converted = materialize_stored_literal(
             value,
             field_type,
             column_info_version,
@@ -910,11 +910,8 @@ pub fn evaluate(
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ),
             &zone,
-        )
-        .ok()
-        .filter(|converted| converted.error.is_none())
-        .map(|converted| converted.value)
-        .ok_or(tidb_exprctx::EvalError::Unsupported("a stored DEFAULT the column cannot hold"));
+        );
+        return column_value(converted, field_type);
     };
     let value = computed.expr.as_ref().map_err(Clone::clone)?.eval(ctx, row)?;
     if value.is_null() {
@@ -924,7 +921,7 @@ pub fn evaluate(
     // type before it is stored, which is what gives a `TIMESTAMP(0)` column a
     // second-resolution reading of a clock that has more.
     let zone = ctx.time_zone();
-    value
+    let converted = value
         .convert_to_in_context(
             field_type,
             &tidb_datatype::ConversionContext::new(
@@ -933,21 +930,26 @@ pub fn evaluate(
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ),
             &zone,
-        )
-        .map_err(|error| {
-            if field_type.code() == FieldTypeCode::VectorFloat32 {
-                tidb_exprctx::EvalError::Vector(error.to_string())
-            } else {
-                tidb_exprctx::EvalError::Unsupported("a computed DEFAULT the column cannot hold")
-            }
-        })
-        .and_then(|converted| match converted.error {
+        );
+    column_value(converted, field_type)
+}
+
+/// The value `converted` gives a column, or the error Go's `CastColumnValue`
+/// returns.
+fn column_value(
+    converted: Result<tidb_datatype::DatumConversion, DatumValueError>,
+    field_type: &FieldType,
+) -> Result<Datum, tidb_exprctx::EvalError> {
+    let vector = field_type.code() == FieldTypeCode::VectorFloat32;
+    match converted {
+        Ok(converted) => match converted.error {
             None => Ok(converted.value),
-            Some(error) if field_type.code() == FieldTypeCode::VectorFloat32 => {
-                Err(tidb_exprctx::EvalError::Vector(error.message().to_owned()))
-            }
+            Some(error) if vector => Err(tidb_exprctx::EvalError::Vector(error.message().to_owned())),
             Some(error) => Err(tidb_exprctx::EvalError::Conversion(error)),
-        })
+        },
+        Err(error) if vector => Err(tidb_exprctx::EvalError::Vector(error.to_string())),
+        Err(_) => Err(tidb_exprctx::EvalError::Unsupported("a DEFAULT the column cannot hold")),
+    }
 }
 
 /// Go `table.CheckNoDefaultValueForInsert`: an INSERT that omits a column

@@ -21517,6 +21517,82 @@ mod tests {
         );
     }
 
+    /// client-go's `batchExecutor.process` cancels the other batches only for a
+    /// prewrite or a flush. A lock batch that failed lets the others finish,
+    /// and the statement gets the first failure, whichever region it is in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_pessimistic_lock_batch_leaves_the_others_running() {
+        for (first, second) in [(1_u8, 20_u8), (20, 1)] {
+            let first_done = Arc::new(AtomicBool::new(false));
+            let second_sends = Arc::new(AtomicUsize::new(0));
+            let (done, sends) = (first_done.clone(), second_sends.clone());
+            let rpc = Arc::new(MockPdClient::with_client_and_regions(
+                MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                    let Some(request) = request.downcast_ref::<kvrpcpb::PessimisticLockRequest>() else {
+                        return Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>);
+                    };
+                    let key = request.mutations[0].key.clone();
+                    let mut response = kvrpcpb::PessimisticLockResponse::default();
+                    if key == [second] && sends.fetch_add(1, Ordering::SeqCst) == 0 {
+                        while !done.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        // Time for the first failure to reach the fan-out.
+                        std::thread::sleep(Duration::from_millis(50));
+                        response.region_error = Some(Box::new(crate::proto::errorpb::Error {
+                            stale_command: Some(crate::proto::errorpb::StaleCommand::default()),
+                            ..Default::default()
+                        }));
+                    } else if key == [first] || key == [second] {
+                        response.errors = vec![kvrpcpb::KeyError {
+                            already_exist: Some(kvrpcpb::AlreadyExist { key: key.clone() }),
+                            ..Default::default()
+                        }];
+                    }
+                    if key == [first] {
+                        done.store(true, Ordering::SeqCst);
+                    }
+                    Ok(Box::new(response) as Box<dyn Any>)
+                }),
+                vec![
+                    MockPdClient::region1(),
+                    MockPdClient::region2(),
+                    MockPdClient::region3(),
+                ],
+            ));
+            let mut transaction = Transaction::new(
+                Timestamp::from_version(1),
+                rpc,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            );
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            // The primary key's batch goes first, alone.
+            transaction
+                .lock_keys_with_context(&mut context, [vec![250, 250]])
+                .await
+                .unwrap();
+            let error = transaction
+                .lock_keys_with_context(&mut context, [vec![1], vec![20]])
+                .await
+                .unwrap_err();
+            transaction.set_status(TransactionStatus::Rolledback);
+
+            let error = match error {
+                Error::PessimisticLockError { inner, .. } => *inner,
+                error => error,
+            };
+            let text = format!("{error:?}");
+            assert_eq!(second_sends.load(Ordering::SeqCst), 2, "{text}");
+            assert!(
+                text.contains("KeyExists") && text.contains(&format!("[{first}]")),
+                "{text}"
+            );
+        }
+    }
+
     /// client-go `actionPessimisticLock` charges `lockCtx.Stats`: the region
     /// groups of the call, every lock RPC and the slowest successful one.
     #[tokio::test(flavor = "multi_thread")]

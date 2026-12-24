@@ -170,7 +170,7 @@ pub(super) fn check_error(time: Time, zone: &SessionTimeZone) -> tidb_terror::Te
         return types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
             .fast_gen_by_args(&[core.to_string().into(), zone.dag_zone().0.into()]);
     }
-    types_errors::ERR_WRONG_VALUE.generate(format!("Incorrect time value: '{core}'"))
+    types_errors::ERR_WRONG_VALUE.generate(tidb_datatype::types_errors::wrong_value_text("time", &core))
 }
 
 #[cfg(test)]

@@ -137,6 +137,10 @@ macro_rules! impl_inner_shardable {
             self.inner.absorbs_forked_backoff()
         }
 
+        fn failure_cancels_others(&self) -> bool {
+            self.inner.failure_cancels_others()
+        }
+
         fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
             self.inner.primary_goes_first(shard)
         }
@@ -331,6 +335,13 @@ pub trait Shardable {
     /// forked one (client-go `UpdateUsingForked`); a 2PC action's batches do
     /// not.
     fn absorbs_forked_backoff(&self) -> bool {
+        true
+    }
+
+    /// Whether the first shard to fail stops the others. Of the 2PC actions
+    /// client-go's `batchExecutor.process` cancels only a prewrite's and a
+    /// pipelined flush's batches; every batch of another action finishes.
+    fn failure_cancels_others(&self) -> bool {
         true
     }
 
@@ -783,6 +794,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.request.absorbs_forked_backoff()
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        self.request.failure_cancels_others()
+    }
+
     fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
         self.request.primary_goes_first(shard)
     }
@@ -999,6 +1014,10 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.absorbs_forked_backoff()
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        self.inner.failure_cancels_others()
+    }
+
     fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
         self.inner.primary_goes_first(shard)
     }
@@ -1147,6 +1166,10 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
 
     fn absorbs_forked_backoff(&self) -> bool {
         self.inner.absorbs_forked_backoff()
+    }
+
+    fn failure_cancels_others(&self) -> bool {
+        self.inner.failure_cancels_others()
     }
 
     fn primary_goes_first(&self, shard: &Self::Shard) -> bool {

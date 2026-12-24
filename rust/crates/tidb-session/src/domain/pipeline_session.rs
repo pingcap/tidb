@@ -193,13 +193,17 @@ pub fn result_set_fields(
 }
 
 fn result_field_type(field_type: &FieldType) -> ResultFieldTypeMetadata {
+    // Go `ConvertColumnInfo` of a string type without a charset
+    // (`first_value(enum_column)`): charset ID 0, which the result encoder
+    // replaces by the results' charset, and four bytes a character.
+    let without_charset = field_type.code().is_string() && field_type.charset_name().is_empty();
     ResultFieldTypeMetadata {
         code: field_type.code(),
         // Only the low 16 bits are MySQL wire column flags.
         flags: (field_type.flags() & u32::from(u16::MAX)) as u16,
         flen: length_to_option(field_type.flen()).map(|flen| flen as u32),
         decimal: length_to_option(field_type.decimal()).map(|decimal| decimal as u8),
-        collation: field_type.collation(),
+        collation: if without_charset { tidb_charset::Collation::Utf8Mb4Bin } else { field_type.collation() },
     }
 }
 

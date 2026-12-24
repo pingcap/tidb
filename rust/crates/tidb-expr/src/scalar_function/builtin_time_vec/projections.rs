@@ -259,10 +259,7 @@ fn format_date(
         return Ok(false);
     }
     date.append_date_format(layout, output).map_err(|_| {
-        EvalError::TruncatedWrongValue(format!(
-            "Incorrect time value: '{}'",
-            date.core_time().month()
-        ))
+        EvalError::TruncatedWrongValue(tidb_datatype::types_errors::wrong_value_text("time", date.core_time().month()))
     })?;
     Ok(true)
 }

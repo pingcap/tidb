@@ -2272,17 +2272,18 @@ where
         }
     }
 
-    /// A shard's end, on the goroutine that ran it. client-go's
-    /// `batchExecutor.process` cancels the other batches at the first failure
-    /// other than an assertion's; doing it here stops them wherever they wait.
+    /// A shard's end, on the goroutine that ran it. When a failure
+    /// [cancels the others](Shardable::failure_cancels_others), the first one
+    /// other than an assertion's does; doing it here stops them wherever they
+    /// wait.
     fn shard_done(
         index: usize,
         result: Result<<Self as Plan>::Result>,
         backoff: R,
         cancel: &crate::async_util::Cancellation,
-        snapshot_waits_for_all_shards: bool,
+        failure_cancels_others: bool,
     ) -> ShardDone<<Self as Plan>::Result, R> {
-        let cancelled_others = !snapshot_waits_for_all_shards
+        let cancelled_others = failure_cancels_others
             && multi_region_shard_error(&result).is_some_and(|error| !assertion_only_error(error))
             && cancel.cancel_first();
         ShardDone { index, result, backoff, cancelled_others }
@@ -2299,9 +2300,10 @@ where
             let assertion_only = assertion_only_error(error);
             // client-go's synchronous and callback BatchGet fanout both wait
             // for every region and overwrite the returned error in completion
-            // order. Prewrite keeps the first assertion failure while it
+            // order. A 2PC action keeps the first assertion failure while it
             // waits for a stronger error from another batch, and returns the
-            // failure that cancelled the others.
+            // first of those, which for a prewrite is the one that cancelled
+            // the others.
             if state.snapshot_waits_for_all_shards
                 || done.cancelled_others
                 || state.selected_error_index.is_none()
@@ -2328,7 +2330,7 @@ where
         preserve_region_results: bool,
     ) -> Result<<Self as Plan>::Result> {
         let ShardResults {
-            results,
+            mut results,
             selected_error_index,
             last_forked,
             ..
@@ -2354,8 +2356,11 @@ where
             );
             return Err(error);
         }
-        // Without a selected error every shard succeeded; a preserving caller
-        // gets a failed shard's error in the shard's place.
+        // Without a selected error every shard succeeded. A preserving caller
+        // gets every shard's result, the selected error first.
+        if let Some(error_index) = selected_error_index {
+            results[..=error_index].rotate_right(1);
+        }
         let mut merged = Vec::with_capacity(results.len());
         for result in results {
             match result.expect("completed shard task must produce a result") {
@@ -2455,6 +2460,7 @@ where
         let permits = permits.cloned().or_else(|| in_flight.semaphore());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
+        let cancels_others = !snapshot && current_plan.failure_cancels_others();
         let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
         let mut join_set = GoSet::new();
         for (idx, shard) in shards.into_iter().enumerate() {
@@ -2484,7 +2490,7 @@ where
                             None,
                         )
                         .await;
-                        Self::shard_done(idx, result, backoff, &cancel, snapshot)
+                        Self::shard_done(idx, result, backoff, &cancel, cancels_others)
                     })),
                 ),
             ));
@@ -2554,6 +2560,7 @@ where
         let permits = permits.cloned().or_else(|| in_flight.semaphore());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
+        let cancels_others = !snapshot && current_plan.failure_cancels_others();
         let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
         let mut join_set = GoSet::new();
         // The first shard runs on this goroutine once the others are
@@ -2589,7 +2596,7 @@ where
                             one_region,
                             record_async_batch_get_metric,
                         );
-                        Self::shard_done(idx, result, backoff, &cancel, snapshot)
+                        Self::shard_done(idx, result, backoff, &cancel, cancels_others)
                     })),
                 ),
             ));
@@ -2608,7 +2615,7 @@ where
                 one_region,
                 record_async_batch_get_metric,
             );
-            join_set.finish(Self::shard_done(0, result, backoff, &cancel, snapshot));
+            join_set.finish(Self::shard_done(0, result, backoff, &cancel, cancels_others));
         }
         while let Some(joined) = crate::go::block_on(join_set.join_next()) {
             Self::record_shard_result(&mut state, current_plan, joined?);

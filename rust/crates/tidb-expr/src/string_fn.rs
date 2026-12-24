@@ -903,10 +903,7 @@ pub(crate) fn bin(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, Eva
         if radix_truncated(text) {
             ctx.append_go_warning(
                 &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                &format!(
-                    "Truncated incorrect INTEGER value: '{}'",
-                    String::from_utf8_lossy(text)
-                ),
+                &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", String::from_utf8_lossy(text)),
             );
         }
     }
@@ -1910,10 +1907,7 @@ pub(crate) fn bit_count(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datu
         if radix_truncated(text) {
             ctx.append_go_warning(
                 &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                &format!(
-                    "Truncated incorrect INTEGER value: '{}'",
-                    String::from_utf8_lossy(text)
-                ),
+                &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", String::from_utf8_lossy(text)),
             );
         }
     }

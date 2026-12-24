@@ -249,7 +249,7 @@ impl SessionVars {
         self.append_stmt_warning(
             WarningLevel::Warning,
             &crate::variable_errors::ERR_TRUNCATED_WRONG_VALUE,
-            format!("Truncated incorrect {reported} value: '{original}'"),
+            tidb_datatype::types_errors::truncated_wrong_value_text(&reported, &original),
         );
     }
 

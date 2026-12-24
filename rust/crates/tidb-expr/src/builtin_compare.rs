@@ -86,7 +86,7 @@ fn note_string_truncation(ctx: &dyn Columns, datum: &Datum) -> Result<(), ()> {
     if tidb_datatype::str_to_float(text, false).event.is_none() {
         return Ok(());
     }
-    crate::expression_errors::handle_truncate(ctx, &format!("Truncated incorrect DOUBLE value: '{text}'"))
+    crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", &text))
         .map_err(|_| ())
 }
 

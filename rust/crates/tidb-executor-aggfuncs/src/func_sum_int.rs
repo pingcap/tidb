@@ -19,7 +19,6 @@
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
 use tidb_datatype::{add_int64, add_uint64, sub_int64, sub_uint64, OverflowError};
-use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
 use tidb_set::Int64SetWithMemoryUsage;
 
@@ -68,12 +67,8 @@ pub struct BaseSumIntAggFunc {
 impl BaseSumIntAggFunc {
     /// Go `EvalInt`: the argument's bit pattern, `None` for NULL.
     fn eval_int(&self, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<i64>, ExecError> {
-        Ok(match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
-            Datum::Null => None,
-            Datum::Int(value) => Some(value),
-            Datum::UInt(value) => Some(value as i64),
-            _ => return Err(ExecError::internal("SUM_INT read a non-integer argument")),
-        })
+        let value = self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)?;
+        crate::agg_func::eval_int(&value, sctx)
     }
 }
 

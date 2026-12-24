@@ -172,25 +172,7 @@ fn sem_stmt_view(stmt: &Stmt) -> tidb_sem_v2::StmtView {
 /// or set-operation wrapper, so those statements must populate the MDL map
 /// even under autocommit.
 pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
-    struct LockFinder {
-        found: bool,
-    }
-    impl tidb_ast::VisitorRef for LockFinder {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            if node.is::<tidb_ast::SelectLock>() {
-                self.found = true;
-            }
-            self.found
-        }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            true
-        }
-    }
-
-    let mut finder = LockFinder { found: false };
-    tidb_ast::Visitable::accept_ref(stmt, &mut finder);
-    finder.found
+    tidb_executor::access_path::LockClauses::of(stmt).any()
 }
 
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
@@ -2267,8 +2249,8 @@ impl Session {
         let output = match (dml.as_ref(), plan) {
             (DmlStmt::Insert(insert), CompiledDmlPlan::Insert(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
-                    session.with_staged_catalog(|catalog| {
-                        tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, &ctx, plan)
+                    session.with_batch_dml_catalog(|catalog, batch| {
+                        tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, &ctx, plan, batch)
                     })
                 });
                 self.drain_eval_warnings(&ctx);
@@ -2296,8 +2278,8 @@ impl Session {
             }
             (DmlStmt::Delete(delete), CompiledDmlPlan::Delete(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
-                    session.with_staged_catalog(|catalog| {
-                        tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, &ctx, Some(&mut *plan))
+                    session.with_batch_dml_catalog(|catalog, batch| {
+                        tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, &ctx, Some(&mut *plan), batch)
                     })
                 });
                 self.drain_eval_warnings(&ctx);
@@ -2888,9 +2870,9 @@ impl Session {
         // pessimistic retry re-opens.
         if select_plan.is_none()
             && non_prepared.is_none()
-            && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
             && matches!(&stmt, Stmt::Query(query) if matches!(query.as_ref(),
                 tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
+            && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
         {
             let (compiled, ctx) = self.compile_locking_query(stmt, warnings_start)?;
             return self
@@ -3005,7 +2987,7 @@ impl Session {
                         // The statement's cached plan (a statement without one
                         // compiled above, `compile_dml`).
                         let result = self.retrieving_memory_tables(&ctx, |session| {
-                            session.with_staged_catalog(|catalog| {
+                            session.with_batch_dml_catalog(|catalog, batch| {
                                 // Go executes the statement the protocol
                                 // BOUND (`pkg/server`'s `statement` /
                                 // `executableParams` carry the values):
@@ -3017,6 +2999,7 @@ impl Session {
                                     &current_db,
                                     &ctx,
                                     physical_plan.as_deref_mut(),
+                                    batch,
                                 )
                             })
                         });
@@ -3084,13 +3067,14 @@ impl Session {
                         // the SQL text still carries the markers the binary
                         // protocol already replaced. See the INSERT arm.
                         let output = self.retrieving_memory_tables(&ctx, |session| {
-                            session.with_staged_catalog(|catalog| {
+                            session.with_batch_dml_catalog(|catalog, batch| {
                                 tidb_executor::run_delete_stmt_with_physical(
                                     delete,
                                     catalog,
                                     &current_db,
                                     &ctx,
                                     physical_plan.as_deref_mut(),
+                                    batch,
                                 )
                                 .map(StmtOutput::Affected)
                             })
@@ -3436,6 +3420,12 @@ impl Session {
         self.stmt_provider_started
     }
 
+    /// The statement entered another transaction, whose provider has not had
+    /// its `OnStmtStart`.
+    pub(crate) fn reset_stmt_provider_started(&mut self) {
+        self.stmt_provider_started = false;
+    }
+
     /// Records that the statement's provider has had its `OnStmtStart`.
     pub(crate) fn set_stmt_provider_started(&mut self) {
         self.stmt_provider_started = true;
@@ -3502,6 +3492,22 @@ impl Session {
             .parse::<u64>()
             .map_err(|_| DriverError::unsupported("invalid external timestamp"))?;
         Ok((ts != 0).then_some(ts))
+    }
+
+    /// Go `PlanBuilder.buildSimple` of a BEGIN, which PREPARE runs: its
+    /// `AS OF` is evaluated, and a future timestamp is refused.
+    pub(crate) fn prepare_begin_as_of(&mut self, statement: &Stmt) -> Result<(), DriverError> {
+        let Stmt::Session(session) = statement else {
+            return Ok(());
+        };
+        let tidb_ast::SessionStmt::Begin(begin) = session.as_ref() else {
+            return Ok(());
+        };
+        let Some(expr) = &begin.as_of else {
+            return Ok(());
+        };
+        let ts = self.calculate_as_of_ts_expr(expr)?;
+        self.snapshot_info_schema_at(ts).map(drop)
     }
 
     /// Go `staleReadProcessor` as PREPARE's preprocess runs it over a

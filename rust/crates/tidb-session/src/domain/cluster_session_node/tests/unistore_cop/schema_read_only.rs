@@ -289,3 +289,52 @@ fn test_schema_read_only_incomplete_transaction_scan() {
         }
     }
 }
+
+/// Go `TestSchemaReadOnlyReviewFixes`' `BatchTransaction` and
+/// `BatchDeleteTransaction`: a batch DML statement's next transaction sees
+/// the database turned read-only after its first batch committed. The ALTER
+/// does not wait for the batch statement: the committed transaction no longer
+/// uses the old schema.
+#[test]
+fn test_batch_dml_transaction_checks_the_latest_read_only_state() {
+    for (failpoint, batch_variable, seed, statement, left) in [
+        ("afterBatchInsertNewTxn", "tidb_batch_insert", None, "insert into ro.t values (1), (2)", "1"),
+        (
+            "afterBatchDeleteNewTxn",
+            "tidb_batch_delete",
+            Some("insert into ro.t values (1), (2)"),
+            "delete from ro.t order by a",
+            "2",
+        ),
+    ] {
+        let _fp =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+        let (stack, _users) = cop_backed_stack();
+        let mut writer = stack.factory.open_session(session_context(160)).expect("session opens");
+        let alter = stack.factory.open_session(session_context(161)).expect("session opens");
+        rows(&mut writer, "create database ro");
+        rows(&mut writer, "create table ro.t(a int primary key)");
+        if let Some(seed) = seed {
+            rows(&mut writer, seed);
+        }
+        rows(&mut writer, "set global tidb_enable_batch_dml = 1");
+        rows(&mut writer, &format!("set {batch_variable} = 1"));
+        rows(&mut writer, "set tidb_dml_batch_size = 1");
+        let alter = std::sync::Mutex::new(Some(alter));
+        let hook = tidb_failpoint::enable_call_for_test(
+            &format!("github.com/pingcap/tidb/pkg/executor/{failpoint}"),
+            move |_| {
+                let once = alter.lock().unwrap().take();
+                if let Some(mut alter) = once {
+                    rows(&mut alter, "alter database ro read only = 1");
+                }
+            },
+        );
+        let (code, message) = query_error(&mut writer, statement);
+        drop(hook);
+        rows(&mut writer, "set global tidb_enable_batch_dml = 0");
+        assert_eq!(code, 3989, "{statement}: {message}");
+        assert!(message.contains("read only mode"), "{statement}: {message}");
+        assert_eq!(displayed(rows(&mut writer, "select * from ro.t")), [[left]], "{statement}");
+    }
+}

@@ -209,7 +209,7 @@ fn interval(unit: &str, value: Datum, decimal: i64, ctx: &dyn Columns) -> Result
             if rounded.is_none() {
                 crate::expression_errors::handle_truncate(
                     ctx,
-                    &format!("Truncated incorrect DECIMAL value: '{value}'"),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &value),
                 )?;
             }
             rounded
@@ -228,7 +228,7 @@ fn interval(unit: &str, value: Datum, decimal: i64, ctx: &dyn Columns) -> Result
                 if error.is_some() {
                     crate::expression_errors::handle_truncate(
                         ctx,
-                        &format!("Truncated incorrect DECIMAL value: '{text}'"),
+                        &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text),
                     )?;
                 }
                 String::from_utf8_lossy(&decimal.to_string_bytes()).into_owned()
@@ -248,7 +248,7 @@ fn interval(unit: &str, value: Datum, decimal: i64, ctx: &dyn Columns) -> Result
                 if integer != text {
                     crate::expression_errors::handle_truncate(
                         ctx,
-                        &format!("Truncated incorrect DECIMAL value: '{text}'"),
+                        &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text),
                     )?;
                 }
                 integer.to_owned()
@@ -295,31 +295,40 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
         Ok(time) => time,
         Err(tidb_datatype::TimeError::Syntax(message)) => return Err(EvalError::Raw(message)),
         Err(_) => {
-            let numeric = matches!(
-                value,
-                Datum::Int(_) | Datum::UInt(_) | Datum::Real(_) | Datum::Decimal(_)
-            );
-            let text = match &value {
-                Datum::UInt(number) => (*number as i64).to_string(),
-                Datum::Real(number) => (*number as i64).to_string(),
-                Datum::Decimal(number) => number
-                    .to_string()
-                    .split('.')
-                    .next()
-                    .unwrap_or("")
-                    .to_owned(),
-                _ => crate::time_fn::calendar::go_parse_time_error_value(
-                    &value.sql_string().unwrap_or_default(),
-                    ctx,
-                ),
+            let wrong_number = |number: i64| {
+                tidb_datatype::parse_time_num_error_text(
+                    number,
+                    TimeType::DateTime,
+                    ctx.type_flags(),
+                    &zone,
+                )
             };
-            crate::expression_errors::handle_truncate(
-                ctx,
-                &format!(
-                    "Incorrect {} value: '{text}'",
-                    if numeric { "time" } else { "datetime" }
-                ),
-            )?;
+            let message = match &value {
+                Datum::Int(number) => wrong_number(*number),
+                Datum::UInt(number) => wrong_number(*number as i64),
+                Datum::Real(number) => wrong_number(*number as i64),
+                Datum::Decimal(number) => {
+                    let text = number.to_string();
+                    let integer = text.split('.').next().unwrap_or("");
+                    match integer.parse() {
+                        Ok(integer) => wrong_number(integer),
+                        Err(_) => tidb_datatype::types_errors::wrong_value_text("time", integer),
+                    }
+                }
+                _ => {
+                    let bytes = crate::arg_eval_type::eval_string(&value)?.expect("date string");
+                    let text = tidb_goruntime::GoString::from_bytes(bytes).to_utf8_lossy_go();
+                    tidb_datatype::parse_time_error_text(
+                        &text,
+                        TimeType::DateTime,
+                        6,
+                        false,
+                        ctx.type_flags(),
+                        &zone,
+                    )
+                }
+            };
+            crate::expression_errors::handle_truncate(ctx, &message)?;
             return Ok(Datum::Null);
         }
     };
@@ -329,10 +338,7 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
     {
         crate::expression_errors::handle_truncate(
             ctx,
-            &format!(
-                "Incorrect datetime value: '{}'",
-                value.sql_string().unwrap_or_default()
-            ),
+            &tidb_datatype::types_errors::wrong_value_text("datetime", value.sql_string().unwrap_or_default()),
         )?;
         return Ok(Datum::Null);
     }
@@ -374,7 +380,7 @@ fn operation(
             Err(_) => {
                 crate::expression_errors::handle_truncate(
                     ctx,
-                    &format!("Incorrect datetime value: '{interval}'"),
+                    &tidb_datatype::types_errors::wrong_value_text("datetime", &interval),
                 )?;
                 return Ok(Datum::Null);
             }
@@ -425,7 +431,7 @@ fn shift_time(
     if parts.invalid {
         crate::expression_errors::handle_truncate(
             ctx,
-            &format!("Incorrect datetime value: '{interval}'"),
+            &tidb_datatype::types_errors::wrong_value_text("datetime", &interval),
         )?;
     }
     if parts.truncated {
@@ -436,7 +442,7 @@ fn shift_time(
         Err(_) => {
             crate::expression_errors::handle_truncate(
                 ctx,
-                &format!("Incorrect time value: '{}'", time),
+                &tidb_datatype::types_errors::wrong_value_text("time", &time),
             )?;
             return Ok(None);
         }

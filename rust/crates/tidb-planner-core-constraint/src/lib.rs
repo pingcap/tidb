@@ -52,22 +52,13 @@ pub fn constant_to_bool(context: &dyn Columns, value: &Datum) -> Option<i64> {
     let converted = value.to_bool().ok()?;
     if converted.event.is_some() {
         let message = match value {
-            Datum::String(value) => format!(
-                "Truncated incorrect DOUBLE value: '{}'",
-                tidb_datatype::float_warning_input(
+            Datum::String(value) => tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(
                     value.as_utf8().expect("ToBool validated the string")
-                ),
-            ),
-            Datum::Bytes(value) => format!(
-                "Truncated incorrect DOUBLE value: '{}'",
-                tidb_datatype::float_warning_input(
+                )),
+            Datum::Bytes(value) => tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(
                     std::str::from_utf8(value).expect("ToBool validated the bytes")
-                ),
-            ),
-            Datum::BinaryLiteral(value) | Datum::Bit(value) => format!(
-                "Truncated incorrect BINARY value: '{}'",
-                tidb_datatype::warning_subject_byte_cap(&value.to_string()),
-            ),
+                )),
+            Datum::BinaryLiteral(value) | Datum::Bit(value) => tidb_datatype::types_errors::truncated_wrong_value_text("BINARY", &value.to_string()),
             _ => return None,
         };
         tidb_expr::expression_errors::handle_truncate(context, &message).ok()?;

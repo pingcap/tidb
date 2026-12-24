@@ -187,12 +187,66 @@ impl PartialEq for NodeText {
 
 impl Eq for NodeText {}
 
-/// A node's source bytes: up to 16 bytes inline (a short select field, a
-/// literal), so most need no allocation; the same size as a `Vec<u8>`.
-type SourceBytes = smallvec::SmallVec<[u8; 16]>;
+/// The most source bytes a node holds without an allocation.
+const INLINE_SOURCE: usize = 22;
 
-/// Source bytes a [`NodeText`] can take without a copy it does not need: an
-/// owned `Vec` moves in, a borrowed slice is copied only once.
+/// A node's source bytes. Up to [`INLINE_SOURCE`] (a short select field, a
+/// literal) are held in place, so most nodes need no allocation; longer ones
+/// are shared, as Go's string is, so a copied node does not copy them. The
+/// size is a `Vec<u8>`'s.
+#[derive(Clone)]
+enum SourceBytesRepr {
+    Inline { len: u8, bytes: [u8; INLINE_SOURCE] },
+    Shared(std::sync::Arc<[u8]>),
+}
+
+/// See [`SourceBytesRepr`].
+#[derive(Clone)]
+pub struct SourceBytes(SourceBytesRepr);
+
+const _: () = assert!(size_of::<SourceBytes>() == size_of::<Vec<u8>>());
+
+impl SourceBytes {
+    fn from_slice(source: &[u8]) -> Self {
+        if source.len() > INLINE_SOURCE {
+            return Self(SourceBytesRepr::Shared(source.into()));
+        }
+        let mut bytes = [0; INLINE_SOURCE];
+        bytes[..source.len()].copy_from_slice(source);
+        Self(SourceBytesRepr::Inline { len: source.len() as u8, bytes })
+    }
+}
+
+impl Default for SourceBytes {
+    fn default() -> Self {
+        Self::from_slice(&[])
+    }
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            SourceBytesRepr::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            SourceBytesRepr::Shared(bytes) => bytes,
+        }
+    }
+}
+
+impl std::fmt::Debug for SourceBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl PartialEq for SourceBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+/// Source bytes a [`NodeText`] can take.
 pub trait IntoSourceBytes {
     /// The bytes as the node stores them.
     fn into_source_bytes(self) -> SourceBytes;
@@ -200,7 +254,7 @@ pub trait IntoSourceBytes {
 
 impl IntoSourceBytes for Vec<u8> {
     fn into_source_bytes(self) -> SourceBytes {
-        SourceBytes::from_vec(self)
+        SourceBytes::from_slice(&self)
     }
 }
 
@@ -224,16 +278,13 @@ impl IntoSourceBytes for &str {
 
 impl IntoSourceBytes for String {
     fn into_source_bytes(self) -> SourceBytes {
-        SourceBytes::from_vec(self.into_bytes())
+        SourceBytes::from_slice(self.as_bytes())
     }
 }
 
 impl IntoSourceBytes for std::borrow::Cow<'_, [u8]> {
     fn into_source_bytes(self) -> SourceBytes {
-        match self {
-            std::borrow::Cow::Borrowed(bytes) => SourceBytes::from_slice(bytes),
-            std::borrow::Cow::Owned(bytes) => SourceBytes::from_vec(bytes),
-        }
+        SourceBytes::from_slice(&self)
     }
 }
 
@@ -505,6 +556,19 @@ mod tests {
             node.set_text(Some(encoding), source.to_vec());
             assert_eq!(node.text(), *expected, "{name}");
             assert_eq!(node.original_text(), *source, "{name} source");
+        }
+    }
+
+    /// A copied node shares its text, as Go's string does: planning a chain of
+    /// nested queries copies each one per level.
+    #[test]
+    fn a_copied_node_shares_its_long_text() {
+        let mut node = NodeText::default();
+        for (text, shared) in [("select 1", false), ("select a_long_column_name from t", true)] {
+            node.set_text(None, text);
+            let copy = node.clone();
+            assert_eq!(copy.text(), text.as_bytes());
+            assert_eq!(copy.text().as_ptr() == node.text().as_ptr(), shared, "{text}");
         }
     }
 

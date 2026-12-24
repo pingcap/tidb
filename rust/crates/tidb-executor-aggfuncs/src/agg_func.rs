@@ -24,7 +24,7 @@ use std::any::Any;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{FieldType, FieldTypeCode, MyDecimal, RoundMode, MAX_DECIMAL_SCALE};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, MyDecimal, RoundMode, MAX_DECIMAL_SCALE};
 use tidb_driver_error::ExecError;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
@@ -69,6 +69,24 @@ pub(crate) fn partial<T: 'static>(pr: &mut PartialResult) -> &mut T {
 
 /// Go `AggFuncUpdateContext` (`exprctx.EvalContext`).
 pub type AggFuncUpdateContext = dyn Columns;
+
+/// Go `EvalInt` of an aggregate's argument: an unsigned value's bit pattern,
+/// and, as `Column.EvalInt` reads a hybrid type, the number of a BIT, ENUM or
+/// SET. `None` is Go's NULL.
+pub(crate) fn eval_int(value: &Datum, sctx: &AggFuncUpdateContext) -> Result<Option<i64>, ExecError> {
+    Ok(match value {
+        Datum::Null => None,
+        Datum::Int(value) => Some(*value),
+        Datum::UInt(value) => Some(*value as i64),
+        Datum::Bit(_) | Datum::BinaryLiteral(_) | Datum::Enum(..) | Datum::Set(..) => Some(
+            value
+                .to_i64_in(&sctx.time_zone())
+                .map_err(|error| ExecError::internal(format!("{error:?}")))?
+                .value,
+        ),
+        _ => return Err(ExecError::internal("an integer aggregate read a non-integer argument")),
+    })
+}
 
 /// Go `AggFunc`.
 pub trait AggFunc: Send + Sync {

@@ -228,7 +228,7 @@ pub(super) fn on_drop_column(
     if !active.job.is_rollingback() && is_revertible_sub_job(&active.job) {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        check_table_info_or_cancel(active, &info)?;
+        check_table_info_or_cancel(active, &mut info)?;
         let write = update_version_and_table_info(txn, active, database_id, &info, false, start_ts)?;
         return Ok(action_step(write));
     }
@@ -247,7 +247,7 @@ pub(super) fn on_drop_column(
             move_to_back(&mut info);
             tidb_ddl_build::table_info_build::check_drop_column_for_state_public(&mut column.write())
                 .map_err(DdlPlanError::Admission)?;
-            check_table_info_or_cancel(active, &info)?;
+            check_table_info_or_cancel(active, &mut info)?;
         }
         SchemaState::WRITE_ONLY => {
             // write only -> delete only

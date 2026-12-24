@@ -69,55 +69,6 @@ pub(crate) fn date_part(
     Ok(component_date(vals)?.map_or(Datum::Null, |ymd| Datum::Int(f(ymd))))
 }
 
-/// The value Go `types.ParseTime` names when `text` fails to parse.
-/// `checkMonthDay` names the parsed fields, `"%d-%d-%d"` (unpadded, a
-/// two-digit year adjusted as `adjustYear` does, the clock dropped), for a
-/// month past 12 or a day within 1..=31 past its month's length; every other
-/// failure -- a malformed clock, a day of 32, a year out of range -- fails
-/// earlier and names the input itself (captured from Go TiDB:
-/// `'2020-2-30'`, `'2020-13-1'`, but `'2020-01-32'`, `'99999999999-01-01'`,
-/// `'2020-01-01 xx:10:10'`).
-pub(crate) fn go_parse_time_error_value(text: &str, cols: &dyn Columns) -> String {
-    let parsed = tidb_datatype::parse_time(
-        text,
-        tidb_datatype::TimeType::DateTime,
-        i64::from(tidb_datatype::get_fsp(text)),
-        false,
-        true,
-        false,
-        &cols.time_zone(),
-    );
-    if parsed.is_ok() {
-        return text.to_owned();
-    }
-    let mut parts = text.trim().splitn(2, |c: char| c.is_whitespace() || c == 'T');
-    let date = parts.next().unwrap_or("");
-    if parts.next().is_some_and(|clock| {
-        !clock.trim().bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
-    }) {
-        return text.to_owned();
-    }
-    let fields: Vec<&str> = date.split('-').collect();
-    let [year, month, day] = fields.as_slice() else {
-        return text.to_owned();
-    };
-    if [year, month, day].iter().any(|field| field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit())) {
-        return text.to_owned();
-    }
-    let (Ok(mut y), Ok(m), Ok(d)) = (year.parse::<i64>(), month.parse::<u32>(), day.parse::<u32>()) else {
-        return text.to_owned();
-    };
-    if year.len() <= 2 {
-        y += if y < 70 { 2000 } else { 1900 };
-    }
-    let past_month_length = (1..=12).contains(&m) && (1..=31).contains(&d) && d > days_in_month(y, m);
-    if m > 12 || past_month_length {
-        format!("{y}-{m}-{d}")
-    } else {
-        text.to_owned()
-    }
-}
-
 /// Parses a date or datetime string's calendar date into `(year, month,
 /// day)`, calendar-validated (month 1-12, day valid for that specific
 /// month/year, including leap years) — `None` if it doesn't look like one.
@@ -579,7 +530,7 @@ pub(crate) fn to_days(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalE
         u32::from(core.day()),
     );
     if days == 0 {
-        crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{time}'"))?;
+        crate::expression_errors::handle_truncate(cols, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))?;
         return Ok(Datum::Null);
     }
     Ok(Datum::Int(days))
@@ -607,7 +558,7 @@ pub(crate) fn to_seconds(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Ev
         + i64::from(core.minute()) * 60
         + i64::from(core.second());
     if seconds == 0 {
-        crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{time}'"))?;
+        crate::expression_errors::handle_truncate(cols, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))?;
         return Ok(Datum::Null);
     }
     Ok(Datum::Int(seconds))
