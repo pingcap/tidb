@@ -128,7 +128,9 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 		},
 	}
 	if kv.EnableExpectedRowVersion {
-		txnCtx.RowVersions = new(drivertxn.RowVersions)
+		txnCtx.RowVersions = &drivertxn.RowVersions{
+			ReadInput: func() kv.RowInputBuffer { return sessVars.StmtCtx.RowInput },
+		}
 	}
 	txnCtx.SetRequestSource(sessVars.InRestrictedSQL, sessVars.RequestSourceType)
 	if p.onInitializeTxnCtx != nil {
@@ -232,11 +234,13 @@ func (p *baseTxnContextProvider) OnPessimisticStmtEnd(_ context.Context, _ bool)
 
 // OnStmtRetry is the hook that should be called when a statement is retried internally.
 func (p *baseTxnContextProvider) OnStmtRetry(ctx context.Context) error {
-	if versions := p.sctx.GetSessionVars().TxnCtx.RowVersions; versions != nil {
+	vars := p.sctx.GetSessionVars()
+	if versions := vars.TxnCtx.RowVersions; versions != nil {
+		vars.StmtCtx.ReleaseRowInput()
 		versions.FinishStatement(false, nil)
 	}
 	p.ctx = ctx
-	p.sctx.GetSessionVars().TxnCtx.CurrentStmtPessimisticLockCache = nil
+	vars.TxnCtx.CurrentStmtPessimisticLockCache = nil
 	return nil
 }
 
@@ -257,7 +261,12 @@ func (p *baseTxnContextProvider) OnStmtCommit(_ context.Context) error {
 }
 
 // OnStmtRollback is the hook that should be called when a statement fails to execute.
-func (p *baseTxnContextProvider) OnStmtRollback(_ context.Context, _ bool) error {
+func (p *baseTxnContextProvider) OnStmtRollback(_ context.Context, forPessimisticRetry bool) error {
+	// OnStmtRetry already released the old inputs. StmtRollback(true) runs
+	// after the new executor has attached its input buffer.
+	if forPessimisticRetry {
+		return nil
+	}
 	if versions := p.sctx.GetSessionVars().TxnCtx.RowVersions; versions != nil {
 		versions.FinishStatement(false, nil)
 	}

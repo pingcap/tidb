@@ -131,6 +131,7 @@ const (
 
 // RowVersions tracks committed row inputs across statements and savepoints.
 type RowVersions interface {
+	TakeReadVersion(key []byte) error
 	Observe(key []byte, commitTS uint64) error
 	FinishStatement(commit bool, participates func([]byte) bool)
 	Checkpoint() func()
@@ -311,4 +312,11 @@ func getLossyDDLReorgSource(txnSource uint64) uint64 {
 
 func isLossyDDLReorgSourceSet(txnSource uint64) bool {
 	return (txnSource >> lossyDDLReorgSourceShift) != 0
+}
+
+// RowInputBuffer is scoped to a statement attempt. It is never consulted by
+// prewrite, which uses only the versions already accepted by SQL.
+type RowInputBuffer interface {
+	Take(key []byte) error
+	Release()
 }

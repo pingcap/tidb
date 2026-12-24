@@ -19,7 +19,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/cost"
@@ -380,9 +379,8 @@ type CopTask struct {
 	IndexPlanFinished bool
 	// KeepOrder indicates if the plan scans data by order.
 	KeepOrder bool
-	// NeedExtraProj requests a projection to drop the extra handle from a double
-	// read or index merge. For a covering locking read, the projection supplies
-	// NULL for the row version because the index scan never reads the table row.
+	// NeedExtraProj means an extra prune is needed because
+	// in double read / index merge cases, they may output one more column for handle(row id).
 	NeedExtraProj bool
 	// OriginSchema is the target schema to be projected to when NeedExtraProj is true.
 	OriginSchema *expression.Schema
@@ -578,18 +576,6 @@ func (t *CopTask) convertToRootTaskImpl(ctx base.PlanContext) (rt *RootTask) {
 		p.PlanPartInfo = t.PhysPlanPartInfo
 		p.SetStats(t.IndexPlan.StatsInfo())
 		newTask.SetPlan(p)
-		if t.NeedExtraProj {
-			exprs := expression.Column2Exprs(t.OriginSchema.Columns)
-			for i, col := range t.OriginSchema.Columns {
-				if col.ID == model.ExtraCommitTSID {
-					exprs[i] = expression.NewNullWithFieldType(col.RetType)
-				}
-			}
-			proj := PhysicalProjection{Exprs: exprs}.Init(ctx, p.StatsInfo(), p.QueryBlockOffset(), nil)
-			proj.SetSchema(t.OriginSchema)
-			proj.SetChildren(p)
-			newTask.SetPlan(proj)
-		}
 	} else {
 		tp := t.TablePlan
 		for len(tp.Children()) > 0 {

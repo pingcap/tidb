@@ -227,9 +227,6 @@ type PlanBuilder struct {
 	currentBlockExpand *logicalop.LogicalExpand
 	// colMapper stores the column that must be pre-resolved.
 	colMapper map[*ast.ColumnNameExpr]int
-	// Each alias is indexed by two plan column IDs. The handle identifies
-	// who observes the row. The commit TS identifies explicit SQL references.
-	rowVersionSources map[int64]*logicalop.DataSource
 	// visitInfo is used for privilege check.
 	visitInfo     []visitInfo
 	tableHintInfo []*hint.PlanHints
@@ -1745,37 +1742,8 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 		TblID2Handle:       b.handleHelper.tailMap(),
 		TblID2PhysTblIDCol: tblID2PhysTblIDCol,
 	}.Init(b.ctx)
-	vars := b.ctx.GetSessionVars()
-	if len(b.rowVersionSources) > 0 && vars.PessimisticLockEligible() {
-		selectLock.RowVersionCols = make(map[int64]logicalop.LockRowSource)
-		for tblID, handles := range selectLock.TblID2Handle {
-			if _, target := vars.StmtCtx.LockTableIDs[tblID]; len(lock.Tables) > 0 && !target {
-				continue
-			}
-			for _, h := range handles {
-				id := h.GetCol(0).UniqueID
-				ds := b.rowVersionSources[id]
-				if ds == nil {
-					continue
-				}
-				selectLock.RowVersionCols[id] = logicalop.LockRowSource{
-					Version:   ds.TblColsByID[model.ExtraCommitTSID],
-					Partition: ds.TblColsByID[model.ExtraPhysTblID],
-				}
-				// SelectLock observes this alias before locking. UPDATE/DELETE
-				// must not register the same input again.
-				delete(b.rowVersionSources, id)
-			}
-		}
-	}
 	selectLock.SetChildren(src)
 	return selectLock, nil
-}
-
-func (b *PlanBuilder) initRowVersionSources() {
-	if kv.EnableExpectedRowVersion && b.rowVersionSources == nil {
-		b.rowVersionSources = make(map[int64]*logicalop.DataSource)
-	}
 }
 
 func setExtraPhysTblIDColsOnDataSource(p base.LogicalPlan, tblID2PhysTblIDCol map[int64]*expression.Column) {

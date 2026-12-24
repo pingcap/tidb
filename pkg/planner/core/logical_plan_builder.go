@@ -4589,9 +4589,6 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	if isForUpdateReadSelectLock(sel.LockInfo) {
 		b.isForUpdateRead = true
 	}
-	if sel.LockInfo != nil && logicalop.IsSupportedSelectLockType(sel.LockInfo.LockType) {
-		b.initRowVersionSources()
-	}
 
 	if hints := b.TableHints(); hints != nil && hints.CTEMerge {
 		// Verify Merge hints in the current query,
@@ -5620,11 +5617,6 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	// Cluster tables are memory tables that don't support extra column IDs.
 	if !tbl.Type().IsClusterTable() {
 		commitTSCol := ds.NewExtraCommitTSSchemaCol()
-		if b.rowVersionSources != nil && tableInfo.TempTableType == model.TempTableNone {
-			ds.InternalRowVersion = true // Cleared if SQL references this alias's commit TS.
-			b.rowVersionSources[handleCols.GetCol(0).UniqueID] = ds
-			b.rowVersionSources[commitTSCol.UniqueID] = ds
-		}
 		ds.Columns = append(ds.Columns, model.NewExtraCommitTSColInfo())
 		schema.Append(commitTSCol)
 		names = append(names, &types.FieldName{
@@ -6452,7 +6444,6 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 
 	b.inUpdateStmt = true
 	b.isForUpdateRead = true
-	b.initRowVersionSources()
 
 	if update.With != nil {
 		l := len(b.outerCTEs)
@@ -6566,7 +6557,7 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	for i, col := range p.Schema().Columns {
 		// The commit timestamp is outside the writable row, but assignments may read it.
 		_, updated := updatedAliases[p.OutputNames()[i].TblName.L]
-		if colRef.Has(int(col.UniqueID)) || (updated && (kv.EnableExpectedRowVersion || col.ID != model.ExtraCommitTSID)) {
+		if colRef.Has(int(col.UniqueID)) || (updated && col.ID != model.ExtraCommitTSID) {
 			used.Set(uint(i))
 		}
 	}
@@ -6619,18 +6610,6 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	updt.TblColPosInfos, err = buildUpdateTblColPosInfos(updt.SelectPlan.Schema(), updt.OutputNames(), finalTblID2Handle, tblID2table)
 	if err != nil {
 		return nil, err
-	}
-	if len(b.rowVersionSources) > 0 {
-		for i := range updt.TblColPosInfos {
-			info := &updt.TblColPosInfos[i]
-			if ds := b.rowVersionSources[info.HandleCols.GetCol(0).UniqueID]; ds != nil {
-				idx := updt.SelectPlan.Schema().ColumnIndex(ds.TblColsByID[model.ExtraCommitTSID])
-				if idx < 0 {
-					return nil, errors.New("update input lost table row version")
-				}
-				info.RowVersionOrdinal = idx + 1
-			}
-		}
 	}
 	updt.PartitionedTable = b.partitionedTable
 	updt.TblID2Table = tblID2table
@@ -6915,7 +6894,6 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 
 	b.inDeleteStmt = true
 	b.isForUpdateRead = true
-	b.initRowVersionSources()
 
 	if ds.With != nil {
 		l := len(b.outerCTEs)
@@ -7107,22 +7085,6 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		finalProjCols = make([]*expression.Column, oldLen)
 		copy(finalProjCols, p.Schema().Columns[:oldLen])
 		finalProjNames = preProjNames.Shallow()
-	}
-	if len(b.rowVersionSources) > 0 {
-		// Append metadata after pruning to preserve the existing column offsets.
-		for i := range del.TblColPosInfos {
-			info := &del.TblColPosInfos[i]
-			if source := b.rowVersionSources[info.HandleCols.GetCol(0).UniqueID]; source != nil {
-				version := source.TblColsByID[model.ExtraCommitTSID]
-				idx := p.Schema().ColumnIndex(version)
-				if idx < 0 || idx >= len(preProjNames) {
-					return nil, errors.New("delete input lost table row version")
-				}
-				finalProjCols = append(finalProjCols, version)
-				finalProjNames = append(finalProjNames, preProjNames[idx])
-				info.RowVersionOrdinal = len(finalProjCols)
-			}
-		}
 	}
 	proj := logicalop.LogicalProjection{Exprs: expression.Column2Exprs(finalProjCols)}.Init(b.ctx, b.getSelectOffset())
 	proj.SetChildren(p)

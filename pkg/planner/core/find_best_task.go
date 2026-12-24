@@ -2562,9 +2562,9 @@ func isPointGetConvertableSchema(ds *logicalop.DataSource, singlePoint bool) boo
 		if col.Name.L == model.ExtraHandleName.L {
 			continue
 		}
-		// Both point get executors supply the internal commit TS. Only
-		// PointGet supplies the physical partition ID for UnionScan and SelectLock.
-		if (singlePoint && col.ID == model.ExtraPhysTblID) || (col.ID == model.ExtraCommitTSID && ds.InternalRowVersion) {
+		// PointGet supplies the physical partition ID needed by UnionScan and
+		// SelectLock. This synthetic column has no public schema state.
+		if singlePoint && col.ID == model.ExtraPhysTblID {
 			continue
 		}
 
@@ -2762,9 +2762,8 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			return t, nil
 		}
 
-		singlePoint := len(path.Ranges) == 1
-		canConvertPointGet := !skipScanRequired && (!accessesCommitTS || ds.InternalRowVersion) &&
-			len(path.Ranges) > 0 && path.StoreType == kv.TiKV && isPointGetConvertableSchema(ds, singlePoint)
+		canConvertPointGet := !skipScanRequired && !accessesCommitTS && len(path.Ranges) > 0 && path.StoreType == kv.TiKV &&
+			isPointGetConvertableSchema(ds, len(path.Ranges) == 1)
 		if fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().OptimizerFixControl, fixcontrol.Fix52592, false) {
 			canConvertPointGet = false
 		}
@@ -3113,7 +3112,7 @@ func applySkipScanToCopTask(candidate *candidatePath, cop *physicalop.CopTask) b
 // convertToIndexMergeScan builds the index merge scan for intersection or union cases.
 func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath,
 	accessesCommitTS bool) (task base.Task, err error) {
-	if accessesCommitTS && !ds.InternalRowVersion {
+	if accessesCommitTS {
 		return base.InvalidTask, nil
 	}
 	if prop.IsFlashProp() || prop.TaskTp == property.CopSingleReadTaskType {
@@ -3214,8 +3213,7 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 	if (prop.ExpectedCnt + cost.ToleranceFactor) < ds.StatsInfo().RowCount {
 		totalRowCount *= prop.ExpectedCnt / ds.StatsInfo().RowCount
 	}
-	// The transaction needs the table record's commit TS, even for a covering index.
-	needTableScan := accessesCommitTS || !canBuildSingleMVIndexOnlyIndexMerge(ds, path)
+	needTableScan := !canBuildSingleMVIndexOnlyIndexMerge(ds, path)
 	var ts base.PhysicalPlan
 	if needTableScan {
 		var remainingFilters2 []expression.Expression
@@ -3379,20 +3377,10 @@ func overwritePartialTableScanSchema(ds *logicalop.DataSource, ts *physicalop.Ph
 	ts.Columns = infoCols
 }
 
-func projectDeferredRowVersion(cop *physicalop.CopTask, is *physicalop.PhysicalIndexScan) {
-	// Covering reads project NULL for the row version. UnionScan needs both column lists in the same order.
-	cop.NeedExtraProj, cop.OriginSchema = true, is.DataSourceSchema
-	cols := slices.Clone(is.DataSourceSchema.Columns)
-	cols = slices.DeleteFunc(cols, func(c *expression.Column) bool { return c.ID == model.ExtraCommitTSID })
-	is.DataSourceSchema = expression.NewSchema(cols...)
-	is.Columns = slices.Clone(is.Columns)
-	is.Columns = slices.DeleteFunc(is.Columns, func(c *model.ColumnInfo) bool { return c.ID == model.ExtraCommitTSID })
-}
-
 // convertToIndexScan converts the DataSource to index scan with idx.
 func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalProperty,
 	candidate *candidatePath, accessesCommitTS bool) (task base.Task, err error) {
-	if candidate.path.IsSingleScan && accessesCommitTS && !ds.CanDeferRowVersion() {
+	if candidate.path.IsSingleScan && accessesCommitTS {
 		return base.InvalidTask, nil
 	}
 	if candidate.path.Index.MVIndex {
@@ -3546,8 +3534,6 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	}
 	if cop.NeedExtraProj {
 		cop.OriginSchema = ds.Schema()
-	} else if path.IsSingleScan && accessesCommitTS {
-		projectDeferredRowVersion(cop, is)
 	}
 	// prop.IsSortItemEmpty() would always return true when coming to here,
 	// so we can just use prop.ExpectedCnt as parameter of AddPushedDownSelection.

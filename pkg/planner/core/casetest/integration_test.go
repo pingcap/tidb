@@ -376,29 +376,7 @@ func TestTiFlashExtraColumnPrune(t *testing.T) {
 		tk.MustHavePlan(indexLookUpSQL+" for update", "IndexLookUp")
 		tk.MustHavePlan("select /*+ inl_join(y) */ x.a, y.a from t_commit_ts x join t_commit_ts y on x.b = y.b for update", "IndexJoin")
 
-		// Only an explicit reference on the index-merge alias rules out the plan.
-		const hint = "/*+ use_index_merge(t_commit_ts, idx_b, idx_c) */ "
-		const from = "from t_commit_ts where b = 1 or c = 1"
-		const join = "from t_commit_ts x join t_commit_ts y on x.a = y.a where x.b = 1 or x.c = 1 for update"
-		tk.MustNotHavePlan("select _tidb_commit_ts "+from, "IndexMerge")
-		for _, sql := range []string{
-			"update " + hint + "t_commit_ts set b = b + 1 where b = 1 or c = 1",
-			"delete " + hint + from,
-			"select " + hint + "a " + from + " for update",
-			"select /*+ use_index_merge(x, idx_b, idx_c) */ y._tidb_commit_ts " + join,
-		} {
-			tk.MustQuery("explain " + sql).MultiCheckContain([]string{"IndexMerge", "TableRowIDScan"})
-		}
-		for _, sql := range []string{
-			"select " + hint + "_tidb_commit_ts " + from,
-			"select " + hint + "_tidb_commit_ts " + from + " for update",
-			"select " + hint + "a " + from + " order by _tidb_commit_ts for update",
-			"select /*+ use_index_merge(x, idx_b, idx_c) */ x._tidb_commit_ts " + join,
-			"update " + hint + "t_commit_ts set b = (_tidb_commit_ts > 0) where b = 1 or c = 1",
-			"delete " + hint + "from t_commit_ts where (b = 1 or c = 1) and _tidb_commit_ts > 0",
-		} {
-			tk.MustContainErrMsg("explain "+sql, "Can't find a proper physical plan")
-		}
+		tk.MustHavePlan("select /*+ use_index_merge(t_commit_ts, idx_b, idx_c) */ a from t_commit_ts where b = 1 or c = 1 for update", "IndexMerge")
 		tk.MustExec("rollback")
 		tk.MustExec("set @@tidb_enable_shared_lock_promotion = default")
 

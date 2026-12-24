@@ -289,29 +289,6 @@ func dataToStrings(data []types.Datum) ([]string, error) {
 	return strs, nil
 }
 
-func observeDMLRow(sctx sessionctx.Context, t table.Table, h kv.Handle, oldRow []types.Datum, ts uint64) error {
-	// UnionScan supplies no committed version when it emits our buffered row.
-	if ts == 0 {
-		return nil
-	}
-	id := t.Meta().ID
-	if ph, ok := h.(kv.PartitionHandle); ok {
-		id = ph.PartitionID
-	} else if pt, ok := t.(table.PartitionedTable); ok {
-		part, err := pt.GetPartitionedTable().GetPartitionByRow(sctx.GetExprCtx().GetEvalCtx(), oldRow)
-		if err != nil {
-			// EXCHANGE WITHOUT VALIDATION can leave a row with no writable
-			// partition. Let the mutation handle it, including UPDATE IGNORE.
-			if table.ErrNoPartitionForGivenValue.Equal(err) {
-				return nil
-			}
-			return err
-		}
-		id = part.GetPhysicalID()
-	}
-	return sctx.GetSessionVars().TxnCtx.RowVersions.Observe(tablecodec.EncodeRowKeyWithHandle(id, h), ts)
-}
-
 // getOldRow decodes the existing row for a duplicate key. For a partitioned
 // table, pass the physical partition as t so RecordPrefix uses its ID.
 // A primary key probe already read and recorded the old row. Only a handle

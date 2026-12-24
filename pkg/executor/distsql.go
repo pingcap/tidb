@@ -596,6 +596,7 @@ type IndexLookUpExecutor struct {
 
 	// Whether to push down the index lookup to TiKV
 	indexLookUpPushDown bool
+	pushedVersions      *TableReaderExecutor
 }
 
 type kvRangesWithPhysicalTblID struct {
@@ -892,6 +893,15 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	tblScanIdxForRewritePartitionID := -1
 	if e.indexLookUpPushDown {
 		tps = e.RetFieldTypes()
+		if e.inputs != nil {
+			v := &TableReaderExecutor{BaseExecutorV2: e.BaseExecutorV2, table: e.table, plans: e.tblPlans, versions: e.inputs, dagPB: e.dagPB}
+			v.addVersionColumn()
+			if v.versionTypes != nil {
+				e.pushedVersions = v
+				e.dagPB = v.dagPB
+				tps = v.versionTypes
+			}
+		}
 		if e.partitionTableMode {
 			for idx, executor := range e.dagPB.Executors {
 				if executor.Tp == tipb.ExecType_TypeTableScan {
@@ -1874,6 +1884,11 @@ func (w *indexWorker) extractLookUpPushDownRowsOrHandles(ctx context.Context, it
 
 		switch row.ChannelIndex {
 		case channelIdxRow:
+			if v := w.idxLookup.pushedVersions; v != nil {
+				if err := v.stageVersion(row.Row); err != nil {
+					return nil, nil, false, err
+				}
+			}
 			rows = append(rows, row.Row)
 		case channelIdxIndex:
 			h, err := w.idxLookup.getHandle(row.Row, handleOffset, w.idxLookup.isCommonHandle(), getHandleFromIndex)

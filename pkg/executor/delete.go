@@ -68,7 +68,7 @@ func (e *DeleteExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	return e.deleteSingleTableByChunk(ctx)
 }
 
-func (e *DeleteExec) deleteOneRow(tbl table.Table, colInfo *physicalop.TblColPosInfo, isExtraHandle bool, row []types.Datum, commitTS uint64) error {
+func (e *DeleteExec) deleteOneRow(tbl table.Table, colInfo *physicalop.TblColPosInfo, isExtraHandle bool, row []types.Datum) error {
 	end := len(row)
 	if isExtraHandle {
 		end--
@@ -77,10 +77,11 @@ func (e *DeleteExec) deleteOneRow(tbl table.Table, colInfo *physicalop.TblColPos
 	if err != nil {
 		return err
 	}
-	if err := observeDMLRow(e.Ctx(), tbl, handle, row[:end], commitTS); err != nil {
+	err = e.removeRow(e.Ctx(), tbl, handle, row[:end], colInfo)
+	if err != nil {
 		return err
 	}
-	return e.removeRow(e.Ctx(), tbl, handle, row[:end], colInfo)
+	return nil
 }
 
 func (e *DeleteExec) deleteSingleTableByChunk(ctx context.Context) error {
@@ -128,7 +129,7 @@ func (e *DeleteExec) deleteSingleTableByChunk(ctx context.Context) error {
 				rowCount = 0
 			}
 			for i, field := range fields {
-				if columns[i].ID == model.ExtraPhysTblID || columns[i].ID == model.ExtraCommitTSID {
+				if columns[i].ID == model.ExtraPhysTblID {
 					continue
 				}
 
@@ -148,11 +149,7 @@ func (e *DeleteExec) deleteSingleTableByChunk(ctx context.Context) error {
 					continue
 				}
 			}
-			var ts uint64
-			if n := colPosInfo.RowVersionOrdinal; n > 0 && !chunkRow.IsNull(n-1) {
-				ts = chunkRow.GetUint64(n - 1)
-			}
-			err = e.deleteOneRow(tbl, colPosInfo, isExtraHandle, datumRow, ts)
+			err = e.deleteOneRow(tbl, colPosInfo, isExtraHandle, datumRow)
 			if err != nil {
 				return err
 			}
@@ -201,26 +198,20 @@ func (e *DeleteExec) composeTblRowMap(tblRowMap tableRowMapType, colPosInfos []p
 		if err != nil {
 			return err
 		}
-		tbl, oldRow := e.tblID2Table[info.TblID], joinedRow[info.Start:info.End]
 		// After EXCHANGE PARTITION, _tidb_rowid is only unique within a partition.
-		if pt, ok := tbl.(table.PartitionedTable); ok && !pt.Meta().HasClusteredIndex() {
-			p, err := pt.GetPartitionByRow(e.Ctx().GetExprCtx().GetEvalCtx(), oldRow)
+		if pt, ok := e.tblID2Table[info.TblID].(table.PartitionedTable); ok && !pt.Meta().HasClusteredIndex() {
+			p, err := pt.GetPartitionByRow(e.Ctx().GetExprCtx().GetEvalCtx(), joinedRow[info.Start:info.End])
 			if err != nil {
 				return err
 			}
 			handle = kv.NewPartitionHandle(p.GetPhysicalID(), handle)
-		}
-		if n := info.RowVersionOrdinal; n > 0 && !joinedRow[n-1].IsNull() {
-			if err := observeDMLRow(e.Ctx(), tbl, handle, oldRow, joinedRow[n-1].GetUint64()); err != nil {
-				return err
-			}
 		}
 		// tblRowMap[info.TblID][handle] hold the row datas binding to this table and this handle.
 		row, exist := tblRowMap[info.TblID].Get(handle)
 		if !exist {
 			row = handleInfoPair{handleVal: make([]types.Datum, info.End-info.Start), posInfo: &info}
 		}
-		for i, d := range oldRow {
+		for i, d := range joinedRow[info.Start:info.End] {
 			d.Copy(&row.handleVal[i])
 		}
 		memDelta := tblRowMap[info.TblID].Set(handle, row)

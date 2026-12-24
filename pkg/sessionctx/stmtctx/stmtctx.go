@@ -351,6 +351,9 @@ type StatementContext struct {
 	// ReservedRowIDAlloc is used to alloc auto ID from the reserved IDs.
 	ReservedRowIDAlloc ReservedRowIDAlloc
 
+	// RowInput keeps pending versions across intermediate commits of a batch or cascade.
+	RowInput kv.RowInputBuffer
+
 	// Copied from SessionVars.TimeZone.
 	Priority     mysql.PriorityEnum
 	NotFillCache bool
@@ -1453,6 +1456,14 @@ func (sc *StatementContext) GetLockWaitStartTime() time.Time {
 // UseDynamicPartitionPrune indicates whether dynamic partition is used during the query
 func (sc *StatementContext) UseDynamicPartitionPrune() bool {
 	return sc.UseDynamicPruneMode
+}
+
+// ReleaseRowInput discards unconsumed rows before a retry or at execution teardown.
+func (sc *StatementContext) ReleaseRowInput() {
+	if sc.RowInput != nil {
+		sc.RowInput.Release()
+		sc.RowInput = nil
+	}
 }
 
 // DetachMemDiskTracker detaches the memory and disk tracker from the sessionTracker.

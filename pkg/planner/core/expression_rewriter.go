@@ -855,7 +855,6 @@ func (er *expressionRewriter) enterWithoutOnDuplicateMemo(inNode ast.Node) bool 
 	case *ast.ColumnNameExpr:
 		if planCtx := er.planCtx; planCtx != nil {
 			if index, ok := planCtx.builder.colMapper[v]; ok {
-				er.markExplicitCommitTS(er.schema.Columns[index])
 				er.ctxStackAppend(er.schema.Columns[index], er.names[index])
 				return true
 			}
@@ -4041,15 +4040,6 @@ func (er *expressionRewriter) findFieldName(v *ast.ColumnName) (int, error) {
 	return expression.FindFieldName(er.names, v)
 }
 
-// An explicit reference must read the table version even on a covering index.
-func (er *expressionRewriter) markExplicitCommitTS(col *expression.Column) {
-	if col.ID == model.ExtraCommitTSID && er.planCtx != nil {
-		if ds := er.planCtx.builder.rowVersionSources[col.UniqueID]; ds != nil {
-			ds.InternalRowVersion = false
-		}
-	}
-}
-
 func (er *expressionRewriter) toColumn(v *ast.ColumnName) {
 	planCtx := er.planCtx
 	idx, err := er.findFieldName(v)
@@ -4074,7 +4064,6 @@ func (er *expressionRewriter) toColumn(v *ast.ColumnName) {
 				column, name = mappedCol, mappedName
 			}
 		}
-		er.markExplicitCommitTS(column)
 		er.ctxStackAppend(column, name)
 		return
 	} else if er.planCtx == nil && er.sourceTable != nil &&
@@ -4110,7 +4099,6 @@ func (er *expressionRewriter) toColumn(v *ast.ColumnName) {
 				col, name = mappedCol, mappedName
 			}
 		}
-		er.markExplicitCommitTS(col)
 		er.ctxStackAppend(col, name)
 		return
 	}
@@ -4119,7 +4107,6 @@ func (er *expressionRewriter) toColumn(v *ast.ColumnName) {
 		idx, err = expression.FindFieldName(outerName, v)
 		if idx >= 0 {
 			column := outerSchema.Columns[idx]
-			er.markExplicitCommitTS(column)
 			er.ctxStackAppend(&expression.CorrelatedColumn{Column: *column, Data: new(types.Datum)}, outerName[idx])
 			return
 		}

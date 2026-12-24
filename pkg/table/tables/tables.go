@@ -514,6 +514,10 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 	}
 
 	key := t.RecordKey(h)
+	if err := bindReadInput(txn, key); err != nil {
+		return err
+	}
+
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
 	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
 	err = encodeRowBuffer.WriteMemBufferEncoded(sctx.GetRowEncodingConfig(), tc.Location(), ec, memBuffer, key, h)
@@ -1272,6 +1276,10 @@ func (t *TableCommon) removeRecord(ctx table.MutateContext, txn kv.Transaction, 
 func (t *TableCommon) removeRowData(ctx table.MutateContext, txn kv.Transaction, h kv.Handle) (err error) {
 	// Remove row data.
 	key := t.RecordKey(h)
+	if err := bindReadInput(txn, key); err != nil {
+		return err
+	}
+
 	failpoint.Inject("removeRecordForceAssertNotExist", func() {
 		// Assert the key doesn't exist while it actually exists. This is helpful to test if assertion takes effect.
 		// Since only the first assertion takes effect, set the injected assertion before setting the correct one to
@@ -1995,4 +2003,13 @@ func (t *TemporaryTable) SetSize(v int64) {
 // GetMeta gets the table meta.
 func (t *TemporaryTable) GetMeta() *model.TableInfo {
 	return t.meta
+}
+
+func bindReadInput(txn kv.Transaction, key kv.Key) error {
+	if kv.EnableExpectedRowVersion {
+		if v := txn.GetOption(kv.ExpectedRowVersions); v != nil {
+			return v.(kv.RowVersions).TakeReadVersion(key)
+		}
+	}
+	return nil
 }

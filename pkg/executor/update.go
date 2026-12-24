@@ -354,19 +354,12 @@ func (e *UpdateExec) exec(
 
 		if err == nil {
 			if rowKey := e.rowKeys[i]; rowKey != nil {
-				handle = rowKey
 				_, exist := e.updatedRowKeys[content.Start].Get(rowKey)
 				memDelta := e.updatedRowKeys[content.Start].Set(rowKey, changed)
 				if !exist {
 					memDelta += int64(rowKey.ExtraMemSize())
 				}
 				totalMemDelta += memDelta
-			}
-			// Only pessimistic updates can lock an unchanged row.
-			if n := content.RowVersionOrdinal; n > 0 && (changed || e.Ctx().GetSessionVars().TxnCtx.IsPessimistic) && !row[n-1].IsNull() {
-				if err := observeDMLRow(e.Ctx(), tbl, handle, oldData, row[n-1].GetUint64()); err != nil {
-					return err
-				}
 			}
 			continue
 		}

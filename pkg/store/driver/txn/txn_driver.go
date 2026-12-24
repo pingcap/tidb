@@ -48,6 +48,8 @@ import (
 // format as conflicts returned by TiKV during locking or prewrite.
 type RowVersions struct {
 	transaction.RowVersions
+	// ReadInput returns the pending input for the current statement attempt.
+	ReadInput func() kv.RowInputBuffer
 }
 
 // Observe records the committed version of a row consumed by SQL.
@@ -109,6 +111,9 @@ func (txn *tikvTxn) LockKeys(ctx context.Context, lockCtx *kv.LockCtx, keysInput
 		txn.isCommitterWorking.Store(true)
 		defer txn.isCommitterWorking.Store(false)
 	}
+	if err := txn.rowVersions.takeLockInputs(keysInput); err != nil {
+		return err
+	}
 	keys := toTiKVKeys(keysInput)
 	err := txn.KVTxn.LockKeys(ctx, lockCtx, keys...)
 	if err != nil {
@@ -121,6 +126,9 @@ func (txn *tikvTxn) LockKeysFunc(ctx context.Context, lockCtx *kv.LockCtx, fn fu
 	if intest.InTest {
 		txn.isCommitterWorking.Store(true)
 		defer txn.isCommitterWorking.Store(false)
+	}
+	if err := txn.rowVersions.takeLockInputs(keysInput); err != nil {
+		return err
 	}
 	keys := toTiKVKeys(keysInput)
 	err := txn.KVTxn.LockKeysFunc(ctx, lockCtx, fn, keys...)
@@ -506,4 +514,28 @@ func (f TiDBKVFilter) IsUnnecessaryKeyValue(key, value []byte, flags tikvstore.K
 			kv.Key(key).String(), kv.Key(value).String(), flags)
 	}
 	return isUntouchedValue, nil
+}
+
+// TakeReadVersion binds a table mutation to the version read by SQL.
+func (v *RowVersions) TakeReadVersion(key []byte) error {
+	if input := v.ReadInput(); input != nil {
+		return input.Take(key)
+	}
+	return nil
+}
+
+func (v *RowVersions) takeLockInputs(keys []kv.Key) error {
+	if v == nil {
+		return nil
+	}
+	if input := v.ReadInput(); input != nil {
+		for _, k := range keys {
+			if tablecodec.IsRecordKey(k) {
+				if err := input.Take(k); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

@@ -95,8 +95,11 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 	e.SetInitCap(1)
 	e.SetMaxChunkSize(1)
 	e.Init(p)
-	if kv.EnableExpectedRowVersion && b.dmlInput == p && p.TblInfo.TempTableType == model.TempTableNone && !e.returnCommitTS {
+	if b.inputs != nil && p.TblInfo.TempTableType == model.TempTableNone {
 		e.trackRowVersion = true
+		if !e.lock {
+			e.inputs = b.inputs
+		}
 	}
 
 	snapshotTS, err := b.getSnapshotTS()
@@ -104,7 +107,7 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 		b.err = err
 		return nil
 	}
-	if !e.trackRowVersion && !e.returnCommitTS && p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+	if !e.trackRowVersion && p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(p.Schema()); err != nil {
 			b.err = err
 			return nil
@@ -123,10 +126,9 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 
 // PointGetExecutor executes point select query.
 type PointGetExecutor struct {
+	inputs *inputVersions
 	exec.BaseExecutor
 	trackRowVersion    bool
-	returnCommitTS     bool
-	rowCommitTS        uint64
 	indexUsageReporter *exec.IndexUsageReporter
 
 	tblInfo          *model.TableInfo
@@ -224,11 +226,8 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 		e.lock = false
 		e.lockWaitTime = 0
 	}
+	e.inputs = nil
 	e.trackRowVersion = kv.EnableExpectedRowVersion && e.lock
-	e.returnCommitTS = kv.EnableExpectedRowVersion && !e.lock && slices.ContainsFunc(p.Schema().Columns, func(col *expression.Column) bool {
-		return col.ID == model.ExtraCommitTSID
-	})
-	e.rowCommitTS = 0
 	e.rowDecoder = decoder
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
@@ -477,18 +476,10 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	}
 	// The physical partition ID is not stored in the row value. It can still
 	// be required by SelectLock even when UnionScan has been eliminated.
-	// The commit TS comes from the same read as the row. Leave it NULL for
-	// values read from the transaction buffer.
 	for i, col := range schema.Columns {
-		switch col.ID {
-		case model.ExtraPhysTblID:
+		if col.ID == model.ExtraPhysTblID {
 			req.Column(i).Reset(types.ETInt)
 			req.AppendInt64(i, tblID)
-		case model.ExtraCommitTSID:
-			if e.rowCommitTS != 0 {
-				req.Column(i).Reset(types.ETInt)
-				req.AppendUint64(i, e.rowCommitTS)
-			}
 		}
 	}
 
@@ -772,11 +763,12 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 // PointGet replaces SelectLock. Other plans may consume the TS in a parent.
 func (e *PointGetExecutor) rowValue(key kv.Key, entry kv.ValueEntry) ([]byte, error) {
 	if e.trackRowVersion && tablecodec.IsRecordKey(key) {
+		if e.inputs != nil {
+			return entry.Value, e.inputs.stage(key, entry.CommitTS)
+		}
 		if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, entry.CommitTS); err != nil {
 			return nil, err
 		}
-	} else if e.returnCommitTS && tablecodec.IsRecordKey(key) {
-		e.rowCommitTS = entry.CommitTS
 	}
 	return entry.Value, nil
 }
@@ -814,7 +806,7 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		// fallthrough to snapshot get.
 	}
 
-	track := (e.trackRowVersion || e.returnCommitTS) && tablecodec.IsRecordKey(key)
+	track := e.trackRowVersion && tablecodec.IsRecordKey(key)
 	lock := e.tblInfo.Lock
 	if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
 		if !track && e.Ctx().GetSessionVars().EnablePointGetCache {

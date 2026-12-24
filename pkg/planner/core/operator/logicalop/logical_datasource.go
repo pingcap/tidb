@@ -127,8 +127,6 @@ type DataSource struct {
 	// 1. use `inside insert`, `update`, `delete` or `select for update` statement
 	// 2. isolation level is RC
 	IsForUpdateRead bool `hash64-equals:"true"`
-	// InternalRowVersion is true when only the transaction needs _tidb_commit_ts.
-	InternalRowVersion bool
 
 	// contain unique index and the first field is tidb_shard(),
 	// such as (tidb_shard(a), a ...), the fields are more than 2
@@ -889,16 +887,7 @@ const (
 	stateCoveredByCommonHandle
 )
 
-// CanDeferRowVersion lets a covering locking read leave the version to a later
-// DML that reads the row. Explicit SQL references always need the table version.
-func (ds *DataSource) CanDeferRowVersion() bool {
-	return ds.InternalRowVersion && ds.SCtx().GetSessionVars().StmtCtx.InSelectStmt
-}
-
 func (ds *DataSource) indexCoveringColumn(column *expression.Column, indexColumns []*expression.Column, idxColLens []int, ignoreLen bool) bool {
-	if column.ID == model.ExtraCommitTSID {
-		return ds.CanDeferRowVersion()
-	}
 	handleCoveringState := ds.handleCoveringColumn(column, ignoreLen)
 	// Original int pk can always cover the column.
 	if handleCoveringState == stateCoveredByIntHandle {

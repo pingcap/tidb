@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -44,9 +45,14 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
+	pkgutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
@@ -137,6 +143,13 @@ func newTableReaderExecutorContext(sctx sessionctx.Context) tableReaderExecutorC
 
 // TableReaderExecutor sends DAG request and reads table data from kv layer.
 type TableReaderExecutor struct {
+	immediate       bool
+	versions        *inputVersions
+	versionHandle   util.HandleCols
+	partitionOffset int
+	versionOffset   int
+	versionTypes    []*types.FieldType
+	inputChunk      *chunk.Chunk
 	tableReaderExecutorContext
 	exec.BaseExecutorV2
 	indexUsageReporter *exec.IndexUsageReporter
@@ -263,6 +276,10 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 			}
 		}
 	}
+	original := e.dagPB
+	defer func() { e.dagPB = original }()
+	e.versionTypes = nil
+	e.addVersionColumn()
 	if e.dctx.RuntimeStatsColl != nil {
 		collExec := true
 		e.dagPB.CollectExecutionSummaries = &collExec
@@ -380,7 +397,7 @@ func (e *TableReaderExecutor) Next(ctx context.Context, req *chunk.Chunk) error 
 		}
 		return tableName
 	}), e.ranges)
-	if err := e.resultHandler.nextChunk(ctx, req); err != nil {
+	if err := e.nextInput(ctx, req); err != nil {
 		return err
 	}
 
@@ -435,7 +452,7 @@ func (e *TableReaderExecutor) buildRespForGroupedRanges(ctx context.Context, gro
 			e.kvRanges = sortAndGetKVRangesFromReqs(kvReqs)
 			var results []distsql.SelectResult
 			for _, kvReq := range kvReqs {
-				result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
+				result, err := e.SelectResult(ctx, e.dctx, kvReq, e.scanTypes(), getPhysicalPlanIDs(e.plans), e.ID())
 				if err != nil {
 					return nil, err
 				}
@@ -449,7 +466,7 @@ func (e *TableReaderExecutor) buildRespForGroupedRanges(ctx context.Context, gro
 			return nil, err
 		}
 		e.kvRanges = sortAndGetKVRangesFromReqs([]*kv.Request{kvReq})
-		result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
+		result, err := e.SelectResult(ctx, e.dctx, kvReq, e.scanTypes(), getPhysicalPlanIDs(e.plans), e.ID())
 		if err != nil {
 			return nil, err
 		}
@@ -472,7 +489,7 @@ func (e *TableReaderExecutor) buildRespForGroupedRanges(ctx context.Context, gro
 	e.kvRanges = sortAndGetKVRangesFromReqs(kvReqs)
 	results := make([]distsql.SelectResult, 0, len(kvReqs))
 	for _, kvReq := range kvReqs {
-		result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
+		result, err := e.SelectResult(ctx, e.dctx, kvReq, e.scanTypes(), getPhysicalPlanIDs(e.plans), e.ID())
 		if err != nil {
 			return nil, err
 		}
@@ -731,4 +748,187 @@ func (tr *tableResultHandler) Close() error {
 	err := closeAll(tr.optionalResult, tr.result)
 	tr.optionalResult, tr.result = nil, nil
 	return err
+}
+
+// Add the version only to the storage request. The parent sees its original columns.
+func (e *TableReaderExecutor) addVersionColumn() {
+	if e.versions == nil || e.versionTypes != nil || e.dummy {
+		return
+	}
+
+	m := e.table.Meta()
+	if m == nil || m.TempTableType != model.TempTableNone {
+		return
+	}
+	pos := slices.IndexFunc(e.dagPB.Executors, func(op *tipb.Executor) bool { return op.TblScan != nil })
+	if pos < 0 {
+		return
+	}
+
+	for _, target := range e.versions.targets[m.ID] {
+		if matched, err := target.ResolveIndices(e.Schema()); err == nil {
+			e.versionHandle = matched
+			break
+		}
+	}
+	if e.versionHandle == nil {
+		return
+	}
+	dag := *e.dagPB
+	dag.Executors = slices.Clone(dag.Executors)
+	first := *dag.Executors[pos]
+	scan := *first.TblScan
+	first.TblScan = &scan
+	dag.Executors[pos] = &first
+	dag.OutputOffsets = slices.Clip(dag.OutputOffsets)
+	e.versionTypes = slices.Clip(exec.RetTypes(e))
+	add := func(meta *model.ColumnInfo) int {
+		off := slices.IndexFunc(scan.Columns, func(col *tipb.ColumnInfo) bool { return col.ColumnId == meta.ID })
+		if off < 0 {
+			off = len(scan.Columns)
+			scan.Columns = append(slices.Clip(scan.Columns), pkgutil.ColumnToProto(meta, false, false))
+		}
+		for i, op := range dag.Executors {
+			if i <= pos || op.Projection == nil {
+				continue
+			}
+			cp := *op
+			proj := *op.Projection
+			ref := &tipb.Expr{Tp: tipb.ExprType_ColumnRef, Val: codec.EncodeInt(nil, int64(off)), FieldType: expression.ToPBFieldType(&meta.FieldType)}
+			off = len(proj.Exprs)
+			proj.Exprs = append(slices.Clip(proj.Exprs), ref)
+			cp.Projection = &proj
+			dag.Executors[i] = &cp
+		}
+		dag.OutputOffsets = append(dag.OutputOffsets, uint32(off))
+		e.versionTypes = append(e.versionTypes, &meta.FieldType)
+		return len(e.versionTypes) - 1
+	}
+
+	// Table scan locates these columns by ID. Preserve the offsets of the
+	// original response, including an existing partition ID.
+	e.versionOffset = add(model.NewExtraCommitTSColInfo())
+	e.partitionOffset = -1
+	if m.GetPartitionInfo() != nil {
+		e.partitionOffset = add(model.NewExtraPhysTblIDColInfo())
+	}
+	e.dagPB = &dag
+}
+
+func (e *TableReaderExecutor) scanTypes() []*types.FieldType {
+	if e.versionTypes != nil {
+		return e.versionTypes
+	}
+	return exec.RetTypes(e)
+}
+
+func (e *TableReaderExecutor) nextInput(ctx context.Context, req *chunk.Chunk) error {
+	if e.versionTypes == nil {
+		return e.resultHandler.nextChunk(ctx, req)
+	}
+	if e.inputChunk == nil {
+		e.inputChunk = chunk.New(e.versionTypes, req.Capacity(), e.MaxChunkSize())
+	}
+	input := e.inputChunk
+	input.Reset()
+	input.SetRequiredRows(req.RequiredRows(), e.MaxChunkSize())
+	if err := e.resultHandler.nextChunk(ctx, input); err != nil {
+		return err
+	}
+	req.Reset()
+	if e.immediate {
+		e.versions.nextBatch()
+	}
+	for i := 0; i < input.NumRows(); i++ {
+		if err := e.stageVersion(input.GetRow(i)); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < req.NumCols(); i++ {
+		req.SetCol(i, input.SetCol(i, req.Column(i)))
+	}
+	return nil
+}
+
+// inputVersions is shared by the storage reads of one statement attempt.
+// A remote version is claimed only for the exact locked or mutated record.
+type inputVersions struct {
+	targets map[int64][]util.HandleCols
+	observe func([]byte, uint64) error
+	sc      *stmtctx.StatementContext
+	mu      sync.Mutex
+	pending *hack.MemAwareMap[string, uint64]
+	used    int64
+}
+
+func (r *inputVersions) stage(key []byte, ts uint64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pending == nil {
+		r.pending = hack.NewMemAwareMap[string, uint64](0)
+	}
+	if old, ok := r.pending.Get(string(key)); ok {
+		if old != ts {
+			return errors.New("inconsistent committed versions in one statement")
+		}
+		return nil
+	}
+	delta := r.pending.Set(string(key), ts) + int64(len(key))
+	r.used += delta
+	r.sc.MemTracker.Consume(delta)
+	return nil
+}
+
+func (r *inputVersions) Take(key []byte) error {
+	r.mu.Lock()
+	if r.pending == nil {
+		r.mu.Unlock()
+		return nil
+	}
+	ts, ok := r.pending.Get(string(key))
+	if ok {
+		delete(r.pending.M, string(key))
+		r.used -= int64(len(key))
+		r.sc.MemTracker.Consume(-int64(len(key)))
+	}
+	r.mu.Unlock()
+	if ok {
+		return r.observe(key, ts)
+	}
+	return nil
+}
+
+// A plain table reader feeding a single update or delete is pulled
+// synchronously. No keys from the previous chunk remain to be consumed.
+func (r *inputVersions) nextBatch() {
+	if r.pending == nil {
+		return
+	}
+	clear(r.pending.M)
+	r.sc.MemTracker.Consume(int64(r.pending.Bytes) - r.used)
+	r.used = int64(r.pending.Bytes)
+}
+
+func (r *inputVersions) Release() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pending = nil
+	r.sc.MemTracker.Consume(-r.used)
+	r.used = 0
+}
+
+func (e *TableReaderExecutor) stageVersion(row chunk.Row) error {
+	if row.IsNull(e.versionOffset) {
+		return errors.New("input: missing commit TS")
+	}
+	tblID := getPhysicalTableID(e.table)
+	if e.partitionOffset >= 0 {
+		tblID = row.GetInt64(e.partitionOffset)
+	}
+	h, err := e.versionHandle.BuildHandle(e.versions.sc, row)
+	if err != nil {
+		return err
+	}
+	key := tablecodec.EncodeRowKeyWithHandle(tblID, h)
+	return e.versions.stage(key, row.GetUint64(e.versionOffset))
 }

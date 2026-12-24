@@ -1161,6 +1161,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 	const partial = "update rv_inputs set v=v+(id=1)"
 	for _, tc := range []struct{ mode, sql string }{
 		{"optimistic", partial},
+		{"optimistic", "update rv_inputs a set v=(select /*+ no_decorrelate() */ b.v from rv_inputs b where b.id=a.id+1 limit 1 for update) where a.v=5"},
 		{"optimistic", "update rv_inputs set v=v+1 where id=1"},
 		{"optimistic", "update rv_inputs set v=v+1 where id in (1,7)"},
 		{"optimistic", "update rv_inputs set v=v+1 where id in (0,1,2) and v=5"},
@@ -1290,6 +1291,28 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 			tk.MustExec("admin check table rv_inputs")
 		})
 	}
+	t.Run("batch delete", func(t *testing.T) {
+		tk.MustExec("set global tidb_enable_batch_dml=1")
+		defer tk.MustExec("set global tidb_enable_batch_dml=0")
+		tk.MustExec("set tidb_txn_mode='optimistic', tidb_batch_delete=1, tidb_dml_batch_size=1")
+		tk.MustExec("replace into rv_inputs(id,v) values (0,1),(1,1)")
+		ts := tk.Session().GetSessionVars().LastCommitTS
+		trace := traceRow(t, tk, "autocommit", key, "", kv.ValueEntry{})
+		// The first batch commits id=0 before id=1 is consumed from the same scan.
+		tk.MustExec("delete from rv_inputs where v=1 order by id")
+		require.Equal(t, ts, trace.expected.GetCommitTs())
+	})
+	t.Run("foreign key cascade", func(t *testing.T) {
+		tk.MustExec("delete from rv_inputs")
+		tk.MustExec("alter table rv_join add unique key(v)")
+		tk.MustExec("alter table rv_inputs add foreign key(k) references rv_join(v) on delete cascade")
+		tk.MustExec("insert into rv_inputs(id,i,k) values (1,11,5)")
+		ts := tk.Session().GetSessionVars().LastCommitTS
+		trace := traceRow(t, tk, "optimistic", key, "", kv.ValueEntry{})
+		tk.MustExec("delete from rv_join where v=5")
+		tk.MustExec("commit")
+		require.Equal(t, ts, trace.expected.GetCommitTs())
+	})
 }
 
 type rowTrace struct {
@@ -1308,19 +1331,22 @@ func (r *rowTrace) Observe(key []byte, ts uint64) error {
 // with the transaction's lock and prewrite requests at the store.
 func traceRow(t *testing.T, tk *testkit.TestKit, txnMode string, key kv.Key, mode string, old kv.ValueEntry) *rowTrace {
 	t.Helper()
-	tk.MustExec("begin " + txnMode)
-	txn, err := tk.Session().Txn(true)
-	require.NoError(t, err)
-	startTS := txn.StartTS()
-	ctx := tk.Session().GetSessionVars().TxnCtx
-	trace := &rowTrace{RowVersions: ctx.RowVersions}
-	ctx.RowVersions = trace
+	trace := &rowTrace{}
+	var startTS uint64
+	if txnMode != "autocommit" {
+		tk.MustExec("begin " + txnMode)
+		txn, err := tk.Session().Txn(true)
+		require.NoError(t, err)
+		startTS = txn.StartTS()
+		ctx := tk.Session().GetSessionVars().TxnCtx
+		trace.RowVersions, ctx.RowVersions = ctx.RowVersions, trace
+	}
 	var mu sync.Mutex
 	client := tk.Session().GetStore().(tikv.Storage)
 	original := client.GetTiKVClient()
 	t.Cleanup(func() { client.SetTiKVClient(original) })
 	client.SetTiKVClient(&observeInsertLockClient{Client: original, onResponse: func(req *tikvrpc.Request, resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
-		if err != nil || resp == nil || (req.Type != tikvrpc.CmdBatchGet && req.GetStartTS() != startTS) {
+		if err != nil || resp == nil || (startTS != 0 && req.Type != tikvrpc.CmdBatchGet && req.GetStartTS() != startTS) {
 			return resp, err
 		}
 		mu.Lock()

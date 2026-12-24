@@ -104,7 +104,7 @@ import (
 // executorBuilder builds an Executor from a Plan.
 // The InfoSchema must not change during execution.
 type executorBuilder struct {
-	dmlInput base.PhysicalPlan
+	inputs *inputVersions
 	// ctx is the statement-scoped context.Context for executor build steps that
 	// can block before Executor.Open/Next receives the execution context.
 	ctx     context.Context
@@ -836,7 +836,7 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		return nil
 	}
 
-	src := b.build(v.Children()[0])
+	src := b.buildInput(v.Children()[0], v.TblID2Handle, nil, false)
 	if b.err != nil {
 		return nil
 	}
@@ -856,20 +856,6 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
 
-	if len(v.RowVersionCols) > 0 {
-		e.versionIndices = make(map[int64]lockRowColumns, len(v.RowVersionCols))
-		for id, source := range v.RowVersionCols {
-			indices := lockRowColumns{src.Schema().ColumnIndex(source.Version), -1}
-			if source.Partition != nil {
-				indices.partition = src.Schema().ColumnIndex(source.Partition)
-			}
-			if indices.version < 0 || (source.Partition != nil && indices.partition < 0) {
-				b.err = errors.New("lock input lost table row metadata")
-				return nil
-			}
-			e.versionIndices[id] = indices
-		}
-	}
 	// filter out temporary tables because they do not store any record in tikv and should not write any lock
 	is := e.Ctx().GetInfoSchema().(infoschema.InfoSchema)
 	for tblID := range e.tblID2Handle {
@@ -3406,9 +3392,7 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 		return nil
 	}
 
-	b.dmlInput = v.SelectPlan
-	selExec := b.build(v.SelectPlan)
-	b.dmlInput = nil
+	selExec := b.buildInput(v.SelectPlan, nil, v.TblColPosInfos, !v.IsMultiTable)
 	if b.err != nil {
 		return nil
 	}
@@ -3487,9 +3471,7 @@ func (b *executorBuilder) buildDelete(v *physicalop.Delete) exec.Executor {
 		return nil
 	}
 
-	b.dmlInput = v.SelectPlan
-	selExec := b.build(v.SelectPlan)
-	b.dmlInput = nil
+	selExec := b.buildInput(v.SelectPlan, nil, v.TblColPosInfos, !v.IsMultiTable)
 	if b.err != nil {
 		return nil
 	}
@@ -4400,6 +4382,9 @@ func buildNoRangeTableReader(b *executorBuilder, v *physicalop.PhysicalTableRead
 
 	for i := range v.Schema().Columns {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
+	}
+	if v.StoreType == kv.TiKV {
+		e.versions = b.inputs
 	}
 
 	if e.table.Meta().TempTableType != model.TempTableNone {
@@ -5815,6 +5800,8 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 	if err != nil {
 		return nil, err
 	}
+	e.versions = builder.inputs
+	e.addVersionColumn()
 	kvReq, err := reqBuilderWithRange.
 		SetDAGRequest(e.dagPB).
 		SetStartTS(startTS).
@@ -5834,7 +5821,7 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 	}
 	e.kvRanges = kvReq.KeyRanges.AppendSelfTo(e.kvRanges)
 	e.resultHandler = &tableResultHandler{}
-	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
+	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, e.scanTypes(), getPhysicalPlanIDs(e.plans), e.ID())
 	if err != nil {
 		return nil, err
 	}
@@ -6336,7 +6323,6 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 	decoder := NewRowDecoder(b.sctx, plan.Schema(), plan.TblInfo)
 	e := &BatchPointGetExec{
 		BaseExecutor:       exec.NewBaseExecutor(b.sctx, plan.Schema(), plan.ID()),
-		commitTSIdx:        -1,
 		indexUsageReporter: b.buildIndexUsageReporter(plan, true),
 		tblInfo:            plan.TblInfo,
 		idxInfo:            plan.IndexInfo,
@@ -6386,14 +6372,10 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		return nil
 	}
 	if kv.EnableExpectedRowVersion && plan.TblInfo.TempTableType == model.TempTableNone {
-		// A locking BatchPointGet observes the keys itself. Otherwise the
-		// parent may need the row version after applying a filter.
+		e.trackRowVersion = plan.Lock || b.inputs != nil
 		if !plan.Lock {
-			e.commitTSIdx = slices.IndexFunc(plan.Schema().Columns, func(col *expression.Column) bool {
-				return col.ID == model.ExtraCommitTSID
-			})
+			e.inputs = b.inputs
 		}
-		e.trackRowVersion = plan.Lock || b.dmlInput == plan || e.commitTSIdx >= 0
 	}
 	if !e.trackRowVersion && plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(plan.Schema()); err != nil {
@@ -6895,4 +6877,36 @@ func (b *executorBuilder) buildCompareMaterializedView(v *plannercore.CompareMat
 		BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 		stmt:         v.Statement,
 	}
+}
+
+// buildInput collects handles for readers below DML and locking plans.
+// Cascades reuse the builder, and a statement can span several transactions.
+func (b *executorBuilder) buildInput(p base.PhysicalPlan, targets map[int64][]plannerutil.HandleCols, dml physicalop.TblColPosInfoSlice, stream bool) exec.Executor {
+	if !kv.EnableExpectedRowVersion {
+		return b.build(p)
+	}
+	if b.inputs == nil {
+		sv := b.sctx.GetSessionVars()
+		if sv.StmtCtx.RowInput == nil {
+			// A batch boundary can replace TxnCtx without rebuilding the reader.
+			sv.StmtCtx.RowInput = &inputVersions{
+				targets: make(map[int64][]plannerutil.HandleCols),
+				observe: func(key []byte, ts uint64) error { return sv.TxnCtx.RowVersions.Observe(key, ts) },
+				sc:      sv.StmtCtx,
+			}
+		}
+		b.inputs = sv.StmtCtx.RowInput.(*inputVersions)
+	}
+	// Separate locking branches can read the same table through different aliases.
+	for id, handles := range targets {
+		b.inputs.targets[id] = append(b.inputs.targets[id], handles...)
+	}
+	for _, t := range dml {
+		b.inputs.targets[t.TblID] = append(b.inputs.targets[t.TblID], t.HandleCols)
+	}
+	src := b.build(p)
+	if reader, ok := src.(*TableReaderExecutor); ok && stream {
+		reader.immediate = true
+	}
+	return src
 }
