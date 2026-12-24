@@ -233,6 +233,9 @@ type PlanBuilder struct {
 	visitInfo     []visitInfo
 	checkColPriv  checkSelectColumnPrivOption
 	tableHintInfo []*hint.PlanHints
+	// implicitDefaultExprs tracks bare DEFAULT keywords whose Name was filled
+	// with the assignment target. They do not require SELECT on that column.
+	implicitDefaultExprs map[*ast.DefaultExpr]struct{}
 	// optFlag indicates the flags of the optimizer rules.
 	optFlag uint64
 	// capFlag indicates the capability flags.
@@ -4576,10 +4579,7 @@ func (p *Insert) resolveOnDuplicate(onDup []*ast.Assignment, tblInfo *model.Tabl
 			}
 			return nil, plannererrors.ErrBadGeneratedColumn.GenWithStackByArgs(assign.Column.Name.O, tblInfo.Name.O)
 		}
-		defaultExpr := extractDefaultExpr(assign.Expr)
-		if defaultExpr != nil {
-			defaultExpr.Name = assign.Column
-		}
+		b.fillImplicitDefault(assign.Expr, assign.Column)
 
 		onDupColSet[column.Name.L] = struct{}{}
 

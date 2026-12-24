@@ -2686,12 +2686,59 @@ func TestInsertDefaultColumnPrivilege(t *testing.T) {
 	userTk.MustExec(`INSERT INTO test.t_default(a) VALUES (DEFAULT)`)
 	valuesSQL := `INSERT INTO test.t_default(a) VALUES (DEFAULT(b))`
 	setSQL := `INSERT INTO test.t_default SET a = DEFAULT(b)`
+	nestedSQL := `INSERT INTO test.t_default(a) VALUES (DEFAULT(b) + 1)`
 	userTk.MustGetErrCode(valuesSQL, errno.ErrColumnaccessDenied)
 	userTk.MustGetErrCode(setSQL, errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode(nestedSQL, errno.ErrColumnaccessDenied)
 	tk.MustExec(`GRANT SELECT(b) ON test.t_default TO 'testuser'@'localhost'`)
 	userTk.MustExec(valuesSQL)
 	userTk.MustExec(setSQL)
-	tk.MustQuery(`SELECT a FROM test.t_default ORDER BY a`).Check(testkit.Rows("1", "2", "2"))
+	userTk.MustExec(nestedSQL)
+	tk.MustQuery(`SELECT a FROM test.t_default ORDER BY a`).Check(testkit.Rows("1", "2", "2", "3"))
+}
+
+func TestDefaultColumnPrivilegeInAssignments(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE USER 'testuser'@'localhost'`)
+	tk.MustExec(`CREATE TABLE test.t_default (id INT PRIMARY KEY, a INT DEFAULT 7, b INT DEFAULT 2)`)
+	tk.MustExec(`INSERT INTO test.t_default VALUES (1, 0, 0)`)
+	tk.MustExec(`GRANT INSERT(id, a), UPDATE(a), SELECT(id) ON test.t_default TO 'testuser'@'localhost'`)
+	userTk := testkit.NewTestKit(t, store)
+	require.NoError(t, userTk.Session().Auth(&auth.UserIdentity{Username: "testuser", Hostname: "localhost"}, nil, nil, nil))
+
+	// Rebuilding a prepared statement must still recognize a bare DEFAULT.
+	userTk.MustExec(`SET @@tidb_enable_prepared_plan_cache = 0`)
+	for _, sql := range []string{
+		`INSERT INTO test.t_default(id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE a = DEFAULT`,
+		`UPDATE test.t_default SET a = DEFAULT`,
+		`UPDATE test.t_default SET a = DEFAULT WHERE id = 1`,
+	} {
+		userTk.MustExec("PREPARE stmt FROM '" + sql + "'")
+		for range 2 {
+			tk.MustExec(`UPDATE test.t_default SET a = 0`)
+			userTk.MustExec(`EXECUTE stmt`)
+			tk.MustQuery(`SELECT a FROM test.t_default`).Check(testkit.Rows("7"))
+		}
+		userTk.MustExec(`DEALLOCATE PREPARE stmt`)
+	}
+
+	// An explicit DEFAULT(col) requires SELECT even when col is the assignment target.
+	userTk.MustGetErrCode(`UPDATE test.t_default SET a = DEFAULT(a)`, errno.ErrColumnaccessDenied)
+	assignments := []string{
+		`INSERT INTO test.t_default(id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE a = DEFAULT(b)`,
+		`UPDATE test.t_default SET a = DEFAULT(b)`,
+		`UPDATE test.t_default SET a = DEFAULT(b) WHERE id = 1`,
+	}
+	for _, sql := range assignments {
+		userTk.MustGetErrCode(sql, errno.ErrColumnaccessDenied)
+	}
+	tk.MustExec(`GRANT SELECT(b) ON test.t_default TO 'testuser'@'localhost'`)
+	for _, sql := range assignments {
+		tk.MustExec(`UPDATE test.t_default SET a = 0`)
+		userTk.MustExec(sql)
+		tk.MustQuery(`SELECT a FROM test.t_default`).Check(testkit.Rows("2"))
+	}
 }
 
 func TestUpdateColumnPrivilege(t *testing.T) {

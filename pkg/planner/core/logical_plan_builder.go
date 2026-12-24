@@ -6719,10 +6719,7 @@ func (b *PlanBuilder) buildUpdateLists(ctx context.Context, tableList []*ast.Tab
 		var newExpr expression.Expression
 		var np base.LogicalPlan
 		if i < len(list) {
-			// If assign `DEFAULT` to column, fill the `defaultExpr.Name` before rewrite expression
-			if expr := extractDefaultExpr(assign.Expr); expr != nil {
-				expr.Name = assign.Column
-			}
+			b.fillImplicitDefault(assign.Expr, assign.Column)
 			newExpr, np, err = b.rewrite(ctx, assign.Expr, p, nil, true)
 			if err != nil {
 				return nil, nil, false, err
@@ -6790,14 +6787,26 @@ func (b *PlanBuilder) buildUpdateLists(ctx context.Context, tableList []*ast.Tab
 	return newList, p, allAssignmentsAreConstant, nil
 }
 
-// extractDefaultExpr extract a `DefaultExpr` from `ExprNode`,
-// If it is a `DEFAULT` function like `DEFAULT(a)`, return nil.
-// Only if it is `DEFAULT` keyword, it will return the `DefaultExpr`.
-func extractDefaultExpr(node ast.ExprNode) *ast.DefaultExpr {
-	if expr, ok := node.(*ast.DefaultExpr); ok && expr.Name == nil {
-		return expr
+// implicitDefaultOf recognizes a bare DEFAULT even when an earlier build of
+// the same prepared statement already filled its Name with the target node.
+func implicitDefaultOf(expr ast.ExprNode, col *ast.ColumnName) *ast.DefaultExpr {
+	if d, ok := expr.(*ast.DefaultExpr); ok && (d.Name == nil || d.Name == col) {
+		return d
 	}
 	return nil
+}
+
+// fillImplicitDefault resolves a bare DEFAULT while keeping it distinct from DEFAULT(col).
+func (b *PlanBuilder) fillImplicitDefault(expr ast.ExprNode, col *ast.ColumnName) {
+	d := implicitDefaultOf(expr, col)
+	if d == nil {
+		return
+	}
+	d.Name = col
+	if b.implicitDefaultExprs == nil {
+		b.implicitDefaultExprs = make(map[*ast.DefaultExpr]struct{})
+	}
+	b.implicitDefaultExprs[d] = struct{}{}
 }
 
 // IsDefaultExprSameColumn - DEFAULT or col = DEFAULT(col)
