@@ -67,6 +67,11 @@ const (
 	mviewShadowTableRetention                             = 7 * 24 * time.Hour
 )
 
+// InferMaterializedViewSchema derives SELECT output types against a private
+// candidate base-table definition. The session layer wires the planner implementation
+// without a dependency from DDL to planner/core. The caller applies the MV's definition settings.
+var InferMaterializedViewSchema func(context.Context, sessionctx.Context, infoschema.InfoSchema, *ast.SelectStmt, *model.TableInfo) ([]*types.FieldType, error)
+
 // This job-only authorization stays in a map preserved by pre-fix owner codecs.
 const mviewBuildReadOnlySchemaKey = "__tidb_mview_build_read_only_schema"
 
@@ -628,6 +633,19 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 	return errors.Trace(e.createTableWithInfoPost(ctx, mlogTableInfo, jobW.SchemaID, scatterScope))
 }
 
+const (
+	mviewColumnKeyFlags    = mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	mviewSourceColumnFlags = mviewColumnKeyFlags | mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag |
+		mysql.PreventNullInsertFlag | mysql.GeneratedColumnFlag
+)
+
+// MV outputs have their own constraints and defaults, independent of the source columns.
+func materializedViewOutputColumnDef(name ast.CIStr, resultType *types.FieldType) *ast.ColumnDef {
+	ft := resultType.Clone()
+	ft.DelFlag(mviewSourceColumnFlags | mysql.NoDefaultValueFlag)
+	return &ast.ColumnDef{Name: &ast.ColumnName{Name: name}, Tp: ft}
+}
+
 func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateMaterializedViewStmt) error {
 	if err := checkMaterializedViewEnabled(ctx); err != nil {
 		return err
@@ -784,12 +802,7 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 
 	colDefs := make([]*ast.ColumnDef, 0, len(resultFields))
 	for i, rf := range resultFields {
-		ft := rf.Column.FieldType
-		ft.DelFlag(mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag | mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag)
-		colDefs = append(colDefs, &ast.ColumnDef{
-			Name: &ast.ColumnName{Name: s.Cols[i]},
-			Tp:   &ft,
-		})
+		colDefs = append(colDefs, materializedViewOutputColumnDef(s.Cols[i], &rf.Column.FieldType))
 	}
 
 	// Build group-key index for one-row-per-group semantics (PK when all keys are NOT NULL, else UNIQUE).
@@ -1171,32 +1184,28 @@ func (e *executor) addMaterializedViewLogColumns(ctx sessionctx.Context, schemaN
 	if len(baseCols) == 0 {
 		return nil
 	}
-	if len(baseCols) == 1 {
-		return e.addMaterializedViewLogColumn(ctx, schemaName, mlogName, baseCols[0], afterCol)
-	}
-
-	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
-	stmtCtx := sessionVars.StmtCtx
-	originalMultiSchemaInfo := stmtCtx.MultiSchemaInfo
-	stmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
-	defer func() {
-		stmtCtx.MultiSchemaInfo = originalMultiSchemaInfo
-	}()
-
+	ident := ast.Ident{Schema: schemaName, Name: mlogName}
 	// Each sub-job inserts after the same existing tracked column. Submit them in
 	// reverse so the final public column order matches the ADD COLUMN list.
+	specs := make([]*ast.AlterTableSpec, 0, len(baseCols))
 	for i := len(baseCols) - 1; i >= 0; i-- {
-		if err := e.addMaterializedViewLogColumn(ctx, schemaName, mlogName, baseCols[i], afterCol); err != nil {
-			return err
-		}
+		specs = append(specs, materializedViewLogColumnSpec(baseCols[i], afterCol))
 	}
-
-	info := stmtCtx.MultiSchemaInfo
-	stmtCtx.MultiSchemaInfo = originalMultiSchemaInfo
-	return e.multiSchemaChange(ctx, ast.Ident{Schema: schemaName, Name: mlogName}, info)
+	if len(specs) == 1 {
+		return e.addColumn(nil, ctx, ident, specs[0])
+	}
+	_, t, err := e.getSchemaAndTableByIdent(ident)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	planner := newMultiSchemaPlanner(t.Meta())
+	if err := planner.prepare(specs); err != nil {
+		return err
+	}
+	return planner.execute(e.ctx, e, ctx, ident)
 }
 
-func (e *executor) addMaterializedViewLogColumn(ctx sessionctx.Context, schemaName, mlogName ast.CIStr, baseCol *model.ColumnInfo, afterCol ast.CIStr) error {
+func materializedViewLogColumnSpec(baseCol *model.ColumnInfo, afterCol ast.CIStr) *ast.AlterTableSpec {
 	ft := FieldTypeForMaterializedViewLogColumn(baseCol)
 	spec := &ast.AlterTableSpec{
 		Tp: ast.AlterTableAddColumns,
@@ -1212,7 +1221,7 @@ func (e *executor) addMaterializedViewLogColumn(ctx sessionctx.Context, schemaNa
 			RelativeColumn: &ast.ColumnName{Name: afterCol},
 		}
 	}
-	return e.AddColumn(ctx, ast.Ident{Schema: schemaName, Name: mlogName}, spec)
+	return spec
 }
 
 func buildMaterializedViewLogInvolvingSchemaInfo(ctx context.Context, is infoschema.InfoSchema, schemaName string, mlogInfo *model.TableInfo) []model.InvolvingSchemaInfo {
@@ -1935,6 +1944,9 @@ func validateCreateMaterializedViewQuery(
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack(fmt.Sprintf("materialized view log does not contain column %s", colName))
 		}
 	}
+	if err := mviewutil.CheckVirtualColumnDefaults(baseColMap, usedCols); err != nil {
+		return nil, err
+	}
 
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
@@ -1964,7 +1976,10 @@ func extractSingleTableNameAndAliasFromSelect(sel *ast.SelectStmt) (*ast.TableNa
 	return tbl, ts.AsName, nil
 }
 
-func buildMViewSingleTableExpr(sctx sessionctx.Context, baseTableName *ast.TableName, fromAlias ast.CIStr, baseTableInfo *model.TableInfo, expr ast.ExprNode) (expression.Expression, error) {
+func buildMViewSingleTableExpr(
+	sctx sessionctx.Context, baseTableName *ast.TableName, fromAlias ast.CIStr,
+	baseTableInfo *model.TableInfo, expr ast.ExprNode, opts ...expression.BuildOption,
+) (expression.Expression, error) {
 	resolveTableName := baseTableName.Name
 	if fromAlias.L != "" {
 		resolveTableName = fromAlias
@@ -1973,11 +1988,8 @@ func buildMViewSingleTableExpr(sctx sessionctx.Context, baseTableName *ast.Table
 	if err != nil {
 		return nil, err
 	}
-	return expression.BuildSimpleExpr(
-		sctx.GetExprCtx(),
-		expr,
-		expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo),
-	)
+	opts = append(opts, expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo))
+	return expression.BuildSimpleExpr(sctx.GetExprCtx(), expr, opts...)
 }
 
 func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, fromAlias ast.CIStr, baseColMap map[string]*model.ColumnInfo) (string, error) {

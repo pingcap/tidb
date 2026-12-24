@@ -31,6 +31,7 @@ import (
 	jwtRepo "github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/lestrrat-go/jwx/v2/jwt/openid"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/stretchr/testify/require"
@@ -612,6 +613,14 @@ func (p *MySQLPrivilege) RoleGraph() map[auth.RoleIdentity]roleGraphEdgesTable {
 
 func (h *Handle) CheckFullData(t *testing.T, value bool) {
 	require.True(t, h.fullData.Load() == value)
+}
+
+func (p *MySQLPrivilege) MatchIdentityForTest(user, host string) *UserRecord {
+	return p.matchIdentity(user, host, true)
+}
+
+func (p *MySQLPrivilege) RequestVerificationForTest(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+	return p.requestVerification(activeRoles, user, host, db, table, column, priv)
 }
 
 var NewMySQLPrivilege = newMySQLPrivilege

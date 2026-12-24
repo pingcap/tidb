@@ -518,6 +518,7 @@ func (p *baseTxnContextProvider) getSnapshotByTS(snapshotTS uint64) (kv.Snapshot
 			temptable.SessionSnapshotInterceptor(p.sctx, p.infoSchema),
 		)
 	}
+	p.installWriteResourceOptions(snapshot)
 	snapshot.SetOption(kv.ReplicaRead, p.sctx.GetSessionVars().GetReplicaRead())
 
 	return snapshot, nil
@@ -526,6 +527,7 @@ func (p *baseTxnContextProvider) getSnapshotByTS(snapshotTS uint64) (kv.Snapshot
 func (p *baseTxnContextProvider) SetOptionsOnTxnActive(txn kv.Transaction) {
 	sessVars := p.sctx.GetSessionVars()
 
+	p.installWriteResourceOptions(txn)
 	readReplicaType := sessVars.GetReplicaRead()
 	if readReplicaType.IsFollowerRead() {
 		txn.SetOption(kv.ReplicaRead, readReplicaType)
@@ -633,6 +635,9 @@ func (p *baseTxnContextProvider) SetOptionsBeforeCommit(
 		return nil
 	}
 
+	if w, ok := sessVars.StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy); ok {
+		txn.SetOption(kv.WriteCommitAdmission, w)
+	}
 	// set resource tagger again for internal tasks separated in different transactions
 	txn.SetOption(kv.ResourceGroupTagger, sessVars.StmtCtx.GetResourceGroupTagger())
 
@@ -863,4 +868,10 @@ func (m temporaryTableKVFilter) IsUnnecessaryKeyValue(
 	// This is the default filter for all tables.
 	defaultFilter := drivertxn.TiDBKVFilter{}
 	return defaultFilter.IsUnnecessaryKeyValue(key, value, flags)
+}
+
+func (p *baseTxnContextProvider) installWriteResourceOptions(target kv.OptionSetter) {
+	if w, ok := p.sctx.GetSessionVars().StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy); ok {
+		w.InstallResourceOptions(target)
+	}
 }

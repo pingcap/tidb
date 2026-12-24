@@ -20,6 +20,8 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/util"
 )
 
@@ -125,6 +127,10 @@ const (
 	BackgroundGoroutineLifecycleHooks
 	// PrewriteEncounterLockPolicy is the policy to handle lock conflict during prewrite
 	PrewriteEncounterLockPolicy
+	// WriteResourceContext provides resource-group and priority overrides for new KV batches.
+	WriteResourceContext
+	// WriteCommitAdmission installs a buffered transaction's pre-commit policy.
+	WriteCommitAdmission
 	// ExpectedRowVersions binds the SQL row version observer to the transaction.
 	ExpectedRowVersions
 )
@@ -314,6 +320,23 @@ func getLossyDDLReorgSource(txnSource uint64) uint64 {
 
 func isLossyDDLReorgSourceSet(txnSource uint64) bool {
 	return (txnSource >> lossyDDLReorgSourceShift) != 0
+}
+
+// OptionSetter is implemented by both transactions and snapshots.
+type OptionSetter interface{ SetOption(int, any) }
+
+// WriteResourceOptions binds the resource policy and foreground iterator context.
+type WriteResourceOptions struct {
+	Provider    tikvrpc.ResourceControlContextProvider
+	ScanContext context.Context
+}
+
+// WriteRunawayPolicy carries one autocommit statement's policy through transaction activation and commit.
+type WriteRunawayPolicy interface {
+	InstallResourceOptions(OptionSetter)
+	CommitContext(context.Context) (context.Context, func())
+	NeedsCommitEstimate() bool
+	BeforeCommit(transaction.CommitCost) error
 }
 
 // RowInputBuffer is scoped to a statement attempt. It is never consulted by
