@@ -73,10 +73,9 @@ impl CommitHooksSource<'_> {
 }
 
 /// What a commit reads off the server that owns the session: Go's
-/// `SetOptionsBeforeCommit` checker (`isolation/base.go:560`), the binding
-/// cache a committed binding row refreshes, and the infoschema a
-/// write-conflict message is rewritten against (`tryReplaceWriteConflictError`,
-/// `session.go:862`).
+/// `SetOptionsBeforeCommit` checker (`isolation/base.go:560`) and the
+/// infoschema a write-conflict message is rewritten against
+/// (`tryReplaceWriteConflictError`, `session.go:862`).
 pub trait CommitHooks {
     /// The schema lease checker this transaction commits under, if the server
     /// has a validator; `skipped_mdl_table_ids` are the tables the
@@ -88,10 +87,6 @@ pub trait CommitHooks {
     fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
         Vec::new()
     }
-    /// Whether the staged writes change binding records.
-    fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool;
-    /// Reloads the binding cache after a commit that changed it.
-    fn refresh_committed_bindings(&self, changed: bool);
     /// Names the tables of a write-conflict error from the transaction's
     /// infoschema.
     fn rewrite_write_conflict(&self, error: SqlQueryError) -> SqlQueryError;
@@ -1067,7 +1062,6 @@ impl TxnManager {
                 transaction.set_schema_lease_checker(checker);
             }
         }
-        let bindings_changed = hooks.binding_records_changed(&self.buffer);
         let renew = session.start_cached_table_renew_lease()?;
         if pipelined {
             // Go `SetOptionsBeforeCommit`: a pipelined transaction already
@@ -1090,7 +1084,6 @@ impl TxnManager {
                     Err(error)
                 }
                 Ok(()) => {
-                    hooks.refresh_committed_bindings(bindings_changed);
                     Self::record_write_details(session, write_details);
                     session.publish_table_delta();
                     Ok(())
@@ -1188,7 +1181,6 @@ impl TxnManager {
         if let Some(checker) = hooks.schema_lease_checker(&skipped_mdl_table_ids) {
             transaction.set_schema_lease_checker(checker);
         }
-        let bindings_changed = hooks.binding_records_changed(&self.buffer);
         let write_details = self.buffer_write_details();
         // Go `session.Commit`'s `recordOnTransactionExecution`
         // (`session.go:897`): the transaction's wall-clock duration since
@@ -1244,7 +1236,6 @@ impl TxnManager {
                     Err(error)
                 }
                 Ok(()) => {
-                    hooks.refresh_committed_bindings(bindings_changed);
                     Self::record_write_details(session, write_details);
                     session.publish_table_delta();
                     Ok(())

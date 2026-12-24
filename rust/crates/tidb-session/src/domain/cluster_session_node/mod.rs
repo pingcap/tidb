@@ -741,24 +741,6 @@ impl CommitHooks for NodeCommitHooks {
             .skipped_mdl_tables()
     }
 
-    fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
-        self.shared.bindings
-            .get()
-            .is_some_and(|bindings| bindings.has_changes(buffer))
-    }
-
-    fn refresh_committed_bindings(&self, changed: bool) {
-        if changed {
-            if let Some(bindings) = self.shared.bindings.get() {
-                if let Err(error) = bindings.reload(false) {
-                    // The commit succeeded. Retain the last image and let the
-                    // lease worker retry; never replay a committed statement.
-                    eprintln!("committed binding cache reload failed: {error}");
-                }
-            }
-        }
-    }
-
     /// Go `doCommitWithRetry`'s `tryReplaceWriteConflictError`
     /// (`pkg/session/session.go:862`), against the transaction's infoschema
     /// (`GetTxnInfoSchema`): the connection's catalog, which is not rebuilt

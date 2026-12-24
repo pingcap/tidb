@@ -22,7 +22,6 @@ use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
-use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use crate::binding_cache::SharedBindingCache;
 
 /// Go pkg/bindinfo.Lease, independent of the schema lease.
@@ -52,8 +51,6 @@ pub trait ClusterBindings: Send + Sync {
     /// storage, every row when `full_load` and otherwise those updated since
     /// the last load; failures retain the prior image.
     fn reload(&self, full_load: bool) -> Result<(), String>;
-    /// Whether a pending commit modifies a binding record.
-    fn has_changes(&self, buffer: &MutationBuffer) -> bool;
     /// Run owner-gated tombstone collection.
     fn gc(&self) -> Result<(), String>;
     /// Run this node's usage flush when the live process switch allows it.
@@ -71,9 +68,6 @@ struct StoredBindings {
     // Serialize the entire read/publication, preventing an older reload from
     // overwriting the image reloaded after a successful local commit.
     refresh: Mutex<()>,
-    /// Every commit asks whether it wrote bindings; a reload rewrites the
-    /// range. Readers take their thread's shard, not a count every core shares.
-    record_range: tidb_goruntime::sync::ShardedRwLock<Option<(tidb_kv::Key, tidb_kv::Key)>>,
 }
 
 impl ClusterBindings for StoredBindings {
@@ -91,14 +85,10 @@ impl ClusterBindings for StoredBindings {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let catalog = self.catalog.get_latest();
-        let (_, bind_info) = catalog
+        catalog
             .try_table_info_by_name("mysql", "bind_info")
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "table mysql.bind_info does not exist".to_owned())?;
-        let start = tidb_tablecodec::table_key::gen_table_record_prefix(bind_info.read().id);
-        let mut end = start.clone();
-        // Record prefixes end in '_r'; its successor bounds precisely this table.
-        *end.last_mut().expect("record prefix") += 1;
         // Go `readBindingsFromStorage`: a SELECT through an internal session.
         let boundary = if full_load {
             None
@@ -113,10 +103,6 @@ impl ClusterBindings for StoredBindings {
             .and_then(|value| value.parse().ok())
             .unwrap_or_else(|| self.cache.load().mem_capacity());
         self.cache.load().update_storage_rows(rows, quota, full_load);
-        *self
-            .record_range
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Some((start.into(), end.into()));
         Ok(())
     }
 
@@ -140,16 +126,6 @@ impl ClusterBindings for StoredBindings {
     fn close(&self) {
         self.cache.load().close();
         self.owner.close();
-    }
-
-    fn has_changes(&self, buffer: &MutationBuffer) -> bool {
-        let range = self
-            .record_range
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        range
-            .as_ref()
-            .is_some_and(|(start, end)| buffer.has_keys_in_range(start, end))
     }
 }
 
@@ -184,7 +160,6 @@ pub fn start_binding_cache(
         sessions,
         cache: SharedBindingCache::default(),
         refresh: Mutex::new(()),
-        record_range: tidb_goruntime::sync::ShardedRwLock::new(None),
     });
     // Go `InitBindingHandle`'s `LoadFromStorageToCache(true, false)`.
     bindings.reload(true)?;
@@ -335,8 +310,7 @@ mod tests {
             owner: owner.clone(),
             sessions: pool.clone(),
             refresh: Mutex::new(()),
-            record_range: tidb_goruntime::sync::ShardedRwLock::new(None),
-        };
+            };
         bindings.gc().unwrap();
         assert_eq!(pool.0.load(Ordering::SeqCst), 0);
         owner.campaign_owner(&[]).unwrap();
@@ -377,9 +351,6 @@ mod tests {
         fn write_usage(&self) -> Result<(), String> {
             self.usage.fetch_add(1, Ordering::SeqCst);
             Ok(())
-        }
-        fn has_changes(&self, _: &MutationBuffer) -> bool {
-            false
         }
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);

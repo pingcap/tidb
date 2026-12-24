@@ -712,13 +712,6 @@ impl MutationBuffer {
             .map(|(k, v, _)| (k, v))
             .collect()
     }
-    /// Whether the native buffer has values in the encoded-key range.
-    pub fn has_keys_in_range(&self, start: &Key, end: &Key) -> bool {
-        self.state()
-            .memdb
-            .try_read(|b| !b.is_empty() && b.iter(Some(start.as_bytes()), Some(end.as_bytes())).valid())
-            .unwrap_or(false)
-    }
     /// Go `MemBuffer.Staging()` for one table write (`AddRecord` /
     /// `UpdateRecord`), nested inside the statement's checkpoint.
     pub fn staging(&self) -> usize {
@@ -2828,10 +2821,6 @@ mod tests {
         assert_eq!(buffer.len(), 0);
         assert_eq!(buffer.memory_footprint(), 0);
         assert_eq!(buffer.get(&Key::from_bytes(b"k1".to_vec())), None);
-        assert!(!buffer.has_keys_in_range(
-            &Key::from_bytes(b"a".to_vec()),
-            &Key::from_bytes(b"z".to_vec()),
-        ));
         assert!(buffer.state().memdb.is_untouched());
 
         let before = buffer.owned_state();
