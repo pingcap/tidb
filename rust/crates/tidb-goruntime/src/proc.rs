@@ -3871,6 +3871,9 @@ mod tests {
         if gomaxprocs() < 2 {
             return;
         }
+        // No stealing: a loaded host may hold the waking worker's thread past
+        // the deadline, and an idle worker then rightly takes the task.
+        IO_STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
         let pairs = spawn(STACK, || {
             let (requests, mut inbox) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::thread::ThreadId>>();
             spawn_io_shared(async move {
