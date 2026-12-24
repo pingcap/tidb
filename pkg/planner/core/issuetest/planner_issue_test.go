@@ -1257,6 +1257,23 @@ func TestExpressionIndexMergeSort(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("batch-point-get-repeated-column", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(id int primary key clustered, a int not null, b int not null, unique key uk(a, b))")
+		tk.MustExec("insert into t values (1, 1, 10), (2, 1, 20), (3, 3, 30)")
+		// (a, a) in ((1, 1), (3, 3)) is equivalent to a in (1, 3). The
+		// repeated column must not be mapped onto uk(a, b) as if the
+		// second position were b, which used to drop every row. No ORDER
+		// BY: the batch point get fast path rejects ordered queries, so
+		// sort the result rows instead to keep the assertion deterministic
+		// while still exercising that path.
+		tk.MustQuery("select id from t where (a, a) in ((1, 1), (3, 3))").Sort().Check(testkit.Rows("1", "2", "3"))
+		tk.MustQuery("select id from t where (a, a) in ((1, 2))").Check(testkit.Rows())
+		tk.MustQuery("select id from t where (a, b) in ((1, 10), (3, 30))").Sort().Check(testkit.Rows("1", "3"))
+	})
 }
 
 func TestIssue73346(t *testing.T) {
