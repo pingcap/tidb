@@ -142,7 +142,7 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 	return ""
 }
 
-func readBindingsFromStorage(sPool util.DestroyableSessionPool, prepare bool, condition string, args ...any) (bindings []*Binding, err error) {
+func readBindingsFromStorage(sPool util.DestroyableSessionPool, condition string, args ...any) (bindings []*Binding, err error) {
 	selectStmt := fmt.Sprintf(`SELECT original_sql, bind_sql, default_db, status, create_time,
        update_time, charset, collation, source, sql_digest, plan_digest FROM mysql.bind_info
        %s`, condition)
@@ -159,11 +159,9 @@ func readBindingsFromStorage(sPool util.DestroyableSessionPool, prepare bool, co
 				continue
 			}
 			binding := newBindingFromStorage(row)
-			if prepare {
-				if hErr := prepareHints(sctx, binding); hErr != nil {
-					bindingLogger().Warn("failed to generate bind record from data row", zap.Error(hErr))
-					continue
-				}
+			if hErr := prepareHints(sctx, binding); hErr != nil {
+				bindingLogger().Warn("failed to generate bind record from data row", zap.Error(hErr))
+				continue
 			}
 			bindings = append(bindings, binding)
 		}
@@ -315,11 +313,12 @@ func newBindingFromStorage(row chunk.Row) *Binding {
 	}
 }
 
-// getBindingPlanDigest fills a missing digest for a concrete binding.
-func getBindingPlanDigest(sctx sessionctx.Context, schema, bindingSQL string) (planDigest string, err error) {
+// getBindingPlanDigest does the best efforts to fill binding's plan_digest.
+func getBindingPlanDigest(sctx sessionctx.Context, schema, bindingSQL string) (planDigest string) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = util.GetRecoverError(r)
+			bindingLogger().Error("panic when filling plan digest for binding",
+				zap.String("binding_sql", bindingSQL), zap.Reflect("panic", r))
 		}
 	}()
 
@@ -337,10 +336,12 @@ func getBindingPlanDigest(sctx sessionctx.Context, schema, bindingSQL string) (p
 	p.SetParserConfig(vars.BuildParserConfig())
 
 	charset, collation := vars.GetCharsetInfo()
-	stmt, err := p.ParseOneStmt(bindingSQL, charset, collation)
-	if err != nil || hasParam(stmt) {
-		// Unbound parameters can produce an incorrect digest.
-		return "", err
+	if stmt, err := p.ParseOneStmt(bindingSQL, charset, collation); err == nil {
+		if !hasParam(stmt) {
+			// if there is '?' from `create binding using select a from t where a=?`,
+			// the final plan digest might be incorrect.
+			planDigest, _ = CalculatePlanDigest(sctx, stmt)
+		}
 	}
-	return CalculatePlanDigest(sctx, stmt)
+	return
 }

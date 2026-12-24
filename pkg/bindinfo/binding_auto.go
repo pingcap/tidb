@@ -15,12 +15,9 @@
 package bindinfo
 
 import (
-	"context"
-	stderrors "errors"
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -29,9 +26,9 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
+	"go.uber.org/zap"
 )
 
 // CalculatePlanDigest is used to get the plan digest of this SQL.
@@ -47,15 +44,6 @@ var RecordRelevantOptVarsAndFixes func(sctx sessionctx.Context, stmt ast.StmtNod
 // PlanHintStr is a set of hints to reproduce this plan, which is used to create binding.
 // PlanText is the results of EXPLAIN of the current plan.
 var GenBriefPlanWithSCtx func(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest, planHintStr string, planText [][]string, err error)
-
-// WithExploreSession runs work as the caller in a fresh internal session. An
-// allocation per check, search or ANALYZE run keeps SET_VAR and other planning
-// state out of the shared metadata pool, even if a setter partially fails.
-var WithExploreSession func(caller base.PlanContext, f func(sessionctx.Context) error) error
-
-// CheckBindingPrivileges checks privileges and SEM without executing the statement.
-// It applies statement settings in the disposable session supplied by WithExploreSession.
-var CheckBindingPrivileges func(sctx sessionctx.Context, stmt ast.StmtNode, binding *Binding) error
 
 // BindingPlanInfo contains the binding info and its corresponding plan execution info, which is used by
 // "EXPLAIN EXPLORE <SQL>" to help users understand the historical plans for a specific SQL.
@@ -94,7 +82,7 @@ type bindingAuto struct {
 func newBindingAuto(sPool util.DestroyableSessionPool) BindingPlanEvolution {
 	return &bindingAuto{
 		sPool:              sPool,
-		planGenerator:      &planGenerator{},
+		planGenerator:      &planGenerator{sPool: sPool},
 		ruleBasedPredictor: new(ruleBasedPlanPerfPredictor),
 		llmPredictor:       new(llmBasedPlanPerfPredictor),
 	}
@@ -105,18 +93,20 @@ func newBindingAuto(sPool util.DestroyableSessionPool) BindingPlanEvolution {
 // 2. generate new plan candidates.
 // 3. score all historical and newly-generated plan candidates and recommend the best one.
 func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest string, analyze bool) ([]*BindingPlanInfo, error) {
-	historicalPlans, err := ba.getBindingPlanInfo(stmtSCtx, sqlOrDigest)
+	currentDB := stmtSCtx.GetSessionVars().CurrentDB
+	charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
+	historicalPlans, err := ba.getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation)
 	if err != nil {
 		return nil, err
 	}
 
-	generatedPlans, err := ba.planGenerator.Generate(stmtSCtx, sqlOrDigest, analyze)
+	generatedPlans, err := ba.planGenerator.Generate(currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
 	if err != nil {
 		return nil, err
 	}
 
 	if analyze {
-		if err := ba.runToGetExecInfo(stmtSCtx, generatedPlans); err != nil {
+		if err := ba.runToGetExecInfo(generatedPlans); err != nil {
 			return nil, err
 		}
 	}
@@ -131,7 +121,7 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 }
 
 // runToGetExecInfo runs these plans to get their execution info.
-func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*BindingPlanInfo) error {
+func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 	// TODO: support setting timeout
 	// TODO: support killing since this process might be very time-consuming.
 	for _, plan := range plans {
@@ -140,12 +130,14 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 			continue
 		}
 
-		if err := WithExploreSession(stmtSCtx, func(sctx sessionctx.Context) error {
+		if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
 			vars := sctx.GetSessionVars()
+			defer func(db string, usePlanBaselines bool) {
+				vars.CurrentDB = db
+				vars.UsePlanBaselines = usePlanBaselines
+			}(vars.CurrentDB, vars.UsePlanBaselines)
 			vars.CurrentDB = plan.Binding.Db
 			vars.UsePlanBaselines = false
-			// Restricted SQL restores the session's previous start time on return.
-			start := time.Now()
 			_, _, err := execRows(sctx, plan.BindSQL)
 			if err != nil {
 				return err
@@ -153,7 +145,7 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 
 			// get the execution info from the sctx.
 			plan.ExecTimes = 1
-			plan.AvgLatency = float64(time.Since(start))
+			plan.AvgLatency = float64(vars.GetTotalCostDuration())
 			if vars.StmtCtx.GetExecDetails().ScanDetail != nil {
 				plan.AvgScanRows = float64(vars.StmtCtx.GetExecDetails().ScanDetail.ProcessedKeys)
 			}
@@ -170,23 +162,8 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 	return nil
 }
 
-// EXPLORE plans directly in fresh sessions, bypassing the SELECT flags normally
-// set by executor.ResetContextOfStmt.
-func setExploreSelectFlags(sctx sessionctx.Context, stmt ast.StmtNode) {
-	switch stmt.(type) {
-	case *ast.SelectStmt, *ast.SetOprStmt:
-		vars := sctx.GetSessionVars()
-		sc := vars.StmtCtx
-		sc.InSelectStmt = true
-		sc.SetTypeFlags(sc.TypeFlags().
-			WithTruncateAsWarning(true).
-			WithIgnoreZeroInDate(true).
-			WithIgnoreInvalidDateErr(vars.SQLMode.HasAllowInvalidDatesMode()))
-	}
-}
-
 // getBindingPlanInfo retrieves the binding plan info for the given SQL or digest.
-func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, sqlOrDigest string) ([]*BindingPlanInfo, error) {
+func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation string) ([]*BindingPlanInfo, error) {
 	// parse and normalize sqlOrDigest
 	// if the length is 64 and it has no " ", treat it as a digest.
 	var whereCond string
@@ -194,29 +171,16 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, sqlOrDigest
 	if len(sqlOrDigest) == 64 && !strings.Contains(sqlOrDigest, " ") {
 		whereCond = "where sql_digest = %?"
 	} else {
-		charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
-		stmtNode, err := parser.New().ParseOneStmt(sqlOrDigest, charset, collation)
+		p := parser.New()
+		stmtNode, err := p.ParseOneStmt(sqlOrDigest, charset, collation)
 		if err != nil {
 			return nil, errors.NewNoStackErrorf("failed to normalize the SQL: %v", err)
 		}
-		db := utilparser.GetDefaultDB(stmtNode, stmtSCtx.GetSessionVars().CurrentDB)
+		db := utilparser.GetDefaultDB(stmtNode, currentDB)
 		sqlOrDigest, _ = NormalizeStmtForBinding(stmtNode, db, false)
-		// The caller's SQL must be valid and authorized even if there is no history.
-		if err := WithExploreSession(stmtSCtx, func(sctx sessionctx.Context) error {
-			var binding *Binding
-			// Match on the caller so session bindings take precedence over global ones.
-			if caller, ok := stmtSCtx.(sessionctx.Context); ok {
-				binding, _, _ = MatchSQLBinding(caller, stmtNode)
-			}
-			setExploreSelectFlags(sctx, stmtNode)
-			return CheckBindingPrivileges(sctx, stmtNode, binding)
-		}); err != nil {
-			return nil, err
-		}
 		whereCond = "where original_sql = %?"
 	}
-	// Hint preparation plans the binding SQL, so defer it until caller authorization.
-	bindings, err := readBindingsFromStorage(ba.sPool, false, whereCond, sqlOrDigest)
+	bindings, err := readBindingsFromStorage(ba.sPool, whereCond, sqlOrDigest)
 	if err != nil {
 		return nil, err
 	}
@@ -227,42 +191,24 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, sqlOrDigest
 		if binding.Status == StatusDeleted {
 			continue
 		}
-		// A digest can match multiple bindings. Only expose candidates that the
-		// caller can EXPLAIN, even when a plan digest is already stored.
-		stmt, err := parser.New().ParseOneStmt(binding.BindSQL, binding.Charset, binding.Collation)
-		if err != nil || isCrossDBBinding(stmt) {
-			continue // A wildcard template has no concrete target to authorize.
-		}
-		visible := false
-		if err := WithExploreSession(stmtSCtx, func(sctx sessionctx.Context) error {
-			sctx.GetSessionVars().CurrentDB = binding.Db
-			setExploreSelectFlags(sctx, stmt)
-			err := CheckBindingPrivileges(sctx, stmt, nil)
-			if err == nil {
-				err = prepareHints(sctx, binding)
+
+		planDigest := binding.PlanDigest
+		if planDigest == "" {
+			if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
+				planDigest = getBindingPlanDigest(sctx, binding.Db, binding.BindSQL)
+				return nil
+			}); err != nil {
+				bindingLogger().Error("get plan digest failed",
+					zap.String("bind_sql", binding.BindSQL), zap.Error(err))
+				continue
 			}
-			if err == nil && binding.PlanDigest == "" {
-				binding.PlanDigest, err = getBindingPlanDigest(sctx, binding.Db, binding.BindSQL)
-			}
-			// History is best effort. Even a metadata error inside planning omits
-			// just this row. Interruptions and failures outside validation (session
-			// creation, binding and statistics reads) must still reach the caller.
-			if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) ||
-				exeerrors.ErrQueryInterrupted.Equal(err) || exeerrors.ErrMaxExecTimeExceeded.Equal(err) {
-				return err
-			}
-			visible = err == nil
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if !visible {
-			continue
+			binding.PlanDigest = planDigest
 		}
 
-		pInfo, err := ba.getPlanExecInfo(binding.PlanDigest)
+		pInfo, err := ba.getPlanExecInfo(planDigest)
 		if err != nil {
-			return nil, err
+			bindingLogger().Error("get plan execution info failed", zap.String("plan_digest", binding.PlanDigest), zap.Error(err))
+			continue
 		}
 		autoBinding := &BindingPlanInfo{Binding: binding}
 		if pInfo != nil && pInfo.ExecCount > 0 { // pInfo could be nil when stmt_stats' data is incomplete.

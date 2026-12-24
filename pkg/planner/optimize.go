@@ -1061,51 +1061,6 @@ func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) 
 	return core.GetPlanCost(pp, property.RootTaskType, costusage.NewDefaultPlanCostOption())
 }
 
-func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode, binding *bindinfo.Binding) error {
-	ctx := context.Background()
-	nodeW := resolve.NewNodeW(stmt)
-	ret := &core.PreprocessorReturn{}
-	vars := sctx.GetSessionVars()
-	sc := vars.StmtCtx
-	sc.InExplainStmt = true // Require SHOW VIEW, including for nested views.
-	// Stored bindings may contain unbound parameters. Only build the logical plan
-	// to collect privileges; do not optimize or execute it.
-	if err := core.Preprocess(ctx, sctx, nodeW, core.InPrepare, core.WithPreprocessorReturn(ret)); err != nil {
-		return err
-	}
-	applyHints := func(hints []*ast.TableOptimizerHint) {
-		stmtHints, _, warns := hint.ParseStmtHints(hints, setVarHintChecker,
-			hypoIndexChecker(ctx, ret.InfoSchema), vars.CurrentDB, byte(kv.ReplicaReadFollower))
-		sc.StmtHints = stmtHints
-		for _, warn := range warns {
-			sc.AppendWarning(warn)
-		}
-		for name, value := range stmtHints.SetVars {
-			if err := vars.SetSystemVar(name, value); err != nil {
-				sc.AppendWarning(err)
-			}
-		}
-	}
-	applyHints(hint.ExtractTableHintsFromStmtNode(stmt, sc))
-	// A binding's SET_VAR can make an invisible index usable. Apply its settings
-	// last, but keep the caller's explicit index names and privilege requirements.
-	if binding != nil && binding.IsBindingEnabled() && binding.Hint != nil {
-		applyHints(binding.Hint.GetStmtHints())
-	}
-	hintProcessor := hint.NewQBHintHandler(sc)
-	ast.Walk(stmt, hintProcessor)
-	builder, _ := core.NewPlanBuilder(core.PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)
-	// Building also applies SEM and view-definer checks using the caller's manager.
-	if _, err := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder); err != nil {
-		return err
-	}
-	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
-		visitInfo := core.VisitInfo4PrivCheck(ctx, ret.InfoSchema, stmt, builder.GetVisitInfo())
-		return core.CheckPrivilege(vars.ActiveRoles, pm, visitInfo)
-	}
-	return nil
-}
-
 func calculatePlanDigestFunc(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest string, err error) {
 	ret := &core.PreprocessorReturn{}
 	nodeW := resolve.NewNodeW(stmt)
@@ -1179,14 +1134,7 @@ func genBriefPlanWithSCtx(sctx sessionctx.Context, stmt ast.StmtNode) (planDiges
 	}
 	flat := core.FlattenPhysicalPlan(p, false)
 	_, digest := core.NormalizeFlatPlan(flat)
-	// Rendering sets EXPLAIN flags on the plan's session. Restore them before
-	// the next candidate is optimized so ANALYZE keeps using executable paths.
-	sc := sctx.GetSessionVars().StmtCtx
-	inExplain, format, ignoreSuffix := sc.InExplainStmt, sc.ExplainFormat, sc.IgnoreExplainIDSuffix
-	defer func() {
-		sc.InExplainStmt, sc.ExplainFormat, sc.IgnoreExplainIDSuffix = inExplain, format, ignoreSuffix
-	}()
-	sc.IgnoreExplainIDSuffix = true // ignore operatorID to make the output simpler
+	sctx.GetSessionVars().StmtCtx.IgnoreExplainIDSuffix = true // ignore operatorID to make the output simpler
 	plan := core.ExplainFlatPlanInRowFormat(flat, types.ExplainFormatBrief, false, nil)
 	hints := core.GenHintsFromFlatPlan(flat)
 
@@ -1214,6 +1162,5 @@ func init() {
 	bindinfo.CalculatePlanDigest = calculatePlanDigestFunc
 	bindinfo.RecordRelevantOptVarsAndFixes = recordRelevantOptVarsAndFixes
 	bindinfo.GenBriefPlanWithSCtx = genBriefPlanWithSCtx
-	bindinfo.CheckBindingPrivileges = checkBindingPrivileges
 	stmtctx.PlanIDFunc = planIDFunc
 }

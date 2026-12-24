@@ -167,33 +167,6 @@ func init() {
 			se.Close()
 		}
 	}
-	bindinfo.WithExploreSession = func(caller base.PlanContext, f func(sessionctx.Context) error) (err error) {
-		callerVars := caller.GetSessionVars()
-		if err := callerVars.SQLKiller.HandleSignal(); err != nil {
-			return err
-		}
-		resource, err := getSessionFactoryWithDom(caller.GetStore())(domain.GetDomain(caller))
-		if err != nil {
-			return err
-		}
-		defer resource.Close()
-		infosync.StoreInternalSession(resource)
-		defer infosync.DeleteInternalSession(resource)
-		defer func() {
-			if r := recover(); r != nil {
-				err = util.GetRecoverError(r)
-			}
-		}()
-		sctx := resource.(sessionctx.Context)
-		privilege.BindPrivilegeManager(sctx, privilege.GetPrivilegeManager(caller))
-		vars := sctx.GetSessionVars()
-		vars.User, vars.ActiveRoles = callerVars.User, callerVars.ActiveRoles
-		vars.CurrentDB, vars.EnableRedactLog = callerVars.CurrentDB, callerVars.EnableRedactLog
-		vars.UsePlanBaselines = callerVars.UsePlanBaselines
-		// EXPLORE can build a plan before the first statement resets the context.
-		vars.StmtCtx.SetTimeZone(vars.Location())
-		return f(sctx)
-	}
 }
 
 var _ sessionapi.Session = (*session)(nil)
