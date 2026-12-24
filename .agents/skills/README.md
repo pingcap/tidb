@@ -12,6 +12,7 @@ Current operational workflow skills:
 - `tidb-failpoint-test-runner`: decide failpoint enable/disable and run unit tests safely.
 - `tidb-integrationtest-recorder`: run and review `tests/integrationtest` recording flow.
 - `tidb-realtikv-runner`: run RealTiKV tests with startup/cleanup discipline.
+- `tidb-rust-go-audit`: find where the Rust rewrite behaves differently from Go, reading only what changed since the last audit.
 - `tidb-test-diff-triage`: triage unexpected test diffs (failpoint vs upstream vs local regression).
 - `tidb-test-guidelines`: test placement, naming, writing conventions, and shard_count guidance.
 - `tidb-issue-metadata-guard`: create or update TiDB issues without breaking required templates, labels, or issue metadata conventions.

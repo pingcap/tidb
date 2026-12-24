@@ -105,18 +105,19 @@ class Go:
         self.raw_calls = {}  # id -> [(qual, name)]
         self.imports = {}  # id -> {alias: pkgdir}
         self.sizes = {}  # id -> non-blank body lines
+        self.spans = {}  # id -> (file, first line, last line)
         self.var_types = {}  # id -> {var: type}
         self.finished = {}  # id -> whether the body checks a finished flag
         self.literals = {}  # id -> string literals (8+ chars) of the body
         self.by_home = collections.defaultdict(list)  # (file-or-pkg suffix, snake) -> [id]
         self.type_pkgs = collections.defaultdict(set)  # type name -> {pkgdir}
 
-    def parse(self, root: Path, label: str, module: str):
+    def parse(self, root: Path, label: str, module: str, skip=("/testdata/", "/mock", "/parser/")):
         for path in root.rglob("*.go"):
             s = str(path)
             if path.name.endswith("_test.go") or path.name.endswith(".pb.go"):
                 continue
-            if "/testdata/" in s or "/mock" in s or "/parser/" in s:
+            if any(part in s for part in skip):
                 continue
             try:
                 lines = path.read_text(encoding="utf-8").splitlines()
@@ -179,6 +180,7 @@ class Go:
                             calls.append((q, n))
                 self.funcs[fid] = (pkgdir, recv, name)
                 self.finished[fid] = bool(GO_FINISHED.search("\n".join(body)))
+                self.spans[fid] = (path, i + 1, j + 1)
                 self.sizes[fid] = sum(1 for l in body if l.strip())
                 self.raw_calls[fid] = calls
                 self.literals[fid] = {
@@ -314,12 +316,15 @@ def is_test_path(path: Path) -> bool:
     )
 
 
-def rust_fns():
+def rust_dirs():
+    return sorted(d for d in (RUST / "crates").iterdir() if (d / "src").is_dir()) + [RUST / "third_party/tikv-client-rs"]
+
+
+def rust_fns(dirs=None):
     """(rel, line, name, claim or None, body words, module's Go home) of
     non-test fns."""
     out = []
-    dirs = sorted((RUST / "crates").iterdir()) + [RUST / "third_party/tikv-client-rs"]
-    for crate_dir in dirs:
+    for crate_dir in dirs or rust_dirs():
         src = crate_dir / "src"
         if not src.is_dir():
             continue
@@ -440,6 +445,21 @@ def resolve_claim(claim: str, go: Go):
     return cands[0] if len(set(cands)) == 1 else None
 
 
+def resolve_port(name, claim, home, go: Go):
+    """(Go id, claim, by name) of the Go function a Rust fn ports."""
+    gid = resolve_claim(claim, go) if claim else None
+    if gid is None and home is not None:
+        # The Go-name convention: a fn of a module whose Go home is a
+        # file or package ports the function there of its name.
+        kind, where = home
+        where = where[len("pkg/"):] if where.startswith("pkg/") else where
+        cands = set(go.by_home.get((kind, where, name), []))
+        if len(cands) == 1:
+            gid = next(iter(cands))
+            return gid, go.funcs[gid][2] + " (by name)", True
+    return gid, claim, False
+
+
 def client_go_dir(go_root: Path):
     m = re.search(r"github.com/tikv/client-go/v2 (\S+)", (go_root / "go.mod").read_text())
     if not m:
@@ -492,17 +512,8 @@ def main():
     spans = {}  # (rel, first line) -> last line
     for rel, line, name, claim, words, home, checks, _, last in fns:
         spans[(rel, line)] = last
-        gid = resolve_claim(claim, go) if claim else None
-        if gid is None and home is not None:
-            # The Go-name convention: a fn of a module whose Go home is a
-            # file or package ports the function there of its name.
-            kind, where = home
-            where = where[len("pkg/"):] if where.startswith("pkg/") else where
-            cands = set(go.by_home.get((kind, where, name), []))
-            if len(cands) == 1:
-                gid = next(iter(cands))
-                claim = go.funcs[gid][2] + " (by name)"
-                by_convention += 1
+        gid, claim, by_name = resolve_port(name, claim, home, go)
+        by_convention += by_name
         if gid:
             ports[gid].add(name)
             resolved.append((rel, line, name, claim, gid, words))
