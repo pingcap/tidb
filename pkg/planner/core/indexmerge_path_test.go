@@ -547,3 +547,44 @@ func TestIndexMergeRowCountBoundedByPartialPaths(t *testing.T) {
 	// With the right row count, IndexMerge is chosen without the hint.
 	tk.MustHavePlan("select *"+where, "IndexMerge")
 }
+
+// TestIndexMergeRowCountWithLargeTableStats is the case of #75052 at its original scale: 200000
+// rows, 90% of them with is_deleted = 0, and each partial path of the query is a point lookup.
+//
+// The table is empty. testdata/issue75052.json holds the statistics ANALYZE collected on a table
+// filled with the data of the issue, so the optimizer estimates as it did for the issue: before the
+// fix, the union IndexMerge was estimated to read 144000 rows, 0.8 of the 180000 rows with
+// is_deleted = 0, and lost to a table full scan of the 200000 rows.
+func TestIndexMergeRowCountWithLargeTableStats(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table orders (" +
+		"id bigint primary key, is_deleted tinyint not null, buyer_id bigint not null, seller_id bigint not null," +
+		"pad varchar(256) not null, index idx_del_buyer(is_deleted, buyer_id)," +
+		"index idx_del_seller(is_deleted, seller_id))")
+	require.NoError(t, testkit.LoadTableStats("issue75052.json", dom))
+
+	// Chosen without the hint: a table full scan of the 200000 rows before the fix.
+	query := "explain format = 'brief' select * from orders" +
+		" where is_deleted = 0 and (buyer_id = 1001 or seller_id = 1001002)"
+	rows := tk.MustQuery(query).Rows()
+	require.Contains(t, rows[0][0], "IndexMerge")
+	require.Contains(t, rows[0][4], "type: union")
+
+	var partialRows, tableRows float64
+	for _, row := range rows {
+		n, err := strconv.ParseFloat(row[1].(string), 64)
+		require.NoError(t, err)
+		switch {
+		case strings.Contains(row[0].(string), "IndexRangeScan"):
+			partialRows += n
+		case strings.Contains(row[0].(string), "TableRowIDScan"):
+			tableRows = n
+		}
+	}
+	// Each partial path reads a single row.
+	require.InDelta(t, 2.02, partialRows, 0.01)
+	// 144000 before the fix.
+	require.InDelta(t, partialRows, tableRows, 0.01)
+}
