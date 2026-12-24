@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -81,7 +82,17 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		job.SchemaState = model.StateWriteReorganization
 	case model.StateWriteReorganization:
-		tblInfo.ForeignKeys[len(tblInfo.ForeignKeys)-1].State = model.StatePublic
+		if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
+			job.MarkNonRevertible()
+			return ver, nil
+		}
+		// Other foreign keys may have been staged since this one was added.
+		fk := model.FindFKInfoByName(tblInfo.ForeignKeys, fkInfo.Name.L)
+		if fk == nil {
+			job.State = model.JobStateCancelled
+			return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkInfo.Name)
+		}
+		fk.State = model.StatePublic
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
 			return ver, errors.Trace(err)
@@ -111,16 +122,14 @@ func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 }
 
 func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
-	var fkInfo *model.FKInfo
-	for _, fk := range tblInfo.ForeignKeys {
-		if fk.Name.L == fkName.L {
-			fkInfo = fk
-			break
-		}
-	}
+	fkInfo := model.FindFKInfoByName(tblInfo.ForeignKeys, fkName.L)
 	if fkInfo == nil {
 		job.State = model.JobStateCancelled
 		return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
+	}
+	if job.MultiSchemaInfo != nil && !job.IsRollingback() && job.MultiSchemaInfo.Revertible {
+		job.MarkNonRevertible()
+		return ver, nil
 	}
 	nfks := tblInfo.ForeignKeys[:0]
 	for _, fk := range tblInfo.ForeignKeys {
@@ -500,7 +509,7 @@ func checkTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, sch
 	return referredFK, nil
 }
 
-func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
+func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner) error {
 	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
 	if len(tbInfo.ForeignKeys) == 0 && len(referredFKs) == 0 {
 		return nil
@@ -539,7 +548,12 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 		}
 	}
 	for _, referredFK := range referredFKs {
-		err := checkFn(referredFK.Cols)
+		cols := referredFK.Cols
+		if planner != nil {
+			cols = slices.Clone(cols)
+			planner.projectForeignKeyColumns(cols)
+		}
+		err := checkFn(cols)
 		if err != nil {
 			return err
 		}
@@ -552,7 +566,7 @@ func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *m
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo)
+	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, nil)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return err
