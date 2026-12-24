@@ -12,15 +12,14 @@
 # merge from upstream never conflicts on it; upstream's workflow triggers only
 # on hparser-integration and does not run here.
 #
-# "Blocking" means: make the `build` check required in the branch protection
-# of `multi-keyspace` (repository settings). The other jobs report their result
-# and never fail the run.
+# Require multi-keyspace-build for this branch. The NextGen workflow has
+# its own build job. Only the classic server build blocks a merge here.
 name: multi-keyspace
 
 on:
+  # Run on every PR so the required check also reports on non-Rust changes.
   pull_request:
     branches: [multi-keyspace]
-    paths: ["rust/**", ".github/workflows/multi-keyspace-ci.yml"]
   # Pushes to the branch (merged pull requests, the daily merge from upstream)
   # run the same checks and are the only runs that save the dependency cache.
   push:
@@ -47,6 +46,7 @@ defaults:
 
 jobs:
   build:
+    name: multi-keyspace-build
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
