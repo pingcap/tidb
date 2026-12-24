@@ -9348,6 +9348,12 @@ func TestSignal(t *testing.T) {
 		// SIGNAL is an unreserved keyword in TiDB.
 		{"create table signal (signal int)", true, "CREATE TABLE `signal` (`signal` INT)"},
 		{"select signal from signal", true, "SELECT `signal` FROM `signal`"},
+		{"create role signal", true, "CREATE ROLE `signal`@`%`"},
+		{"set role signal", true, "SET ROLE `signal`@`%`"},
+		{"grant signal to u1", true, "GRANT `signal`@`%` TO `u1`@`%`"},
+		{"grant SIGNAL on *.* to u1", true, "GRANT SIGNAL ON *.* TO `u1`@`%`"},
+		{"call signal()", true, "CALL `signal`()"},
+		{"select signal(1)", true, "SELECT SIGNAL(1)"},
 	}
 	RunTest(t, cases, false, false)
 

@@ -1029,6 +1029,12 @@ func TestSignal(t *testing.T) {
 		"Error 1644 "+strings.Repeat("é", 65)))
 	tk.MustExec("set sql_mode = default")
 
+	// TiDB keeps a latin1 string in UTF-8, so its length is not the number of bytes.
+	tk.MustExec("set @msg = convert(repeat('é', 128) using latin1)")
+	checkSignalError("signal sqlstate '45000' set message_text = @msg", mysql.ErrSignalException, "45000", strings.Repeat("é", 128))
+	tk.MustExec("set @msg = convert(repeat('é', 129) using latin1)")
+	tk.MustGetErrMsg("signal sqlstate '45000' set message_text = @msg", "[executor:1648]Data too long for condition item 'MESSAGE_TEXT'")
+
 	// Unsupported forms return an error.
 	tk.MustGetErrMsg("signal my_condition", "[executor:1319]Undefined CONDITION: my_condition")
 	tk.MustGetErrMsg("signal ``", "[executor:1319]Undefined CONDITION: ")

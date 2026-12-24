@@ -3654,6 +3654,7 @@ func (e *SimpleExec) executeSignal(stmt *ast.SignalStmt) error {
 		}
 		// Like MySQL, the length is counted in the charset of the value, so a binary
 		// string is limited to 128 bytes, but it is truncated as a utf8mb4 string.
+		// TiDB keeps the strings of all other charsets, also latin1, in UTF-8.
 		msgChars := utf8.RuneCountInString(msg)
 		if expr.GetType(evalCtx).GetCharset() == charset.CharsetBin {
 			msgChars = len(msg)

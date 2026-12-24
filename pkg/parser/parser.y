@@ -8934,6 +8934,7 @@ ProcedureCall:
 ProcedureIdentifier:
 	identifier
 |	builtinFTSMatchWord
+|	"SIGNAL"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"
@@ -9776,6 +9777,7 @@ FunctionNameConflict:
 |	"RIGHT"
 |	"ROW_COUNT"
 |	"SECOND"
+|	"SIGNAL"
 |	"TIME"
 |	"TIMESTAMP"
 |	"TRUNCATE"
@@ -12927,6 +12929,7 @@ AuthString:
 RoleNameString:
 	stringLit
 |	identifier
+|	"SIGNAL"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"
@@ -16801,6 +16804,7 @@ ExtendedPriv:
 
 ExtendedPrivName:
 	identifier
+|	"SIGNAL"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"
