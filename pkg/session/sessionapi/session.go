@@ -75,8 +75,10 @@ type Session interface {
 	SetCollation(coID int) error
 	SetSessionManager(sessmgr.Manager)
 	Close()
+	// CloseForReset releases the session while keeping the connection's memory pool.
+	CloseForReset()
 	Auth(user *auth.UserIdentity, auth, salt []byte, authConn conn.AuthConn) error
-	AuthWithoutVerification(ctx context.Context, user *auth.UserIdentity) bool
+	ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error
 	AuthPluginForUser(ctx context.Context, user *auth.UserIdentity) (string, error)
 	MatchIdentity(ctx context.Context, username, remoteHost string) (*auth.UserIdentity, error)
 	// Return the information of the txn current running
