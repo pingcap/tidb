@@ -2981,23 +2981,32 @@ func buildRawJobStats(
 
 const balanceRangeScheduler = "balance-range-scheduler"
 
-func (e *ShowExec) fetchShowDistributionJobs(ctx context.Context) error {
+// getDistributionJobs returns the distribution jobs of all keyspaces.
+func getDistributionJobs(ctx context.Context) ([]map[string]any, error) {
 	config, err := infosync.GetSchedulerConfig(ctx, balanceRangeScheduler)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	configs, ok := config.([]any)
 	if !ok {
 		// it means that no any jobs
-		return nil
+		return nil, nil
 	}
 	jobs := make([]map[string]any, 0, len(configs))
 	for _, cfg := range configs {
 		job, ok := cfg.(map[string]any)
 		if !ok {
-			return errs.ErrClientProtoUnmarshal.FastGenByArgs(cfg)
+			return nil, errs.ErrClientProtoUnmarshal.FastGenByArgs(cfg)
 		}
 		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+func (e *ShowExec) fetchShowDistributionJobs(ctx context.Context) error {
+	jobs, err := getDistributionJobs(ctx)
+	if err != nil {
+		return err
 	}
 	keyspaceID, inKeyspace := distributionKeyspaceID(e.Ctx().GetStore())
 	checker := privilege.GetPrivilegeManager(e.Ctx())
