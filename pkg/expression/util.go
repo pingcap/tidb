@@ -2465,12 +2465,16 @@ func JoinKeyCollationCompatible(eq *ScalarFunction, col *Column) bool {
 // columns that GROUP BY and PARTITION BY treat as equal, such as 'a' and 'A' under
 // utf8mb4_general_ci, the decimals 1.0 and 1.00, or 0 and -0. It is conservative: a column that can
 // have such values only qualifies when it is compared directly, and under its own collation.
-// It does not check whether expr is deterministic.
+// It does not check whether the builtin functions in expr are deterministic.
 func IsInvariantUnderEquality(expr Expression) bool {
 	switch x := expr.(type) {
 	case *Column:
 		return !equalValuesCanDiffer(x)
 	case *ScalarFunction:
+		if _, ok := x.Function.(*extensionFuncSig); ok {
+			// An extension function can return a different result for each row.
+			return false
+		}
 		for _, arg := range x.GetArgs() {
 			if col, ok := arg.(*Column); ok && equalValuesCanDiffer(col) {
 				if !preservesEquality(x, col) {

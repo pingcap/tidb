@@ -377,6 +377,12 @@ func TestCheckFuncInExpr(t *testing.T) {
 	require.True(t, CheckFuncInExpr(deferred, ast.RandomBytes))
 }
 
+func TestIsInvariantUnderEqualityExtensionFunc(t *testing.T) {
+	extensionFunc := &ScalarFunction{RetType: newIntFieldType(), Function: &extensionFuncSig{}}
+	require.False(t, IsInvariantUnderEquality(extensionFunc))
+	require.False(t, IsInvariantUnderEquality(newFunctionWithMockCtx(ast.EQ, extensionFunc, NewOne())))
+}
+
 func TestSetExprColumnInOperand(t *testing.T) {
 	col := &Column{RetType: newIntFieldType()}
 	require.True(t, SetExprColumnInOperand(col).(*Column).InOperand)
