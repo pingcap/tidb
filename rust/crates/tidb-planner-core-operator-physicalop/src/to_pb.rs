@@ -455,7 +455,7 @@ impl PhysicalTableScan {
             &self.columns,
             table.name.original(),
         )
-        .map_err(PlanError::internal)?;
+        .map_err(PlanError::from)?;
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeTableScan as i32),
             tbl_scan: Some(ts_exec),
@@ -558,7 +558,7 @@ impl PhysicalTableScan {
             &self.columns,
             table.name.original(),
         )
-        .map_err(PlanError::internal)?;
+        .map_err(PlanError::from)?;
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypePartitionTableScan as i32),
             partition_table_scan: Some(pts_exec),

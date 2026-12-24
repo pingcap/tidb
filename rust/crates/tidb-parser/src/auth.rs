@@ -244,6 +244,24 @@ fn plugin_hash(input: &[u8], plugin: &str) -> Option<[u8; 32]> {
     }
 }
 
+/// The digest of `input` written `times` times (Go's `newHash()` written in a
+/// loop).
+fn plugin_hash_repeated(input: &[u8], times: usize, plugin: &str) -> Option<[u8; 32]> {
+    if plugin == AuthCachingSha2Password {
+        let mut hasher = Sha256::new();
+        (0..times).for_each(|_| hasher.update(input));
+        Some(hasher.finalize().into())
+    } else if plugin == AuthTiDBSM3Password {
+        let mut hasher = new_sm3();
+        (0..times).for_each(|_| {
+            hasher.write(input);
+        });
+        hasher.sum(&[]).try_into().ok()
+    } else {
+        None
+    }
+}
+
 fn hash_crypt(plaintext: &[u8], salt: &[u8], iterations: i64, plugin: &str) -> Vec<u8> {
     let hash = |input: &[u8]| plugin_hash(input, plugin).expect("known auth plugin");
 
@@ -275,11 +293,8 @@ fn hash_crypt(plaintext: &[u8], salt: &[u8], iterations: i64, plugin: &str) -> V
     }
     let mut sum_a = hash(&buffer_a);
 
-    let mut buffer_dp = Vec::with_capacity(plaintext.len() * plaintext.len());
-    for _ in plaintext {
-        buffer_dp.extend_from_slice(plaintext);
-    }
-    let sum_dp = hash(&buffer_dp);
+    // Hash the repeated password without building len(plaintext)^2 bytes.
+    let sum_dp = plugin_hash_repeated(plaintext, plaintext.len(), plugin).expect("known auth plugin");
     let mut p = Vec::with_capacity(plaintext.len());
     let mut remaining = plaintext.len();
     while remaining > 0 {
@@ -591,6 +606,30 @@ mod tests {
             AuthCachingSha2Password,
         );
         assert!(check_hashing_password_bytes(&stored, password, AuthCachingSha2Password,).unwrap());
+    }
+
+    /// Go `TestHashCryptCompatibility`: digest and block boundaries, and
+    /// passwords that are bytes (NUL, UTF-8, invalid UTF-8).
+    #[test]
+    fn hash_crypt_compatibility() {
+        let cases = [
+            (0, "$A$001$01234567890123456789DNqfbUS3KF2i3eAp7mzNRoCNpPERpdYQN3rQulIHZjA", "$A$001$01234567890123456789QIhtDy6HqozOF2YkdnqZmKm/FimFA/YwhDlrZIhTh8/"),
+            (1, "$A$001$01234567890123456789mn.jPpkj5fgNLGBjhW02eOGU4FYNmuSVCJn4ZhLV6QD", "$A$001$01234567890123456789y7/yy2T1er.VDIWjHV4v2.hg1y8Trdwj63QnTaR5OJ6"),
+            (31, "$A$001$01234567890123456789IqMNZ9VR2Mr17N7dAiWB1Q2KvjaI/M2MK34R0CheMT/", "$A$001$01234567890123456789Q/b3t9dqfnq3qSkMsSIHyPaiauSh8YojAhu4sDKkpR6"),
+            (32, "$A$001$01234567890123456789H.6MH6ooQ5i/wfQExqCV86vdMMB5.aswRG6oa6oGS52", "$A$001$01234567890123456789noOsZ4CEqaBqJbWc4i3DhGF56KXtLShrQO1TKAspEE8"),
+            (33, "$A$001$01234567890123456789Hf2TH6ARa.mRB9YprCQvFcfehFH4zAhn5Jhc/TNgmhA", "$A$001$01234567890123456789yZzcfLx2tJrts8.l4kpzAoxLpwhTAh8AkA5/xMsS/36"),
+            (63, "$A$001$01234567890123456789w.7bA9.cpGMq8r.efwn6ks5nzIf3T9hwk7HOlKTiT4/", "$A$001$01234567890123456789ZALXIPD6tfilBSDbbS5xqq5tx9c.KAu8U.0Lme.DRp."),
+            (64, "$A$001$01234567890123456789VFwC5AGFuEe.noCCbST3TEzXE7/ECfBvWfaCZxXu9J4", "$A$001$01234567890123456789QTmv3U9Of1BBXmCEtuwZq21GxVbiE61mVnRQ/IZJJ/3"),
+            (65, "$A$001$01234567890123456789VNi4DnJ3GgqbOaKSOOuSW8V9G1FTHxhq7niEXF7eVwC", "$A$001$01234567890123456789LaZxsx33EfYJ0LDjEB4HPHiQvf67ww87iWlwiZu1Ft/"),
+            (255, "$A$001$01234567890123456789hH6mCDzdkKSw.M6r62/nSrr6TNv95/Iy1cpxB5flIkC", "$A$001$01234567890123456789typDgvTgD6I2CIxUz4EamttedRN6/tA4boDZRbjNME6"),
+            (256, "$A$001$01234567890123456789cTMpT04nI.0hwMsiFiBsqI.IuTmZKakq3Sese5VBOB6", "$A$001$01234567890123456789Ho0PX1frZX9DCX/vUAb7JXE4z46VYcsiDW3zhRZyocC"),
+        ];
+        for (length, sha2, sm3) in cases {
+            let password: Vec<u8> = b"\x00\xc3\xa9\xff".iter().copied().cycle().take(length).collect();
+            for (plugin, digest) in [(AuthCachingSha2Password, sha2), (AuthTiDBSM3Password, sm3)] {
+                assert!(check_hashing_password_bytes(digest.as_bytes(), &password, plugin).unwrap(), "{plugin}/{length}");
+            }
+        }
     }
 
     #[test]

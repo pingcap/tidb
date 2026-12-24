@@ -121,7 +121,7 @@ pub fn set_pb_columns_default_value(
     pb_columns: &mut [tipb::ColumnInfo],
     columns: &[GoShared<ColumnInfo>],
     table_name: &str,
-) -> Result<(), String> {
+) -> Result<(), tidb_terror::MysqlError> {
     for (i, c) in columns.iter().enumerate() {
         let c = c.read();
         // For virtual columns, we set their default values to NULL so that TiKV will return NULL properly,
@@ -133,7 +133,7 @@ pub fn set_pb_columns_default_value(
             continue;
         }
 
-        let mut d = crate::origin_default::origin_default(&c, table_name).map_err(|err| err.to_string())?;
+        let mut d = crate::origin_default::origin_default(&c, table_name)?;
         // Go `getColDefaultValue`: a TIMESTAMP's stored literal (neither the
         // zero datetime nor CURRENT_TIMESTAMP) is in UTC -- the system zone
         // before ColumnInfoVersion1 -- and is converted to the statement's

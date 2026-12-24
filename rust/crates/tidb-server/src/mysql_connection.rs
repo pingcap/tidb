@@ -622,6 +622,8 @@ pub enum ConnectionExit {
     /// A `KILL` / `KILL CONNECTION` ended the connection (Go closes the
     /// session's socket and the command loop stops).
     Killed,
+    /// The server is shutting down and the connection held no transaction.
+    ServerShutdown,
 }
 
 /// MySQL command opcodes observed while serving one connection.
@@ -1084,7 +1086,7 @@ fn record_connection_exit_metrics(result: &Result<ConnectionReport, MysqlConnect
                     .with_label_values(&[crate::server_metrics::disconnect::NORMAL])
                     .inc();
             }
-            ConnectionExit::PeerClosed | ConnectionExit::Killed => {
+            ConnectionExit::PeerClosed | ConnectionExit::Killed | ConnectionExit::ServerShutdown => {
                 disconnection
                     .with_label_values(&[crate::server_metrics::disconnect::BY_CLIENT_WITH_ERROR])
                     .inc();
@@ -1953,14 +1955,18 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     }
     events.emit(tidb_extension::ConnEventTp::HandshakeAccepted);
     log_connection_event(&engine, connection_id, &peer_addr.remote_addr(), "login_success");
-    // Go `SessionVars.User`: the account the connection runs as, which
-    // COM_CHANGE_USER replaces and a reset keeps.
-    let current_identity = std::cell::RefCell::new(session_context.identity.clone());
+    // Go `SessionVars.User`: the user name the connection logged in with and
+    // the account it runs as, which COM_CHANGE_USER replaces and a reset
+    // matches again.
+    let current_user = std::cell::RefCell::new((response_user.clone(), session_context.identity.clone()));
     let reset_session = |engine: &mut F::Session| -> Result<(), SqlQueryError> {
         let database = engine.current_database().to_owned();
         let mut context = session_context.clone();
-        let user = current_identity.borrow().username().to_owned();
-        context.identity = current_identity.borrow().clone();
+        let (user, identity) = current_user.borrow().clone();
+        let identity = users
+            .match_again(&identity, &user, &session_context.peer_addr.host())
+            .ok_or_else(|| SqlQueryError::unknown("Could not reset connection"))?;
+        context.identity = identity.clone();
         // A multi-keyspace keyspace registers the session as the login did,
         // under the identity the connection was greeted with (design §6.6).
         let mut replacement = match &admission {
@@ -1987,6 +1993,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         // an error it goes on with the old one.
         engine.close_for_reset();
         *engine = replacement;
+        current_user.borrow_mut().1 = identity;
         Ok(())
     };
 
@@ -2131,7 +2138,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         };
         engine.close_for_reset();
         *engine = replacement;
-        *current_identity.borrow_mut() = identity;
+        *current_user.borrow_mut() = (new_user.clone(), identity);
         *cc_auth_plugin.borrow_mut() = auth_plugin;
         events.info.connection_info = info;
         // Go `handleCommonConnectionReset`.
@@ -2552,6 +2559,122 @@ fn connection_panic_message(payload: Box<dyn std::any::Any + Send>, connection_i
     message
 }
 
+/// Go `preprocessLoadDataLocal`'s reader builder: each [`Self::build`] has the
+/// connection's file goroutine request the file and pipe its packets here.
+struct ConnectionFileBuilder {
+    requests: tidb_goruntime::chan::Sender<FileRequest>,
+}
+
+struct FileRequest {
+    path: String,
+    packets: tidb_goruntime::chan::Sender<std::io::Result<Vec<u8>>>,
+}
+
+impl tidb_executor::load_data::LoadDataReaderBuilder for ConnectionFileBuilder {
+    fn build(&self, filepath: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        // Go `io.Pipe`: a packet is read from the client once the statement
+        // took the one before it.
+        let (packets, received) = tidb_goruntime::chan::bounded(0);
+        self.requests
+            .send(FileRequest { path: filepath.to_owned(), packets })
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(Box::new(ConnectionFileReader { received, packet: std::io::Cursor::new(Vec::new()) }))
+    }
+}
+
+/// The reading end of one file's pipe.
+struct ConnectionFileReader {
+    received: tidb_goruntime::chan::Receiver<std::io::Result<Vec<u8>>>,
+    packet: std::io::Cursor<Vec<u8>>,
+}
+
+impl std::io::Read for ConnectionFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.packet.position() >= self.packet.get_ref().len() as u64 {
+            match self.received.recv() {
+                Ok(packet) => self.packet = std::io::Cursor::new(packet?),
+                // Go `PipeWriter.Close`: the end of the file.
+                Err(_) => return Ok(0),
+            }
+        }
+        self.packet.read(buf)
+    }
+}
+
+/// Runs the statement that parked a client-local file request, serving the
+/// file it reads from the connection (Go `preprocessLoadDataLocal` and
+/// `postprocessLoadDataLocal`). Answers the statement's result and the
+/// sequence of the reply's next packet.
+#[allow(clippy::type_complexity)]
+fn finish_local_infile_over_connection<S: QuerySession>(
+    engine: &mut S,
+    reader: &mut PacketIo,
+    output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
+    mut sequence: u8,
+) -> Result<(Result<(), SqlQueryError>, u8), MysqlConnectionError> {
+    tidb_goruntime::thread::scope(|scope| {
+        let (requests, asked) = tidb_goruntime::chan::unbounded::<FileRequest>();
+        let files = scope.spawn(move || -> Result<u8, MysqlConnectionError> {
+            while let Ok(FileRequest { path, packets }) = asked.recv() {
+                sequence = send_file_from_connection(reader, output, sequence, &path, &packets)?;
+            }
+            Ok(sequence)
+        });
+        // The session only borrows the builder: this drops it, which ends
+        // the goroutine, also when the statement panics.
+        let finished = engine.finish_local_infile(Arc::new(ConnectionFileBuilder { requests }));
+        match files.join() {
+            Ok(sequence) => Ok((finished, sequence?)),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// Requests one file and pipes the client's packets into `packets`. A
+/// statement that stops reading leaves the rest to be drained, so the
+/// connection stays in step with the client.
+fn send_file_from_connection(
+    reader: &mut PacketIo,
+    output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
+    sequence: u8,
+    path: &str,
+    packets: &tidb_goruntime::chan::Sender<std::io::Result<Vec<u8>>>,
+) -> Result<u8, MysqlConnectionError> {
+    let mut request = Vec::with_capacity(path.len() + 1);
+    request.push(0xfb);
+    request.extend_from_slice(path.as_bytes());
+    write_payload(output, sequence, &request)?;
+    if let Some(compressed_sequence) = output.compressed_sequence() {
+        reader.set_compressed_sequence(compressed_sequence);
+    }
+    reader.set_sequence(sequence.wrapping_add(1));
+    let mut wanted = true;
+    loop {
+        let packet = match reader.read_packet() {
+            Ok(packet) => packet,
+            Err(error) => {
+                // The statement must not take a cut file for a whole one.
+                let _ = packets.send(Err(std::io::Error::other(error.to_string())));
+                return Err(error.into());
+            }
+        };
+        if packet.is_empty() {
+            break;
+        }
+        wanted = wanted && packets.send(Ok(packet)).is_ok();
+    }
+    if let Some(compressed_sequence) = reader.compressed_sequence() {
+        output.set_compressed_sequence(compressed_sequence);
+    }
+    output.set_sequence(reader.sequence());
+    Ok(reader.sequence())
+}
+
+/// Go `SessionVars.InTxn`.
+fn session_in_txn<S: QuerySession>(engine: &S) -> bool {
+    engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0
+}
+
 fn run_connection_commands<S: QuerySession>(
     connection: &mut CommandConnection<S>,
     context: CommandContext<'_, S>,
@@ -2562,8 +2685,9 @@ fn run_connection_commands<S: QuerySession>(
         reader,
         output,
         close,
-        client_registration: _,
+        client_registration,
     } = connection;
+    let client_registration = client_registration.as_ref();
     let CommandContext {
         connection_id,
         commands,
@@ -2610,6 +2734,21 @@ fn run_connection_commands<S: QuerySession>(
         // and its response share an envelope sequence, but the next command
         // starts a new exchange, not a continuation of the previous response.
         reader.set_compressed_sequence(0);
+        let in_txn = session_in_txn(engine);
+        let server_closed = ConnectionReport {
+            connection_id,
+            queries,
+            commands: *commands,
+            exit: ConnectionExit::ServerShutdown,
+        };
+        if let Some(registration) = client_registration {
+            // Go `clientConn.Run`: close connection between txn when we are
+            // going to shutdown server.
+            if !in_txn && registration.in_shutdown_mode() {
+                return Ok(server_closed);
+            }
+            registration.begin_reading(in_txn);
+        }
         // The previous response is flushed: what its statement evicted is
         // released while the client reads it.
         engine.release_deferred_drops();
@@ -2675,6 +2814,13 @@ fn run_connection_commands<S: QuerySession>(
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some(registration) = client_registration {
+            registration.begin_dispatch();
+            // A statement of the open transaction still runs; `BEGIN` does not.
+            if !in_txn && registration.in_shutdown_mode() {
+                return Ok(server_closed);
+            }
+        }
         output.set_sequence(reader.sequence());
         if let Some(sequence) = reader.compressed_sequence() {
             output.set_compressed_sequence(sequence);
@@ -2705,8 +2851,6 @@ fn run_connection_commands<S: QuerySession>(
                     tidb_metrics::server::CONN_IDLE_DURATION.with_label_values(&["1"])
                 });
             let idle = last_active.elapsed().as_secs_f64();
-            let in_txn =
-                engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0;
             if in_txn {
                 IDLE_IN_TXN.observe(idle);
             } else {
@@ -2760,6 +2904,7 @@ fn run_connection_commands<S: QuerySession>(
                 queries: &mut queries,
                 command_metrics: &mut command_metrics,
                 pending_extension: &mut pending_extension,
+                client_registration,
             };
             match command {
                 Command::StmtExecute(bytes) => dispatch_ctx.handle_stmt_execute(bytes),
@@ -2840,6 +2985,7 @@ struct CommandDispatchState<'a, 'b, S: QuerySession> {
     queries: &'a mut u64,
     command_metrics: &'a mut crate::query_metrics::CommandMetrics,
     pending_extension: &'a mut PendingExtensionEvent,
+    client_registration: Option<&'a crate::sql_node::ActiveSocketRegistration>,
 }
 
 impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
@@ -3077,7 +3223,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                         aborted = true;
                                         break 'statements;
                                     }
-                                    if let Some(path) = engine.take_local_infile_request() {
+                                    if engine.take_local_infile_request().is_some() {
                                         if capabilities & CLIENT_LOCAL_FILES == 0 {
                                             let StmtRetry::Answer(error) = stmt_retry_after_error(
                                                 engine,
@@ -3109,32 +3255,10 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                             aborted = true;
                                             break 'statements;
                                         }
-                                        let mut request = Vec::with_capacity(path.len() + 1);
-                                        request.push(0xfb);
-                                        request.extend_from_slice(path.as_bytes());
-                                        write_payload(output, sequence, &request)?;
-                                        if let Some(compressed_sequence) =
-                                            output.compressed_sequence()
-                                        {
-                                            reader.set_compressed_sequence(compressed_sequence);
-                                        }
-                                        reader.set_sequence(sequence.wrapping_add(1));
-                                        let mut data = Vec::new();
-                                        loop {
-                                            let packet = reader.read_packet()?;
-                                            if packet.is_empty() {
-                                                break;
-                                            }
-                                            data.extend_from_slice(&packet);
-                                        }
-                                        if let Some(compressed_sequence) =
-                                            reader.compressed_sequence()
-                                        {
-                                            output.set_compressed_sequence(compressed_sequence);
-                                        }
-                                        sequence = reader.sequence();
-                                        output.set_sequence(sequence);
-                                        if let Err(error) = engine.finish_local_infile(&data) {
+                                        let finished;
+                                        (finished, sequence) =
+                                            finish_local_infile_over_connection(engine, reader, output, sequence)?;
+                                        if let Err(error) = finished {
                                             let StmtRetry::Answer(error) =
                                                 stmt_retry_after_error(engine, error, false, retried)
                                             else {
@@ -3212,12 +3336,15 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 *queries += 1;
                                 drop(result);
                             }
-                            Err(error) if !error.bytes_escaped => {
+                            Err(error) => {
                                 drop(result);
+                                // An error after rows reached the client is
+                                // still answered (Go `clientConn.Run`), in
+                                // place of the final EOF, but never retried.
                                 let error = match stmt_retry_after_error(
                                     engine,
                                     SqlQueryError::from(error.cause),
-                                    error.retryable,
+                                    error.retryable && !error.bytes_escaped,
                                     retried,
                                 ) {
                                     StmtRetry::Retry => {
@@ -3254,27 +3381,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 record_client_warnings(&*output, &*engine);
                                 aborted = true;
                                 break 'statements;
-                            }
-                            Err(error) => {
-                                drop(result);
-                                // Rows already reached the client: the
-                                // failure is classified, never retried.
-                                let StmtRetry::Answer(error) =
-                                    stmt_retry_after_error(engine, SqlQueryError::from(error.cause), false, retried)
-                                else {
-                                    unreachable!("an unsafe attempt is never re-run");
-                                };
-                                end_stmt_retry(engine, &mut was_retrying);
-                                    *pending_extension = None;
-                                    engine.on_extension_stmt_end(
-                                        true,
-                                        sql,
-                                        Some(&stmt),
-                                        None,
-                                        Some(&error.message),
-                                    );
-                                engine.finish_execute_stmt(query_started.elapsed());
-                                return Err(MysqlConnectionError::PartialResult(error.message));
                             }
                         }
                         break 'attempt;
@@ -3478,6 +3584,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // re-run may answer instead (Go `stmtRetrySafe`; a
                     // cursor or a written row makes the attempt unsafe).
                     let mut unanswered: Option<(SqlQueryError, bool, bool)> = None;
+                    let mut answer_sequence = 1;
                     // Go's read-only cursor: the execute materializes the
                     // rows, holds them on the statement, and answers with
                     // only the column definitions plus an EOF whose
@@ -3611,12 +3718,9 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         }
                     } else {
                     let mut write_outcome = None;
-                    // A failure after rows reached the client, classified
-                    // once the session is free.
-                    let mut partial = None;
                     match engine.execute_general(general, &values) {
                         Ok(GeneralExecuteOutcome::Rows(mut result)) => {
-                            let write_result = {
+                            let (write_result, next_sequence) = {
                                 let statement_options = framing.result_set_with_output(
                                     result.wire_status(),
                                     result.warning_count(),
@@ -3626,22 +3730,30 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     result_encoder,
                                 );
                                 let mut sink = TcpResultSetSink::new(output, 1);
-                                write_connection_binary_result_set_to_sink(
+                                let written = write_connection_binary_result_set_to_sink(
                                     result.source(),
                                     &mut sink,
                                     statement_options,
                                     RESULT_BATCH_SIZE,
-                                )
+                                );
+                                (written, sink.next_sequence())
                             };
                             match write_result {
                                 Ok(_) => {
                                     *queries += 1;
                                     commands.stmt_execute_successes += 1;
                                 }
-                                Err(error) if !error.bytes_escaped => {
-                                    unanswered = Some((SqlQueryError::from(error.cause), false, error.retryable));
+                                // An error after rows reached the client
+                                // is answered in place of the final EOF,
+                                // but never retried.
+                                Err(error) => {
+                                    answer_sequence = next_sequence;
+                                    unanswered = Some((
+                                        SqlQueryError::from(error.cause),
+                                        false,
+                                        error.retryable && !error.bytes_escaped,
+                                    ));
                                 }
-                                Err(error) => partial = Some(SqlQueryError::from(error.cause)),
                             }
                         }
                         // Answered after the match: see the cursor arm
@@ -3651,15 +3763,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             write_outcome = Some(outcome);
                         }
                         Err(error) => unanswered = Some((error, true, true)),
-                    }
-                    if let Some(error) = partial {
-                        // Rows already reached the client: the failure is
-                        // classified, never retried.
-                        let StmtRetry::Answer(error) = stmt_retry_after_error(engine, error, false, retried) else {
-                            unreachable!("an unsafe attempt is never re-run");
-                        };
-                        end_stmt_retry(engine, &mut was_retrying);
-                        return Err(MysqlConnectionError::PartialResult(error.message));
                     }
                     if let Some(outcome) = write_outcome {
                         let info = engine.statement_info();
@@ -3698,7 +3801,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         } else {
                             write_error(
                                 output,
-                                1,
+                                answer_sequence,
                                 error.code,
                                 error.state,
                                 error.message,
@@ -3832,12 +3935,16 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     )?;
                     record_client_warnings(&*output, &*engine);
                 }
-                Command::Ping => write_ok(
-                    output,
-                    1,
-                    &*engine,
-                    protocol_41,
-                )?,
+                Command::Ping => {
+                    if self.client_registration.is_some_and(crate::sql_node::ActiveSocketRegistration::is_shutting_down) {
+                        let error = tidb_terror::MysqlError::from_terror(
+                            &tidb_server_err::servererr_errors::ERR_SERVER_SHUTDOWN.gen_with_stack_by_args(&[]),
+                        );
+                        write_query_error(output, &error.into(), protocol_41)?;
+                    } else {
+                        write_ok(output, 1, &*engine, protocol_41)?;
+                    }
+                }
 
                 Command::StmtPrepare(bytes) => {
                     commands.stmt_prepare_commands += 1;

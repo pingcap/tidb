@@ -112,3 +112,90 @@ pub(super) fn fields(tk: &mut Session, sql: &str) -> Vec<tidb_executor::adapter:
 pub(super) fn field_names(tk: &mut Session, sql: &str) -> Vec<String> {
     fields(tk, sql).into_iter().map(|field| field.name.to_string()).collect()
 }
+
+/// One statement's answer in the form of Go's recorded ones: the rows
+/// (columns joined by `|`, rows by `;`), or `ERR code message`.
+pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
+    let failed = |code: u16, message: String| format!("ERR {code} {message}");
+    let mut result = match tk.node_conn().execute(sql) {
+        Ok(result) => result,
+        Err(error) => return failed(error.code, error.message),
+    };
+    let source = result.source();
+    let mut rows = Vec::new();
+    loop {
+        match source.next_batch(64) {
+            Ok(batch) if batch.is_empty() => break,
+            Ok(batch) => rows.extend(batch),
+            Err(error) => {
+                let _ = source.close();
+                return failed(error.code, error.message);
+            }
+        }
+    }
+    if let Err(error) = source.finish().and_then(|()| source.close()) {
+        return failed(error.code, error.message);
+    }
+    let rows: Vec<String> = displayed(rows).into_iter().map(|row| row.join("|")).collect();
+    rows.join(";").replace('\n', "\\n")
+}
+
+/// `text` with the digits after each `ts: ` replaced by `N`.
+fn mask_timestamps(text: &str) -> String {
+    let mut parts = text.split("ts: ");
+    let mut masked = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        masked.push_str("ts: N");
+        masked.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+    }
+    masked
+}
+
+/// Replays the section `## name` of `recorded`, statements each followed by
+/// Go's `=> RS rows` or `=> ERR code message`; one without an answer line
+/// succeeds. A `=> NEXTGEN ` line gives the answer of Go's NextGen build where
+/// it is another one. Timestamps in an error's text are not compared.
+pub(super) fn replay_go_answers(recorded: &str, name: &str) {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 910);
+    let mut lines = recorded.lines().skip_while(|line| line.strip_prefix("## ") != Some(name)).skip(1).peekable();
+    assert!(lines.peek().is_some(), "no section {name}");
+    let mut differences = Vec::new();
+    while let Some(sql) = lines.next_if(|line| !line.starts_with("## ")) {
+        let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
+        if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
+            if tidb_config_kerneltype::is_next_gen() {
+                expected = Some(next_gen.replacen("NEXTGEN ", "", 1));
+            }
+        }
+        let expected = expected.as_deref();
+        let got = mask_timestamps(&answer(&mut tk, sql));
+        let same = match expected {
+            Some(expected) if expected.starts_with("=> RS ") => {
+                // The recorder sorts the rows.
+                let rows = |text: &str| {
+                    let mut rows: Vec<String> = text.split(';').map(str::to_owned).collect();
+                    rows.sort_unstable();
+                    rows
+                };
+                rows(&expected["=> RS ".len()..]) == rows(&got)
+            }
+            Some(expected) => expected[3..] == got,
+            None => !got.starts_with("ERR "),
+        };
+        if !same {
+            differences.push(format!("{sql}\n    go:   {}\n    rust: {got}", expected.map_or("OK", |expected| &expected[3..])));
+        }
+    }
+    assert!(differences.is_empty(), "{name}: {} differences\n{}", differences.len(), differences.join("\n"));
+}
+
+/// One test for each named section of a file of Go's recorded answers.
+macro_rules! go_answers {
+    ($file:literal: $($(#[$doc:meta])* $name:ident,)*) => {
+        $($(#[$doc])* #[test] fn $name() {
+            super::sql_kit::replay_go_answers(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/", $file)), stringify!($name));
+        })*
+    };
+}
+pub(super) use go_answers;

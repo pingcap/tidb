@@ -276,8 +276,8 @@ pub fn to_binary(value: &Datum, arg_charset: &str) -> Result<Datum, EvalError> {
     let (encoded, error) = find_encoding(arg_charset)
         .transform_owned(bytes, TransformOp::ENCODE)
         .into_parts();
-    if error.is_some() {
-        return Err(EvalError::Unsupported("invalid character string"));
+    if let Some(error) = error {
+        return Err(EvalError::Conversion(error.to_terror()));
     }
     Ok(Datum::new_bytes_datum(encoded))
 }
@@ -289,16 +289,22 @@ const MAX_BYTES_TO_SHOW: usize = 6;
 /// Go `builtinInternalFromBinarySig`: encoded bytes in, UTF-8 out. An
 /// undecodable value is `ErrCannotConvertString`; the `from_binary` an
 /// explicit CAST builds downgrades it to a warning and answers NULL under a
-/// strict sql_mode, or the transform's replaced text otherwise.
-pub fn from_binary(
+/// strict sql_mode. Otherwise `evalString` answers what the transform decoded
+/// and `vecEvalString` the bytes it was given.
+pub(crate) fn from_binary(
+    function: &ScalarFunction,
     value: &Datum,
-    target_charset: &str,
-    cannot_convert_string_as_warning: bool,
+    vectorized: bool,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
-    let bytes = crate::arg_eval_type::eval_string(value)?.unwrap_or_default();
+    let Some(bytes) = crate::arg_eval_type::eval_string_bytes(value)? else {
+        return Ok(Datum::Null);
+    };
+    let target_charset = function
+        .get_static_type()
+        .map_or("binary", FieldType::charset_name);
     let (decoded, error) = find_encoding(target_charset)
-        .transform(&bytes, TransformOp::DECODE)
+        .transform(bytes, TransformOp::DECODE)
         .into_parts();
     // The decoded UTF-8 is text in the target charset, not binary: a later
     // conversion to that charset (the ranger's point conversion) must not
@@ -311,7 +317,7 @@ pub fn from_binary(
         tidb_errno::errname::ErrCannotConvertString.raw,
         &[
             tidb_mysql::errors::FormatArg::from(fmt_non_ascii_printable_char_to_hex(
-                &bytes,
+                bytes,
                 MAX_BYTES_TO_SHOW,
                 false,
             )),
@@ -319,14 +325,17 @@ pub fn from_binary(
             tidb_mysql::errors::FormatArg::from(target_charset),
         ],
     );
-    if !cannot_convert_string_as_warning {
+    if !function.extra.get().is_some_and(|e| e.cannot_convert_string_as_warning) {
         return Err(EvalError::Conversion(error));
     }
     ctx.append_error_warning(&error.to_sql_error());
     if ctx.strict_sql_mode() {
         return Ok(Datum::Null);
     }
-    Ok(retag(decoded, target_charset))
+    Ok(retag(
+        if vectorized { bytes.to_vec() } else { decoded },
+        target_charset,
+    ))
 }
 
 /// Go `util.FmtNonASCIIPrintableCharToHex`: printable ASCII as itself,

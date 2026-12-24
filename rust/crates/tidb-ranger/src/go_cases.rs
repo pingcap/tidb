@@ -2076,7 +2076,7 @@ fn shard_index_func_suites_match_go() {
     ];
     for (input, want) in cases {
         let rewritten =
-            add_expr4_eq_and_in_condition(std::slice::from_ref(*input), &shard_cols, true)
+            add_expr4_eq_and_in_condition(&tidb_exprctx::NoColumns, std::slice::from_ref(*input), &shard_cols, true)
                 .expect("rewrites");
         assert_eq!(&stringify_conds(&rewritten, &column_name), want);
     }

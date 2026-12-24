@@ -38,7 +38,7 @@ use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_infoschema::TableEntry;
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_physicalop::FkTriggerNode;
-use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCatalog};
+use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCatalog, parent_action, parent_change, touches};
 
 pub use tidb_planner_core_operator_physicalop::fk_plan::FkPlanSpec;
 
@@ -53,7 +53,7 @@ impl ForeignKeyCatalog for CatalogForeignKeys<'_> {
         let Some(TableEntry::Kv(table)) = self.0.get_in(database, table) else {
             return None;
         };
-        Some(table.meta())
+        (!self.0.gone_foreign_key_tables().contains(&table.table_id())).then(|| table.meta())
     }
 
     fn referring(
@@ -97,17 +97,10 @@ impl ForeignKeyCatalog for CatalogForeignKeys<'_> {
     }
 }
 
-/// Select constraints once, following Go's BuildOn{Insert,Update,Delete}FKTriggers.
-pub fn build_fk_triggers(
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &StmtContext,
-    operator: &str,
-    spec: &FkPlanSpec,
-    plan_ids: &PlanIdAllocator,
-) -> Result<Vec<FkTriggerNode>, DriverError> {
-    // The updated columns are those of Go's write lists: the SET (or ON
-    // DUPLICATE) assignments plus the generated assignments the planner
-    // appends to them (`Update.OrderedList`, `Insert.OnDuplicate`).
+/// `spec` with the updated columns of Go's write lists: the SET (or ON
+/// DUPLICATE) assignments plus the generated assignments the planner appends
+/// to them (`Update.OrderedList`, `Insert.OnDuplicate`).
+fn with_generated_columns(catalog: &SessionExtendedInfoSchema, spec: &FkPlanSpec) -> FkPlanSpec {
     let mut spec = spec.clone();
     if let Some(TableEntry::Kv(table)) = catalog.get_in(&spec.database, &spec.table) {
         let columns: Vec<_> = table
@@ -129,6 +122,18 @@ pub fn build_fk_triggers(
             spec.on_duplicate_cols.extend(generated);
         }
     }
+    spec
+}
+
+/// Select constraints once, following Go's BuildOn{Insert,Update,Delete}FKTriggers.
+pub fn build_fk_triggers(
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &StmtContext,
+    operator: &str,
+    spec: &FkPlanSpec,
+    plan_ids: &PlanIdAllocator,
+) -> Result<Vec<FkTriggerNode>, DriverError> {
+    let spec = with_generated_columns(catalog, spec);
     tidb_planner_core_operator_physicalop::fk_plan::build_fk_triggers(
         &CatalogForeignKeys(catalog, ctx),
         ctx.foreign_key_checks(),
@@ -1490,11 +1495,17 @@ pub fn referring(
             ) else {
                 continue;
             };
+            if catalog.gone_foreign_key_tables().contains(&child.table_id()) {
+                continue;
+            }
             if let Some(fk) = child.read_meta().foreign_keys.iter_deref().find(|fk| {
                 let fk = fk.read();
+                // Go `fkMatchesReferredParent`: the child may be a newer
+                // definition than the index that found it.
                 fk.name.lowercase() == referred.child_fk_name.lowercase()
-                    && fk.state == tidb_model::SchemaState::PUBLIC
                     && fk.version >= tidb_model::table::FK_VERSION1
+                    && fk.ref_schema.original().go_lower_eq(database)
+                    && fk.ref_table.original().go_lower_eq(table)
             }) {
                 found.push((
                     referred.child_schema.lowercase().to_owned(),
@@ -1510,10 +1521,12 @@ pub fn referring(
         let TableEntry::Kv(child) = entry else {
             continue;
         };
+        if catalog.gone_foreign_key_tables().contains(&child.table_id()) {
+            continue;
+        }
         for foreign_key in child.read_meta().foreign_keys.iter_deref() {
             let key = foreign_key.read();
-            if key.state == tidb_model::SchemaState::PUBLIC
-                && key.version >= tidb_model::table::FK_VERSION1
+            if key.version >= tidb_model::table::FK_VERSION1
                 && key.ref_schema.original().go_lower_eq(database)
                 && key.ref_table.original().go_lower_eq(table)
             {
@@ -1530,6 +1543,181 @@ pub fn referring(
     found
         .into_iter()
         .map(|(database, table, key)| (database, table.to_owned(), key))
+        .collect()
+}
+
+/// One write of a table, as the foreign keys see it: the operator
+/// [`build_fk_triggers`] takes and its target.
+pub type FkWrite = (&'static str, FkPlanSpec);
+
+/// The tables `statement` writes, resolved from its names alone: the
+/// foreign-key tables they touch are refreshed before the statement is
+/// planned.
+#[must_use]
+pub fn fk_writes(
+    statement: &tidb_ast::DmlStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+) -> Vec<FkWrite> {
+    match statement {
+        tidb_ast::DmlStmt::Insert(insert) => tidb_infoschema::split_table_path(&insert.table, current_db)
+            .map(|(database, table)| {
+                ("Insert", FkPlanSpec {
+                    database: database.to_owned(),
+                    table: table.to_owned(),
+                    updated_cols: Vec::new(),
+                    replace: insert.replace,
+                    on_duplicate_cols: insert
+                        .on_duplicate
+                        .iter()
+                        .filter_map(|assignment| assignment.col.last().map(|name| name.to_string()))
+                        .collect(),
+                })
+            })
+            .into_iter()
+            .collect(),
+        tidb_ast::DmlStmt::Update(update) => match &update.kind {
+            tidb_ast::UpdateKind::Single(_) => build_tbl_2_update_columns(update, current_db)
+                .map(|spec| ("Update", spec))
+                .into_iter()
+                .collect(),
+            tidb_ast::UpdateKind::Multi { from, .. } => {
+                let sources = joined_tables(from, current_db);
+                let mut writes: Vec<FkWrite> = Vec::new();
+                for assignment in &update.assignments {
+                    let Some((column, qualifier)) = assignment.col.split_last() else {
+                        continue;
+                    };
+                    for source in sources.iter().filter(|source| source.is_named(qualifier)) {
+                        let Some(TableEntry::Kv(table)) = catalog.get_in(source.database, source.table) else {
+                            continue;
+                        };
+                        if table.read_meta().cols().iter_deref().any(|own| own.read().name.lowercase().go_lower_eq(column)) {
+                            writes.push(("Update", FkPlanSpec {
+                                updated_cols: vec![column.to_string()],
+                                ..source.spec()
+                            }));
+                        }
+                    }
+                }
+                writes
+            }
+        },
+        tidb_ast::DmlStmt::Delete(delete) => match &delete.kind {
+            tidb_ast::DeleteKind::Single(_) => fk_spec_for_delete(delete, current_db)
+                .map(|spec| ("Delete", spec))
+                .into_iter()
+                .collect(),
+            tidb_ast::DeleteKind::Multi { targets, from, .. } => joined_tables(from, current_db)
+                .iter()
+                .filter(|source| targets.iter().any(|target| source.is_named(target)))
+                .map(|source| ("Delete", source.spec()))
+                .collect(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// A stored table of a multi-table write's join.
+struct JoinedTable<'a> {
+    database: &'a str,
+    table: &'a str,
+    alias: Option<&'a str>,
+}
+
+impl JoinedTable<'_> {
+    /// Whether `qualifier` (`[]`, `[t]` or `[db, t]`) may name this table.
+    fn is_named(&self, qualifier: &[tidb_ast::Name]) -> bool {
+        match qualifier {
+            [] => true,
+            [name] => self.alias.unwrap_or(self.table).go_lower_eq(name),
+            [database, name] => self.database.go_lower_eq(database) && self.table.go_lower_eq(name),
+            _ => false,
+        }
+    }
+
+    fn spec(&self) -> FkPlanSpec {
+        FkPlanSpec {
+            database: self.database.to_owned(),
+            table: self.table.to_owned(),
+            ..FkPlanSpec::default()
+        }
+    }
+}
+
+fn joined_tables<'a>(join: &'a tidb_ast::Join, current_db: &'a str) -> Vec<JoinedTable<'a>> {
+    let mut tables = Vec::new();
+    for node in std::iter::once(&join.left).chain(&join.right) {
+        match node {
+            tidb_ast::JoinNode::Table(table) => {
+                if let Ok((database, name)) = tidb_infoschema::split_table_path(&table.name, current_db) {
+                    tables.push(JoinedTable { database, table: name, alias: table.alias.as_deref() });
+                }
+            }
+            tidb_ast::JoinNode::Join(join) => tables.extend(joined_tables(join, current_db)),
+            tidb_ast::JoinNode::Derived { .. } => {}
+        }
+    }
+    tables
+}
+
+/// The tables the foreign keys of one write read or write: the children of
+/// the rows it deletes or updates and the parents of the rows it stores.
+#[must_use]
+pub fn fk_tables(catalog: &SessionExtendedInfoSchema, (operator, spec): &FkWrite) -> Vec<(String, String)> {
+    let spec = with_generated_columns(catalog, spec);
+    let mut tables: Vec<_> = changed_children(catalog, operator, &spec)
+        .into_iter()
+        .map(|(database, table, _, _)| (database, table))
+        .collect();
+    if let Some(TableEntry::Kv(table)) = catalog.get_in(&spec.database, &spec.table) {
+        for fk in table.read_meta().foreign_keys.iter_deref() {
+            let fk = fk.read();
+            if fk.version >= tidb_model::table::FK_VERSION1
+                && (*operator == "Insert" || (*operator == "Update" && touches(&spec.updated_cols, &fk.cols.snapshot())))
+            {
+                tables.push((fk.ref_schema.lowercase().to_owned(), fk.ref_table.lowercase().to_owned()));
+            }
+        }
+    }
+    tables
+}
+
+/// The writes one write's foreign keys cascade to.
+#[must_use]
+pub fn fk_cascades(catalog: &SessionExtendedInfoSchema, (operator, spec): &FkWrite) -> Vec<FkWrite> {
+    let spec = with_generated_columns(catalog, spec);
+    changed_children(catalog, operator, &spec)
+        .into_iter()
+        .filter_map(|(database, table, fk, on_delete)| {
+            let fk = fk.read();
+            let child = FkPlanSpec { database, table, ..FkPlanSpec::default() };
+            match parent_action(&fk, on_delete) {
+                tidb_ast::ReferOptionType::Cascade if on_delete => Some(("Delete", child)),
+                tidb_ast::ReferOptionType::Cascade | tidb_ast::ReferOptionType::SetNull => Some(("Update", FkPlanSpec {
+                    updated_cols: fk.cols.snapshot().iter().map(|column| column.lowercase().to_owned()).collect(),
+                    ..child
+                })),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The foreign keys that refer to the rows a write deletes (`true`) or
+/// updates.
+fn changed_children(
+    catalog: &SessionExtendedInfoSchema,
+    operator: &str,
+    spec: &FkPlanSpec,
+) -> Vec<(String, String, tidb_model::GoShared<tidb_model::table::FKInfo>, bool)> {
+    let Some((on_delete, updated)) = parent_change(operator, spec) else {
+        return Vec::new();
+    };
+    referring(catalog, &spec.database, &spec.table)
+        .into_iter()
+        .filter(|(_, _, fk)| on_delete || touches(updated, &fk.read().ref_cols.snapshot()))
+        .map(|(database, table, fk)| (database, table, fk, on_delete))
         .collect()
 }
 

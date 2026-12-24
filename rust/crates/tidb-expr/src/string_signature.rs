@@ -74,26 +74,16 @@ pub(crate) enum StrUnits<'a> {
 }
 
 impl<'a> StrUnits<'a> {
-    /// Selects the signature for `value` and produces its unit view, or
-    /// `None` when the argument is `NULL`.
+    /// Views `value` in the units of the signature the function was built
+    /// with, or `None` when the argument is `NULL`. The function's code tells
+    /// the signature: the value cannot, since a function of binary strings
+    /// may return them without their charset.
     ///
     /// A UTF-8 signature may still meet invalid UTF-8 (a `CONCAT` of a binary
     /// tail, for one). Such bytes become one unit each, matching Go's
     /// `[]rune` conversion, which yields one `RuneError` per malformed byte
     /// rather than failing.
-    pub(crate) fn of(value: &'a Datum) -> Result<Option<Self>, EvalError> {
-        Self::of_with_signature(value, is_binary_str(value))
-    }
-
-    /// Views `value` under an explicitly chosen signature, for the functions
-    /// whose signature comes from the RESULT charset rather than from the
-    /// sliced argument alone — `insertFunctionClass.getFunction` tests
-    /// `types.IsBinaryStr(bf.tp)` after `addBinFlag`, so a binary
-    /// replacement string makes `INSERT` slice `str` by bytes too.
-    pub(crate) fn of_with_signature(
-        value: &'a Datum,
-        binary: bool,
-    ) -> Result<Option<Self>, EvalError> {
+    pub(crate) fn of(value: &'a Datum, binary: bool) -> Result<Option<Self>, EvalError> {
         let bytes = match value.as_raw_bytes() {
             Some(bytes) => Cow::Borrowed(bytes),
             None => match coerce_str_bytes(value)? {
@@ -225,8 +215,8 @@ use tidb_charset::Collation;
         let text = Datum::new_string_datum("aéb".to_string());
         assert!(is_binary_str(&binary));
         assert!(!is_binary_str(&text));
-        assert_eq!(StrUnits::of(&binary).unwrap().unwrap().len(), 4);
-        assert_eq!(StrUnits::of(&text).unwrap().unwrap().len(), 3);
+        assert_eq!(StrUnits::of(&binary, is_binary_str(&binary)).unwrap().unwrap().len(), 4);
+        assert_eq!(StrUnits::of(&text, is_binary_str(&text)).unwrap().unwrap().len(), 3);
     }
 
     #[test]
@@ -236,13 +226,13 @@ use tidb_charset::Collation;
             Collation::Binary,
         ));
         assert!(is_binary_str(&value));
-        assert_eq!(StrUnits::of(&value).unwrap().unwrap().len(), 4);
+        assert_eq!(StrUnits::of(&value, is_binary_str(&value)).unwrap().unwrap().len(), 4);
     }
 
     #[test]
     fn slicing_clamps_and_keeps_charset() {
         let text = Datum::new_string_datum("aéb".to_string());
-        let units = StrUnits::of(&text).unwrap().unwrap();
+        let units = StrUnits::of(&text, is_binary_str(&text)).unwrap().unwrap();
         assert_eq!(units.slice(1, 2), "é".as_bytes());
         assert_eq!(units.slice(2, 99), b"b");
         assert_eq!(units.slice(3, 1), b"");
@@ -252,7 +242,7 @@ use tidb_charset::Collation;
         );
 
         let binary = Datum::new_bytes_datum("aéb".as_bytes().to_vec());
-        let units = StrUnits::of(&binary).unwrap().unwrap();
+        let units = StrUnits::of(&binary, is_binary_str(&binary)).unwrap().unwrap();
         assert_eq!(units.slice(1, 3), &[0xC3, 0xA9]);
         assert_eq!(
             units.pack(units.slice(1, 3).to_vec()),
@@ -264,7 +254,7 @@ use tidb_charset::Collation;
     fn malformed_utf8_groups_one_unit_per_bad_byte() {
         // Go's `[]rune("a\xffb")` is three runes: 'a', RuneError, 'b'.
         let value = Datum::new_string_datum(vec![b'a', 0xFF, b'b']);
-        let units = StrUnits::of(&value).unwrap().unwrap();
+        let units = StrUnits::of(&value, is_binary_str(&value)).unwrap().unwrap();
         assert_eq!(units.len(), 3);
         assert_eq!(units.slice(1, 2), "\u{fffd}".as_bytes());
         assert_eq!(
@@ -282,20 +272,20 @@ use tidb_charset::Collation;
         assert!(is_binary_str(&binary_enum));
         assert!(is_binary_str(&binary_set));
         assert_eq!(
-            StrUnits::of(&binary_enum).unwrap().unwrap().slice(0, 1),
+            StrUnits::of(&binary_enum, is_binary_str(&binary_enum)).unwrap().unwrap().slice(0, 1),
             [0xff]
         );
 
         let text_enum = Datum::new_enum(MysqlEnum::new([0xff], 1), Collation::Utf8Mb4Bin);
         assert!(!is_binary_str(&text_enum));
         assert_eq!(
-            StrUnits::of(&text_enum).unwrap().unwrap().slice(0, 1),
+            StrUnits::of(&text_enum, is_binary_str(&text_enum)).unwrap().unwrap().slice(0, 1),
             "\u{fffd}".as_bytes()
         );
     }
 
     #[test]
     fn null_has_no_units() {
-        assert!(StrUnits::of(&Datum::Null).unwrap().is_none());
+        assert!(StrUnits::of(&Datum::Null, false).unwrap().is_none());
     }
 }

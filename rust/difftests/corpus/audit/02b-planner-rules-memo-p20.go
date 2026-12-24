@@ -1,0 +1,20 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+OK
+OK
+RS:
+RS:
+RS:
+ERR: 1690 BIGINT UNSIGNED value is out of range in '(Column#0 + 18446744073709551615)'
+OK
+RS:
+OK
+RS:
+OK
+RS:
+OK
+RS:
+OK
+RS:

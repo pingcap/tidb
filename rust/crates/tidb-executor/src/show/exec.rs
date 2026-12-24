@@ -347,6 +347,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         if contents.tp == tidb_ast::ShowStmtType::CreateDatabase {
             let database = &contents.db_name;
+            self.require_visible_database(database)?;
             let (reported, charset, placement, read_only) = self.with_catalog_mut(|catalog| {
                 let (reported, charset) =
                     catalog.database_definition(database).ok_or_else(|| {
@@ -790,6 +791,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             T::Index => {
                 let database = contents.db_name.clone();
                 let table_name = contents.table_name.clone().unwrap_or_default();
+                self.require_any_table_privilege(&database, &table_name, tidb_privilege::all_priv_mask())?;
                 self.with_catalog_mut(|catalog| {
                     let Some(entry) = catalog.table_in(&database, &table_name) else {
                         return Err(DriverError::from(
@@ -871,6 +873,36 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         })
     }
 
+    /// Go `ShowExec.getTable` and the check that follows it in
+    /// `fetchShowColumns` and `fetchShowIndex`: once the table resolves, the
+    /// account needs one of `mask`'s privileges on it, and is refused as a
+    /// denied SELECT on the table as stored. A missing table is left to the
+    /// caller, which reports it.
+    fn require_any_table_privilege(&self, database: &str, table_name: &str, mask: u64) -> Result<(), DriverError> {
+        let Some(stored_name) = self
+            .lock_catalog()?
+            .table_in(database, table_name)
+            .map(|entry| match entry {
+                crate::TableEntry::Kv(table) if !table.name().is_empty() => table.name().to_owned(),
+                crate::TableEntry::View(view) => view.name.clone(),
+                _ => table_name.to_owned(),
+            })
+        else {
+            return Ok(());
+        };
+        match self.privilege_context() {
+            Some((_, user, host)) if !self.has_any_scoped_privilege(database, table_name, mask) => {
+                Err(DriverError::from(tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                    "SELECT".into(),
+                    user.to_owned().into(),
+                    host.to_owned().into(),
+                    stored_name.into(),
+                ])))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Go `ShowExec.fetchShowColumns`: one row per column of the table (its
     /// hidden ones too with `extended`), the `FULL` shape with `full`, each
     /// column the extractor admits by its lowercased name.
@@ -892,37 +924,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             [db, name] => (db.clone(), name.clone()),
             _ => return Err(DriverError::unsupported("empty table name")),
         };
-        // Go `fetchShowColumns` asks for any column privilege once the table
-        // resolves, and refuses as a denied SELECT on the table as stored.
-        let stored_name = self
-            .lock_catalog()?
-            .table_in(&database, &table_name)
-            .map(|entry| match entry {
-                crate::TableEntry::Kv(table) if !table.name().is_empty() => {
-                    table.name().to_owned()
-                }
-                crate::TableEntry::View(view) => view.name.clone(),
-                _ => table_name.clone(),
-            });
-        if let (Some(stored_name), Some((_, user, host))) = (stored_name, self.privilege_context())
-        {
-            if !self.has_any_scoped_privilege(
-                &database,
-                &table_name,
-                tidb_privilege::all_column_privs_mask(),
-            ) {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
-                        &[
-                            "SELECT".into(),
-                            user.to_owned().into(),
-                            host.to_owned().into(),
-                            stored_name.into(),
-                        ],
-                    ),
-                ));
-            }
-        }
+        self.require_any_table_privilege(&database, &table_name, tidb_privilege::all_column_privs_mask())?;
         let ctx = self.statement_context(false);
         let rows = self.with_catalog_mut(|catalog| {
             let Some(entry) = catalog.table_in(&database, &table_name) else {

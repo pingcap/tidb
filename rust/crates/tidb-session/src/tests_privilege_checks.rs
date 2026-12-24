@@ -688,3 +688,333 @@ fn the_plan_privilege_check_is_reused_until_an_input_changes() {
     u1.run("set role none").unwrap();
     assert!(u1.run("select * from test.t").is_err(), "the role is no longer active");
 }
+
+fn denied(command: &str, user: &str, table: &str) -> (u16, String) {
+    (1142, format!("{command} command denied to user '{user}'@'%' for table '{table}'"))
+}
+
+/// Go `TestExchangePartitionChecksTargetTablePrivileges` (90ecf49213):
+/// EXCHANGE PARTITION replaces the data of both tables, so it needs ALTER,
+/// INSERT, CREATE and DROP on both, each in its own schema.
+#[test]
+fn exchange_partition_checks_target_table_privileges() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database exchange_src",
+        "create database exchange_dst",
+        "create table exchange_src.pt (a int primary key) partition by range (a) \
+         (partition p0 values less than (100), partition p1 values less than (200))",
+        "create table exchange_dst.nt (a int primary key)",
+        "create user exchange_low",
+        "grant alter, drop on exchange_src.* to exchange_low",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let sql = "alter table exchange_src.pt exchange partition p0 with table exchange_dst.nt";
+    let mut low = session_as(&registry, root.shared_catalog(), "exchange_low", "%");
+    for (command, table, grant) in [
+        ("CREATE", "nt", "grant create, insert on exchange_dst.* to exchange_low"),
+        ("INSERT", "pt", "grant insert, create on exchange_src.* to exchange_low"),
+        ("ALTER", "nt", "grant alter on exchange_dst.* to exchange_low"),
+        ("DROP", "nt", "grant drop on exchange_dst.* to exchange_low"),
+    ] {
+        assert_eq!(error_of(&mut low, sql), denied(command, "exchange_low", table));
+        root.run(grant).unwrap();
+    }
+    low.run(sql).unwrap();
+}
+
+/// Go `buildDDL`'s `AlterTableRenameTable`: CREATE and INSERT are checked on
+/// the new name in its own schema, and none of EXCHANGE PARTITION's further
+/// privileges are.
+#[test]
+fn alter_table_rename_checks_the_new_schema() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database rename_src",
+        "create database rename_dst",
+        "create table rename_src.t (a int)",
+        "create user rename_low",
+        "grant alter, drop, create, insert on rename_src.* to rename_low",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut low = session_as(&registry, root.shared_catalog(), "rename_low", "%");
+    let sql = "alter table rename_src.t rename to rename_dst.t2";
+    assert_eq!(error_of(&mut low, sql), denied("CREATE", "rename_low", "t2"));
+    root.run("grant create on rename_dst.* to rename_low").unwrap();
+    assert_eq!(error_of(&mut low, sql), denied("INSERT", "rename_low", "t2"));
+    root.run("grant insert on rename_dst.* to rename_low").unwrap();
+    low.run(sql).unwrap();
+    // The other way: rights in the old schema are not asked of the new one.
+    root.run("revoke create, insert on rename_src.* from rename_low").unwrap();
+    root.run("create table rename_src.t3 (a int)").unwrap();
+    low.run("alter table rename_src.t3 rename to rename_dst.t3").unwrap();
+}
+
+/// Go `TestRenameTablesChecksAllPairsPrivileges` (883ce9ac4c).
+#[test]
+fn rename_tables_checks_all_pairs_privileges() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database rename_priv_atk",
+        "create database rename_priv_vic",
+        "create user rename_low",
+        "grant all privileges on rename_priv_atk.* to rename_low",
+        "create table rename_priv_atk.pair0a (id int)",
+        "create table rename_priv_atk.pair0b (id int)",
+        "create table rename_priv_vic.secret (id int)",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut low = session_as(&registry, root.shared_catalog(), "rename_low", "%");
+    let mut tables = || {
+        ["rename_priv_atk", "rename_priv_vic"]
+            .map(|db| crate::tests_support::query_text(&mut root, &format!("show tables from {db}")).1.concat())
+    };
+    let before = [vec!["pair0a".to_owned(), "pair0b".to_owned()], vec!["secret".to_owned()]];
+    assert_eq!(
+        error_of(
+            &mut low,
+            "rename table rename_priv_atk.pair0a to rename_priv_atk.pair0a_tmp, \
+             rename_priv_vic.secret to rename_priv_atk.secret_stolen",
+        ),
+        denied("ALTER", "rename_low", "secret")
+    );
+    assert_eq!(tables(), before);
+    assert_eq!(
+        error_of(
+            &mut low,
+            "rename table rename_priv_atk.pair0a to rename_priv_atk.pair0a_tmp, \
+             rename_priv_atk.pair0b to rename_priv_vic.pair0b_tmp",
+        ),
+        denied("CREATE", "rename_low", "pair0b_tmp")
+    );
+    assert_eq!(tables(), before);
+    low.run(
+        "rename table rename_priv_atk.pair0a to rename_priv_atk.pair0a_tmp, \
+         rename_priv_atk.pair0b to rename_priv_atk.pair0b_tmp",
+    )
+    .unwrap();
+    assert_eq!(tables(), [vec!["pair0a_tmp".to_owned(), "pair0b_tmp".to_owned()], vec!["secret".to_owned()]]);
+}
+
+/// Go `checkRenameTableGrammar` (883ce9ac4c) checks the names of every pair.
+#[test]
+fn rename_tables_checks_every_pair_name() {
+    let (_registry, mut root) = setup();
+    root.run("create table test.a (id int)").unwrap();
+    root.run("create table test.b (id int)").unwrap();
+    assert_eq!(
+        error_of(&mut root, "rename table test.a to test.c, test.b to test.`d `"),
+        (1103, "Incorrect table name 'd '".to_owned())
+    );
+}
+
+/// Go `TestInsertValuesSubqueryChecksSelectPrivilege` (16d765369e).
+#[test]
+fn insert_values_subquery_checks_select_privilege() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database insert_subq_secret",
+        "create table insert_subq_secret.victim (id int primary key, secret varchar(32))",
+        "insert into insert_subq_secret.victim values (1, 'topsecret')",
+        "create database insert_subq_atk",
+        "create table insert_subq_atk.exfil (id int, v varchar(64))",
+        "create user insert_subq_low",
+        "grant select, insert, update, delete on insert_subq_atk.* to insert_subq_low",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut low = session_as(&registry, root.shared_catalog(), "insert_subq_low", "%");
+    let secret = "(select secret from insert_subq_secret.victim where id = 1)";
+    for sql in [
+        format!("insert into insert_subq_atk.exfil values (1, {secret})"),
+        format!("insert into insert_subq_atk.exfil set id = 1, v = {secret}"),
+        format!("replace into insert_subq_atk.exfil values (1, concat({secret}, ''))"),
+        format!("insert into insert_subq_atk.exfil values (1, 'a') on duplicate key update v = {secret}"),
+        "insert into insert_subq_atk.exfil select id, secret from insert_subq_secret.victim".to_owned(),
+    ] {
+        assert_eq!(error_of(&mut low, &sql), denied("SELECT", "insert_subq_low", "victim"), "{sql}");
+    }
+    root.run("grant select on insert_subq_secret.* to insert_subq_low").unwrap();
+    low.run(&format!("insert into insert_subq_atk.exfil values (2, {secret})")).unwrap();
+    assert_eq!(row_text(root.run("select v from insert_subq_atk.exfil where id = 2")), [["topsecret"]]);
+}
+
+/// Go `fetchShowIndex` and `fetchShowCreateDatabase` refuse an account
+/// without a privilege on the table or a view of the schema. A schema that
+/// does not exist is refused the same way, so its absence is not told.
+#[test]
+fn show_index_and_show_create_database_need_a_privilege() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database hidden_db",
+        "create table hidden_db.t (a int primary key, secret_name int, key idx_secret (secret_name))",
+        "create user show_low",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut low = session_as(&registry, root.shared_catalog(), "show_low", "%");
+    for sql in ["show index from hidden_db.t", "show keys from t from hidden_db"] {
+        assert_eq!(error_of(&mut low, sql), denied("SELECT", "show_low", "t"), "{sql}");
+    }
+    for database in ["hidden_db", "no_such_db"] {
+        assert_eq!(
+            error_of(&mut low, &format!("show create database {database}")),
+            (1044, format!("Access denied for user 'show_low'@'%' to database '{database}'"))
+        );
+    }
+    root.run("grant insert on hidden_db.t to show_low").unwrap();
+    assert_eq!(row_text(low.run("show index from hidden_db.t")).len(), 2);
+    assert_eq!(row_text(low.run("show create database hidden_db")).len(), 1);
+}
+
+/// Go `alterUserHasPrivilegedOptions`, whose cases are
+/// `TestAlterUserHasPrivilegedOptions`'s: a statement that sets anything
+/// besides the caller's own password needs CREATE USER, resource limits and
+/// the resource group included.
+#[test]
+fn alter_own_user_with_privileged_options_needs_create_user() {
+    let (registry, mut root) = setup();
+    root.run("create user u").unwrap();
+    root.run("create resource group rg1 ru_per_sec = 100").unwrap();
+    let mut own = session_as(&registry, root.shared_catalog(), "u", "%");
+    for option in [
+        "require ssl",
+        "require none",
+        "with max_user_connections 10",
+        "password expire",
+        "account lock",
+        "failed_login_attempts 3",
+        "password history 5",
+        "comment 'c'",
+        "attribute '{\"k\": \"v\"}'",
+        "resource group rg1",
+    ] {
+        let sql = format!("alter user u identified by 'x' {option}");
+        assert_eq!(
+            error_of(&mut own, &sql),
+            (1227, "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation".to_owned()),
+            "{sql}"
+        );
+    }
+    own.run("alter user u identified by 'x'").unwrap();
+}
+
+/// The warnings that folding a constant raises belong to the statement that
+/// folds it. A statement that only plans a body -- PREPARE, CREATE VIEW, the
+/// typing of a view's columns -- reports none of them (captured on Go), and
+/// none may reach another session: they quote the constant.
+#[test]
+fn planning_warnings_stay_out_of_other_sessions() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create table test.leak_t (s varchar(20))",
+        "insert into test.leak_t values ('1')",
+        "create view test.leak_v as select date('SECRET') y from test.leak_t",
+        "create user leak_other",
+        "grant select on test.leak_t to leak_other",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut other = session_as(&registry, root.shared_catalog(), "leak_other", "%");
+    for sql in [
+        "select column_type from information_schema.columns where table_schema = 'test' and table_name = 'leak_v'",
+        "show columns from test.leak_v",
+        "describe test.leak_v",
+        "prepare leak_p from 'select date(''SECRET''), s from test.leak_t'",
+        "prepare leak_p from 'select date(''SECRET''), nosuch from test.leak_t'",
+        "create view test.leak_v as select date('SECRET') y from test.leak_t",
+        "create or replace view test.leak_v as select date('SECRET') y from test.leak_t",
+        "create view test.leak_v2 as select date('SECRET'), nosuch from test.leak_t",
+    ] {
+        let _ = root.run(sql);
+        let own = crate::tests_support::warnings_of(&root);
+        assert!(!own.iter().any(|(_, message)| message.contains("SECRET")), "{sql}: {own:?}");
+        assert_eq!(row_text(other.run("select s from test.leak_t")), [["1"]]);
+        assert_eq!(crate::tests_support::warnings_of(&other), [], "after {sql}");
+    }
+    // The statement that evaluates the constant reports its own.
+    root.run("select date('SECRET') from test.leak_t").unwrap();
+    assert_eq!(
+        crate::tests_support::warnings_of(&root),
+        [(1292, "Incorrect datetime value: 'SECRET'".to_owned())]
+    );
+}
+
+/// Go `buildSelect` asks a locking read's privilege on every table its FROM
+/// names, a view included.
+#[test]
+fn select_for_update_through_a_view_needs_a_lock_privilege() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database lock_secret",
+        "create table lock_secret.t (a int primary key, b int)",
+        "insert into lock_secret.t values (1, 1)",
+        "create database lock_mine",
+        "create view lock_mine.vd as select * from lock_secret.t",
+        "create user lock_low",
+        "grant select on lock_mine.* to lock_low",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut low = session_as(&registry, root.shared_catalog(), "lock_low", "%");
+    low.run("select * from lock_mine.vd where a = 1").unwrap();
+    for sql in [
+        "select * from lock_mine.vd where a = 1 for update",
+        "select * from lock_mine.vd for update of vd",
+        "select * from lock_mine.vd v for update of v",
+        "select * from (select 1) x, lock_mine.vd for update",
+    ] {
+        assert_eq!(error_of(&mut low, sql), denied("SELECT with locking clause", "lock_low", "vd"), "{sql}");
+    }
+    // A right on the table below the view does not stand in for it.
+    root.run("grant update on lock_secret.* to lock_low").unwrap();
+    assert_eq!(
+        error_of(&mut low, "select * from lock_mine.vd for update"),
+        denied("SELECT with locking clause", "lock_low", "vd")
+    );
+    root.run("grant update on lock_mine.* to lock_low").unwrap();
+    low.run("select * from lock_mine.vd where a = 1 for update").unwrap();
+}
+
+/// Go `RecommendIndexExec` plans the workload and runs its own SQL as the
+/// session's user: the advisor answers nothing that user may not read, and
+/// writes nothing they may not write.
+#[test]
+fn recommend_index_checks_the_user_s_privileges() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database ria_secret",
+        "create table ria_secret.big (a int, b int)",
+        "create database ria_mine",
+        "create table ria_mine.t (a int, b int)",
+        "create user ria_v1",
+        "grant select, insert on ria_mine.* to ria_v1",
+        "create user ria_v2",
+        "grant select on ria_mine.* to ria_v2",
+        "grant select on mysql.tidb_kernel_options to ria_v2",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let run = |table: &str| format!("recommend index run for 'select a from {table} where b=1'");
+    let mut v1 = session_as(&registry, root.shared_catalog(), "ria_v1", "%");
+    let options = "execute SELECT name, value FROM mysql.tidb_kernel_options WHERE module = 'index_advisor' AND name in \
+        ('max_num_index','max_index_columns','max_num_query','timeout') failed: \
+        [planner:1142]SELECT command denied to user 'ria_v1'@'%' for table 'tidb_kernel_options'";
+    for sql in [run("ria_mine.t"), run("ria_secret.big"), run("ria_secret.nosuch"), "recommend index show option".to_owned()] {
+        assert_eq!(error_of(&mut v1, &sql), (1105, options.to_owned()), "{sql}");
+    }
+    let mut v2 = session_as(&registry, root.shared_catalog(), "ria_v2", "%");
+    for low in [&mut v1, &mut v2] {
+        let (code, message) = error_of(low, "recommend index set max_num_index=7");
+        assert_eq!(code, 1105);
+        assert!(message.contains("[planner:1142]INSERT command denied to user"), "{message}");
+    }
+    assert_eq!(row_text(root.run("select count(*) from mysql.tidb_kernel_options")), [["0"]]);
+    assert_eq!(row_text(v2.run(&run("ria_mine.t"))).len(), 1);
+    assert_eq!(error_of(&mut v2, &run("ria_secret.big")), denied("SELECT", "ria_v2", "big"));
+    assert_eq!(row_text(root.run("select count(*) from mysql.index_advisor_results")), [["0"]]);
+    root.run("recommend index set max_num_index=7").unwrap();
+}

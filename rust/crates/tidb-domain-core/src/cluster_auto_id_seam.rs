@@ -131,7 +131,12 @@ where
             .unwrap_or_default();
         let info = stored_sequence.clone();
         let counter =
-            ClusterSequenceCounter::new(Arc::new(self.opener.clone()), db_id, table.id, self.timeout);
+            ClusterSequenceCounter::new(
+                Arc::new(self.opener.clone()),
+                auto_id_schema(db_id, table),
+                table.id,
+                self.timeout,
+            );
         let def = SequenceDef {
             id: table.id,
             name: table.name.original().to_owned(),
@@ -141,6 +146,16 @@ where
         };
         sequences.insert(table.id, (table.update_ts, def.clone()));
         def
+    }
+}
+
+/// The database whose meta keys hold `table`'s counters: a table or sequence
+/// renamed into another database keeps them where they were (Go
+/// `NewSequenceAllocator` / `NewAllocatorsFromTblInfo`).
+fn auto_id_schema(db_id: i64, table: &TableInfo) -> i64 {
+    match table.auto_id_schema_id {
+        0 => db_id,
+        moved => moved,
     }
 }
 
@@ -176,6 +191,8 @@ where
         let kinds: &[AutoIdKind] = match action {
             tidb_model::ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => &[AutoIdKind::AutoRandom],
             tidb_model::ActionType::ACTION_RECOVER_TABLE
+            | tidb_model::ActionType::ACTION_REPAIR_TABLE
+            | tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION
             | tidb_model::ActionType::ACTION_RECOVER_SCHEMA => {
                 &[AutoIdKind::AutoIncrement, AutoIdKind::RowId, AutoIdKind::AutoRandom]
             }
@@ -211,11 +228,7 @@ where
     S: StoreClient,
 {
     fn allocator(&self, db_id: i64, table: &TableInfo, kind: AutoIdKind) -> TableAutoId {
-        let db_id = if table.auto_id_schema_id == 0 {
-            db_id
-        } else {
-            table.auto_id_schema_id
-        };
+        let db_id = auto_id_schema(db_id, table);
         let mut allocators = self
             .allocators
             .lock()

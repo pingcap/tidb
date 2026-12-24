@@ -299,9 +299,9 @@ pub(super) fn on_drop_index(
     let first = indexes[0].read().clone_like_go();
     let mut index_ids = Vec::new();
     for index in &indexes {
-        let removed = index.read().clone_like_go();
-        index_ids.push(removed.id);
-        remove_index_and_hidden_columns(&mut info, &removed);
+        let index_id = index.read().id;
+        index_ids.push(index_id);
+        remove_index_and_hidden_columns(&mut info, index_id);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
         panic!("panic test in cancelling add index");

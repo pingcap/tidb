@@ -23,7 +23,6 @@
 
 use super::*;
 use crate::expression::Expression;
-use crate::time_fn;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1990,7 +1989,7 @@ fn test_time_values_and_result_type() {
 }
 
 /// Go `pkg/expression/builtin_time_test.go:895 TestIsDuration` is carried by
-/// `time_fn::duration_parse::source_tests::test_is_duration` with the exact
+/// `time_fn::add_sub::duration_pattern_tests::test_is_duration` with the exact
 /// nine-row table; TestMonthName / TestDayName / TestDayOfWeek /
 /// TestDayOfYear and the shared TestDate members live in
 /// `time_fn::tests::{month_and_monthname_source_vectors,
@@ -2039,10 +2038,8 @@ fn test_day_of_month_zero_date_rows() {
 #[test]
 fn test_date_format_zero_year_x_token() {
     assert_eq!(
-        crate::time_fn::calendar::date_format(
-            &Datum::new_string_datum("0000-01-01"),
-            &Datum::new_string_datum("%x"),
-        )
+        crate::tests::eval_builtin_func("date_format", &[Datum::new_string_datum("0000-01-01"), Datum::new_string_datum("%x")], &NoColumns)
+        .unwrap()
         .unwrap(),
         Datum::new_string_datum("4294967295")
     );
@@ -2192,8 +2189,8 @@ fn test_add_time_sig_value_tables() {
             "addtime",
             FieldType::new(FieldTypeCode::VarString),
             vec![
-                const_arg_typed(left, FieldType::new(FieldTypeCode::VarString)),
-                const_arg_typed(right, FieldType::new(FieldTypeCode::VarString)),
+                const_arg_typed(left.clone(), crate::tests::kind_to_field_type(&left)),
+                const_arg_typed(right.clone(), crate::tests::kind_to_field_type(&right)),
             ],
             &local,
         )
@@ -2470,26 +2467,21 @@ fn test_add_sub_time_issue_56861_typed_tables() {
     // constant folding follows Go's row body and preserves the duration FSP.
     let duration =
         Datum::Duration(MySqlDuration::new(12, 0, 1, 341300, 6).expect("valid duration"));
-    let vector = crate::time_fn::add_sub::add_sub_time(
-        &[datetime.clone(), duration.clone()],
-        [
-            crate::time_fn::add_sub::TemporalKind::Datetime,
-            crate::time_fn::add_sub::TemporalKind::Duration,
-        ],
-        1,
-        false,
-        &NoColumns,
-    )
-    .unwrap();
-    assert_eq!(got_text(&vector), "2024-11-01 12:00:01");
-    let folded = crate::time_fn::add_sub::add_sub_time(
-        &[datetime, duration],
-        [
-            crate::time_fn::add_sub::TemporalKind::Datetime,
-            crate::time_fn::add_sub::TemporalKind::Duration,
-        ],
-        1,
-        true,
+    let duration_type = {
+        let mut field = FieldType::new(FieldTypeCode::Duration);
+        field.set_decimal(6);
+        field
+    };
+    let args = || {
+        vec![
+            const_arg_typed(datetime.clone(), FieldType::new(FieldTypeCode::Datetime)),
+            const_arg_typed(duration.clone(), duration_type.clone()),
+        ]
+    };
+    let folded = eval_scalar(
+        "addtime",
+        FieldType::new(FieldTypeCode::Unspecified),
+        args(),
         &NoColumns,
     )
     .unwrap();
@@ -2544,8 +2536,13 @@ fn test_from_unixtime_utc_fixed() {
     };
     let oracle = |text: &str| {
         got_text(
-            &time_fn::calendar::date_format(&Datum::new_string_datum(text), &Datum::new_string_datum(fmt))
-                .unwrap(),
+            &crate::tests::eval_builtin_func(
+                "date_format",
+                &[Datum::new_string_datum(text), Datum::new_string_datum(fmt)],
+                &utc,
+            )
+            .unwrap()
+            .unwrap(),
         )
     };
     assert_eq!(

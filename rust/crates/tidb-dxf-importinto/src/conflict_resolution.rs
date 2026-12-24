@@ -27,6 +27,8 @@ pub(crate) struct ConflictResolutionStepExecutor {
     pub(crate) info: FrameworkInfoSlot,
     pub(crate) task_id: i64,
     pub(crate) meta: TaskMeta,
+    /// The task's runtime, whose store Go keeps as `store`.
+    pub(crate) runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
     pub(crate) table_importer: Mutex<Option<Arc<TableImporter>>>,
     pub(crate) summary: Arc<SubtaskSummary>,
 }
@@ -54,8 +56,10 @@ pub(crate) fn conflict_collector(summary: &Arc<SubtaskSummary>) -> Arc<dyn tidb_
 }
 
 /// The store the conflict steps read and delete through.
-pub(crate) fn kv_store() -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, Error> {
-    crate::import_store()?.kv_storage().ok_or_else(|| plain("the store of this instance has no TiKV"))
+pub(crate) fn kv_store(
+    runtime: Option<&tidb_dxf_dxfutil::TaskRuntime>,
+) -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, Error> {
+    crate::task_import_store(runtime)?.kv_storage().ok_or_else(|| plain("the store of this instance has no TiKV"))
 }
 
 impl ConflictResolutionStepExecutor {
@@ -114,7 +118,7 @@ impl ConflictResolutionStepExecutor {
         let result = (|| {
             let target_idx = get_kv_group_index_info(ti, kv_group)?;
             let encoders = create_encoders(concurrency, ti)?;
-            let store = kv_store()?;
+            let store = kv_store(self.runtime.as_ref())?;
             let progress = conflict_collector(&self.summary);
             let (ctx, cancel) = Context::with_cancel(ctx);
             let (pair_rx, reader) = tidb_ingestor_globalsort::read_kv_files_async(&ctx, Arc::clone(obj_store), ci.files.clone());
@@ -182,7 +186,7 @@ pub(crate) fn create_encoders(concurrency: usize, ti: &TableImporter) -> Result<
 impl StepExecutor for ConflictResolutionStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta).map_err(step_err)?;
+        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref()).map_err(step_err)?;
         *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
         Ok(())
     }

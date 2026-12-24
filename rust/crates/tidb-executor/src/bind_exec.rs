@@ -161,8 +161,9 @@ pub trait SqlBindExec:
         // 1176, captured from real TiDB). Planning the hinted statement here
         // raises the same errors from the same catalog. A `*` schema names
         // no plannable table, and Go accepts the statement without the check
-        // (measured, switch on or off), so the wildcard form skips it.
-        if !wildcard {
+        // (measured, switch on or off), so the wildcard form skips it. So does
+        // a statement with a `?`, which has no value to plan with.
+        if !wildcard && !tidb_bindinfo::binding_plan_generation::has_param(hinted) {
             self.validate_binding_statement(hinted)?;
         }
 
@@ -235,7 +236,7 @@ pub trait SqlBindExec:
             let cross_db = binding::collect_table_names(&hinted)
                 .iter()
                 .any(|(schema, _)| schema == "*");
-            if !cross_db {
+            if !cross_db && !tidb_bindinfo::binding_plan_generation::has_param(&hinted) {
                 self.validate_binding_statement(&hinted)?;
             }
         }

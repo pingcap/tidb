@@ -415,8 +415,10 @@ impl KvTableBackfill for TableCommon {
             let mut pending = Vec::with_capacity(entries.len());
             for entry in entries {
                 if index.read().unique {
+                    // The row a key belongs to: a global index's entry names its
+                    // partition too, since partitions number rows on their own.
                     let existing = match filed.get(&entry.key) {
-                        Some(owner) => Some(owner.clone()),
+                        Some(owner) => Some((owner.clone(), physical_id)),
                         None => match store.get(&Key::from_bytes(entry.key.clone())) {
                             Ok(value) if !value.is_empty() => {
                                 if entry.distinct {
@@ -430,9 +432,9 @@ impl KvTableBackfill for TableCommon {
                                                     "index value contains no handle".to_owned(),
                                                 )
                                             })?;
-                                    Some(convert_handle(&stored))
+                                    Some((convert_handle(&stored), stored.partition_id().unwrap_or(physical_id)))
                                 } else {
-                                    Some(handle.clone())
+                                    Some((handle.clone(), physical_id))
                                 }
                             }
                             Ok(_) | Err(tidb_kv::storage::StorageError::NotFound) => None,
@@ -440,7 +442,7 @@ impl KvTableBackfill for TableCommon {
                         },
                     };
                     match existing {
-                        Some(owner) if entry.distinct && owner != *handle => {
+                        Some((owner, partition)) if entry.distinct && (owner != *handle || partition != physical_id) => {
                             return Err(KvTableError::Mysql(
                                 tidb_terror::MysqlError::from_terror(
                                     &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(
@@ -796,14 +798,15 @@ impl KvTableBackfill for TableCommon {
         let mut failure = None;
         for (key, value) in rows {
             batch.scanned += 1;
+            // Go `getRowRecord`'s `DecodeTheExistedColumnMap`.
+            let (handle, public_row) = decoder.decode_record(&key, &value).map_err(cant_decode_column)?;
             let stored = tidb_tablecodec::decode_table_row_to_map(&value, &types, Some(&zone))
-                .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
+                .map_err(|error| cant_decode_column(KvTableError::Decode(format!("{error:?}"))))?;
             // Go: "The column is already added by update or insert
             // statement, skip it."
             if stored.contains_key(&target.read().id) {
                 continue;
             }
-            let (handle, public_row) = decoder.decode_record(&key, &value)?;
             let mut old_value = public_row
                 .get(old_offset)
                 .cloned()
@@ -901,6 +904,14 @@ impl KvTableBackfill for TableCommon {
     }
 }
 
+
+/// Go `ErrCantDecodeRecord` for a row a column rewrite cannot decode.
+fn cant_decode_column(error: KvTableError) -> KvTableError {
+    KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+        &tidb_dbterror::ERR_CANT_DECODE_RECORD
+            .gen_with_stack_by_args(&["column".into(), error.into_mysql_error().error_string().into()]),
+    ))
+}
 
 /// The error a failed backfill batch reports (Go `addIndexTxnWorker`): a
 /// duplicate index name as `ErrDupKeyName`, every other row-write failure as

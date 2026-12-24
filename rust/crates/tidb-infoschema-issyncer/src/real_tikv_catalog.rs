@@ -346,7 +346,14 @@ pub struct ReloadedCatalogAt {
 /// recording the diffs' changed tables when the version moved. Go's cache
 /// hit reports `oldSchemaVersion` as 0 (`loader.go:196`), and so does an
 /// unchanged pass here.
+///
+/// The new schema is published to `cache` BEFORE the validator learns its
+/// version, as Go's loader inserts it into the info cache before `Reload`
+/// updates the validator. The other way round, a session reading `cache` in
+/// between holds a schema the validator already calls old, and its DDL
+/// answers 8028.
 pub fn note_reload(
+    cache: &crate::catalog_watch::InfoCache,
     validator: &tidb_infoschema_isvalidator::SchemaValidator,
     current_version: i64,
     at: ReloadedCatalogAt,
@@ -359,12 +366,15 @@ pub fn note_reload(
     match reloaded {
         ReloadedCatalog::Unchanged { version } => {
             validator.update(lease_grant_ts, 0, version, None);
-            crate::catalog_watch::CatalogReloadPass::UnchangedAt(lease_grant_ts)
+            cache.refresh_snapshot_ts(lease_grant_ts);
+            crate::catalog_watch::CatalogReloadPass::Unchanged
         }
         ReloadedCatalog::Cached { catalog } => {
             // Go LoadWithTS returns cacheHit=true, oldVersion=0, changes=nil.
-            validator.update(lease_grant_ts, 0, catalog.schema_meta_version(), None);
-            crate::catalog_watch::CatalogReloadPass::Diffs(catalog)
+            let version = catalog.schema_meta_version();
+            cache.upsert(catalog);
+            validator.update(lease_grant_ts, 0, version, None);
+            crate::catalog_watch::CatalogReloadPass::Diffs(version)
         }
         ReloadedCatalog::Diffs {
             catalog,
@@ -372,13 +382,10 @@ pub fn note_reload(
             previous_version,
             ..
         } => {
-            validator.update(
-                lease_grant_ts,
-                previous_version,
-                catalog.schema_meta_version(),
-                Some(&changes),
-            );
-            crate::catalog_watch::CatalogReloadPass::Diffs(catalog)
+            let version = catalog.schema_meta_version();
+            cache.upsert(catalog);
+            validator.update(lease_grant_ts, previous_version, version, Some(&changes));
+            crate::catalog_watch::CatalogReloadPass::Diffs(version)
         }
         ReloadedCatalog::Full { catalog, reason } => {
             // Go `issyncer.Syncer.Reload`'s line for a full load.
@@ -389,14 +396,11 @@ pub fn note_reload(
                 "{{\"event\":\"catalog_full_reload\",\"schema_version\":{},\"reason\":\"{reason}\"}}",
                 catalog.schema_meta_version()
             );
+            let version = catalog.schema_meta_version();
+            cache.upsert(catalog);
             validator.reset();
-            validator.update(
-                lease_grant_ts,
-                current_version,
-                catalog.schema_meta_version(),
-                None,
-            );
-            crate::catalog_watch::CatalogReloadPass::Full(catalog)
+            validator.update(lease_grant_ts, current_version, version, None);
+            crate::catalog_watch::CatalogReloadPass::Full(version)
         }
     }
 }
@@ -404,6 +408,48 @@ pub fn note_reload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `Syncer.Reload`: the loader inserts the new schema into the info
+    /// cache before `schemaValidator.Update` learns of it, so no session can
+    /// read a schema the validator already calls old.
+    #[test]
+    fn a_reload_publishes_the_schema_before_the_validator_learns_it() {
+        use std::sync::Arc;
+        use tidb_infoschema_isvalidator::Validator as _;
+        let catalog_at = |version| {
+            SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), version)
+        };
+        let validator = Arc::new(tidb_infoschema_isvalidator::SchemaValidator::new(
+            std::time::Duration::from_secs(45),
+        ));
+        validator.update(1 << 40, 0, 1, None);
+        let cache = crate::catalog_watch::InfoCache::new(catalog_at(1));
+        let at_publish = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, observed) = (Arc::clone(&at_publish), Arc::clone(&validator));
+        cache.install_publish_hook(Box::new(move |schema| {
+            let (_, answer) = observed.check(1 << 40, 1, None, true);
+            seen.lock().unwrap().push((schema.schema_meta_version(), format!("{answer:?}")));
+        }));
+        let pass = note_reload(
+            &cache,
+            &validator,
+            1,
+            ReloadedCatalogAt {
+                lease_grant_ts: 1 << 40,
+                reloaded: ReloadedCatalog::Diffs {
+                    catalog: catalog_at(2),
+                    changes: Default::default(),
+                    previous_version: 1,
+                    applied: 1,
+                },
+            },
+        );
+        assert!(matches!(pass, crate::catalog_watch::CatalogReloadPass::Diffs(2)));
+        assert_eq!(cache.get_latest().schema_meta_version(), 2);
+        // When sessions first see version 2, version 1 is still good.
+        assert_eq!(*at_publish.lock().unwrap(), [(2, "Succ".to_owned())]);
+        assert_eq!(format!("{:?}", validator.check(1 << 40, 1, None, true).1), "Fail");
+    }
 
     /// Go `GetSnapshotInfoSchema` reads the meta at the snapshot through the
     /// store driver, whose `ToTiDBErr` turns client-go's `ErrTxnAbortedByGC`

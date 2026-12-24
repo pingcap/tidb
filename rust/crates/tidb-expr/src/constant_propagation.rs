@@ -144,6 +144,58 @@ fn substitute(
     .expr
 }
 
+/// Whether two constants equated to one column can both hold. Go
+/// `tryToUpdateEQList` compares them under the column's collation; a pair it
+/// cannot compare holds nowhere.
+fn constants_agree(column: &Column, known: &Constant, constant: &Constant) -> bool {
+    let collation = column
+        .get_static_type()
+        .map_or(tidb_charset::Collation::Binary, FieldType::collation);
+    matches!(
+        known.value.compare(&constant.value, collation),
+        Ok(std::cmp::Ordering::Equal)
+    )
+}
+
+/// Go `pickNewEQConds`: the constant that replaces `column` has the column's
+/// type, so a comparison it lands in keeps its domain. The warnings of this
+/// cast are the original comparison's to give.
+fn constant_of_column_type(
+    builder: &dyn FunctionBuilder,
+    column: &Column,
+    constant: &Constant,
+) -> Constant {
+    let column_type = column.get_static_type();
+    if column_type.zip(constant.get_static_type()).is_some_and(|(left, right)| left.equal(right)) {
+        return constant.clone();
+    }
+    let context = builder.fold_context();
+    let warnings = context.warning_count();
+    let cast = builder.build_cast(
+        Expression::Constant(constant.clone()),
+        column_type.cloned(),
+        false,
+    );
+    context.truncate_warnings(warnings);
+    match cast {
+        Ok(Expression::Constant(cast)) => cast,
+        _ => constant.clone(),
+    }
+}
+
+/// Whether LIKE gives equal values of both columns the same answer. It keeps
+/// trailing spaces that a PAD SPACE equality ignores, and equal numbers need
+/// not have identical string forms.
+fn like_respects_equality(source: &Column, target: &Column) -> bool {
+    let (Some(source), Some(target)) = (source.get_static_type(), target.get_static_type()) else {
+        return false;
+    };
+    source.eval_type() == tidb_datatype::EvalType::String
+        && target.eval_type() == tidb_datatype::EvalType::String
+        && source.collation_name() == target.collation_name()
+        && matches!(source.collation_name(), "binary" | "utf8mb4_0900_bin")
+}
+
 fn propagate_constant_equalities(
     builder: &dyn FunctionBuilder,
     use_plan_cache: bool,
@@ -189,10 +241,7 @@ fn propagate_constant_equalities(
                 return skip_reason;
             }
             match known.get(&column.unique_id) {
-                Some(previous)
-                    if !Expression::Constant(previous.clone())
-                        .equal(&Expression::Constant(constant.clone())) =>
-                {
+                Some(previous) if !constants_agree(column, previous, constant) => {
                     if maybe_over_optimized_4_plan_cache(use_plan_cache, conditions) {
                         skip_reason =
                             Some("some parameters may be overwritten when constant propagation");
@@ -207,14 +256,17 @@ fn propagate_constant_equalities(
                 }
             }
         }
-        if fresh.is_empty() {
+        // Nothing new to substitute, or no condition left to substitute into.
+        if fresh.is_empty() || visited.iter().all(|visited| *visited) {
             break;
         }
-        let source_columns: Vec<Column> = fresh.iter().map(|(column, _)| column.clone()).collect();
-        let replacements: Vec<Expression> = fresh
+        let (source_columns, replacements): (Vec<Column>, Vec<Expression>) = fresh
             .into_iter()
-            .map(|(_, constant)| Expression::Constant(constant))
-            .collect();
+            .map(|(column, constant)| {
+                let constant = constant_of_column_type(builder, &column, &constant);
+                (column, Expression::Constant(constant))
+            })
+            .unzip();
         for (offset, condition) in conditions.iter_mut().enumerate() {
             if !visited.get(offset).copied().unwrap_or(false) {
                 *condition = substitute(
@@ -475,7 +527,12 @@ fn try_replace_column(
         return (false, false, condition.clone());
     };
     let name = function.func_name.lowercase();
-    if is_unfoldable_function(name) || name == "isnull" {
+    // Go `inequalFunctions`: a full-text match depends on the column's own
+    // analyzer and index.
+    if is_unfoldable_function(name) || matches!(name, "isnull" | "fts_match_word") {
+        return (false, true, condition.clone());
+    }
+    if matches!(name, "like" | "ilike") && !like_respects_equality(source, target) {
         return (false, true, condition.clone());
     }
     if null_aware && matches!(name, "ifnull" | "if" | "case" | "nulleq") {
@@ -539,10 +596,7 @@ fn pick_outer_constants(
         }
         visited[offset] = true;
         match known.get(&column.unique_id) {
-            Some(previous)
-                if !Expression::Constant(previous.clone())
-                    .equal(&Expression::Constant(constant.clone())) =>
-            {
+            Some(previous) if !constants_agree(column, previous, constant) => {
                 return Err(Some(constant.clone()));
             }
             Some(_) => {}

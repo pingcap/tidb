@@ -18,13 +18,14 @@
 //!
 //! A LOCAL load is two steps on the wire. The connection first asks
 //! [`crate::Session::preprocess_load_data_local`], which runs everything Go runs
-//! before `LoadDataExec.Open` sends the `0xfb` file request; it then hands
-//! the client's bytes to [`crate::Session::set_local_infile_data`] and runs
-//! the statement, whose dispatch arm takes them.
+//! before `LoadDataExec.Open` sends the `0xfb` file request; it then installs
+//! the builder of the file's reader
+//! ([`crate::Session::set_load_data_reader_builder`]) and runs the statement,
+//! whose dispatch arm reads the file through it.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_ast::{LoadDataOnDuplicate, LoadDataStmt, Stmt};
-use tidb_executor::load_data::LoadDataExec;
+use tidb_executor::load_data::{LoadDataExec, LoadDataReaderBuilder};
 
 use crate::{DriverError, StmtOutput};
 
@@ -86,15 +87,16 @@ impl crate::Session {
         prepared.map(|_| ())
     }
 
-    /// The client's file for the accepted LOCAL load, which the statement
-    /// reads when it runs (each attempt, if the statement is retried).
-    pub fn set_local_infile_data(&mut self, data: Vec<u8>) {
-        self.local_infile_data = Some(data);
+    /// Go `SetValue(LoadDataReaderBuilderKey, readerBuilder)`: what the
+    /// accepted LOCAL load reads its file through, each time it runs. The
+    /// connection keeps the builder; it is gone once the exchange ended.
+    pub fn set_load_data_reader_builder(&mut self, builder: std::sync::Weak<dyn LoadDataReaderBuilder>) {
+        self.load_data_reader_builder = Some(builder);
     }
 
     /// Ends the LOCAL load's file exchange once its statement finished.
     pub fn clear_local_infile(&mut self) {
-        self.local_infile_data = None;
+        self.load_data_reader_builder = None;
         self.local_infile_accepted = false;
     }
 
@@ -104,15 +106,18 @@ impl crate::Session {
         load: &LoadDataStmt,
         stmt: &Stmt,
     ) -> Result<StmtOutput, DriverError> {
-        let data = self.local_infile_data.clone();
+        let builder = self.load_data_reader_builder.as_ref().and_then(std::sync::Weak::upgrade);
         // Go `handleLoadData` refuses a LOCAL load the connection did not
         // accept before anything else runs.
-        if load.local && (!self.local_infile_accepted || data.is_none()) {
-            return Err(DriverError::from(
+        let not_allowed = || {
+            DriverError::from(
                 (&tidb_server_err::servererr_errors::ERR_NOT_ALLOWED_COMMAND).gen_with_stack(
                     "The used command is not allowed with this MySQL version".to_owned(),
                 ),
-            ));
+            )
+        };
+        if load.local && (!self.local_infile_accepted || builder.is_none()) {
+            return Err(not_allowed());
         }
         let prepared = self.prepare_load_data(load)?;
         if !load.local {
@@ -123,7 +128,7 @@ impl crate::Session {
                     load.path
                 ))));
         }
-        let data = data.unwrap_or_default();
+        let builder = builder.ok_or_else(not_allowed)?;
         let env = self.load_data_env();
         let restrictive = env.strict_sql_mode && load.on_duplicate != LoadDataOnDuplicate::Ignore;
         let ctx = self
@@ -134,7 +139,7 @@ impl crate::Session {
         let result = self.with_staged_catalog(|catalog| {
             tidb_executor::load_data::run_load_data(
                 &prepared,
-                &data,
+                &*builder,
                 catalog,
                 &current_db,
                 &ctx,

@@ -904,6 +904,7 @@ impl Session {
             let value = self.relaxed_noop_gated_value(&name, value);
             let snapshot = self.vars.snapshot_system(&name);
             let original_value = value.clone();
+            self.vars.note_set_var_hint(&name);
             match self.vars.set_system(&name, value) {
                 Ok(_) => {
                     // Go `StatementContext.AddSetVarHintRestore` stores the value that

@@ -14,7 +14,6 @@ use crate::{Error, Result};
 
 mod client;
 mod dispatcher;
-mod local;
 mod request;
 mod stream;
 
@@ -60,11 +59,6 @@ pub(crate) trait ServiceDiscovery: Send + Sync {
     async fn get_or_create_grpc_conn(&self, url: &str) -> Result<Channel>;
     /// Go `RemoveClientConn`.
     fn remove_client_conn(&self, url: &str);
-    /// A new, uncached connection to `url` for a per-thread TSO stream
-    /// (`local`); `None` when this discovery offers none.
-    async fn new_grpc_conn(&self, _url: &str) -> Option<Result<Channel>> {
-        None
-    }
     /// Go `ScheduleCheckMemberChanged`.
     fn schedule_check_member_changed(&self);
     /// Go `CheckMemberChanged`.

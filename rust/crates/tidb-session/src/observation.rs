@@ -833,7 +833,8 @@ impl Session {
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {
             self.begin_process_plan_info();
-            self.routed_statement_kind = Some(crate::classify::statement_kind_of(stmt));
+            // Go `ResetContextOfStmt` classifies the statement an EXECUTE runs.
+            self.routed_statement_kind = Some(crate::classify::statement_kind_of(self.execute_target(stmt)));
             if let Some(guard) = &self.process {
                 let digest = self
                     .statement_observation
@@ -1367,8 +1368,9 @@ fn statement_secure_text(stmt: &Stmt, sql: &str) -> Option<String> {
     // Go `GrantStmt.SecureText` / `GrantRoleStmt.SecureText`: the statement
     // text cut before its first `identified`.
     let cut_identified = || {
-        let index = sql.to_lowercase().find("identified");
-        match index {
+        // Searched in the text itself: lower-casing it can change its length.
+        const WORD: &[u8] = b"identified";
+        match sql.as_bytes().windows(WORD.len()).position(|text| text.eq_ignore_ascii_case(WORD)) {
             Some(index) if index > 0 => sql[..index].to_owned(),
             _ => sql.to_owned(),
         }
@@ -1403,6 +1405,19 @@ fn statement_secure_text(stmt: &Stmt, sql: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `GrantStmt.SecureText` cuts the text before `identified`. A letter
+    /// whose lower case has another length (`İ`, `Ⱥ`) before it must not move
+    /// the cut into the password or off a character.
+    #[test]
+    fn a_grants_secure_text_never_holds_the_password() {
+        for name in ["u", "\u{130}\u{130}\u{130}", "\u{23a}\u{23a}\u{23a}\u{23a}\u{23a}\u{23a}\u{23a}\u{23a}", "\u{212a}\u{212a}\u{4e2d}"] {
+            let head = format!("grant select on *.* to '{name}'@'%' ");
+            let sql = format!("{head}IDENTIFIED by 'pass\u{4e2d}word'");
+            let stmt = tidb_parser::parse(&sql).unwrap();
+            assert_eq!(statement_secure_text(&stmt, &sql).as_deref(), Some(head.as_str()));
+        }
+    }
 
     /// Go `ExecRetryTime = TimeTotal - DurationParse - DurationCompile -
     /// time.Since(retryStartTime)`: the failed attempts' share of the

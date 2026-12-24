@@ -490,8 +490,6 @@ fn build_partial_paths_for_mv_index(
     access_filters: &[Expression],
     idx_cols: &[Column],
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-    use_plan_cache: bool,
-    noncacheable: &mut Option<String>,
 ) -> Result<Option<(Vec<tidb_planner_util::path::SharedAccessPath>, bool)>, PlanError> {
     // Go `jsonArrayExpr2Exprs(..., checkForSkipPlanCache = true)`: the plan
     // depends on the array's VALUES, so it must not be reused for others.
@@ -501,15 +499,14 @@ fn build_partial_paths_for_mv_index(
         .and_then(|vir_col_id| access_filters.get(vir_col_id))
     {
         if matches!(function.func_name.lowercase(), "json_contains" | "json_overlaps")
-            && tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
-                use_plan_cache,
-                &function.args,
-            )
+            && tidb_expr::expr_util::predicates::contain_mutable_const(&function.args)
         {
-            *noncacheable = Some(format!(
-                "{} function with immutable parameters can affect index selection",
-                function.func_name.lowercase()
-            ));
+            if let Some(marker) = ctx.plan_cache_marker {
+                marker.set_skip_plan_cache(&format!(
+                    "{} function with immutable parameters can affect index selection",
+                    function.func_name.lowercase()
+                ));
+            }
         }
     }
     let Some((filter_sets, is_intersection)) =
@@ -572,7 +569,7 @@ pub(crate) fn mv_index_partial_access_filters(
     let mut filter_sets = Vec::with_capacity(values.len());
     for value in values {
         let eq = tidb_expr::new_function::new_function(
-            &tidb_exprctx::NoColumns,
+            evaluate.expr_ctx(),
             "eq",
             FieldType::new(FieldTypeCode::Tiny),
             vec![Expression::Column(vir_col.clone()), value],
@@ -630,7 +627,6 @@ fn build_partial_path_up_for_mv_index(
     partials: Vec<tidb_planner_util::path::SharedAccessPath>,
     is_intersection: bool,
     table_filters: Vec<Expression>,
-    noncacheable_reason: Option<String>,
 ) -> AccessPath {
     let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
     let count_after_access =
@@ -645,7 +641,6 @@ fn build_partial_path_up_for_mv_index(
         table_filters: table_filters.into(),
         index_merge_is_intersection: is_intersection,
         index_merge_access_mv_index: true,
-        noncacheable_reason,
         ..AccessPath::default()
     }
 }
@@ -689,7 +684,6 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
     filters: &[Expression],
-    use_plan_cache: bool,
 ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, PlanError> {
     let mut paths = Vec::new();
     for index in possible_mv_indexes(ds) {
@@ -703,15 +697,12 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
         if access_filters.is_empty() {
             continue;
         }
-        let mut noncacheable = None;
         let Some((mut partials, is_intersection)) = build_partial_paths_for_mv_index(
             ds,
             ctx,
             &access_filters,
             &idx_cols,
             index,
-            use_plan_cache,
-            &mut noncacheable,
         )?
         else {
             continue;
@@ -730,7 +721,6 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
             partials,
             is_intersection,
             table_filters,
-            noncacheable,
         );
         if covers {
             index_merge_path.index_merge_mv_covered_conds = collect_mv_covered_json_conds(&access_filters);
@@ -826,8 +816,6 @@ fn generate_mv_index_merge_partial_paths_for_and(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
     filters: &[Expression],
-    use_plan_cache: bool,
-    noncacheable: &mut Option<String>,
 ) -> Result<(Vec<tidb_planner_util::path::SharedAccessPath>, HashMap<Vec<u8>, Expression>), PlanError> {
     struct Record {
         origin_offset: usize,
@@ -849,8 +837,8 @@ fn generate_mv_index_merge_partial_paths_for_and(
         // Every hash code, before the access filters are mutated.
         let mut all_hash_codes = access_filters
             .iter()
-            .map(Expression::canonical_hash_code)
-            .chain(mutations.iter().skip(1).map(Expression::canonical_hash_code))
+            .map(Expression::hash_code_bytes)
+            .chain(mutations.iter().skip(1).map(Expression::hash_code_bytes))
             .collect::<Vec<_>>();
         let mut paths_for_index = Vec::new();
         for mutation in &mutations {
@@ -863,8 +851,6 @@ fn generate_mv_index_merge_partial_paths_for_and(
                 &access_filters,
                 &idx_cols,
                 index,
-                use_plan_cache,
-                noncacheable,
             )?
             else {
                 continue;
@@ -873,7 +859,7 @@ fn generate_mv_index_merge_partial_paths_for_and(
             // intersection: And(p1, p2, Or(p3)) => And(p1, p2, p3).
             if partials.len() == 1 || is_intersection {
                 for filter in &access_filters {
-                    used_access_conds.insert(filter.canonical_hash_code(), filter.clone());
+                    used_access_conds.insert(filter.hash_code_bytes(), filter.clone());
                 }
                 paths_for_index.extend(partials);
             }
@@ -918,7 +904,6 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
     filters: &[Expression],
-    use_plan_cache: bool,
     possible_path_count: usize,
 ) -> Result<Option<AccessPath>, PlanError> {
     // Go `len(ds.PossibleAccessPaths) > 1`, the index merges generated so far
@@ -931,9 +916,8 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
     if !has_mv {
         return Ok(None);
     }
-    let mut noncacheable = None;
     let (mv_partials, mut used_access) =
-        generate_mv_index_merge_partial_paths_for_and(ds, ctx, filters, use_plan_cache, &mut noncacheable)?;
+        generate_mv_index_merge_partial_paths_for_and(ds, ctx, filters)?;
     if mv_partials.is_empty() {
         return Ok(None);
     }
@@ -950,7 +934,7 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
     combined.extend(mv_partials);
     let remained = filters
         .iter()
-        .filter(|filter| !used_access.contains_key(&filter.canonical_hash_code()))
+        .filter(|filter| !used_access.contains_key(&filter.hash_code_bytes()))
         .cloned()
         .collect::<Vec<_>>();
     // Index filters for each path; an intersection needs a filter on only
@@ -960,20 +944,19 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
         let (index_filters, _) =
             split_index_filter_conditions(ds, &partial.index.clone().expect("an index merge partial reads an index"), remained.clone(), ctx);
         for filter in &index_filters {
-            in_index_filter.insert(filter.canonical_hash_code());
+            in_index_filter.insert(filter.hash_code_bytes());
         }
         partial.index_filters.extend(index_filters);
     }
     let table_filters = remained
         .into_iter()
-        .filter(|filter| !in_index_filter.contains(&filter.canonical_hash_code()))
+        .filter(|filter| !in_index_filter.contains(&filter.hash_code_bytes()))
         .collect();
     Ok(Some(build_partial_path_up_for_mv_index(
         ds,
         combined,
         true,
         table_filters,
-        noncacheable,
     )))
 }
 
@@ -1021,7 +1004,6 @@ pub(crate) fn build_mv_alternative(
     ctx: &AccessPathDerivationContext<'_>,
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     usable_filters: &[Expression],
-    use_plan_cache: bool,
 ) -> Result<Option<(Vec<tidb_planner_util::path::SharedAccessPath>, bool)>, PlanError> {
     let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true)
     else {
@@ -1032,15 +1014,12 @@ pub(crate) fn build_mv_alternative(
     if access.is_empty() {
         return Ok(None);
     }
-    let mut noncacheable = None;
     let Some((partials, is_intersection)) = build_partial_paths_for_mv_index(
         ds,
         ctx,
         &access,
         &idx_cols,
         index,
-        use_plan_cache,
-        &mut noncacheable,
     )?
     else {
         return Ok(None);

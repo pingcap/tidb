@@ -432,6 +432,11 @@ pub enum KeyClass {
     Time,
     /// Both keys are `TIME`; Go `HashChunkRow` hashes the nanoseconds.
     Duration,
+    /// Both keys are `JSON`; Go hashes `BinaryJSON.HashValue`, which numbers
+    /// that compare equal share.
+    Json,
+    /// Both keys are `VECTOR`; Go hashes `VectorFloat32.SerializeTo`.
+    Vector,
 }
 
 impl KeyClass {
@@ -442,10 +447,6 @@ impl KeyClass {
     /// itself, which is the collation its own evaluation runs under -- so a
     /// string key hashes under exactly the rule that will later be asked to
     /// confirm the match.
-    ///
-    /// `Json`/`VectorFloat32` are deliberately absent: their equality
-    /// involves structural folding that this unit has not proven injective,
-    /// and an unproven key is a dropped row.
     pub fn of(left: &FieldType, right: &FieldType, collation: Collation) -> Option<Self> {
         let temporal = |eval_type| matches!(eval_type, EvalType::Datetime | EvalType::Timestamp);
         if temporal(left.eval_type()) && temporal(right.eval_type()) {
@@ -461,6 +462,8 @@ impl KeyClass {
             EvalType::Decimal => Some(KeyClass::Decimal),
             EvalType::String => Some(KeyClass::Str(collation)),
             EvalType::Duration => Some(KeyClass::Duration),
+            EvalType::Json => Some(KeyClass::Json),
+            EvalType::VectorFloat32 => Some(KeyClass::Vector),
             _ => None,
         }
     }
@@ -740,6 +743,18 @@ fn key_part(class: KeyClass, datum: &Datum) -> Result<Option<Vec<u8>>, KeyError>
             Datum::Time(time) => Some(time.to_packed_uint().map_err(|_| KeyError)?.to_be_bytes().to_vec()),
             _ => return Err(KeyError),
         },
+        KeyClass::Json => match datum {
+            Datum::Json(value) => Some(value.hash_value().map_err(|_| KeyError)?),
+            _ => return Err(KeyError),
+        },
+        KeyClass::Vector => match datum {
+            Datum::VectorFloat32(value) => {
+                let mut key = Vec::new();
+                value.serialize_to(&mut key);
+                Some(key)
+            }
+            _ => return Err(KeyError),
+        },
         KeyClass::Duration => match datum {
             Datum::Duration(duration) => Some(duration.nanoseconds().to_be_bytes().to_vec()),
             _ => return Err(KeyError),
@@ -989,7 +1004,7 @@ pub fn row_hash_chunk_batched(
             // row.
             KeyClass::Str(_) => is_raw_string_cell(field_type),
             // Temporal cells hash through their datum, as `key_part` reads it.
-            KeyClass::Time | KeyClass::Duration => false,
+            KeyClass::Time | KeyClass::Duration | KeyClass::Json | KeyClass::Vector => false,
         };
         if !supported {
             return Ok(None);
@@ -1134,7 +1149,7 @@ fn hash_chunk_key_row(
             hasher.write(part.as_ref());
         }
         // `row_hash_chunk_batched` refuses these classes before reaching here.
-        KeyClass::Time | KeyClass::Duration => return Err(KeyError),
+        KeyClass::Time | KeyClass::Duration | KeyClass::Json | KeyClass::Vector => return Err(KeyError),
     }
     Ok(())
 }
@@ -1335,7 +1350,12 @@ pub fn equi_keys_equal_row(
                     None => false,
                 }
             }
-            KeyClass::Decimal | KeyClass::Str(_) | KeyClass::Time | KeyClass::Duration => {
+            KeyClass::Decimal
+            | KeyClass::Str(_)
+            | KeyClass::Time
+            | KeyClass::Duration
+            | KeyClass::Json
+            | KeyClass::Vector => {
                 let row_datum = row.get_datum(row_at, field_type);
                 let (left_datum, right_datum) = if datums_are_left {
                     (datum, &row_datum)
@@ -1419,7 +1439,12 @@ pub fn equi_keys_equal_chunk_rows(
                 let right = right.get_bytes(key.right);
                 collation.immutable_key(&left) == collation.immutable_key(&right)
             }
-            KeyClass::Decimal | KeyClass::Str(_) | KeyClass::Time | KeyClass::Duration => {
+            KeyClass::Decimal
+            | KeyClass::Str(_)
+            | KeyClass::Time
+            | KeyClass::Duration
+            | KeyClass::Json
+            | KeyClass::Vector => {
                 let left = left.get_datum(key.left, left_type);
                 let right = right.get_datum(key.right, right_type);
                 key_part(key.class, &left)? == key_part(key.class, &right)?

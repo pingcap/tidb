@@ -1149,10 +1149,12 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     };
     // `idAcc.Inc(1)` first, against concurrent DML, then `Get`.
     let current = read_auto_id(snapshot, &counter_key)?.wrapping_add(1);
-    counter_writes.push(BufferMutation::set(
-        counter_key.clone(),
-        value::encode_int_value(current),
-    )?);
+    if !converted {
+        counter_writes.push(BufferMutation::set(
+            counter_key.clone(),
+            value::encode_int_value(current),
+        )?);
+    }
     let used_bits = u64::from(64 - (current as u64).leading_zeros());
     if used_bits > incremental_bits {
         let overflow = used_bits - incremental_bits;
@@ -1170,20 +1172,16 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     if !converted {
         return Ok(());
     }
-    // The AUTO_RANDOM allocator's `Rebase(nextAutoIncID)`.
-    let row_id_key = key::auto_table_id_kv_key(database_id, info.id);
-    let next = if row_id_key == counter_key {
-        current
-    } else {
-        read_auto_id(snapshot, &row_id_key)?
-    };
+    // Go `applyNewAutoRandomBits`: the AUTO_RANDOM allocator takes the
+    // AUTO_INCREMENT counter over, which is then deleted.
     let random_key = key::auto_random_table_id_kv_key(database_id, info.id);
-    if next > read_auto_id(snapshot, &random_key)? {
+    if current > read_auto_id(snapshot, &random_key)? {
         counter_writes.push(BufferMutation::set(
             random_key,
-            value::encode_int_value(next),
+            value::encode_int_value(current),
         )?);
     }
+    counter_writes.push(BufferMutation::delete(counter_key)?);
     Ok(())
 }
 
@@ -1792,7 +1790,7 @@ fn rollback_modify_column_job_with_reorg(
         }
         remove_changing_col_and_idxs(&mut target.info, changing_id);
     }
-    check_table_info_or_cancel(active, &target.info)?;
+    check_table_info_or_cancel(active, &mut target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
@@ -1834,7 +1832,7 @@ fn rollback_modify_column_job_with_index_reorg(
     args.index_ids
         .extend(ingest_temp_index_ids(&active.job, &changing));
     remove_old_indexes(&mut target.info, &changing);
-    check_table_info_or_cancel(active, &target.info)?;
+    check_table_info_or_cancel(active, &mut target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
@@ -1871,15 +1869,13 @@ fn remove_changing_col_and_idxs(info: &mut TableInfo, changing_id: i64) {
         })
         .collect();
     info.indices = tidb_model::GoSharedPointerSlice::from_handles(kept_indexes);
-    let kept_columns: Vec<_> = (0..info.columns.len())
-        .filter_map(|position| {
-            let handle = info.columns.get(position)?;
-            let keep = handle.read().id != changing_id;
-            keep.then_some(Some(handle))
-        })
-        .collect();
-    info.columns = tidb_model::GoSharedPointerSlice::from_handles(kept_columns);
-    renumber_offsets(info);
+    let changing = info
+        .columns
+        .iter_deref()
+        .position(|column| column.read().id == changing_id);
+    if let Some(offset) = changing {
+        add_index::remove_column(info, offset);
+    }
 }
 
 /// Go `removeOldIndexes`.
@@ -1893,29 +1889,6 @@ fn remove_old_indexes(info: &mut TableInfo, removed: &[GoShared<IndexInfo>]) {
         })
         .collect();
     info.indices = tidb_model::GoSharedPointerSlice::from_handles(kept);
-}
-
-/// Every column's offset its position, and every key part's offset its
-/// column's (Go's slices carry offsets with the columns).
-fn renumber_offsets(info: &mut TableInfo) {
-    let names: Vec<String> = info
-        .columns
-        .iter_deref()
-        .enumerate()
-        .map(|(offset, column)| {
-            let mut column = column.write();
-            column.offset = offset as i64;
-            column.name.lowercase().to_owned()
-        })
-        .collect();
-    for index in info.indices.iter_deref() {
-        for part in index.read().columns.iter_deref() {
-            let mut part = part.write();
-            if let Some(offset) = names.iter().position(|name| *name == part.name.lowercase()) {
-                part.offset = offset as i64;
-            }
-        }
-    }
 }
 
 /// Go `adjustTableInfoAfterModifyColumn`: the new column takes the old
@@ -1956,7 +1929,7 @@ fn adjust_table_info_after_modify_column(
         })
         .collect();
     info.columns = tidb_model::GoSharedPointerSlice::from_handles(handles);
-    move_column_info(info, offset, destination);
+    info.move_column_info(offset as isize, destination as isize);
     // Go `updateNewIdxColsNameOffset` over every index.
     let changed = new_handle.read().clone_like_go();
     for index in info.indices.iter_deref() {
@@ -2167,7 +2140,7 @@ fn finish_modify_column_without_reorg(
             return Err(DdlPlanError::from_mysql_error(error));
         }
     }
-    if let Err(error) = check_table_info_valid(&target.info) {
+    if let Err(error) = check_table_info_valid(&mut target.info) {
         // Go: the NOT NULL change was already in the definition.
         active.job.state = JobState::ROLLINGBACK;
         return Err(error);
@@ -2257,7 +2230,7 @@ fn do_modify_column_no_check(
 fn revertible_point(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    target: &ModifyTarget,
+    target: &mut ModifyTarget,
     args: &tidb_model::ModifyColumnArgs,
     start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
@@ -2266,7 +2239,7 @@ fn revertible_point(
     }
     active.job.mark_non_revertible();
     let database_id = active.job.schema_id;
-    check_table_info_or_cancel(active, &target.info)?;
+    check_table_info_or_cancel(active, &mut target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, false, start_ts)?;
     Ok(Some(with_args(active, args, action_step(write))))
 }
@@ -2296,7 +2269,7 @@ fn mark_modifying(
             old.changing_field_type = Some(GoShared::new(new.field_type.clone()));
         }
     }
-    check_table_info_or_cancel(active, &target.info)?;
+    check_table_info_or_cancel(active, &mut target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
     Ok(with_args(active, args, action_step(write)))
 }
@@ -2407,7 +2380,7 @@ fn precheck_for_varchar_to_char(
                 old.changing_field_type = None;
             }
             let database_id = active.job.schema_id;
-            check_table_info_or_cancel(active, &target.info)?;
+            check_table_info_or_cancel(active, &mut target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             args.modify_column_type = modify_type::REORG;
             Ok(with_args(active, args, action_step(write)))
@@ -2741,12 +2714,12 @@ fn move_changing_column_to_dest(
 ) -> Result<(), DdlPlanError> {
     let old_offset = usize::try_from(old.read().offset).unwrap_or(0);
     let changing_offset = usize::try_from(changing.read().offset).unwrap_or(0);
-    move_column_info(info, old_offset, changing_offset);
+    info.move_column_info(old_offset as isize, changing_offset as isize);
     let changing_offset = usize::try_from(changing.read().offset).unwrap_or(0);
-    move_column_info(info, changing_offset, old_offset);
+    info.move_column_info(changing_offset as isize, old_offset as isize);
     let current = usize::try_from(changing.read().offset).unwrap_or(0);
     let destination = locate_offset_to_move(current, position, info)?;
-    move_column_info(info, current, destination);
+    info.move_column_info(current as isize, destination as isize);
     Ok(())
 }
 
@@ -2778,7 +2751,7 @@ fn move_old_column_to_back(info: &mut TableInfo, old: &GoShared<tidb_model::Colu
         }
     }
     let offset = usize::try_from(old.read().offset).unwrap_or(0);
-    move_column_info(info, offset, destination);
+    info.move_column_info(offset as isize, destination as isize);
 }
 
 /// Go `indexContainsOtherReorg`.
@@ -2852,9 +2825,7 @@ fn remove_old_objects(
     old_indexes: &[GoShared<IndexInfo>],
 ) -> Vec<i64> {
     let offset = usize::try_from(old.read().offset).unwrap_or(0);
-    let last = info.columns.len() - 1;
-    move_column_info(info, offset, last);
-    info.columns.delete_go(last, last + 1);
+    add_index::remove_column(info, offset);
     let removed: Vec<i64> = old_indexes.iter().map(|index| index.read().id).collect();
     if !old_indexes.is_empty() {
         remove_old_indexes(info, old_indexes);
@@ -2940,7 +2911,7 @@ fn do_modify_column_index_reorg(
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
             }
-            check_table_info_or_cancel(active, &target.info)?;
+            check_table_info_or_cancel(active, &mut target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_idxs = changing_indexes
@@ -3223,7 +3194,7 @@ fn do_modify_column_type_with_data(
                     return Err(DdlPlanError::plain_refusal(error.to_string()));
                 }
             }
-            check_table_info_or_cancel(active, &target.info)?;
+            check_table_info_or_cancel(active, &mut target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_column = Some(GoShared::new(changing.read().clone_like_go()));

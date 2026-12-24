@@ -1,0 +1,5 @@
+select concat(10/3), concat(1.0000/3*3)
+create table t(id int primary key,dc decimal(10,4))
+insert into t values(1,3.14)
+set @a=(select dc/3 from t where id=1)
+select concat(@a), length(@a)

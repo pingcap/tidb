@@ -1707,55 +1707,6 @@ fn locate_offset_to_move(
     }
 }
 
-/// Go `TableInfo.MoveColumnInfo` (`meta/model/table.go:434`): moves one
-/// column within the ordered list, renumbering every offset it passed and
-/// re-pointing every INDEX column that addressed one of them.
-///
-/// The stored rows are untouched -- a row's values are keyed by column id,
-/// not by position -- so this is purely a reordering of the descriptor
-/// every reader resolves names through.
-fn move_column_info(info: &mut TableInfo, from: usize, to: usize) {
-    if from == to {
-        return;
-    }
-    // Go builds `updatedOffsets` while shifting, then re-points the index
-    // columns through it; the same map, built the same way.
-    let mut updated: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    let handles: Vec<_> = (0..info.columns.len())
-        .map(|position| info.columns.get(position))
-        .collect();
-    let source = handles[from].clone();
-    let mut reordered = handles;
-    if from < to {
-        for index in from..to {
-            reordered[index] = reordered[index + 1].clone();
-            updated.insert((index + 1) as i64, index as i64);
-        }
-    } else {
-        for index in (to + 1..=from).rev() {
-            reordered[index] = reordered[index - 1].clone();
-            updated.insert((index - 1) as i64, index as i64);
-        }
-    }
-    reordered[to] = source;
-    for (position, handle) in reordered.iter().enumerate() {
-        if let Some(handle) = handle {
-            handle.write().offset = position as i64;
-        }
-    }
-    info.columns = tidb_model::GoSharedPointerSlice::from_handles(reordered);
-    updated.insert(from as i64, to as i64);
-    for index in info.indices.iter_deref() {
-        let index = index.read();
-        for column in index.columns.iter_deref() {
-            let mut column = column.write();
-            if let Some(moved) = updated.get(&column.offset) {
-                column.offset = *moved;
-            }
-        }
-    }
-}
-
 /// A column / foreign-key / exchange-partition check's refusal, which crosses
 /// the reorg boundary as the wire triple (`LockSqlError`) and so has lost the
 /// Go identity it was raised with. The checks raise a closed set of Go errors;
@@ -2073,7 +2024,7 @@ fn check_table_info_valid_extra(
 }
 
 /// Go `checkTableInfoValid` (see [`tidb_ddl_build::table_info_build::check_table_info_valid`]).
-fn check_table_info_valid(info: &TableInfo) -> Result<(), DdlPlanError> {
+fn check_table_info_valid(info: &mut TableInfo) -> Result<(), DdlPlanError> {
     Ok(tidb_ddl_build::table_info_build::check_table_info_valid(info)?)
 }
 
@@ -2081,7 +2032,7 @@ fn check_table_info_valid(info: &TableInfo) -> Result<(), DdlPlanError> {
 /// cancels the job, which would otherwise retry the same metadata for ever.
 fn check_table_info_or_cancel(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
+    info: &mut TableInfo,
 ) -> Result<(), DdlPlanError> {
     check_table_info_valid(info).map_err(|error| cancel_ddl_job(active, error))
 }
@@ -2982,6 +2933,7 @@ fn dispatch_persisted_action(
         | ActionType::ACTION_REMOVE_PARTITIONING => {
             reorganize_partition::on_reorganize_partition(
                 txn,
+                catalog,
                 active,
                 start_ts,
                 reorg_outcome,
@@ -5943,11 +5895,15 @@ fn exchange_field_type_compatible(left: &FieldType, right: &FieldType) -> bool {
         | FieldTypeFlags::ZEROFILL
         | FieldTypeFlags::BINARY
         | FieldTypeFlags::PRI_KEY;
+    // Integer display widths may differ; a BIT length may not, even when both
+    // lengths take the same number of bytes.
+    let length_compatible = left.flen() == right.flen()
+        || (left.code() != tidb_datatype::FieldTypeCode::Bit && left.storage_length() != tidb_datatype::VAR_STORAGE_LEN);
     left.code() == right.code()
         && left.decimal() == right.decimal()
         && left.charset_name() == right.charset_name()
         && left.collation_name() == right.collation_name()
-        && (left.flen() == right.flen() || left.storage_length() != tidb_datatype::VAR_STORAGE_LEN)
+        && length_compatible
         && left.flags() & COMPARED_FLAGS == right.flags() & COMPARED_FLAGS
         && left.elems_snapshot() == right.elems_snapshot()
 }

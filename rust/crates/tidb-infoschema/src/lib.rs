@@ -507,6 +507,9 @@ pub struct SessionExtendedInfoSchema {
     /// [`Self::update_table_info`] took from a newer schema, with their
     /// folded database. `TableByID` reads them before the shared schema.
     mdl_tables: Vec<(CatalogTableKey, Arc<TableEntry>)>,
+    /// The foreign-key tables of this image the latest schema has no more
+    /// ([`Self::set_foreign_key_table_gone`]).
+    gone_foreign_key_tables: Vec<i64>,
 }
 
 impl SessionExtendedInfoSchema {
@@ -1028,6 +1031,7 @@ impl SessionExtendedInfoSchema {
             statistics_schemas: Arc::default(),
             mdl_policy_schemas: Vec::new(),
             mdl_tables: Vec::new(),
+            gone_foreign_key_tables: Vec::new(),
         };
         catalog
     }
@@ -1876,6 +1880,27 @@ impl SessionExtendedInfoSchema {
             .masking_policy_by_table_column(ctx, table_id, column_id)
     }
 
+    /// Every table a transaction took from a newer schema.
+    pub fn mdl_tables(&self) -> impl Iterator<Item = &TableEntry> {
+        self.mdl_tables.iter().map(|(_, entry)| &**entry)
+    }
+
+    /// Go `buildOnDeleteOrUpdateFKTrigger` / `buildFKCheckOnModifyChildTable`
+    /// plan nothing for a table the latest schema has dropped, though the
+    /// transaction's own schema still names it.
+    pub fn set_foreign_key_table_gone(&mut self, table_id: i64) {
+        if !self.gone_foreign_key_tables.contains(&table_id) {
+            self.gone_foreign_key_tables.push(table_id);
+            self.start_new_image();
+        }
+    }
+
+    /// The tables [`Self::set_foreign_key_table_gone`] marked.
+    #[must_use]
+    pub fn gone_foreign_key_tables(&self) -> &[i64] {
+        &self.gone_foreign_key_tables
+    }
+
     /// Go `MdlTables.TableByID`.
     fn mdl_table_by_id(&self, id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
         self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
@@ -1964,7 +1989,14 @@ impl SessionExtendedInfoSchema {
         Ok(merged)
     }
 
-    /// Go `infoSchema.HasMaskingPolicies`.
+    /// The policy caches a lookup may reach: this schema's, then those of the
+    /// schemas that replaced tables were taken from.
+    fn masking_policy_caches(&self) -> impl Iterator<Item = &masking_policy::MaskingPolicyCache> {
+        std::iter::once(&*self.schema.masking_policies)
+            .chain(self.mdl_policy_schemas.iter().map(|(_, _, source)| &**source))
+    }
+
+    /// Go `SessionExtendedInfoSchema.HasMaskingPolicies`.
     ///
     /// # Errors
     ///
@@ -1973,18 +2005,23 @@ impl SessionExtendedInfoSchema {
         &self,
         ctx: &tidb_gocontext::Context,
     ) -> Result<bool, tidb_terror::MysqlError> {
-        self.schema.masking_policies.has_masking_policies(ctx)
+        for cache in self.masking_policy_caches() {
+            if cache.has_masking_policies(ctx)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Go `MaskingPoliciesLoaded`: whether lookups can avoid internal SQL.
     pub fn masking_policies_loaded(&self) -> bool {
-        self.schema.masking_policies.masking_policies_loaded()
+        self.masking_policy_caches().all(masking_policy::MaskingPolicyCache::masking_policies_loaded)
     }
 
-    /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, under one
-    /// lock.
+    /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, each cache
+    /// under one lock.
     pub fn masking_policies_loaded_without_policies(&self) -> bool {
-        self.schema.masking_policies.loaded_without_policies()
+        self.masking_policy_caches().all(masking_policy::MaskingPolicyCache::loaded_without_policies)
     }
 
     /// Go `PreloadMaskingPolicies`.
@@ -1996,7 +2033,7 @@ impl SessionExtendedInfoSchema {
         &self,
         ctx: &tidb_gocontext::Context,
     ) -> Result<(), tidb_terror::MysqlError> {
-        self.schema.masking_policies.preload_masking_policies(ctx)
+        self.schema.masking_policies.preload_masking_policies(ctx, self)
     }
 
     /// Go `UpdateMaskingPolicySnapshotTS`.

@@ -39,7 +39,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_ddl_serverstate::{EtcdSyncer, MemSyncer, Syncer};
 use tidb_gocontext::Context as GoContext;
-use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, InfoCache};
+use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use crate::cluster_ddl::ExchangePartitionValidation;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
@@ -1060,18 +1060,52 @@ fn wait_ddl_retry(stopped: &Receiver<()>, delay: Duration) -> Result<(), String>
     }
 }
 
-fn handle_server_state_watch<T>(
-    poll: Result<T, tidb_goruntime::chan::TryRecvError>,
-    rewatch: impl FnOnce(),
-) -> bool {
-    match poll {
-        Ok(_) => true,
-        Err(tidb_goruntime::chan::TryRecvError::Disconnected) => {
-            rewatch();
-            true
+/// Go `jobScheduler.checkAndUpdateClusterState`: reads the cluster state if
+/// there is a watch event or `need_update` is true. `true` when the state was
+/// read without an active watch: the caller calls it again with `need_update`,
+/// as a change made after the read and before the new watch is active emits no
+/// event.
+fn check_and_update_cluster_state(
+    server_state: &dyn Syncer,
+    context: &GoContext,
+    owner: &dyn tidb_owner::Manager,
+    need_update: bool,
+) -> Result<bool, String> {
+    use tidb_goruntime::chan::TryRecvError;
+    // The channel is taken before the state is read; there is none until the
+    // new watch is active.
+    let mut watching = false;
+    let mut event = false;
+    if let Some(watch) = server_state.watch_chan() {
+        watching = true;
+        match watch.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            // Go `resp.Err() == nil`.
+            Ok(response) if !response.canceled && response.compact_revision == 0 => event = true,
+            Ok(_) | Err(TryRecvError::Disconnected) => {
+                server_state.rewatch(context);
+                event = true;
+                watching = false;
+            }
         }
-        Err(tidb_goruntime::chan::TryRecvError::Empty) => false,
     }
+    if !event && !need_update {
+        return Ok(false);
+    }
+    let state = server_state.get_global_state(context).map_err(|error| {
+        tidb_ddl_logutil::ddl_logger().warn("get global state failed", &[zap_error(&error)]);
+        error.to_string()
+    })?;
+    let op = if state.state == tidb_ddl_serverstate::STATE_UPGRADING {
+        tidb_owner::OpType::SYNC_UPGRADING_STATE
+    } else {
+        tidb_owner::OpType::NONE
+    };
+    owner.set_owner_op_value(&tidb_owner::Context::background(), op).inspect_err(|error| {
+        tidb_ddl_logutil::ddl_logger()
+            .warn("the owner sets global state to owner operator value failed", &[zap_error(error)]);
+    })?;
+    Ok(!watching)
 }
 
 struct ClusterSchemaSync<S>
@@ -1163,32 +1197,6 @@ where
         }
     }
 
-    fn refresh_server_state(
-        server_state: &dyn Syncer,
-        context: &GoContext,
-        owner: &dyn tidb_owner::Manager,
-    ) {
-        match server_state.get_global_state(context) {
-            Ok(state) => {
-                let op = if state.state == tidb_ddl_serverstate::STATE_UPGRADING {
-                    tidb_owner::OpType::SYNC_UPGRADING_STATE
-                } else {
-                    tidb_owner::OpType::NONE
-                };
-                if let Err(error) =
-                    owner.set_owner_op_value(&tidb_owner::Context::background(), op)
-                {
-                    tidb_ddl_logutil::ddl_logger().warn(
-                        "the owner sets global state to owner operator value failed",
-                        &[zap_error(error)],
-                    );
-                }
-            }
-            Err(error) => tidb_ddl_logutil::ddl_logger()
-                .warn("get global state failed", &[zap_error(error)]),
-        }
-    }
-
     fn run_loop(
         opener: Arc<TikvStorage<S>>,
         timeout: Duration,
@@ -1237,7 +1245,18 @@ where
                 .spawn(move || recalculator.run(&recalc_ctx))
                 .expect("spawning the storage class interval recalculator")
         });
-        Self::refresh_server_state(server_state.as_ref(), &server_state_context, owner.as_ref());
+        let check_state = |need_update| {
+            check_and_update_cluster_state(server_state.as_ref(), &server_state_context, owner.as_ref(), need_update)
+        };
+        // Go `scheduleLoop`: a round whose first read fails starts again
+        // after `retryInterval`.
+        let mut need_update_state = loop {
+            match check_state(true) {
+                Ok(need_update) => break need_update,
+                Err(_) if stopped.recv_timeout(Duration::from_secs(3)) == Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
+                Err(_) => break true,
+            }
+        };
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
         // on a worker of its own, beside jobs on other schema objects.
         let running_jobs = Arc::new(crate::ddl_running_jobs::RunningJobs::new());
@@ -1257,7 +1276,7 @@ where
             // submitted while this pass runs bumps it, and the wait below then
             // returns at once instead of sleeping a whole interval with the
             // job queued (Go's buffered `ddlJobCh` keeps that notification).
-            let observed = {
+            let mut observed = {
                 let (generation, _) = &*wake;
                 *generation
                     .lock()
@@ -1466,28 +1485,28 @@ where
             // Go `defer s.runningJobs.resetAllPending()`.
             running_jobs.reset_all_pending();
 
-            let (generation, condvar) = &*wake;
-            let guard = generation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (guard, _) = condvar
-                .wait_timeout_while(guard, DDL_SCHEDULER_INTERVAL, |generation| {
-                    !stop.load(Ordering::Acquire) && *generation == observed
-                })
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(guard);
-
-            let state_changed = server_state.watch_chan().is_some_and(|watch| {
-                handle_server_state_watch(watch.try_recv(), || {
-                    server_state.rewatch(&server_state_context);
-                })
-            });
-            if state_changed {
-                Self::refresh_server_state(
-                    server_state.as_ref(),
-                    &server_state_context,
-                    owner.as_ref(),
-                );
+            loop {
+                let (generation, condvar) = &*wake;
+                let guard = generation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (guard, _) = condvar
+                    .wait_timeout_while(guard, DDL_SCHEDULER_INTERVAL, |generation| {
+                        !stop.load(Ordering::Acquire) && *generation == observed
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                observed = *guard;
+                drop(guard);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                // A failed read loads no jobs. Its watch event may be consumed
+                // already, so the next wake reads the state again.
+                let checked = check_state(need_update_state);
+                need_update_state = checked.clone().unwrap_or(true);
+                if checked.is_ok() {
+                    break;
+                }
             }
         }
         if let Some((pool, sess_ctx)) = se {
@@ -1894,10 +1913,11 @@ where
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
                 opener:opener.clone(),timeout,etcd:notifier.clone(),
-                backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move || {
+                task_region_store:None,
+                backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move |region_store| {
                     let scheduler=scheduler.upgrade().expect("DDL owns backfill task factories");
                     Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool,&scheduler.schema_ver)
-                        .with_start_mode(scheduler.start_mode).with_region_store(scheduler.region_store.get().cloned())
+                        .with_start_mode(scheduler.start_mode).with_region_store(region_store.or_else(||scheduler.region_store.get().cloned()))
                         .with_auto_ids(scheduler.auto_ids.get().cloned())) as Arc<dyn IndexBackfiller>
                 }}),
             }
@@ -3730,19 +3750,87 @@ mod schema_sync_tests {
         assert!(parse_release_version("8.5.5").unwrap() < GLOBAL_IDX_V1_FIRST_VER);
     }
 
-    #[test]
-    fn closed_server_state_watch_rewatches_and_reloads() {
-        let rewatched = std::sync::atomic::AtomicBool::new(false);
-        assert!(handle_server_state_watch::<()>(
-            Err(tidb_goruntime::chan::TryRecvError::Disconnected),
-            || rewatched.store(true, Ordering::Release),
-        ));
-        assert!(rewatched.load(Ordering::Acquire));
+    /// Go `flakyStateSyncer`: a watch channel and a state read the test sets.
+    #[derive(Default)]
+    struct FlakyStateSyncer {
+        watch: tidb_goruntime::sync::Mutex<Option<tidb_ddl_serverstate::WatchChannel>>,
+        rewatches: std::sync::atomic::AtomicUsize,
+        fail_read: std::sync::atomic::AtomicBool,
+    }
 
-        assert!(!handle_server_state_watch::<()>(
-            Err(tidb_goruntime::chan::TryRecvError::Empty),
-            || panic!("an open idle watch must not be replaced"),
-        ));
+    impl FlakyStateSyncer {
+        fn new_watch(&self) -> tidb_goruntime::chan::Sender<tidb_ddl_serverstate::WatchResponse> {
+            let (sender, receiver) = tidb_goruntime::chan::bounded(1);
+            *self.watch.lock().unwrap() = Some(receiver.into());
+            sender
+        }
+    }
+
+    impl Syncer for FlakyStateSyncer {
+        fn init(&self, _: &GoContext) -> Result<(), tidb_ddl_serverstate::Error> {
+            Ok(())
+        }
+        fn update_global_state(
+            &self,
+            _: &GoContext,
+            _: &tidb_ddl_serverstate::StateInfo,
+        ) -> Result<(), tidb_ddl_serverstate::Error> {
+            Ok(())
+        }
+        fn get_global_state(
+            &self,
+            _: &GoContext,
+        ) -> Result<tidb_ddl_serverstate::StateInfo, tidb_ddl_serverstate::Error> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err(tidb_gocontext::CtxError::DeadlineExceeded.into());
+            }
+            Ok(tidb_ddl_serverstate::StateInfo::new(tidb_ddl_serverstate::STATE_NORMAL_RUNNING))
+        }
+        fn is_upgrading_state(&self) -> bool {
+            false
+        }
+        fn watch_chan(&self) -> Option<tidb_ddl_serverstate::WatchChannel> {
+            self.watch.lock().unwrap().clone()
+        }
+        fn rewatch(&self, _: &GoContext) {
+            self.rewatches.fetch_add(1, Ordering::SeqCst);
+            // Same as the etcd syncer: none until the new watch is active.
+            *self.watch.lock().unwrap() = None;
+        }
+    }
+
+    /// Go `TestCheckAndUpdateClusterStateRewatchOnError`, and the failed read
+    /// of `TestCheckAndUpdateClusterStateRetryAfterFailedRead`.
+    #[test]
+    fn check_and_update_cluster_state_rewatches_and_reads_again() {
+        use tidb_ddl_serverstate::WatchResponse;
+        let owner = tidb_owner::MockManager::new(tidb_owner::Context::background(), "1", None, "/owner/key");
+        let syncer = FlakyStateSyncer::default();
+        let check =
+            |need_update| check_and_update_cluster_state(&syncer, &GoContext::background(), &owner, need_update);
+        let rewatches = || syncer.rewatches.load(Ordering::SeqCst);
+
+        let events = syncer.new_watch();
+        assert_eq!(check(false), Ok(false));
+        events.send(WatchResponse::default()).unwrap();
+        assert_eq!((check(false), rewatches()), (Ok(false), 0));
+
+        // A failed read is an error, for the caller to read again.
+        syncer.fail_read.store(true, Ordering::SeqCst);
+        events.send(WatchResponse::default()).unwrap();
+        assert!(check(false).is_err());
+        syncer.fail_read.store(false, Ordering::SeqCst);
+
+        events.send(WatchResponse { canceled: true, compact_revision: 1, ..Default::default() }).unwrap();
+        assert_eq!((check(false), rewatches()), (Ok(true), 1));
+        // The new watch is still not active.
+        assert_eq!((check(true), rewatches()), (Ok(true), 1));
+        let events = syncer.new_watch();
+        assert_eq!((check(true), rewatches()), (Ok(false), 1));
+
+        // A closed channel is watched again as well.
+        drop(events);
+        assert_eq!((check(false), rewatches()), (Ok(true), 2));
     }
 }
 
@@ -3761,17 +3849,12 @@ where
         let current = self.catalog.get_latest();
         let at = reload(&self.opener, self.timeout, &current, &self.catalog)
             .map_err(|error| error.to_string())?;
-        match tidb_infoschema_issyncer::real_tikv_catalog::note_reload(
+        tidb_infoschema_issyncer::real_tikv_catalog::note_reload(
+            &self.catalog,
             &self.schema_validator,
             current.schema_meta_version(),
             at,
-        ) {
-            CatalogReloadPass::Unchanged => {}
-            CatalogReloadPass::UnchangedAt(ts) => self.catalog.refresh_snapshot_ts(ts),
-            CatalogReloadPass::Diffs(catalog) | CatalogReloadPass::Full(catalog) => {
-                self.catalog.upsert(catalog);
-            }
-        }
+        );
         Ok(())
     }
 }

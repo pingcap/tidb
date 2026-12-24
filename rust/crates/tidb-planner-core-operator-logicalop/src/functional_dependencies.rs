@@ -24,15 +24,16 @@ use super::aggregation::AGG_FUNC_FIRST_ROW;
 use super::LogicalPlan;
 use tidb_planner_core_base::LogicalJoinType;
 
-#[derive(Default)]
-struct FdExtractionContext {
+struct FdExtractionContext<'a> {
+    /// Go `p.SCtx()`, which the null-reject proofs evaluate under.
+    eval: &'a dyn tidb_exprctx::Columns,
     next_column_id: i64,
     projected_expression_ids: hashbrown::HashMap<Vec<u8>, i64>,
 }
 
-impl FdExtractionContext {
-    fn for_plan(plan: &LogicalPlan) -> Self {
-        fn collect(plan: &LogicalPlan, context: &mut FdExtractionContext) {
+impl<'a> FdExtractionContext<'a> {
+    fn for_plan(eval: &'a dyn tidb_exprctx::Columns, plan: &LogicalPlan) -> Self {
+        fn collect(plan: &LogicalPlan, context: &mut FdExtractionContext<'_>) {
             for child in plan.children() {
                 collect(child, context);
             }
@@ -77,8 +78,9 @@ impl FdExtractionContext {
         }
 
         let mut context = Self {
+            eval,
             next_column_id: 1,
-            ..Self::default()
+            projected_expression_ids: hashbrown::HashMap::new(),
         };
         collect(plan, &mut context);
         context
@@ -101,7 +103,7 @@ fn schema_columns(schema: Option<&Schema>) -> FastIntSet {
 }
 
 fn fd_object_id(
-    context: &mut FdExtractionContext,
+    context: &mut FdExtractionContext<'_>,
     fds: &mut FdSet,
     expression: &Expression,
 ) -> Option<i64> {
@@ -126,7 +128,7 @@ fn fd_object_id(
     }
 }
 
-fn base_dependencies(plan: &LogicalPlan, context: &mut FdExtractionContext) -> FdSet {
+fn base_dependencies(plan: &LogicalPlan, context: &mut FdExtractionContext<'_>) -> FdSet {
     let mut result = FdSet::new();
     for child in plan.children() {
         result.add_from(&child.extract_fd_with_context(context));
@@ -134,11 +136,11 @@ fn base_dependencies(plan: &LogicalPlan, context: &mut FdExtractionContext) -> F
     result
 }
 
-fn add_not_null_facts(fds: &mut FdSet, conditions: &[Expression]) {
+fn add_not_null_facts(ctx: &dyn tidb_exprctx::Columns, fds: &mut FdSet, conditions: &[Expression]) {
     let mut not_null = FastIntSet::default();
     for condition in conditions {
         for column in column_refs(condition) {
-            if tidb_planner_util::null_misc::is_null_rejected(condition, column.unique_id) {
+            if tidb_planner_util::null_misc::is_null_rejected(ctx, condition, column.unique_id) {
                 not_null.insert(column.unique_id);
             }
         }
@@ -147,7 +149,7 @@ fn add_not_null_facts(fds: &mut FdSet, conditions: &[Expression]) {
 }
 
 fn add_constant_facts(
-    context: &mut FdExtractionContext,
+    context: &mut FdExtractionContext<'_>,
     fds: &mut FdSet,
     conditions: &[Expression],
 ) {
@@ -163,7 +165,7 @@ fn add_constant_facts(
 }
 
 fn add_equivalence_facts(
-    context: &mut FdExtractionContext,
+    context: &mut FdExtractionContext<'_>,
     fds: &mut FdSet,
     conditions: &[Expression],
 ) -> Vec<(FastIntSet, FastIntSet)> {
@@ -183,11 +185,11 @@ fn add_equivalence_facts(
 }
 
 fn add_condition_facts(
-    context: &mut FdExtractionContext,
+    context: &mut FdExtractionContext<'_>,
     fds: &mut FdSet,
     conditions: &[Expression],
 ) -> Vec<(FastIntSet, FastIntSet)> {
-    add_not_null_facts(fds, conditions);
+    add_not_null_facts(context.eval, fds, conditions);
     add_constant_facts(context, fds, conditions);
     add_equivalence_facts(context, fds, conditions)
 }
@@ -214,14 +216,18 @@ fn expression_determinants(expression: &Expression) -> FastIntSet {
     )
 }
 
-fn expression_is_null_rejected_by_schema(expression: &Expression, schema: Option<&Schema>) -> bool {
+fn expression_is_null_rejected_by_schema(
+    ctx: &dyn tidb_exprctx::Columns,
+    expression: &Expression,
+    schema: Option<&Schema>,
+) -> bool {
     schema.is_some_and(|schema| {
         let columns = schema
             .columns
             .iter()
             .map(|column| column.unique_id)
             .collect::<Vec<_>>();
-        tidb_planner_util::null_misc::is_null_rejected_by(expression, &columns)
+        tidb_planner_util::null_misc::is_null_rejected_by(ctx, expression, &columns)
     })
 }
 
@@ -238,12 +244,12 @@ impl LogicalPlan {
     /// Go `LogicalPlan.ExtractFD`: derive the dependency set bottom-up from
     /// the concrete logical operator rather than an exchange-local shortcut.
     #[must_use]
-    pub fn extract_fd(&self) -> FdSet {
-        let mut context = FdExtractionContext::for_plan(self);
+    pub fn extract_fd(&self, ctx: &dyn tidb_exprctx::Columns) -> FdSet {
+        let mut context = FdExtractionContext::for_plan(ctx, self);
         self.extract_fd_with_context(&mut context)
     }
 
-    fn extract_fd_with_context(&self, context: &mut FdExtractionContext) -> FdSet {
+    fn extract_fd_with_context(&self, context: &mut FdExtractionContext<'_>) -> FdSet {
         match self {
             Self::DataSource(source) => {
                 let mut fds = FdSet::new();
@@ -346,7 +352,7 @@ impl LogicalPlan {
                             fds.register_unique_id(hash, id);
                             let determinants = expression_determinants(&expression);
                             projected.union_with(&determinants);
-                            if expression_is_null_rejected_by_schema(&expression, self.schema())
+                            if expression_is_null_rejected_by_schema(context.eval, &expression, self.schema())
                                 || determinants.subset_of(&fds.not_null_cols)
                             {
                                 expression_not_null.insert(id);
@@ -408,7 +414,7 @@ impl LogicalPlan {
                         left_fd
                     }
                     LogicalJoinType::Semi => {
-                        add_not_null_facts(&mut left_fd, &conditions);
+                        add_not_null_facts(context.eval, &mut left_fd, &conditions);
                         add_constant_facts(context, &mut left_fd, &join.left_conditions);
                         left_fd
                     }
@@ -520,7 +526,7 @@ impl LogicalPlan {
                         left_fd
                     }
                     LogicalJoinType::Semi => {
-                        add_not_null_facts(&mut left_fd, &conditions);
+                        add_not_null_facts(context.eval, &mut left_fd, &conditions);
                         add_constant_facts(context, &mut left_fd, &apply.join.left_conditions);
                         for (outer, inner) in correlated_equivalences {
                             left_fd.add_equivalence(FastIntSet::new([outer]), FastIntSet::new([inner]));
@@ -626,7 +632,7 @@ impl LogicalPlan {
                             group_by.insert(id);
                             let determinants = expression_determinants(expression);
                             group_by_outputs.union_with(&determinants);
-                            if expression_is_null_rejected_by_schema(expression, self.schema())
+                            if expression_is_null_rejected_by_schema(context.eval, expression, self.schema())
                                 || determinants.subset_of(&fds.not_null_cols)
                             {
                                 expression_not_null.insert(id);
@@ -847,7 +853,7 @@ mod tests {
             ],
         ).unwrap().into_scalar_function().unwrap().into());
 
-        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         assert!(fd.in_closure(&FastIntSet::new([10]), &FastIntSet::new([2])));
     }
@@ -874,7 +880,7 @@ mod tests {
             ],
         ).into()));
 
-        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         assert!(fd.constant_cols().has(2));
     }
@@ -899,7 +905,7 @@ mod tests {
         projection.base.set_children(vec![child]);
         projection.base.base.set_schema(Some(schema(&[1, 5, 6])));
 
-        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([5])));
         assert!(fd.in_closure(&FastIntSet::new([1]), &FastIntSet::new([5])));
         assert!(fd.constant_cols().has(6));
@@ -914,11 +920,12 @@ mod tests {
         let schema = schema(&[1, 2]);
 
         assert!(expression_is_null_rejected_by_schema(
+            &tidb_exprctx::NoColumns,
             &expression,
             Some(&schema)
         ));
-        assert!(!tidb_planner_util::null_misc::is_null_rejected(&expression, 1));
-        assert!(!tidb_planner_util::null_misc::is_null_rejected(&expression, 2));
+        assert!(!tidb_planner_util::null_misc::is_null_rejected(&tidb_exprctx::NoColumns, &expression, 1));
+        assert!(!tidb_planner_util::null_misc::is_null_rejected(&tidb_exprctx::NoColumns, &expression, 2));
     }
 
     #[test]
@@ -938,18 +945,18 @@ mod tests {
         projection.base.set_children(vec![child]);
         projection.base.base.set_schema(Some(schema(&[5])));
 
-        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(fd.in_closure(&FastIntSet::new([2, 10]), &FastIntSet::new([5])));
         assert!(!fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([5])));
     }
 
     #[test]
     fn datasource_filter_promotes_a_nullable_unique_key() {
-        let lax = nullable_unique_source(false).extract_fd();
+        let lax = nullable_unique_source(false).extract_fd(&tidb_exprctx::NoColumns);
         assert!(lax.closure_of_lax(&FastIntSet::new([2, 3])).has(1));
         assert!(!lax.closure_of_strict(&FastIntSet::new([2, 3])).has(1));
 
-        let strict = nullable_unique_source(true).extract_fd();
+        let strict = nullable_unique_source(true).extract_fd(&tidb_exprctx::NoColumns);
         assert!(strict.closure_of_strict(&FastIntSet::new([2, 3])).has(1));
         assert!(strict.constant_cols().has(3));
 
@@ -958,7 +965,7 @@ mod tests {
             unreachable!("helper returns a data source")
         };
         source.fd_latest_public_index_ids = Some(std::collections::BTreeSet::new());
-        let latest_dropped = latest_dropped.extract_fd();
+        let latest_dropped = latest_dropped.extract_fd(&tidb_exprctx::NoColumns);
         assert!(!latest_dropped.closure_of_lax(&FastIntSet::new([2, 3])).has(1));
 
         let mut lookup_failed = nullable_unique_source(true);
@@ -969,7 +976,7 @@ mod tests {
         source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
         source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
         source.fd_latest_index_lookup_failed = true;
-        let lookup_failed = lookup_failed.extract_fd();
+        let lookup_failed = lookup_failed.extract_fd(&tidb_exprctx::NoColumns);
         assert!(lookup_failed.in_closure(&FastIntSet::new([1]), &FastIntSet::new([2, 3])));
         assert!(!lookup_failed.closure_of_lax(&FastIntSet::new([2, 3])).has(1));
         assert!(!lookup_failed.constant_cols().has(3));
@@ -1002,7 +1009,8 @@ mod tests {
 
         let mut context = FdExtractionContext {
             next_column_id: 11,
-            ..FdExtractionContext::default()
+            eval: &tidb_exprctx::NoColumns,
+            projected_expression_ids: hashbrown::HashMap::new(),
         };
         add_condition_facts(&mut context, &mut fds, &conditions);
 
@@ -1033,7 +1041,7 @@ mod tests {
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(schema(&[5, 2])));
 
-        let fd = LogicalPlan::Aggregation(Box::new(aggregation)).extract_fd();
+        let fd = LogicalPlan::Aggregation(Box::new(aggregation)).extract_fd(&tidb_exprctx::NoColumns);
         assert_eq!(fd.group_by_cols().to_string(), "(2)");
         assert!(fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([5])));
         assert!(fd.has_agg_built());
@@ -1060,7 +1068,7 @@ mod tests {
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(schema(&[5])));
 
-        let fd = LogicalPlan::Aggregation(Box::new(aggregation)).extract_fd();
+        let fd = LogicalPlan::Aggregation(Box::new(aggregation)).extract_fd(&tidb_exprctx::NoColumns);
         let (extended, present) = fd.group_by_cols().next(0);
         assert!(present, "scalar group-by extended column");
         assert!(fd.in_closure(&FastIntSet::new([2, 10]), &FastIntSet::new([extended])));
@@ -1090,7 +1098,7 @@ mod tests {
             .set_children(vec![LogicalPlan::Aggregation(Box::new(aggregation))]);
         projection.base.base.set_schema(Some(schema(&[6])));
 
-        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(fd.group_by_cols().has(6));
         assert!(fd.in_closure(&FastIntSet::new([2, 3]), &FastIntSet::new([6])));
     }
@@ -1117,7 +1125,7 @@ mod tests {
             .set_children(vec![LogicalPlan::Aggregation(Box::new(aggregation))]);
         projection.base.base.set_schema(Some(schema(&[6])));
 
-        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(!fd.group_by_cols().has(6));
         assert!(fd.in_closure(fd.group_by_cols(), &FastIntSet::new([6])));
     }
@@ -1141,7 +1149,7 @@ mod tests {
         union.base.set_children(vec![selected(), selected()]);
         union.base.base.set_schema(Some(schema(&[1, 2])));
 
-        let fd = LogicalPlan::UnionAll(Box::new(union)).extract_fd();
+        let fd = LogicalPlan::UnionAll(Box::new(union)).extract_fd(&tidb_exprctx::NoColumns);
         assert_eq!(
             fd.closure_of_equivalence(&FastIntSet::new([1])).to_string(),
             "(1,2)"
@@ -1158,7 +1166,7 @@ mod tests {
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(fd.in_closure(&FastIntSet::new([10]), &FastIntSet::new([11])));
         assert!(fd.in_closure(&FastIntSet::new([1, 10]), &FastIntSet::new([2, 11])));
         assert!(!fd.not_null_cols().has(10));
@@ -1183,7 +1191,7 @@ mod tests {
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
         ).into()));
 
-        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(!fd.in_closure(&FastIntSet::new([1, 2]), &FastIntSet::new([10])));
     }
 
@@ -1202,7 +1210,7 @@ mod tests {
             .base
             .set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let fd = LogicalPlan::Apply(Box::new(apply)).extract_fd();
+        let fd = LogicalPlan::Apply(Box::new(apply)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
     }
 
@@ -1221,7 +1229,7 @@ mod tests {
             .base
             .set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let mut fd = LogicalPlan::Apply(Box::new(apply)).extract_fd();
+        let mut fd = LogicalPlan::Apply(Box::new(apply)).extract_fd(&tidb_exprctx::NoColumns);
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         fd.make_not_null(FastIntSet::new([10]));
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));

@@ -539,6 +539,10 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
             &crate::job_ctx::backfill_request_source(crate::job_ctx::JobKey::new(scan.opener.keyspace_id(), scan.reorg.job_id)),
             start_ts,
             |_, snapshot, buffer, _| {
+                // Go `newDefaultReorgDistSQLCtx`'s `NotFillCache`: the scan
+                // reads each block once, so caching it only evicts what
+                // foreground statements read.
+                snapshot.set_not_fill_cache(true);
                 let result = (|| {
                     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockScanRecordError").is_some() {
                         return Err(operator_error(PipelineError::Ingest(tidb_ddl_ingest::Error::Other(

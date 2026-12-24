@@ -1062,7 +1062,7 @@ fn get_any_file_key_from_tables(tables: &[metautil::Table]) -> Option<Vec<u8>> {
 /// # Errors
 /// [`errors::ERR_RESTORE_INVALID_BACKUP`] for tables without databases.
 pub fn filter_restore_files(
-    client: &SnapClient,
+    databases: &[metautil::Database],
     cfg: &RestoreConfig,
     load_stats_physical: bool,
 ) -> Result<(
@@ -1072,7 +1072,7 @@ pub fn filter_restore_files(
     let mut table_map = BTreeMap::new();
     let mut db_map = BTreeMap::new();
     let f = cfg.config.table_filter.as_ref();
-    for db in client.get_databases() {
+    for db in databases {
         let db_name = db.info.name.original().to_owned();
         if is_checkpoint_db(&db_name) {
             continue;
@@ -1087,11 +1087,20 @@ pub fn filter_restore_files(
             if !stats_temp && !match_table(f, &db_name, info.name.original(), cfg.with_sys_table) {
                 continue;
             }
-            // Go also skips materialized views and their logs and clears a
-            // base table's view links; this port's table model has neither.
-            table_map.insert(info.id, table.clone());
+            if info.materialized_view.is_some()
+                || info.materialized_view_log.is_some()
+                || info.materialized_view_shadow.is_some()
+            {
+                continue;
+            }
+            let id = info.id;
+            let mut table = table.clone();
+            if let Some(info) = &mut table.info {
+                info.materialized_view_base = None;
+            }
+            table_map.insert(id, table);
         }
-        db_map.insert(db.info.id, db);
+        db_map.insert(db.info.id, db.clone());
     }
     if db_map.is_empty() && !table_map.is_empty() {
         return Err(errors::annotate(
@@ -1920,7 +1929,7 @@ fn run_snapshot_restore_inner(
     let client = cleanup.client.as_mut().expect("set above");
     check_mandatory_cluster_requirements(client, cfg, cp_enabled_and_exists, cmd_name)?;
 
-    let (table_map, db_map) = filter_restore_files(client, cfg, load_stats_physical)?;
+    let (table_map, db_map) = filter_restore_files(&client.get_databases(), cfg, load_stats_physical)?;
     tidb_log::info(
         "found items to restore after filtering",
         &[

@@ -14,6 +14,14 @@ mod str_to_date;
 mod text;
 mod week;
 mod zones;
+pub(super) use {
+    constructors::unix_timestamp_row as unix_timestamp,
+    date_time::{timestamp_add, timestamp_row as timestamp},
+    duration_constructors::{maketime_row as maketime, sec_to_time_row as sec_to_time},
+    str_to_date::eval_row as str_to_date,
+    text::arithmetic_row as add_sub_time,
+    zones::from_unixtime_row as from_unixtime,
+};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{Datum, EvalType};
@@ -84,17 +92,49 @@ pub(super) fn supported(function: &ScalarFunction) -> bool {
             | TimeStringTimeDiff
             | TimeTimeTimeDiff
             | NullTimeDiff
-    ) || crate::time_fn::add_sub::kinds_of_signature(function.pb_code()).is_some()
-        || matches!(
-            function.func_name.lowercase(),
-            "tidb_bounded_staleness"
-                | "tidb_parse_tso"
-                | "period_add"
-                | "period_diff"
-                | "curdate"
-                | "current_date"
-                | "utc_date"
-        )
+            | AddDatetimeAndDuration
+            | AddDatetimeAndString
+            | AddTimeDateTimeNull
+            | AddDateAndDuration
+            | AddDateAndString
+            | AddTimeStringNull
+            | AddDurationAndDuration
+            | AddDurationAndString
+            | AddTimeDurationNull
+            | AddStringAndDuration
+            | AddStringAndString
+            | SubDatetimeAndDuration
+            | SubDatetimeAndString
+            | SubTimeDateTimeNull
+            | SubDateAndDuration
+            | SubDateAndString
+            | SubTimeStringNull
+            | SubDurationAndDuration
+            | SubDurationAndString
+            | SubTimeDurationNull
+            | SubStringAndDuration
+            | SubStringAndString
+    ) || matches!(
+        function.func_name.lowercase(),
+        "tidb_bounded_staleness"
+            | "tidb_parse_tso"
+            | "period_add"
+            | "period_diff"
+            | "curdate"
+            | "current_date"
+            | "utc_date"
+    )
+}
+
+/// Go `builtinAddSubDate*Sig.eval*` for one row.
+pub(super) fn eval_date_arithmetic(
+    function: &ScalarFunction,
+    unit: &str,
+    subtract: bool,
+    ctx: &dyn Columns,
+    row: tidb_chunk::row::Row<'_>,
+) -> Result<Datum, EvalError> {
+    date_arithmetic::eval_row(function, unit, subtract, ctx, row)
 }
 
 /// Go `builtin{Month,Date,Week,Timestamp,Extract,...}Sig.vecEval*`.
@@ -187,10 +227,7 @@ pub(super) fn eval(
         return Ok(());
     }
     if matches!(sig, UnixTimestampInt | UnixTimestampDec) {
-        if let Some(result) = constructors::unix_timestamp(function, ctx, input, result) {
-            return result;
-        }
-        return with_row_fallback(function, ctx, input, result);
+        return constructors::unix_timestamp(function, ctx, input, result);
     }
     if function.args.is_empty() {
         let value = function.pb_builtin.eval_values(function, Vec::new(), ctx)?;
@@ -204,13 +241,7 @@ pub(super) fn eval(
         }
         return Ok(());
     }
-    let add_sub_reuse =
-        crate::time_fn::add_sub::kinds_of_signature(sig).is_some_and(|[first, second]| {
-            use crate::time_fn::add_sub::TemporalKind;
-            matches!(first, TemporalKind::Datetime | TemporalKind::Duration)
-                && second != TemporalKind::Datetime
-        });
-    let reuse = (add_sub_reuse || sig == MakeTime).then_some(0);
+    let reuse = (sig == MakeTime).then_some(0);
     vec_eval::map_arguments(function, ctx, input, result, reuse, |mut values| {
         if sig == UtcTimestampWithArg && values[0].is_null() {
             return Ok(Datum::Null);
@@ -223,48 +254,8 @@ pub(super) fn eval(
                 }
             }
         }
-        // Go `builtin{Add,Sub}*Sig.vecEval*`: their own string parsing, not
-        // the row form's (`add_sub_time`'s `row_path`).
-        if let Some(sign) = crate::time_fn::add_sub::sign_of_signature(sig) {
-            return super::pb_builtin::add_sub_time_of(function, &values, sign, false, ctx);
-        }
         function.pb_builtin.eval_values(function, values, ctx)
     })
-}
-
-/// Go `builtinUnixTimestamp*Sig`:
-/// only an error in the first argument's typed column evaluation uses rows.
-fn with_row_fallback(
-    function: &ScalarFunction,
-    ctx: &dyn Columns,
-    input: &Chunk,
-    result: &mut Column,
-) -> Result<(), EvalError> {
-    let domain = function
-        .get_static_type()
-        .expect("time result type")
-        .eval_type();
-    let first = &function.args[0];
-    let first_type = first
-        .static_type()
-        .expect("typed temporal argument")
-        .eval_type();
-    let buffer = match vec_eval::argument(first, first_type, ctx, input) {
-        Ok(buffer) => buffer,
-        Err(_) => return super::builtin_control_vec::fallback(function, ctx, input, result),
-    };
-    crate::chunk_executor::allocate(domain, input.num_rows(), result);
-    for row in 0..input.num_rows() {
-        let values = vec![vec_eval::value(
-            &buffer,
-            row,
-            first_type,
-            first.static_type(),
-        )];
-        let value = function.pb_builtin.eval_values(function, values, ctx)?;
-        vec_eval::put(result, row, domain, &value)?;
-    }
-    Ok(())
 }
 
 /// Go `builtinSysDate{With,Without}FspSig.vecEvalTime`: one host instant,
@@ -341,7 +332,7 @@ fn bounded_staleness(
                 if time.invalid_zero() {
                     error = crate::expression_errors::handle_truncate(
                         ctx,
-                        &format!("Incorrect datetime value: '{time}'"),
+                        &tidb_datatype::types_errors::wrong_value_text("datetime", &time),
                     );
                 }
             }

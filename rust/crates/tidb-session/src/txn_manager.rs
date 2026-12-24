@@ -27,6 +27,7 @@
 //! the catalog a write-conflict message is rewritten against -- as
 //! [`CommitHooks`], the way Go's commit reads them off the session.
 
+use tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy;
 use tidb_sessiontxn::isolation::{optimistic::is_optimistic_txn_retryable, ProviderSessionVars};
 use tidb_sessiontxn::isolation::optimistic::OptimisticTxnContextProvider;
 use tidb_sessiontxn::isolation::readcommitted::PessimisticRCTxnContextProvider;
@@ -299,6 +300,8 @@ pub struct TxnManager {
     lazy_uniqueness_check_enabled: bool,
     /// Held from `BEGIN` to `COMMIT`/`ROLLBACK`.
     pin: Option<Box<dyn Send>>,
+    /// Held while a statement runs.
+    statement_pin: Option<Box<dyn Send>>,
     /// Go `TxnCtx.CouldRetry`: decided by the optimistic provider when the
     /// transaction is entered (`isOptimisticTxnRetryable`); a pessimistic or
     /// stale-read transaction never sets it.
@@ -360,6 +363,7 @@ impl TxnManager {
             txn: None,
             lazy_uniqueness_check_enabled: false,
             pin: None,
+            statement_pin: None,
             could_retry: false,
             autocommit_txn_bytes: 0,
             implicit_txn_pipelined: false,
@@ -687,6 +691,37 @@ impl TxnManager {
     #[must_use]
     pub fn hold_schema_pin(&self, schema_version: i64) -> Box<dyn Send> {
         self.schema_pins.hold(self.connection_id, schema_version)
+    }
+
+    /// [`Self::hold_schema_pin`] for the running statement, replacing the pin
+    /// of the transaction it ran in before.
+    pub(crate) fn pin_statement_schema(&mut self, schema_version: i64) {
+        self.statement_pin = Some(self.hold_schema_pin(schema_version));
+    }
+
+    /// The statement ended.
+    pub(crate) fn unpin_statement_schema(&mut self) {
+        self.statement_pin = None;
+    }
+
+    /// This manager for the running statement's session to hold; the empty
+    /// one left behind is overwritten when the statement returns it.
+    pub(crate) fn take_for_statement(&mut self) -> Self {
+        let empty = Self::new(
+            Arc::clone(&self.transactions),
+            Arc::clone(&self.schema_pins),
+            self.connection_id,
+            self.buffer.clone(),
+        );
+        std::mem::replace(self, empty)
+    }
+
+    /// Go `ActivateTxn` of the entered transaction.
+    pub(crate) fn activate_current(&mut self) -> Result<(), SqlQueryError> {
+        match self.txn.as_mut() {
+            Some(entered) => entered.provider.activate_txn().map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// Go `doCommitWithRetry`'s `txnSize` of the last autocommit commit.
@@ -1068,8 +1103,17 @@ impl TxnManager {
             // flushed its mutations into the stores, so it takes no option;
             // the invariants its designed use keeps are checked instead.
             Self::check_pipelined_before_commit(session, renew.is_some())?;
-        } else if let Some(renew) = &renew {
-            transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
+        } else {
+            transaction.set_txn_source(Self::txn_source(session)?);
+            if let Some(renew) = &renew {
+                transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
+            }
+            // Go: "If an auto-commit optimistic transaction can retry in
+            // pessimistic mode, do not resolve locks when prewrite": the
+            // retry waits for them, within `innodb_lock_wait_timeout`.
+            if self.could_retry {
+                transaction.set_prewrite_encounter_lock_policy(PrewriteEncounterLockPolicy::NoResolve);
+            }
         }
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
@@ -1100,6 +1144,16 @@ impl TxnManager {
         outcome
     }
 
+    /// Go `SetOptionsBeforeCommit`'s `kv.TxnSource`: a session TiCDC writes
+    /// through marks its transactions, which TiCDC then does not replicate
+    /// back.
+    fn txn_source(session: &Session) -> Result<u64, SqlQueryError> {
+        let mut source = 0;
+        tidb_kv::set_cdc_write_source(&mut source, session.vars().cdc_write_source())
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+        Ok(source)
+    }
+
     /// Go `SetOptionsBeforeCommit`'s checks of a pipelined transaction.
     #[inline(never)] // seldom run: kept out of its hot caller
     fn check_pipelined_before_commit(session: &Session, commit_ts_checker: bool) -> Result<(), SqlQueryError> {
@@ -1111,13 +1165,7 @@ impl TxnManager {
         if !session.txn_temporary_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
             return Err(SqlQueryError::unknown("pipelined dml with temporary tables is not allowed"));
         }
-        let cdc_write_source = session
-            .vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        if cdc_write_source != 0 {
+        if session.vars().cdc_write_source() != 0 {
             return Err(SqlQueryError::unknown("pipelined dml with CDC source is not allowed"));
         }
         if commit_ts_checker {
@@ -1145,6 +1193,29 @@ impl TxnManager {
         result
     }
 
+    /// Takes the written cached tables' write leases and stages the local
+    /// temporary tables' rows into the session data. The last value is the
+    /// transaction's `kv.TxnSource`.
+    #[allow(clippy::type_complexity)]
+    fn prepare_commit(
+        &self,
+        session: &mut Session,
+    ) -> Result<
+        (
+            Option<CachedTableRenewLease>,
+            Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
+            u64,
+        ),
+        SqlQueryError,
+    > {
+        let txn_source = Self::txn_source(session)?;
+        let renew = session.start_cached_table_renew_lease()?;
+        let temporary = session
+            .stage_temporary_data_commit(&self.buffer)
+            .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+        Ok((renew, temporary, txn_source))
+    }
+
     fn commit_once(
         &mut self,
         session: &mut Session,
@@ -1163,6 +1234,18 @@ impl TxnManager {
                     .into(),
             );
         }
+        // What can refuse the commit before it starts runs while the manager
+        // still owns the transaction, so a refusal rolls it back whole.
+        let (renew, temporary, txn_source) = match self.explicit() {
+            None => (None, None, 0),
+            Some(_) => match self.prepare_commit(session) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let _ = self.rollback_explicit(session);
+                    return Err(error);
+                }
+            },
+        };
         session.current_tso().clear();
         // Read before the transaction's pin releases the connection's
         // related-table record, where the skipped tables live.
@@ -1181,6 +1264,7 @@ impl TxnManager {
         if let Some(checker) = hooks.schema_lease_checker(&skipped_mdl_table_ids) {
             transaction.set_schema_lease_checker(checker);
         }
+        transaction.set_txn_source(txn_source);
         let write_details = self.buffer_write_details();
         // Go `session.Commit`'s `recordOnTransactionExecution`
         // (`session.go:897`): the transaction's wall-clock duration since
@@ -1196,13 +1280,9 @@ impl TxnManager {
         if let Some(start_ts) = start_ts {
             session.record_started_txn_info(start_ts);
         }
-        let renew = session.start_cached_table_renew_lease()?;
         if let Some(renew) = &renew {
             transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
         }
-        let temporary = session
-            .stage_temporary_data_commit(&self.buffer)
-            .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
         // Go `LazyTxn.Commit`: the commit and its deferred cleanup may
         // release MemDB memory after the session tracker has been killed;
         // Rollback's dummy hook protects that terminal phase too.

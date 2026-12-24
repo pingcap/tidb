@@ -14,6 +14,7 @@
 
 //! The goroutine HTTP/2 transport (`tidb-grpc-transport`) as the store wires
 //! it: TiKV calls, raw batch streams, TLS, redials and keepalive.
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -212,6 +213,42 @@ fn a_lazy_channel_dials_on_its_first_call_and_again_after_a_drop() {
         Instant::now() + Duration::from_secs(8),
     )
     .expect("the lazy channel stalled");
+    drop(peer);
+}
+
+/// Callers that wait for one dial go on together once it is done (grpc-go's
+/// picker wakes every blocked RPC): one whose goroutine has not run yet
+/// holds nobody up. The connection used to be handed from caller to caller,
+/// so with 256 sessions asking PD for a region at a server's start the last
+/// one waited for the scheduling of the 255 before it (up to 45 ms).
+#[test]
+fn callers_waiting_for_a_dial_do_not_wait_for_each_other() {
+    let (addr, peer) = peer(None);
+    let channel = connect_lazy(settings(addr));
+    proc::block_on_until(
+        async {
+            let call = |key: &'static [u8]| {
+                let mut client = TikvClient::new(channel.clone());
+                Box::pin(async move {
+                    client.kv_get(GetRequest { key: key.to_vec(), ..Default::default() }).await.unwrap().into_inner().value
+                })
+            };
+            let (mut first, mut unscheduled, mut last) = (call(b"first"), call(b"unscheduled"), call(b"last"));
+            // All three ask, in this order, before the dial is done.
+            std::future::poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                assert!(unscheduled.as_mut().poll(cx).is_pending());
+                assert!(last.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(first.await, b"first");
+            assert_eq!(last.await, b"last");
+            assert_eq!(unscheduled.await, b"unscheduled");
+        },
+        Instant::now() + Duration::from_secs(5),
+    )
+    .expect("a caller waited for another caller");
     drop(peer);
 }
 

@@ -18,26 +18,11 @@
 
 use std::sync::Arc;
 
-use tidb_session::domain::real_tikv_node::{node_accounts, RunConfiguredNodeError};
+use tidb_session::domain::real_tikv_node::node_accounts;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_session::domain::unistore_node::*;
 
 use crate::sql_node::ConcurrentSqlNode;
-
-/// Go `main.go:498-529`: after the drain, the process exits with
-/// `exitCodeForSignal(sig)`. A SIGINT-started shutdown exits 130 HERE,
-/// after every teardown above has run; any other outcome flows back to the
-/// binary's ordinary exit mapping.
-fn finish_with_signal_code(
-    result: Result<(), RunConfiguredNodeError>,
-    last_signal: &crate::shutdown_signal::LastSignal,
-) -> Result<(), RunConfiguredNodeError> {
-    let code = crate::shutdown_signal::exit_code_for_recorded(last_signal);
-    if result.is_ok() && code != 0 {
-        std::process::exit(i32::from(code));
-    }
-    result
-}
 
 /// Runs the wide cluster-session surface over the embedded store.
 ///
@@ -209,10 +194,7 @@ pub fn run_unistore_cluster_session(
     });
     let address = node.local_addr().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)))?;
     let shutdown = node.shutdown_handle();
-    let last_signal =
-        crate::shutdown_signal::install(move || shutdown.shutdown()).map_err(|error| {
-            RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
-        })?;
+    crate::shutdown_signal::install(move || shutdown.shutdown()).map_err(RunConfiguredNodeError::Signal)?;
     // Not log content (Go's counterpart is the "server is running MySQL
     // protocol" entry logged at bind): rust/scripts wait for this JSON
     // readiness line on stderr and read its fields.
@@ -234,5 +216,5 @@ pub fn run_unistore_cluster_session(
     drop(stats_reloader);
     drop(binding_reloader);
     drop(schema_sync_ack);
-    finish_with_signal_code(result, &last_signal)
+    result
 }

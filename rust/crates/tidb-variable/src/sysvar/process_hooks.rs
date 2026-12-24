@@ -610,7 +610,7 @@ get_global! { |vd|
 
 set_global! {
     // Go: `strconv.ParseFloat`, stored when it parses.
-    set_tidb_prepared_plan_cache_memory_guard_ratio => |vd, s| if let Ok(v) = s.parse::<f64>() {
+    set_tidb_prepared_plan_cache_memory_guard_ratio => |vd, s| if let Ok(v) = crate::varsutil::parse_float(s) {
         tidb_vardef::PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO.store(v.to_bits(), SeqCst);
     };
     set_tidb_analyze_column_options => |vd, s| {
@@ -834,7 +834,7 @@ pub(super) fn set_tidb_external_ts(vars: &mut SessionVars, value: &str) -> Resul
         return Err(tidb_terror::MysqlError::from_sql_error(tidb_mysql::errors::SqlError::new_f(
             tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
             "Incorrect datetime value: '%s'",
-            &[],
+            &[0],
             &[tidb_mysql::errors::FormatArg::from(value)],
         )));
     }

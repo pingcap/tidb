@@ -1747,6 +1747,19 @@ pub trait MviewRefreshExec: MvSession {
                 // Go `captureMVRefreshStmtResult`, before the next statement
                 // resets the statement context.
                 let message = refresh.statement_message().to_owned();
+                // The expression warnings outlive the bookkeeping statements;
+                // the generated plan's optimizer hints are not the user's.
+                let warnings: Vec<tidb_context::SqlWarn> = refresh
+                    .statement_warnings()
+                    .iter()
+                    .filter(|warning| {
+                        matches!(
+                            tidb_errctx::err_group_for_code(isize::try_from(warning.code()).unwrap_or(0)),
+                            Some(tidb_errctx::ErrGroup::Truncate | tidb_errctx::ErrGroup::DividedByZero)
+                        )
+                    })
+                    .cloned()
+                    .collect();
                 // Go: COMPLETE DELTA APPLY's statement plan carries the read
                 // TSO and sources its executor builder confirmed
                 // (`RefreshReadTSO`, `RefreshSources`); FAST reads the
@@ -1755,7 +1768,7 @@ pub trait MviewRefreshExec: MvSession {
                     Some((read_tso, sources)) if !fast => (read_tso, sources),
                     _ => (get_refresh_read_tso_for_success(refresh)?, Vec::new()),
                 };
-                Ok::<_, DriverError>((affected_rows, message, read_tso, refresh_rows, sources))
+                Ok::<_, DriverError>((affected_rows, message, warnings, read_tso, refresh_rows, sources))
             });
             // Go master `executeRefreshMaterializedViewCompleteInPlace`.
             let mut in_place = || {
@@ -1776,6 +1789,7 @@ pub trait MviewRefreshExec: MvSession {
                 Ok::<_, DriverError>((
                     u64::try_from(insert_rows + delete_rows).unwrap_or_default(),
                     format!("Rows inserted: {insert_rows}  Updated: 0  Deleted: {delete_rows}"),
+                    Vec::new(),
                     read_tso,
                     None,
                     Vec::new(),
@@ -1786,7 +1800,7 @@ pub trait MviewRefreshExec: MvSession {
                 None => in_place(),
             };
             refresh.vars_mut().in_mview_maintenance = original_maintenance;
-            let (affected_rows, statement_message, actual_read_tso, refresh_rows, mut confirmed_sources) = match data {
+            let (affected_rows, statement_message, warnings, actual_read_tso, refresh_rows, mut confirmed_sources) = match data {
                 Ok(data) => data,
                 Err(error) => return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error)),
             };
@@ -1891,9 +1905,11 @@ pub trait MviewRefreshExec: MvSession {
                     &annotate(&error, "refresh materialized view: refresh committed but failed to delete refresh alert"),
                 );
             }
-            // Go `newMVRefreshStmtResultFromWriteCounts`.
-            // Go `captureMVRefreshStmtResult`.
+            // Go `applyMVRefreshStmtResult`.
             self.set_statement_message(statement_message);
+            for warning in warnings {
+                self.append_sql_warning(warning);
+            }
             // Go `observeMVRefreshScheduleDuration`.
             observe_mv_refresh_schedule_duration(schedule_duration);
             Ok(StmtOutput::Affected(affected_rows))
@@ -2270,15 +2286,6 @@ pub trait MviewRefreshExec: MvSession {
             .map_err(|error| annotate(&error, "refresh materialized view: cannot load computation snapshot schema"))
     }
 
-    /// The statement context of the refresh session's internal
-    /// `RefreshMaterializedViewImplementStmt`: Go's `ResetContextOfStmt`
-    /// gives it the `default` branch's type flags (`WithIgnoreTruncateErr(true)`),
-    /// not an INSERT / UPDATE / DELETE's, so a truncation in the view's
-    /// predicates (`varchar_col != 0`) neither errors nor warns.
-    fn refresh_implement_statement_context(&self) -> tidb_sessionctx::StmtContext {
-        self.statement_context_ignoring(true, false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
-    }
-
     /// Go master `MViewCompleteDeltaApplyExec` for the refresh session's
     /// internal `RefreshMaterializedViewImplementStmt`: the view's diff rows
     /// applied, the statement's affected rows and message set.
@@ -2286,7 +2293,7 @@ pub trait MviewRefreshExec: MvSession {
         &mut self,
         apply: &tidb_planner::common_plans::MViewCompleteDeltaApply,
     ) -> Result<StmtOutput, DriverError> {
-        let ctx = self.refresh_implement_statement_context();
+        let ctx = self.reset_refresh_implement_stmt_ctx();
         // Go `buildMViewCompleteDeltaApply`: the sources confirmed at the
         // statement's for-update TS before its source is read, kept on the
         // plan (`RefreshReadTSO`, `RefreshSources`) for the refresh.
@@ -2298,7 +2305,11 @@ pub trait MviewRefreshExec: MvSession {
         self.set_refresh_plan_input(Some((read_tso, sources)));
         let stats = self.with_staged_catalog(|catalog| {
             crate::driver::mview_delta_apply::run_mview_complete_delta_apply(apply, catalog, &ctx)
-        })?;
+        });
+        for warning in ctx.take_warnings() {
+            self.append_sql_warning(warning);
+        }
+        let stats = stats?;
         self.set_statement_message(stats.stmt_message());
         Ok(StmtOutput::Affected(stats.affected_rows()))
     }
@@ -2311,7 +2322,7 @@ pub trait MviewRefreshExec: MvSession {
         &mut self,
         merge: &tidb_planner::common_plans::MViewDeltaMerge,
     ) -> Result<StmtOutput, DriverError> {
-        let ctx = self.refresh_implement_statement_context();
+        let ctx = self.reset_refresh_implement_stmt_ctx();
         let build = &crate::driver::mview_delta_merge::planned(merge)?.build;
         // Go `sessiontxn.GetTxnManager(sctx).GetStmtForUpdateTS()`: the
         // statement's for-update TS, fetched now for a pessimistic statement
@@ -2338,7 +2349,11 @@ pub trait MviewRefreshExec: MvSession {
         let snapshot_reader = self.mview_snapshot_reader_context(&ctx);
         let stats = self.with_staged_catalog(|catalog| {
             crate::driver::mview_delta_merge::run_mview_delta_merge(merge, catalog, &ctx, &snapshot_reader)
-        })?;
+        });
+        for warning in ctx.take_warnings() {
+            self.append_sql_warning(warning);
+        }
+        let stats = stats?;
         self.set_statement_message(stats.stmt_message());
         Ok(StmtOutput::Affected(stats.affected_rows()))
     }

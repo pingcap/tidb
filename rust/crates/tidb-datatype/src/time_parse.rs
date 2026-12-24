@@ -54,6 +54,11 @@ pub struct ParsedInterval {
     pub fsp: u8,
     /// Whether TiDB returns the value together with a truncation diagnostic.
     pub truncated: bool,
+    /// Whether TiDB returns the value together with `ErrWrongValue`: the text
+    /// has too many fields (the value is zero) or a field no int64 holds (the
+    /// field is the nearest int64). A caller that ignores the error uses the
+    /// value.
+    pub invalid: bool,
 }
 
 /// A source return value paired with the error Go returns beside it.
@@ -467,8 +472,21 @@ fn parse_interval_value(
 /// Parses a MySQL interval and validates that it fits the TIME domain.
 pub fn extract_duration_value(unit: &str, format: &str) -> Result<crate::MySqlDuration, TimeError> {
     let parsed = parse_interval_value(unit, format, true)?;
-    if parsed.truncated {
+    // Go `parseSingleTimeValue`'s strict checks come before its parse error.
+    // Its MICROSECOND bound is `TimeMaxValueSeconds * 1000`, as written there.
+    let single_out_of_range = with_uppercase_unit(unit, |unit| {
+        unit == b"MICROSECOND"
+            && parsed.days.wrapping_mul(86_400_000_000).wrapping_add(parsed.nanoseconds / 1_000).unsigned_abs()
+                > 3_020_399_000
+    });
+    if single_out_of_range {
+        return Err(TimeError::OutOfRange("time"));
+    }
+    if parsed.invalid {
         return Err(TimeError::InvalidDate);
+    }
+    if parsed.truncated {
+        return Err(TimeError::Truncated);
     }
     if parsed.years != 0 {
         return Err(TimeError::OutOfRange("time"));
@@ -495,9 +513,7 @@ fn parse_single_interval(
 ) -> Result<ParsedInterval, TimeError> {
     let format = format.trim();
     let (integer_text, fraction_text) = format.split_once('.').unwrap_or((format, ""));
-    let integer = integer_text
-        .parse::<i64>()
-        .map_err(|_| TimeError::InvalidDate)?;
+    let (integer, invalid) = parse_int_saturating(integer_text);
     let sign = if format.starts_with('-') { -1 } else { 1 };
     let mut fraction = 0;
     let mut fraction_len = 0;
@@ -506,12 +522,7 @@ fn parse_single_interval(
         fraction_len += 1;
     }
     fraction *= sign * [1_000_000, 100_000, 10_000, 1_000, 100, 10, 1][fraction_len];
-    let rounded = integer
-        + if fraction.unsigned_abs() >= 500_000 {
-            sign
-        } else {
-            0
-        };
+    let rounded = integer.wrapping_add(if fraction.unsigned_abs() >= 500_000 { sign } else { 0 });
     let truncated = !fraction_text.is_empty() && !allows_fraction;
     let mut parsed = ParsedInterval {
         years: 0,
@@ -519,7 +530,9 @@ fn parse_single_interval(
         days: 0,
         nanoseconds: 0,
         fsp: 0,
-        truncated,
+        // Go keeps the first error, and a bad integer comes first.
+        truncated: truncated && !invalid,
+        invalid,
     };
     match unit {
         b"MICROSECOND" => {
@@ -541,9 +554,9 @@ fn parse_single_interval(
             parsed.nanoseconds = rounded % 24 * 3_600_000_000_000;
         }
         b"DAY" => parsed.days = rounded,
-        b"WEEK" => parsed.days = rounded * 7,
+        b"WEEK" => parsed.days = rounded.wrapping_mul(7),
         b"MONTH" => parsed.months = rounded,
-        b"QUARTER" => parsed.months = rounded * 3,
+        b"QUARTER" => parsed.months = rounded.wrapping_mul(3),
         b"YEAR" => parsed.years = rounded,
         _ => unreachable!("single interval unit was matched by caller"),
     }
@@ -558,12 +571,22 @@ fn parse_composite_interval(
     let negative = format.trim_start().starts_with('-');
     let matches = numeric_fields_in_text(format);
     if matches.len() > maximum_fields {
-        return Err(TimeError::InvalidDate);
+        return Ok(ParsedInterval {
+            years: 0,
+            months: 0,
+            days: 0,
+            nanoseconds: 0,
+            fsp: 0,
+            truncated: false,
+            invalid: true,
+        });
     }
+    let mut invalid = false;
     let mut fields = [0_i64; 7];
     let mut index = final_index;
     for value in matches.iter().rev() {
-        let parsed = value.parse::<i64>().map_err(|_| TimeError::InvalidDate)?;
+        let (parsed, bad) = parse_int_saturating(value);
+        invalid |= bad;
         fields[index] = if negative { -parsed } else { parsed };
         if index == 0 {
             break;
@@ -576,17 +599,39 @@ fn parse_composite_interval(
         while value.len() < 6 {
             value.push('0');
         }
-        fields[6] = value.parse::<i64>().map_err(|_| TimeError::InvalidDate)? * sign;
+        let (value, bad) = parse_int_saturating(&value);
+        invalid |= bad;
+        fields[6] = value * sign;
     }
-    let seconds = fields[3] * 3_600 + fields[4] * 60 + fields[5];
+    let seconds = fields[3]
+        .wrapping_mul(3_600)
+        .wrapping_add(fields[4].wrapping_mul(60))
+        .wrapping_add(fields[5]);
     Ok(ParsedInterval {
         years: fields[0],
         months: fields[1],
-        days: fields[2] + seconds / 86_400,
-        nanoseconds: seconds % 86_400 * 1_000_000_000 + fields[6] * 1_000,
+        days: fields[2].wrapping_add(seconds / 86_400),
+        nanoseconds: (seconds % 86_400 * 1_000_000_000).wrapping_add(fields[6].wrapping_mul(1_000)),
         fsp: if final_index == 6 { 6 } else { 0 },
         truncated: false,
+        invalid,
     })
+}
+
+/// Go `strconv.ParseInt(text, 10, 64)`: the value it returns, and whether it
+/// returns an error beside it (the nearest int64 out of range, else 0).
+fn parse_int_saturating(text: &str) -> (i64, bool) {
+    match text.parse::<i64>() {
+        Ok(value) => (value, false),
+        Err(error) => (
+            match error.kind() {
+                std::num::IntErrorKind::PosOverflow => i64::MAX,
+                std::num::IntErrorKind::NegOverflow => i64::MIN,
+                _ => 0,
+            },
+            true,
+        ),
+    }
 }
 
 fn numeric_fields_in_text(input: &str) -> Vec<&str> {
@@ -678,6 +723,84 @@ pub fn parse_time_with_flags<TZ: TimeZone>(
     })
 }
 
+/// The text of the `ErrWrongValue` Go's `ParseTime` refuses `input` with, for
+/// a call of [`parse_time_with_flags`] that failed: the part that is wrong
+/// where the fields were read, and the whole input where they were not.
+#[cold]
+pub fn parse_time_error_text<TZ: TimeZone>(
+    input: &str,
+    kind: TimeType,
+    fsp: i64,
+    is_float: bool,
+    flags: crate::ConversionFlags,
+    timezone: &TZ,
+) -> String {
+    use crate::types_errors::wrong_value_text;
+    let Ok(fields) = parse_datetime_fields(input, fsp, is_float, flags, timezone) else {
+        // Go `parseDatetime`: only a digit string of an unknown length is a
+        // wrong "time".
+        let (parts, ..) = split_datetime(input);
+        let unknown_length = !is_float && parts.len() == 1 && !matches!(parts[0].len(), 5..=12 | 14);
+        return wrong_value_text(if unknown_length { "time" } else { "datetime" }, input);
+    };
+    let core = match fields.instant(timezone) {
+        Ok(core) => core,
+        // Go `CoreTime.GoTime` names the fields that are no instant.
+        Err(TimeError::Conversion(_)) => return wrong_value_text("time", fields.core),
+        Err(_) => return wrong_value_text("datetime", input),
+    };
+    check_error_text(core, kind, flags)
+}
+
+/// The same for Go's `ParseTimeFromNum`, for a call of
+/// [`parse_time_from_num`] that failed.
+#[cold]
+pub fn parse_time_num_error_text<TZ: TimeZone>(
+    number: i64,
+    kind: TimeType,
+    flags: crate::ConversionFlags,
+    timezone: &TZ,
+) -> String {
+    let fields = normalize_numeric_datetime(number).and_then(|(normalized, _)| {
+        let [year, month, day, hour, minute, second] = numeric_fields(normalized);
+        Time::from_date_checked(year, month, day, hour, minute, second, 0, TimeType::DateTime, 0)
+    });
+    let Ok(time) = fields else {
+        return crate::types_errors::wrong_value_text("time", number);
+    };
+    // `getTime` checks the fields as a DATETIME before the target's own check.
+    let datetime = time.validate(flags.ignore_zero_in_date_err(), flags.ignore_invalid_date_err(), timezone);
+    let kind = if datetime.is_err() { TimeType::DateTime } else { kind };
+    check_error_text(time.core_time(), kind, flags)
+}
+
+/// The text of the `ErrWrongValue` Go's `Time.Check` refuses `core` with.
+fn check_error_text(core: CoreTime, kind: TimeType, flags: crate::ConversionFlags) -> String {
+    use crate::types_errors::wrong_value_text;
+    let (year, month, day) = (core.year(), core.month(), core.day());
+    if kind == TimeType::Timestamp || year > 9999 {
+        // `checkTimestampType` and `checkDateRange` print the fields.
+        return wrong_value_text("time", core);
+    }
+    if (year, month, day) != (0, 0, 0) {
+        if !flags.ignore_zero_in_date_err() && (month == 0 || day == 0) {
+            return wrong_value_text("datetime", format_args!("{year:04}-{month:02}-{day:02}"));
+        }
+        let last_day = match month {
+            1..=12 if !flags.ignore_invalid_date_err() => crate::get_last_day(year, month),
+            _ => 31,
+        };
+        if month > 12 || day > last_day {
+            return wrong_value_text("datetime", format_args!("{year}-{month}-{day}"));
+        }
+    }
+    let clock = [(core.hour(), 24), (core.minute(), 60), (core.second(), 60)];
+    match clock.into_iter().find(|(value, limit)| value >= limit) {
+        Some((value, _)) => wrong_value_text("time", value),
+        None => wrong_value_text("time", core),
+    }
+}
+
 /// Parses a DATETIME using the fractional precision present in the literal.
 pub fn parse_datetime<TZ: TimeZone>(
     input: &str,
@@ -696,6 +819,16 @@ pub fn parse_datetime<TZ: TimeZone>(
     )
 }
 
+/// The fields Go's `parseDatetime` reads, before the fraction's carry and the
+/// input's own timezone move them.
+struct DatetimeFields<'a> {
+    core: CoreTime,
+    carry: bool,
+    timezone_suffix: Option<TimezoneParts<'a>>,
+    hhmmss: bool,
+    truncated: bool,
+}
+
 fn parse_datetime_core<TZ: TimeZone>(
     input: &str,
     fsp: i64,
@@ -703,6 +836,17 @@ fn parse_datetime_core<TZ: TimeZone>(
     flags: crate::ConversionFlags,
     timezone: &TZ,
 ) -> Result<(CoreTime, bool), TimeError> {
+    let fields = parse_datetime_fields(input, fsp, is_float, flags, timezone)?;
+    Ok((fields.instant(timezone)?, fields.truncated))
+}
+
+fn parse_datetime_fields<'a, TZ: TimeZone>(
+    input: &'a str,
+    fsp: i64,
+    is_float: bool,
+    flags: crate::ConversionFlags,
+    timezone: &TZ,
+) -> Result<DatetimeFields<'a>, TimeError> {
     let (mut parts, mut fraction, mut timezone_suffix, mut truncated) = split_datetime(input);
     let no_absorb =
         |parts: &[Cow<'_, str>]| parts.len() > 5 || (parts.len() == 1 && parts[0].len() > 4);
@@ -794,50 +938,62 @@ fn parse_datetime_core<TZ: TimeZone>(
     } else {
         (0, false)
     };
-    let mut core = checked_core(fields, microsecond)?;
-    if overflow {
-        // Go: `t1, err := tmp.GoTime(ctx.Location()); tmp = FromGoTime(t1.Add(gotime.Second))`
-        // (pkg/types/time.go::parseDatetime). The fractional carry is applied
-        // to the INSTANT in the session zone, not to the calendar fields, so
-        // when it crosses a DST transition the wall clock moves by the offset
-        // change as well: `"20110313015959.999999"` at fsp=0 parses to
-        // `2011-03-13 02:00:00` under UTC but `2011-03-13 03:00:00` under
-        // America/Los_Angeles. Field arithmetic silently produced the UTC
-        // answer for every session.
-        let carried = core.to_datetime(timezone)? + chrono::Duration::seconds(1);
-        core = core_time_from_datetime(timezone.from_utc_datetime(&carried.naive_utc()));
-    }
+    Ok(DatetimeFields {
+        core: checked_core(fields, microsecond)?,
+        carry: overflow,
+        timezone_suffix,
+        hhmmss,
+        truncated,
+    })
+}
 
-    if let Some(suffix) = timezone_suffix {
-        if !hhmmss {
-            return Err(TimeError::InvalidDate);
+impl DatetimeFields<'_> {
+    fn instant<TZ: TimeZone>(&self, timezone: &TZ) -> Result<CoreTime, TimeError> {
+        let mut core = self.core;
+        if self.carry {
+            // Go: `t1, err := tmp.GoTime(ctx.Location()); tmp = FromGoTime(t1.Add(gotime.Second))`
+            // (pkg/types/time.go::parseDatetime). The fractional carry is applied
+            // to the INSTANT in the session zone, not to the calendar fields, so
+            // when it crosses a DST transition the wall clock moves by the offset
+            // change as well: `"20110313015959.999999"` at fsp=0 parses to
+            // `2011-03-13 02:00:00` under UTC but `2011-03-13 03:00:00` under
+            // America/Los_Angeles. Field arithmetic silently produced the UTC
+            // answer for every session.
+            let carried = core.to_datetime(timezone)? + chrono::Duration::seconds(1);
+            core = core_time_from_datetime(timezone.from_utc_datetime(&carried.naive_utc()));
         }
-        let hour = suffix
-            .hour
-            .unwrap_or("0")
-            .parse::<i32>()
-            .map_err(|_| TimeError::InvalidDate)?;
-        let minute = suffix
-            .minute
-            .unwrap_or("0")
-            .parse::<i32>()
-            .map_err(|_| TimeError::InvalidDate)?;
-        if hour > 14
-            || minute > 59
-            || (hour == 14 && minute != 0)
-            || (suffix.sign == Some('-') && hour == 0 && minute == 0)
-        {
-            return Err(TimeError::InvalidDate);
+
+        if let Some(suffix) = &self.timezone_suffix {
+            if !self.hhmmss {
+                return Err(TimeError::InvalidDate);
+            }
+            let hour = suffix
+                .hour
+                .unwrap_or("0")
+                .parse::<i32>()
+                .map_err(|_| TimeError::InvalidDate)?;
+            let minute = suffix
+                .minute
+                .unwrap_or("0")
+                .parse::<i32>()
+                .map_err(|_| TimeError::InvalidDate)?;
+            if hour > 14
+                || minute > 59
+                || (hour == 14 && minute != 0)
+                || (suffix.sign == Some('-') && hour == 0 && minute == 0)
+            {
+                return Err(TimeError::InvalidDate);
+            }
+            let mut offset = hour * 3_600 + minute * 60;
+            if suffix.sign == Some('-') {
+                offset = -offset;
+            }
+            let fixed = FixedOffset::east_opt(offset).ok_or(TimeError::InvalidDate)?;
+            let source = core.to_datetime(&fixed)?;
+            core = core_time_from_datetime(source.with_timezone(timezone));
         }
-        let mut offset = hour * 3_600 + minute * 60;
-        if suffix.sign == Some('-') {
-            offset = -offset;
-        }
-        let fixed = FixedOffset::east_opt(offset).ok_or(TimeError::InvalidDate)?;
-        let source = core.to_datetime(&fixed)?;
-        core = core_time_from_datetime(source.with_timezone(timezone));
+        Ok(core)
     }
-    Ok((core, truncated))
 }
 
 /// One part of Go `scanTimeArgs`' `strconv.Atoi`: a part that is not an
@@ -1165,7 +1321,9 @@ fn zero_datetime() -> Time {
 }
 
 fn normalize_numeric_datetime(mut number: i64) -> Result<(i64, TimeType), TimeError> {
-    if !(0..=99_999_999_999_999).contains(&number) {
+    // Go has no upper limit here: the packed fields refuse a year past 16383,
+    // `Time.Check` one past 9999.
+    if !(0..=163_839_999_999_999).contains(&number) {
         return Err(TimeError::InvalidDate);
     }
     if number >= 10_000_101_000_000 {

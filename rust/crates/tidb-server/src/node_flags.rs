@@ -256,7 +256,14 @@ fn install_global_config(config: SourceConfig) {
     let configured_release = config.tidb_release_version.clone();
     let configured_server = config.server_version.clone();
     tidb_kv::set_txn_entry_size_limit(config.performance.txn_entry_size_limit);
-    tidb_kv::set_txn_total_size_limit(config.performance.txn_total_size_limit);
+    // Go `setGlobalVars`: the default "practically deprecate[s] the config,
+    // let the new session memory tracker take charge of it".
+    let txn_total_size_limit = config.performance.txn_total_size_limit;
+    tidb_kv::set_txn_total_size_limit(if txn_total_size_limit == tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT {
+        tidb_kv::SUPER_LARGE_TXN_SIZE
+    } else {
+        txn_total_size_limit
+    });
     tidb_config::config_tree::config::store_global_config(config);
 
     let defaults = tidb_mysql::runtime_versions();
@@ -401,6 +408,14 @@ mod tests {
         assert_eq!(secured.cluster_security.ca_path(), "/tls/ca.pem");
         assert_eq!(secured.cluster_security.cert_path(), "/tls/cert.pem");
         assert!(secured.cluster_security.verify_cn().is_empty());
+
+        // Go `Security.ClusterSecurity` carries `cluster-verify-cn`, which
+        // the status port checks client certificates against.
+        let verified = parse(
+            "cluster-ssl-ca = \"/tls/ca.pem\"\ncluster-ssl-cert = \"/tls/cert.pem\"\ncluster-ssl-key = \"/tls/key.pem\"\ncluster-verify-cn = [\"tidb\", \"prometheus\"]\n",
+        )
+        .unwrap();
+        assert_eq!(verified.cluster_security.verify_cn(), ["tidb", "prometheus"]);
 
         // `-cluster-verify-cn` is no flag Go defines.
         let error = parse_node_config(["tidb-server", "--cluster-verify-cn", "tidb,tikv"]).unwrap_err();

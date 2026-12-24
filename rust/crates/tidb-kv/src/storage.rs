@@ -598,6 +598,14 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         None
     }
 
+    /// This backend over the snapshot the running statement has now, which
+    /// stays that one when the statement goes on in another transaction (Go's
+    /// executors keep the `kv.Snapshot` they were built with). `None` for a
+    /// backend whose snapshot does not move.
+    fn own_snapshot_view(&self) -> Option<Box<dyn TableStorage>> {
+        None
+    }
+
     /// Go `dataReaderBuilder` with a snapshot (`newDataReaderBuilderWithSnapshot`,
     /// `isStaleness`): this backend's readers over `snapshot` alone, without
     /// the transaction's staged writes. `None` for a backend with no

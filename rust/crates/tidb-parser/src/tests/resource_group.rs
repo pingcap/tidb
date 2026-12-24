@@ -875,7 +875,10 @@ fn test_resource_group_ddl_stmt_restore() {
 
 #[test]
 fn source_zero_values_and_list_boundaries_remain_visible() {
-    assert_eq!(r("create resource group rg"), "CREATE RESOURCE GROUP `rg`");
+    // `parser.y`'s `ResourceGroupOptionList` holds at least one option.
+    for sql in ["create resource group rg", "alter resource group rg"] {
+        assert!(parse(sql).is_err(), "unexpectedly accepted: {sql}");
+    }
     assert_eq!(
         r("alter resource group rg ru_per_sec burstable="),
         "ALTER RESOURCE GROUP `rg` RU_PER_SEC = 0, BURSTABLE = OFF"

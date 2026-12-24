@@ -132,7 +132,13 @@ fn explain_analyze_ru_format_matches_go_recording() {
         ),
         (
             "explain analyze format='ru' update ru_write_units set v = 'none' where id = 99",
-            &["Update_3\troot\t0\t52.00\t53.00\t100.00%\t", "\u{2514}\u{2500}Point_Get_1\troot\t0\t1.00\t1.00\t1.89%\t"][..],
+            // NextGen's autocommit write is pessimistic: the missing row's
+            // key is locked, and its LOCK record is a write.
+            if tidb_config_kerneltype::is_next_gen() {
+                &["Update_3\troot\t0\t72.00\t73.00\t100.00%\t", "\u{2514}\u{2500}Point_Get_1\troot\t0\t1.00\t1.00\t1.37%\t"][..]
+            } else {
+                &["Update_3\troot\t0\t52.00\t53.00\t100.00%\t", "\u{2514}\u{2500}Point_Get_1\troot\t0\t1.00\t1.00\t1.89%\t"][..]
+            },
         ),
     ] {
         assert_eq!(rows(&mut session, sql), want, "{sql}");

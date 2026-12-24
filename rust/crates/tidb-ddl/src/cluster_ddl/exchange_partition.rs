@@ -364,9 +364,9 @@ pub(super) fn on_exchange_table_partition(
             partition.ddl_action = active.job.type_;
         }
         // `updateVersionAndTableInfoWithCheck`.
-        check_table_info_or_cancel(active, &standalone)?;
+        check_table_info_or_cancel(active, &mut standalone)?;
         if constrained {
-            check_table_info_or_cancel(active, &partitioned)?;
+            check_table_info_or_cancel(active, &mut partitioned)?;
         }
         let write = exchange_step(
             txn,
@@ -500,6 +500,16 @@ pub(super) fn on_exchange_table_partition(
     // table's policies follow it to its new id.
     super::masking_policy::update_masking_policy_table_id(txn, original_standalone_id, standalone.id)?;
     standalone.exchange_partition_info = None;
+    // Row and index keys carry column and index ids: dropped columns' values
+    // stay in the rows, and dropped indexes' keys in the physical table, which
+    // moves. The standalone table takes the partition's old counters; the
+    // partitioned one keeps its other partitions, so its counters cover both.
+    // Foreign key and constraint ids are no part of a key.
+    let exchange_max_id = |partitioned: &mut i64, standalone: &mut i64| {
+        (*partitioned, *standalone) = ((*partitioned).max(*standalone), *partitioned);
+    };
+    exchange_max_id(&mut partitioned.max_column_id, &mut standalone.max_column_id);
+    exchange_max_id(&mut partitioned.max_index_id, &mut standalone.max_index_id);
     {
         // Go: `DropTableOrView` of the standalone table under its old id,
         // `UpdateTable` of the partitioned one, `CreateTableOrView` of the
@@ -580,7 +590,7 @@ pub(super) fn on_exchange_table_partition(
         .map_err(|error| pd_step_error(Some("failed to get PD the label rules"), error))?;
     label_rules.push(label_write, Some(LABEL_RULES_NOTIFY_ERROR))?;
     active.job.schema_state = SchemaState::PUBLIC;
-    check_table_info_or_cancel(active, &standalone)?;
+    check_table_info_or_cancel(active, &mut standalone)?;
     let mut write = exchange_step(txn, active, &args, &standalone, None)?;
     if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string()) {
         append_schema_change_mutations(txn, active.job.id, &[(
@@ -773,20 +783,31 @@ pub fn check_exchange_partition_record_validation(
     let mut check_nt = true;
     match pi.partition_type {
         tidb_ast::PartitionType::HASH => {
-            if pi.num == 1 {
-                check_nt = false;
-            } else {
-                buf.push_str("mod(");
+            check_nt = pi.num > 1;
+            if check_nt {
+                // HASH routing uses a signed remainder, including for unsigned
+                // operands, and routes NULL to p0. ABS after MOD, for the
+                // least BIGINT.
+                buf.push_str("ifnull(abs(mod(cast(");
                 buf.push_str(&pi.expr);
-                buf.push_str(", %?) != %?");
+                buf.push_str(" as signed), %?)), 0) != %?");
                 params.push(CheckParam::Unsigned(pi.num));
                 params.push(CheckParam::Signed(index as i64));
-                if index != 0 {
-                    buf.push_str(" or mod(");
-                    buf.push_str(&pi.expr);
-                    buf.push_str(", %?) is null");
-                    params.push(CheckParam::Unsigned(pi.num));
-                    params.push(CheckParam::Signed(index as i64));
+            }
+            // Only a bare BIT column goes through the checked conversion to
+            // BIGINT, and only BIT(64) holds a value above its maximum.
+            let bare = pi.expr.strip_prefix('`').and_then(|name| name.strip_suffix('`')).unwrap_or(&pi.expr);
+            let bare = bare.replace("``", "`").to_lowercase();
+            let column = pt.columns.iter_deref().find(|column| column.read().name.lowercase() == bare);
+            if let Some(column) = column {
+                let column = column.read();
+                if column.field_type.code() == tidb_datatype::FieldTypeCode::Bit && column.field_type.flen() == 64 {
+                    if check_nt {
+                        buf.push_str(" or ");
+                    }
+                    buf.push_str("cast(%n as signed) < 0");
+                    params.push(CheckParam::Text(column.name.lowercase().to_owned()));
+                    check_nt = true;
                 }
             }
         }

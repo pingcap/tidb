@@ -1701,7 +1701,7 @@ fn revertible_point(
 fn revertible_point_with_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
+    info: &mut TableInfo,
     with_check: bool,
     start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
@@ -2034,7 +2034,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                         )?;
                     }
                     if let Some(step) =
-                        revertible_point_with_table(txn, active, &info, false, start_ts)?
+                        revertible_point_with_table(txn, active, &mut info, false, start_ts)?
                     {
                         return Ok(step);
                     }
@@ -2068,7 +2068,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             match apply_rename_index(&mut probe, &schema, &table, &from, &to) {
                 Ok(AlterColumnOutcome::Applied) => {
                     if let Some(step) =
-                        revertible_point_with_table(txn, active, &info, true, start_ts)?
+                        revertible_point_with_table(txn, active, &mut info, true, start_ts)?
                     {
                         return Ok(step);
                     }
@@ -2155,7 +2155,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 .ok_or_else(|| nil_args(active))?
                 .read()
                 .clone_like_go();
-            if let Some(step) = revertible_point_with_table(txn, active, &info, true, start_ts)? {
+            if let Some(step) = revertible_point_with_table(txn, active, &mut info, true, start_ts)? {
                 return Ok(step);
             }
             // Go `updateColumnDefaultValue`: the default fields onto the
@@ -2583,7 +2583,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             }
             if info.table_cache_status_type == from {
                 info.table_cache_status_type = tidb_model::TableCacheStatusType::SWITCHING;
-                check_table_info_or_cancel(active, &info)?;
+                check_table_info_or_cancel(active, &mut info)?;
                 let write =
                     update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
                 return Ok(action_step(write));
@@ -2608,7 +2608,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
         action => unreachable!("{action} is not a one-step ALTER TABLE job"),
     }
     if with_check {
-        check_table_info_or_cancel(active, &info)?;
+        check_table_info_or_cancel(active, &mut info)?;
     }
     let mut write = update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
     write.mutations.extend(counter_writes);

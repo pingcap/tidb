@@ -23,20 +23,30 @@ use tidb_datatype::Datum;
 use tidb_gocontext::Context;
 use tidb_model::TableInfo;
 use tidb_sqlescape::SqlArg;
-use tidb_timer::go_time::{GoTime, MINUTE};
+use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 
 use crate::server_maintainer::ServerInfo;
+use crate::mvservice_test::{set_refresh_alert_cleanup_owner_for_test, set_three_node_refresh_alert_owners_for_test};
+use crate::service::{
+    RefreshAlertTask, MV_REFRESH_ALERT_LEVEL_OVERDUE, MV_REFRESH_ALERT_LEVEL_WARNING, MV_REFRESH_ALERT_SCAN_INTERVAL,
+};
 use crate::service_helper::{
-    latest_server_infos_by_instance, need_analyze_mlog, MLogStats, MVServiceSessionContext, MVServiceSessionPool,
+    build_cleanup_stale_mv_refresh_alert_sql, build_clear_disabled_mv_refresh_alert_level_sql,
+    build_upsert_mv_refresh_alert_sql, latest_server_infos_by_instance, need_analyze_mlog, MLogStats, MVServiceSessionContext, MVServiceSessionPool,
     ServiceHelper, SystemSessionPool,
 };
+use crate::service_settings::default_mv_service_config;
 use crate::task_handler::{MVTaskHandler, MvsError};
-use crate::time_proxy::{mvs_unix, mvs_unix_milli, unix_milli};
+use crate::test_helpers_test::{install_mock_time_for_test, serial};
+use crate::time_proxy::{mvs_now, mvs_unix, mvs_unix_milli, unix_milli};
 
 /// Go test_helpers_test.go's SQL texts.
 const TEST_SQL_FETCH_MV_LOG_PURGE: &str =
     "SELECT NEXT_PURGE_UNIX_SECONDS, MLOG_ID FROM mysql.tidb_mlog_purge_info WHERE NEXT_PURGE_UNIX_SECONDS IS NOT NULL";
-const TEST_SQL_FETCH_MV_REFRESH: &str = "SELECT NEXT_REFRESH_UNIX_SECONDS, MVIEW_ID, LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
+const TEST_SQL_FETCH_MV_REFRESH: &str = "SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
+FROM mysql.tidb_mview_refresh_info AS i
+LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
+WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
 const TEST_SQL_REFRESH_MV: &str = "REFRESH MATERIALIZED VIEW %n.%n FAST";
 const TEST_SQL_FIND_MV_NEXT_TIME: &str =
     "SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? AND NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
@@ -543,8 +553,14 @@ fn test_server_helper_load_all_tidb_mv_refresh() {
     se.0.lock().unwrap().restricted_rows.insert(
         TEST_SQL_FETCH_MV_REFRESH.to_owned(),
         vec![
-            ints(&[Some(900), Some(101), Some(123_456_789)]),
-            ints(&[Some(1200), Some(102), Some(223_456_789)]),
+            vec![
+                Datum::Int(900),
+                Datum::Int(101),
+                Datum::Int(123_456_789),
+                Datum::new_string_datum(MV_REFRESH_ALERT_LEVEL_WARNING.as_bytes().to_vec()),
+                snapshot_datum(&mvs_unix_milli(123_456_789 >> 18)),
+            ],
+            ints(&[Some(1200), Some(102), Some(223_456_789), None, None]),
             ints(&[Some(1200), Some(0), Some(323_456_789)]),
             ints(&[None, Some(103), Some(423_456_789)]),
         ],
@@ -561,7 +577,162 @@ fn test_server_helper_load_all_tidb_mv_refresh() {
         assert_eq!(tso, state.last_success_read_tso);
         // Go `mvsUnixMilli(oracle.ExtractPhysical(tso))`.
         assert_eq!(mvs_unix_milli((tso >> 18) as i64), state.last_success_time);
+        let persisted = if id == 101 { MV_REFRESH_ALERT_LEVEL_WARNING } else { "" };
+        assert_eq!(persisted, state.persisted_alert_level);
+        assert_eq!(id == 101, state.persisted_alert_snapshot_matches);
     }
+}
+
+/// Go `types.NewTime(types.FromGoTime(t), mysql.TypeDatetime, types.MaxFsp)`.
+fn snapshot_datum(time: &GoTime) -> Datum {
+    let core = tidb_datatype::core_time_from_datetime(time.naive_local().and_utc());
+    Datum::Time(tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 6).unwrap())
+}
+
+/// Answers the refresh scan with one materialized view (ID 101): its last
+/// successful read, and its persisted alert row.
+fn set_persisted_alert(se: &RecordingSessionContext, next: &GoTime, read: &GoTime, level: Option<&str>, snapshot: Option<&GoTime>) {
+    let row = vec![
+        Datum::Int(next.unix()),
+        Datum::Int(101),
+        // Go `oracle.GoTimeToTS`.
+        Datum::UInt((unix_milli(read) as u64) << 18),
+        level.map_or(Datum::Null, |level| Datum::new_string_datum(level.as_bytes().to_vec())),
+        snapshot.map_or(Datum::Null, snapshot_datum),
+    ];
+    se.0.lock().unwrap().restricted_rows.insert(TEST_SQL_FETCH_MV_REFRESH.to_owned(), vec![row]);
+}
+
+/// A materialized view that warns after 60 s and is overdue after 300 s.
+fn alerting_mv() -> TableInfo {
+    let mut mv = table(101, "mv");
+    mv.materialized_view = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewInfo {
+        alert_warning_sec: 60,
+        alert_overdue_sec: 300,
+        ..Default::default()
+    }));
+    mv
+}
+
+fn expected_upsert(at: &GoTime, last_success_time: &GoTime, level: &str) -> String {
+    build_upsert_mv_refresh_alert_sql(at, &[RefreshAlertTask {
+        mview_id: 101,
+        schema_name: "test".to_owned(),
+        mview_name: "mv".to_owned(),
+        last_success_time: last_success_time.clone(),
+        alert_level: level.to_owned(),
+        ..RefreshAlertTask::default()
+    }])
+}
+
+/// One scan's restricted statements.
+fn scan(svc: &crate::service::MVService, se: &RecordingSessionContext) -> Vec<String> {
+    se.0.lock().unwrap().executed_restricted_sql.clear();
+    svc.maybe_log_refresh_alert_tasks(&mvs_now());
+    se.0.lock().unwrap().executed_restricted_sql.clone()
+}
+
+/// Go `TestMVServiceRefreshAlertRestoresMissingPersistedState`.
+#[test]
+fn test_mv_service_refresh_alert_restores_missing_persisted_state() {
+    let _serial = serial();
+    for (level, since_success) in [(MV_REFRESH_ALERT_LEVEL_WARNING, 90 * SECOND), (MV_REFRESH_ALERT_LEVEL_OVERDUE, 400 * SECOND)] {
+        for missing in ["alert", "snapshot_time", "current_snapshot_time"] {
+            let (clock, _clock_guard) = install_mock_time_for_test();
+            let now = mvs_now();
+            let last_success = now.add(-since_success);
+            let next = now.add(24 * 60 * MINUTE);
+            let (se, pool) = new_recording_session();
+            with_mock_info_schema(&se, vec![alerting_mv()]);
+            set_persisted_alert(&se, &next, &last_success, Some(level), Some(&last_success));
+            let svc = crate::service_settings::new_mv_service(
+                Context::background(),
+                Arc::new(pool),
+                Arc::new(service_helper()),
+                default_mv_service_config(),
+            );
+            set_refresh_alert_cleanup_owner_for_test(&svc, 10);
+            assert!(scan(&svc, &se).contains(&expected_upsert(&now, &last_success, level)), "{level}/{missing}");
+
+            match missing {
+                // Both schedule changes complete between scans. The alert is
+                // cleared, but the successful snapshot and even the next
+                // schedule can be unchanged.
+                "alert" => set_persisted_alert(&se, &next, &last_success, None, None),
+                "snapshot_time" => set_persisted_alert(&se, &next, &last_success, Some(level), None),
+                _ => set_persisted_alert(&se, &next, &last_success, Some(level), Some(&last_success.add(-MINUTE))),
+            }
+            clock.advance(MV_REFRESH_ALERT_SCAN_INTERVAL);
+            assert!(scan(&svc, &se).contains(&expected_upsert(&mvs_now(), &last_success, level)), "{level}/{missing}");
+
+            // Once restored, an unchanged alert should not be written again.
+            set_persisted_alert(&se, &next, &last_success, Some(level), Some(&last_success));
+            clock.advance(MV_REFRESH_ALERT_SCAN_INTERVAL);
+            assert_eq!(
+                scan(&svc, &se),
+                [
+                    TEST_SQL_FETCH_MV_REFRESH,
+                    build_clear_disabled_mv_refresh_alert_level_sql(),
+                    build_cleanup_stale_mv_refresh_alert_sql(),
+                ],
+                "{level}/{missing}"
+            );
+            svc.close_task_executors();
+        }
+    }
+}
+
+/// Go `TestMVServiceRefreshAlertRestoresMissingPersistedState/delayed_checker_overwrites_newer_snapshot`.
+#[test]
+fn test_mv_service_refresh_alert_corrects_a_delayed_checkers_write() {
+    let _serial = serial();
+    let (clock, _clock_guard) = install_mock_time_for_test();
+    let now = mvs_now();
+    let (old_snapshot, new_snapshot) = (now.add(-400 * SECOND), now.add(-90 * SECOND));
+    let next = now.add(24 * 60 * MINUTE);
+    let (se, pool) = new_recording_session();
+    with_mock_info_schema(&se, vec![alerting_mv()]);
+    let pool: Arc<dyn crate::task_handler::SessionPool> = Arc::new(pool);
+    let new_checker = |id: &str| {
+        let svc = crate::service_settings::new_mv_service(
+            Context::background(),
+            Arc::clone(&pool),
+            Arc::new(service_helper()),
+            default_mv_service_config(),
+        );
+        set_three_node_refresh_alert_owners_for_test(&svc, id);
+        svc
+    };
+    let (checker_a, checker_b) = (new_checker("nodeA"), new_checker("nodeB"));
+
+    // Pause A after it reads the old snapshot and computes an overdue alert.
+    set_persisted_alert(&se, &next, &old_snapshot, None, Some(&old_snapshot));
+    checker_a.refresh_all_mv_refresh_alert_tasks().unwrap();
+    let (old_states, _, _) = checker_a.collect_refresh_alert_states(&now);
+    assert_eq!(old_states.len(), 1);
+    assert_eq!(MV_REFRESH_ALERT_LEVEL_OVERDUE, old_states[0].alert_level);
+
+    // A refresh completes, and B persists a warning for the newer snapshot first.
+    set_persisted_alert(&se, &next, &new_snapshot, None, Some(&old_snapshot));
+    assert!(scan(&checker_b, &se).contains(&expected_upsert(&now, &new_snapshot, MV_REFRESH_ALERT_LEVEL_WARNING)));
+
+    // A's delayed write overwrites B's row, then A stops being a checker owner.
+    assert!(checker_a.sync_refresh_alert_states(&now, &old_states));
+    set_persisted_alert(&se, &next, &new_snapshot, Some(MV_REFRESH_ALERT_LEVEL_OVERDUE), Some(&old_snapshot));
+    set_three_node_refresh_alert_owners_for_test(&checker_a, "nodeC");
+    assert!(!checker_a.is_refresh_alert_checker_owner());
+
+    // When B's snapshot also becomes overdue, its level matches the stored
+    // level, but it must still correct the stale snapshot time without A.
+    clock.advance(240 * SECOND);
+    assert!(scan(&checker_b, &se).contains(&expected_upsert(&mvs_now(), &new_snapshot, MV_REFRESH_ALERT_LEVEL_OVERDUE)));
+
+    set_persisted_alert(&se, &next, &new_snapshot, Some(MV_REFRESH_ALERT_LEVEL_OVERDUE), Some(&new_snapshot));
+    clock.advance(MV_REFRESH_ALERT_SCAN_INTERVAL);
+    let statements = scan(&checker_b, &se);
+    assert!(!statements.iter().any(|sql| sql.contains("INSERT INTO mysql.tidb_mview_refresh_alert")), "{statements:?}");
+    checker_a.close_task_executors();
+    checker_b.close_task_executors();
 }
 
 #[test]

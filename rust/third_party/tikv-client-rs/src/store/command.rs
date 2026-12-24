@@ -959,7 +959,6 @@ impl BatchPendingResponses {
         Self::retire_failed_entries(retired, error)
     }
 
-    #[cfg(test)]
     /// Retires only IDs from the failed send. This cannot become a generic
     /// fail-all: a send may be ambiguous and a later TiKV response is then
     /// correctly treated as outdated.

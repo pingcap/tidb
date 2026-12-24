@@ -109,7 +109,40 @@ pub fn tidb_opt_uint64(opt: &str, default_val: u64) -> u64 {
 /// Go's private `tidbOptFloat64`.
 #[must_use]
 pub fn tidb_opt_float64(opt: &str, default_val: f64) -> f64 {
-    opt.parse::<f64>().unwrap_or(default_val)
+    parse_float(opt).unwrap_or(default_val)
+}
+
+/// Go `strconv.ParseUint(text, 10, 64)`, with its error text.
+///
+/// # Errors
+///
+/// Go's `NumError` text for a malformed or out-of-range number.
+pub fn parse_uint(text: &str) -> Result<u64, String> {
+    text.parse::<u64>().map_err(|error| {
+        let reason = match error.kind() {
+            std::num::IntErrorKind::PosOverflow => "value out of range",
+            _ => "invalid syntax",
+        };
+        format!("strconv.ParseUint: parsing {text:?}: {reason}")
+    })
+}
+
+/// Go `strconv.ParseFloat(text, 64)`, with its error text: the syntax every
+/// float variable's value is checked with, hex floats included, so every
+/// reader of such a value parses it this way.
+///
+/// # Errors
+///
+/// Go's `NumError` text for a malformed or out-of-range literal.
+pub fn parse_float(text: &str) -> Result<f64, String> {
+    use tidb_goruntime::go_strconv::{parse_float64, ParseFloatError};
+    parse_float64(text).map_err(|error| {
+        let reason = match error {
+            ParseFloatError::Syntax => "invalid syntax",
+            ParseFloatError::Range => "value out of range",
+        };
+        format!("strconv.ParseFloat: parsing {text:?}: {reason}")
+    })
 }
 
 /// Go's private `parsePercentage`: accepts exactly `N%`, and answers nothing

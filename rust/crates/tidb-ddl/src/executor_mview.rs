@@ -569,6 +569,7 @@ pub(crate) struct MViewGroupByInfo {
 pub(crate) struct MViewQueryAnalysis {
     pub group_by_infos: Vec<MViewGroupByInfo>,
     pub group_by_cols: Vec<String>,
+    pub has_sum: bool,
     pub has_min_or_max: bool,
 }
 
@@ -922,6 +923,7 @@ pub(crate) fn validate_create_materialized_view_query(
 
     let mut select_col_idx: Vec<(String, usize)> = Vec::new();
     let mut has_count_star_or_one = false;
+    let mut has_sum = false;
     let mut has_min_or_max = false;
     for (offset, field) in select.fields.fields().iter().enumerate() {
         let expr = match field {
@@ -985,6 +987,7 @@ pub(crate) fn validate_create_materialized_view_query(
                 };
                 let name = resolve(path)?;
                 if agg == "sum" {
+                    has_sum = true;
                     let column = base_column(&name);
                     let code = column.field_type.code();
                     if code.is_type_time() || code == tidb_datatype::FieldTypeCode::Duration {
@@ -1034,7 +1037,7 @@ pub(crate) fn validate_create_materialized_view_query(
     if let Some(column) = used_cols.iter().find(|column| !mlog_columns.contains(column)) {
         return Err(general_unsupported(format!("materialized view log does not contain column {column}")));
     }
-    Ok(MViewQueryAnalysis { group_by_infos, group_by_cols, has_min_or_max })
+    Ok(MViewQueryAnalysis { group_by_infos, group_by_cols, has_sum, has_min_or_max })
 }
 
 /// What Go master's `executor.CreateMaterializedView` has settled before it
@@ -1186,6 +1189,13 @@ pub(crate) fn create_materialized_view_plan(
     let mlog_columns: Vec<String> = log.read().columns.iter().map(|column| column.original().to_owned()).collect();
     let analysis =
         validate_create_materialized_view_query(context.session_zone(), &base_schema, &base_table, &base, &mlog_columns, &select)?;
+    // FAST refresh starts from the stored SUM. Clipping it on overflow would
+    // lose information later refreshes need.
+    if analysis.has_sum && !tidb_mysql::SqlMode(context.ddl_sql_mode()).has_strict_mode() {
+        return Err(general_unsupported(
+            "CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)",
+        ));
+    }
     normalize_mv_definition_hint_db_names(&mut select, &schema_name);
     let select_sql = select.restore_with_flags(
         tidb_parser_format::RestoreFlags::DEFAULT | tidb_parser_format::RestoreFlags::STRING_WITHOUT_CHARSET,

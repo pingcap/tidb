@@ -180,8 +180,8 @@ pub struct NodeConfig {
     /// Cluster-facing gRPC transport security (TiDB's `[security]`
     /// `cluster-ssl-ca` / `cluster-ssl-cert` / `cluster-ssl-key`). Plaintext
     /// by default; setting a CA path engages TLS for the PD, TiKV, and etcd
-    /// transports. `cluster-verify-cn` is rejected until this outbound-only
-    /// node owns an inbound cluster endpoint on which it can be enforced.
+    /// transports. The status port accepts only client certificates whose
+    /// common name `cluster-verify-cn` lists, when it lists any.
     pub cluster_security: ClusterSecurity,
     /// Fully resolved process spill policy. Startup acquires the directory
     /// lease and validates capacity before opening any SQL listener.
@@ -385,6 +385,7 @@ impl NodeConfig {
             nonempty(global_config.security.cluster_ssl_ca.clone()),
             nonempty(global_config.security.cluster_ssl_cert.clone()),
             nonempty(global_config.security.cluster_ssl_key.clone()),
+            global_config.security.cluster_verify_cn.clone(),
         )?;
         let status_port = u16::try_from(global_config.status.status_port)
             .map_err(|_| invalid("--status", "expected a port number"))?;
@@ -499,6 +500,7 @@ fn build_cluster_security(
     ca: Option<String>,
     cert: Option<String>,
     key: Option<String>,
+    verify_cn: Vec<String>,
 ) -> Result<ClusterSecurity, NodeConfigError> {
     if ca.is_none() && (cert.is_some() || key.is_some()) {
         return Err(invalid(
@@ -525,7 +527,7 @@ fn build_cluster_security(
         ca.unwrap_or_default(),
         cert.unwrap_or_default(),
         key.unwrap_or_default(),
-        Vec::new(),
+        verify_cn,
     ))
 }
 /// An option whose value the node refuses, and why.

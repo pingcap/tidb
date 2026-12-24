@@ -343,7 +343,15 @@ fn in_to_expression(
             Ok(call)
         };
     }
-    not_to_expression(not, "in", args, resolver)
+    let mut call = not_to_expression(false, "in", args, resolver)?;
+    if let Expression::ScalarFunction(function) = &mut call {
+        function.prepare_in_string_hash_set();
+    }
+    if not {
+        negated(call, resolver)
+    } else {
+        Ok(call)
+    }
 }
 
 /// Go `expressionRewriter.betweenToExpression` over the rewritten operands:
@@ -613,9 +621,15 @@ fn not_to_expression(
 ) -> Result<Expression, EvalError> {
     let class = tidb_expr::builtin::funcs(op).expect("the operator's function class is ported");
     let call = class_function(class, op, args, resolver)?;
-    if !has_not {
-        return Ok(call);
+    if has_not {
+        negated(call, resolver)
+    } else {
+        Ok(call)
     }
+}
+
+/// `NOT` over a built call, through `newFunction`.
+fn negated(call: Expression, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
     let name = unary_op_name(UnaryOp::Not);
     let class = tidb_expr::builtin::funcs(name).expect("builtin_op.go registers NOT");
     class_function(class, name, vec![call], resolver)
@@ -858,11 +872,17 @@ fn wrap_between_arguments(
             wrap_with_cast_as_decimal(ctx, low.clone())?,
             wrap_with_cast_as_decimal(ctx, high.clone())?,
         ]),
-        EvalType::String => Ok([
-            wrap_with_cast_as_string(ctx, expr.clone())?,
-            wrap_with_cast_as_string(ctx, low.clone())?,
-            wrap_with_cast_as_string(ctx, high.clone())?,
-        ]),
+        EvalType::String => {
+            // A string kind, which JSON is, needs no cast: each bound is then
+            // compared by its own type.
+            let cast = |operand: &Expression| {
+                if operand.static_type().is_some_and(|tp| tp.eval_type().is_string_kind()) {
+                    return Ok(operand.clone());
+                }
+                wrap_with_cast_as_string(ctx, operand.clone())
+            };
+            Ok([cast(expr)?, cast(low)?, cast(high)?])
+        }
         EvalType::Duration => Ok([
             wrap_with_cast_as_duration(ctx, expr.clone())?,
             wrap_with_cast_as_duration(ctx, low.clone())?,
@@ -1023,7 +1043,6 @@ fn rewrite_expr_resolved_inner(
         _ => resolver.fold_mode(),
     };
     resolver.fold_constant(&mut built, fold_mode);
-    prepare_in_string_hash_sets(&mut built);
     Ok(built)
 }
 
@@ -1151,16 +1170,6 @@ fn rewrite_json_sum_crc32(
         },
     );
     Ok(node)
-}
-
-fn prepare_in_string_hash_sets(expr: &mut Expression) {
-    let Expression::ScalarFunction(function) = expr else {
-        return;
-    };
-    for argument in &mut function.args {
-        prepare_in_string_hash_sets(argument);
-    }
-    function.prepare_in_string_hash_set();
 }
 
 /// The dispatcher over `Expr`'s shapes, holding only the two that a NESTED
@@ -2292,7 +2301,9 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let class = tidb_expr::builtin::funcs("convert").expect("convert is registered");
             // Go `funcCallToExpression`: every argument is one column.
             ensure_single_column(&args.iter().collect::<Vec<_>>())?;
-            class_function(class, "convert_using", args, resolver)
+            // Go names the function `convert`, which a masking projection
+            // needs to build it again.
+            class_function(class, "convert", args, resolver)
         }
         // Go `weightStringFunctionClass`: the `AS CHAR(n)`/`AS BINARY(n)`
         // clause is not syntax sugar over a cast -- it becomes the second and

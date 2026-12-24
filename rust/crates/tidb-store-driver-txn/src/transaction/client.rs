@@ -530,6 +530,10 @@ impl<S: PdClient> TikvTxn<S> {
             .inner_mut()
             .set_variables(std::sync::Arc::new(variables));
     }
+    /// Go `KVSnapshot.SetNotFillCache` (`kv.NotFillCache`).
+    pub fn set_not_fill_cache(&mut self, not_fill_cache: bool) {
+        self.kv_txn.inner_mut().set_not_fill_cache(not_fill_cache);
+    }
     /// Go `KVTxn.SetCausalConsistency`.
     pub fn set_causal_consistency(&mut self, causal: bool) {
         self.kv_txn
@@ -591,6 +595,13 @@ impl<S: PdClient> TikvTxn<S> {
     /// [`Self::transaction_error`] of client-go's error.
     pub(crate) fn client_read_error(error: tikv_client::Error) -> tidb_kv::Error {
         Self::transaction_error(crate::TikvTransactionError::Client(error))
+    }
+    /// The error of a snapshot Get or BatchGet: Go `extractKeyErr`, which
+    /// names the write conflict an `RCCheckTS` read meets.
+    pub(crate) fn client_key_error(error: tikv_client::Error) -> tidb_kv::Error {
+        crate::txn_error::extract_key_err(crate::driver::tikv_transaction::go_error(
+            crate::TikvTransactionError::Client(error),
+        ))
     }
     /// Replace the statement's snapshot settings without changing transaction state.
     pub fn set_snapshot_read_options(&mut self, options: &tidb_kv::SnapshotReadOptions) {
@@ -718,6 +729,14 @@ impl<S: PdClient> TikvTxn<S> {
         self.ts_snapshot = Some(snapshot.clone());
         Ok(snapshot)
     }
+    /// Go `txn.SetOption(kv.SnapshotTS, ts)`, which a READ COMMITTED provider
+    /// calls for every statement: `KVSnapshot.SetSnapshotTS` drops the values
+    /// the snapshot has read even when the timestamp stays, so a statement
+    /// that keeps it (`RCCheckTS`) still asks the store for newer versions.
+    pub fn reset_statement_reads(&mut self) {
+        self.ts_snapshot = None;
+        self.snapshot.reset_reads();
+    }
     /// Reads through the native union store at the transaction start timestamp.
     pub fn snapshot_get(
         &self,
@@ -792,6 +811,19 @@ impl<S: PdClient> TikvTxn<S> {
         ))
     }
 
+    /// Go `txn.SetOption(kv.TxnSource, source)` (`KVTxn.SetTxnSource`).
+    pub fn set_txn_source(&mut self, source: u64) {
+        self.kv_txn.inner_mut().set_transaction_source(source);
+    }
+
+    /// Go `txn.SetOption(kv.PrewriteEncounterLockPolicy, policy)`.
+    pub fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        self.kv_txn.inner_mut().set_prewrite_encounter_lock_policy(policy);
+    }
+
     /// Go `txn.SetOption(kv.CommitTSUpperBoundCheck, check)`.
     pub fn set_commit_ts_upper_bound_check(
         &mut self,
@@ -863,9 +895,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub(crate) fn extract_key_err(&mut self, error: crate::TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {
         let error = crate::driver::tikv_transaction::go_error(error);
         let source: &(dyn std::error::Error + 'static) = error.as_ref();
-        if let Some(exists) = tikv_client::error::chain(source)
-            .find_map(|e| e.downcast_ref::<tikv_client::error::KeyExistsError>())
-        {
+        if let Some(exists) = crate::txn_error::key_exists_error(source) {
             return Box::new(self.extract_key_exists_err(exists));
         }
         crate::txn_error::extract_key_err(error)

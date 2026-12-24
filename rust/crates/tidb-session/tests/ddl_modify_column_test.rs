@@ -421,3 +421,39 @@ fn test_modify_column_type_when_interception() {
     ]);
     assert_eq!(tidb_ddl_build::table_backfill::TEST_CHECK_REORG_TIMEOUT.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// Go `writePhysicalTableRecord` ends when every task of the range is done:
+/// the last rows of the recorded range may be gone by then.
+#[test]
+fn test_reorg_ends_when_the_last_rows_of_its_range_are_deleted() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for ddl in ["alter table t modify column b varchar(20)", "alter table t remove partitioning"] {
+        let mut tk = TestKit::new();
+        tk.must_exec("use test");
+        tk.must_exec("create table t (id int primary key, b int) partition by hash (id) partitions 1");
+        let values = (1..=100).map(|i| format!("({i}, {i})")).collect::<Vec<_>>().join(",");
+        tk.must_exec(&format!("insert into t values {values}"));
+        let tk2 = Mutex::new(tk.new_tk());
+        let steps = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&steps);
+        let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+            let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.schema_state != tidb_model::SchemaState::WRITE_REORGANIZATION {
+                return;
+            }
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                // The first step records the range, the next ones fill it.
+                1 => tk2.lock().unwrap().must_exec("delete from test.t where id >= 90"),
+                // It never ends: give up, so that the statement fails.
+                200 => {
+                    tk2.lock().unwrap().must_query(&format!("admin cancel ddl jobs {}", job.id));
+                }
+                _ => {}
+            }
+        });
+        tk.must_exec(ddl);
+        assert!(steps.load(Ordering::SeqCst) > 1, "{ddl}: the rows were deleted during the reorganization");
+        tk.must_query("select count(*), max(id), max(b + 0) from t").check(["89 89 89"]);
+        tk.must_exec("admin check table t");
+    }
+}

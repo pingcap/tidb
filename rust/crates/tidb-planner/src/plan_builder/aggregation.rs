@@ -358,6 +358,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         // Markers number `correlatedAggMapper` slots across the statement.
         let slot_base = self.correlated_agg_columns.len();
+        // Go `correlatedAggregateResolver.Enter`: this block encloses every
+        // query the walk enters.
+        let block = self.outer_schemas.len();
+        self.outer_schemas.push(outer_schema.clone());
+        self.outer_names.push(names.clone());
         let mut error_slot = None;
         for clause in clauses {
             visit_exprs(clause, &mut |node| {
@@ -368,27 +373,24 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let Some(subquery) = subquery_of(node) else {
                     return false;
                 };
-                let mut inner = (**subquery).clone();
-                let mut scopes = Vec::new();
-                if let Err(error) = self.lift_correlated_aggregates_in_query(
-                    &mut inner,
-                    (outer_schema, names),
-                    &mut scopes,
-                    slot_base,
-                    &mut lifted,
-                ) {
+                if let Err(error) =
+                    self.lift_correlated_aggregates_in_query(subquery, block, slot_base, &mut lifted)
+                {
                     // The visitor API has no Result channel. Preserve the
                     // first planner error and stop this subtree; it is
                     // returned immediately after the walk.
                     error_slot.get_or_insert(error);
-                    return true;
                 }
-                **subquery_of(node).expect("matched above") = inner;
                 true
             });
-            if let Some(error) = error_slot.take() {
-                return Err(error);
+            if error_slot.is_some() {
+                break;
             }
+        }
+        self.outer_schemas.truncate(block);
+        self.outer_names.truncate(block);
+        if let Some(error) = error_slot {
+            return Err(error);
         }
         for (index, expr) in field_exprs.into_iter().enumerate() {
             fields[index].expr = expr;
@@ -470,17 +472,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_query(
         &mut self,
         query: &mut tidb_ast::QueryStmt,
-        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
-        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
+        block: usize,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
         match query {
             tidb_ast::QueryStmt::Select(select) => {
-                self.lift_correlated_aggregates_in_select(select, outer, scopes, slot_base, lifted)
+                self.lift_correlated_aggregates_in_select(select, block, slot_base, lifted)
             }
             tidb_ast::QueryStmt::SetOpr(set_opr) => {
-                self.lift_correlated_aggregates_in_set_opr(set_opr, outer, scopes, slot_base, lifted)
+                self.lift_correlated_aggregates_in_set_opr(set_opr, block, slot_base, lifted)
             }
         }
     }
@@ -488,18 +489,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_set_opr(
         &mut self,
         set_opr: &mut tidb_ast::SetOprStmt,
-        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
-        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
+        block: usize,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
         for term in &mut set_opr.terms {
             match &mut term.body {
                 tidb_ast::SetOprTermBody::Select(select) => {
-                    self.lift_correlated_aggregates_in_select(select, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_select(select, block, slot_base, lifted)?;
                 }
                 tidb_ast::SetOprTermBody::Nested(nested) => {
-                    self.lift_correlated_aggregates_in_set_opr(nested, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_set_opr(nested, block, slot_base, lifted)?;
                 }
             }
         }
@@ -512,36 +512,24 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// -- bubbles out one level at a time while every column it reads
     /// resolves outside that level (`extractCorrelatedAggFuncs`: correlated
     /// columns and no plain ones). The ones that reach the CURRENT block
-    /// (`outer`) are replaced by a [`MarkerKind::CorrelatedAgg`] marker and
+    /// (`outer_names[block]`) are replaced by a [`MarkerKind::CorrelatedAgg`] marker and
     /// handed back to be lifted; the rest stay for the level that owns their
     /// columns, whose own build resolves them.
     fn lift_correlated_aggregates_in_select(
         &mut self,
         select: &mut SelectStmt,
-        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
-        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
+        block: usize,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
-        // The scope stack Go's `Enter` pushed: the current block, then every
-        // level between it and this SELECT. The sources are built before
-        // any marker enters this SELECT's derived tables -- a marker resolves
-        // only once the current block's aggregation fills its slot.
-        let depth = self.outer_schemas.len();
-        self.outer_schemas.push(outer.0.clone());
-        self.outer_names.push(outer.1.clone());
-        for (schema, names) in scopes.iter() {
-            self.outer_schemas.push(schema.clone());
-            self.outer_names.push(names.clone());
-        }
-        let own = self.subquery_source_scope(select);
-        self.outer_schemas.truncate(depth);
-        self.outer_names.truncate(depth);
-        let own = own?;
+        // The sources are built before any marker enters this SELECT's derived
+        // tables -- a marker resolves only once the current block's
+        // aggregation fills its slot.
+        let (schema, names) = self.subquery_source_scope(select)?;
         // Go `collectFromTableRefs`: a FROM-derived table sees the levels
         // around this SELECT but not this SELECT's own sources.
         if let Some(from) = select.from.as_mut() {
-            self.lift_correlated_aggregates_in_join(from, outer, scopes, slot_base, lifted)?;
+            self.lift_correlated_aggregates_in_join(from, block, slot_base, lifted)?;
         }
 
         let mut clauses: Vec<&mut Expr> = Vec::new();
@@ -562,16 +550,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for item in select.group_by.iter_mut() {
             clauses.push(&mut item.expr);
         }
-        scopes.push(own);
+        self.outer_schemas.push(schema);
+        self.outer_names.push(names);
         let mut result = Ok(());
         for clause in clauses {
             result =
-                self.lift_correlated_aggregates_in_expr(clause, outer, scopes, slot_base, lifted);
+                self.lift_correlated_aggregates_in_expr(clause, block, slot_base, lifted);
             if result.is_err() {
                 break;
             }
         }
-        scopes.pop();
+        self.outer_schemas.pop();
+        self.outer_names.pop();
         result
     }
 
@@ -587,8 +577,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_expr(
         &mut self,
         expr: &mut Expr,
-        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
-        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
+        block: usize,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
@@ -608,13 +597,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 };
                 for operand in operands {
                     if let Err(error) = self.lift_correlated_aggregates_in_expr(
-                        operand, outer, scopes, slot_base, lifted,
+                        operand, block, slot_base, lifted,
                     ) {
                         error_slot = Some(error);
                         return true;
                     }
                 }
-                if reads_only_the_current_block(node, outer.1, scopes) {
+                if belongs_to_the_current_block(node, block, &self.outer_names) {
                     let replaced = marker::substitute(
                         node,
                         PlanMarker::new(MarkerKind::CorrelatedAgg, slot_base + lifted.len()),
@@ -627,7 +616,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 return false;
             };
             if let Err(error) =
-                self.lift_correlated_aggregates_in_query(subquery, outer, scopes, slot_base, lifted)
+                self.lift_correlated_aggregates_in_query(subquery, block, slot_base, lifted)
             {
                 error_slot = Some(error);
             }
@@ -644,8 +633,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_join(
         &mut self,
         join: &mut tidb_ast::Join,
-        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
-        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
+        block: usize,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
@@ -657,10 +645,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             match node {
                 tidb_ast::JoinNode::Table(_) => {}
                 tidb_ast::JoinNode::Derived { subquery, .. } => {
-                    self.lift_correlated_aggregates_in_query(subquery, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_query(subquery, block, slot_base, lifted)?;
                 }
                 tidb_ast::JoinNode::Join(inner) => {
-                    self.lift_correlated_aggregates_in_join(inner, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_join(inner, block, slot_base, lifted)?;
                 }
             }
         }
@@ -671,7 +659,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     return false;
                 };
                 if let Err(error) = self.lift_correlated_aggregates_in_query(
-                    subquery, outer, scopes, slot_base, lifted,
+                    subquery, block, slot_base, lifted,
                 ) {
                     error_slot.get_or_insert(error);
                 }
@@ -686,22 +674,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 }
 
 /// Go `extractCorrelatedAggFuncs`' test at every level up to the current
-/// block: the aggregate's ARGUMENTS read at least one column, and each
-/// resolves -- by SQL's innermost-first rule over `scopes` -- in the current
-/// block's `outer_names` rather than in any nested level. A nested aggregate
-/// (lifted to a marker or not) reads nothing: Go rewrites it as the NULL its
-/// -1 `aggMapper` slot stands for.
-fn reads_only_the_current_block(
+/// block: the aggregate belongs to the innermost block that owns a column its
+/// ARGUMENTS read, by SQL's innermost-first rule. That is the current one,
+/// `names[block]`, when a column resolves there, none in a level nested in it
+/// (after `block`), and any other in the blocks around it. A nested
+/// aggregate (lifted to a marker or not) reads nothing: Go rewrites it as the
+/// NULL its -1 `aggMapper` slot stands for.
+fn belongs_to_the_current_block(
     aggregate: &Expr,
-    outer_names: &[FieldName],
-    scopes: &[(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)],
+    block: usize,
+    names: &[std::sync::Arc<Vec<FieldName>>],
 ) -> bool {
+    let (around, own) = names.split_at(block);
+    let (current, nested) = own.split_first().expect("the current block is on the stack");
     let args: &[Expr] = match aggregate {
         Expr::Aggregate { args, .. } | Expr::GroupConcat { args, .. } => args,
         _ => return false,
     };
-    let mut reads_outer = false;
-    let mut reads_only_outer = true;
+    let mut reads_current = false;
+    let mut reads_no_nested = true;
     for arg in args {
         walk_exprs(arg, &mut |inner| {
             if is_aggregate_call(inner) || PlanMarker::from_expr(inner).is_some() {
@@ -710,21 +701,18 @@ fn reads_only_the_current_block(
             let Expr::Column(path) = inner else {
                 return false;
             };
-            if scopes
-                .iter()
-                .rev()
-                .any(|(_, names)| find_field_name(names, path).is_some())
-            {
-                reads_only_outer = false;
-            } else if find_field_name(outer_names, path).is_some() {
-                reads_outer = true;
-            } else {
-                reads_only_outer = false;
+            let resolves = |names: &std::sync::Arc<Vec<FieldName>>| find_field_name(names, path).is_some();
+            if nested.iter().any(resolves) {
+                reads_no_nested = false;
+            } else if resolves(current) {
+                reads_current = true;
+            } else if !around.iter().any(resolves) {
+                reads_no_nested = false;
             }
             true
         });
     }
-    reads_outer && reads_only_outer
+    reads_current && reads_no_nested
 }
 
 // ***** GROUP BY resolution *****
@@ -1047,7 +1035,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// # Errors
     ///
     /// `ErrWindowInvalidWindowFuncUse` for a window call written in HAVING,
-    /// and `ErrUnknownColumn` for a name no scope resolves.
+    /// `ErrWindowInvalidWindowFuncAliasUse` for the alias of a select field
+    /// that contains one, and `ErrUnknownColumn` for a name no scope resolves.
     pub fn resolve_having_and_order_by(
         &mut self,
         having: &mut Expr,
@@ -1163,6 +1152,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // `resolveFieldsFirst`: HAVING resolves the select list first.
             match resolve_from_select_fields(&path, &fields[..old_len], false) {
                 Ok(Some(index)) => {
+                    if has_window_flag(&fields[index].expr) {
+                        error = Some(PlanError::from(
+                            tidb_plannererrors::ERR_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE
+                                .gen_with_stack_by_args(&[path.last().map_or("", |name| name.as_ref()).into()]),
+                        ));
+                        return true;
+                    }
                     marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
                     return true;
                 }

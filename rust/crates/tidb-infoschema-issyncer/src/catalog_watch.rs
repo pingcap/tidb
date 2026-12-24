@@ -101,11 +101,10 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 /// built, a schema whose `DBInfo` the previous image already built taken
 /// from it. The domain installs it, as only the domain holds the auto-id
 /// allocators the tables are built over.
-/// Runs on each schema version this cache publishes, with no cache lock held:
-/// Go `Loader.preloadMaskingPolicies` warms the schema there. Go warms it
-/// before publication, inside its loader; this cache's builds hold the
-/// `loading` lock, which the warm-up's snapshot read needs, so it runs right
-/// after publication instead.
+/// Runs on each schema version just before this cache publishes it (Go
+/// `Loader.preloadMaskingPolicies`), so no session sees a version that is not
+/// warm. The `loading` lock is held: what runs here reads through the schema
+/// it is given and must not load one from this cache.
 pub type PublishHook = Box<dyn Fn(&SessionExtendedInfoSchema) + Send + Sync>;
 
 /// Its `bool` is Go `LoadWithTS`'s `isSnapshot`: the image is built for a
@@ -258,6 +257,21 @@ impl InfoCache {
     /// Go Loader.LoadWithTS cache hit: refresh the V2 reader timestamp even
     /// when no DDL changed its schema version.
     pub fn refresh_snapshot_ts(&self, ts: u64) {
+        self.advance_v2_schema_ts(ts);
+        // Go `Syncer.Reload`: `if hitCache { preloadMaskingPolicies(is) }`,
+        // which retries a warm-up that failed.
+        self.warm_latest();
+    }
+
+    /// Runs the [`PublishHook`] on the schema in force: Go's first load runs
+    /// `preloadMaskingPolicies` before the server takes a statement, but this
+    /// cache holds the start-up schema before the domain, whose sessions the
+    /// warm-up runs on, exists. The start-up calls this once it does.
+    pub fn warm_latest(&self) {
+        self.warm(&self.get_latest());
+    }
+
+    fn advance_v2_schema_ts(&self, ts: u64) {
         let mut versions = self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let published = self.published.load();
         if !published.is_v2() { return; }
@@ -327,7 +341,7 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
-    fn after_publish(&self, schema: &SessionExtendedInfoSchema) {
+    fn warm(&self, schema: &SessionExtendedInfoSchema) {
         if let Some(hook) = self
             .publish_hook
             .read()
@@ -689,15 +703,13 @@ impl InfoCache {
             .loading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.warm(&schema);
         let mut versions = self
             .historical
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         versions.upsert(Arc::clone(&schema), schema_ts);
-        self.publish(Arc::clone(&schema));
-        drop(versions);
-        drop(_loading);
-        self.after_publish(&schema);
+        self.publish(schema);
     }
 
     /// The historical cache's `upsert`, then publication: admits `catalog` and publishes it unless a newer
@@ -724,6 +736,9 @@ impl InfoCache {
             .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest()), false));
         let version = built.schema_meta_version();
         self.check_old_versions(version);
+        if version >= self.latest_schema_meta_version() {
+            self.warm(&built);
+        }
         // Keep admission, the version check and publication under one lock
         // so concurrent publishers preserve version order.
         let mut versions = self
@@ -742,10 +757,7 @@ impl InfoCache {
         } else {
             versions.insert(Arc::clone(&built), built.schema_commit_ts());
         }
-        self.publish(Arc::clone(&built));
-        drop(versions);
-        drop(_loading);
-        self.after_publish(&built);
+        self.publish(built);
         true
     }
 }
@@ -830,8 +842,8 @@ pub type CatalogReloadStatsSource = Arc<dyn Fn() -> CatalogReloadStats + Send + 
 
 /// One reload pass, as the caller performs it.
 ///
-/// The closure is handed the currently published catalog and answers what to
-/// publish. `Unchanged` and an error both leave the published catalog alone.
+/// The closure is handed the currently published catalog, publishes what it
+/// loaded (Go `Syncer.Reload`), and answers what it did.
 /// Keeping the storage access outside this module is what lets the thread be
 /// tested without PD or TiKV.
 pub type ReloadPass =
@@ -840,14 +852,12 @@ pub type ReloadPass =
 /// The outcome one reload pass reports back to the thread.
 #[derive(Clone, Debug)]
 pub enum CatalogReloadPass {
-    /// Go Loader.LoadWithTS cache hit at a fresh timestamp.
-    UnchangedAt(u64),
     /// The cluster is still at the published version.
     Unchanged,
-    /// Publish this catalog; it was reached by replaying diffs.
-    Diffs(SessionExtendedInfoSchema),
-    /// Publish this catalog; it was re-read whole.
-    Full(SessionExtendedInfoSchema),
+    /// Published this schema version; it was reached by replaying diffs.
+    Diffs(i64),
+    /// Published this schema version; it was re-read whole.
+    Full(i64),
 }
 
 /// Wakes a [`Syncer`] before its next tick.
@@ -1079,22 +1089,14 @@ fn run_one_pass(
     let outcome = pass(&current);
     stats.passes.fetch_add(1, Ordering::AcqRel);
     match outcome {
-        Ok(CatalogReloadPass::UnchangedAt(ts)) => {
-            catalog.refresh_snapshot_ts(ts);
-            stats.unchanged.fetch_add(1, Ordering::AcqRel);
-        }
         Ok(CatalogReloadPass::Unchanged) => {
             stats.unchanged.fetch_add(1, Ordering::AcqRel);
         }
-        Ok(CatalogReloadPass::Diffs(next)) => {
-            let schema_version = next.schema_meta_version();
-            catalog.upsert(next);
+        Ok(CatalogReloadPass::Diffs(schema_version)) => {
             stats.diff_reloads.fetch_add(1, Ordering::AcqRel);
             emit_reloaded(schema_version, "diffs", trigger);
         }
-        Ok(CatalogReloadPass::Full(next)) => {
-            let schema_version = next.schema_meta_version();
-            catalog.upsert(next);
+        Ok(CatalogReloadPass::Full(schema_version)) => {
             stats.full_reloads.fetch_add(1, Ordering::AcqRel);
             emit_reloaded(schema_version, "full", trigger);
         }
@@ -1175,6 +1177,38 @@ mod tests {
         let historic = cache.get_by_snapshot_ts(70).unwrap();
         assert_eq!(historic.schema_ts(), 70);
         assert_eq!(cache.get_latest().schema_ts(), newer);
+    }
+
+    /// Go `Loader.LoadWithTS` preloads the masking policies before
+    /// `infoCache.Insert`: no session sees a version that is not warm.
+    #[test]
+    fn a_version_is_warmed_before_sessions_see_it() {
+        let cache = Arc::new(InfoCache::new(catalog_at(7)));
+        let warmed = Arc::new(Mutex::new(Vec::new()));
+        let (seen, published) = (Arc::clone(&warmed), Arc::downgrade(&cache));
+        cache.install_publish_hook(Box::new(move |schema| {
+            let latest = published.upgrade().unwrap().get_latest().schema_meta_version();
+            seen.lock().unwrap().push((schema.schema_meta_version(), latest));
+        }));
+        assert!(cache.upsert(catalog_at(8)));
+        cache.upsert_replacing(Arc::new(catalog_at(9)), 0);
+        assert_eq!(*warmed.lock().unwrap(), [(8, 7), (9, 8)]);
+        assert_eq!(cache.get_latest().schema_meta_version(), 9);
+    }
+
+    /// Go `Syncer.Reload` preloads the masking policies on a cache hit too:
+    /// a warm-up that failed is retried by the next reload, though the
+    /// schema version did not move.
+    #[test]
+    fn a_reload_that_finds_the_schema_unchanged_warms_it_again() {
+        let cache = InfoCache::new(catalog_at(7));
+        let warmed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&warmed);
+        cache.install_publish_hook(Box::new(move |schema| {
+            seen.lock().unwrap().push(schema.schema_meta_version());
+        }));
+        cache.refresh_snapshot_ts(42);
+        assert_eq!(*warmed.lock().unwrap(), [7]);
     }
 
     /// Go `TestGCOldVersionTruncateAndResident` case 9 (6cc2b24dd98):
@@ -1540,14 +1574,16 @@ mod tests {
         let shared = Arc::new(InfoCache::new(catalog_at(1)));
         let (sender, receiver) = mpsc::unbounded();
         let mut version = 1;
+        let publisher = Arc::clone(&shared);
         let mut reloader = Syncer::spawn(
             Arc::clone(&shared),
             Duration::from_millis(5),
             Box::new(move |current| {
                 assert_eq!(current.schema_meta_version(), version);
                 version += 1;
+                publisher.upsert(catalog_at(version));
                 sender.send(version).unwrap();
-                Ok(CatalogReloadPass::Diffs(catalog_at(version)))
+                Ok(CatalogReloadPass::Diffs(version))
             }),
         )
         .unwrap();
@@ -1570,6 +1606,7 @@ mod tests {
     fn a_watch_nudge_reloads_long_before_the_tick_would_have() {
         let shared = Arc::new(InfoCache::new(catalog_at(1)));
         let (sender, receiver) = mpsc::unbounded();
+        let publisher = Arc::clone(&shared);
         // An hour-long tick: anything that arrives here arrived because the
         // nudge woke the thread, not because the lease elapsed.
         let mut reloader = Syncer::spawn(
@@ -1577,8 +1614,9 @@ mod tests {
             Duration::from_secs(3600),
             Box::new(move |current| {
                 let next = current.schema_meta_version() + 1;
+                publisher.upsert(catalog_at(next));
                 sender.send(next).unwrap();
-                Ok(CatalogReloadPass::Diffs(catalog_at(next)))
+                Ok(CatalogReloadPass::Diffs(next))
             }),
         )
         .unwrap();

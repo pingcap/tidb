@@ -756,6 +756,27 @@ fn build_table_info_with_column_types(
             )
             .map_err(default_admission_error)?;
             metadata.definitions = definitions.into();
+            // Go `buildTablePartitionInfo`: UPDATE INDEXES changes the table's
+            // indexes, and the partition records what was written.
+            let partitioning = create.partitioning.as_ref().expect("the clause was built above");
+            if !partitioning.update_indexes.is_empty() {
+                let updated = crate::table_partition::apply_update_indexes(partitioning, &indexes, &handle_offsets)
+                    .map_err(partition_refusal)?;
+                for (index, updated) in table.indices.iter_deref().zip(updated) {
+                    let mut index = index.write();
+                    index.global = updated.global;
+                    crate::index::set_global_index_version(&table, &mut index);
+                }
+                metadata.ddl_update_indexes = partitioning
+                    .update_indexes
+                    .iter()
+                    .map(|update| tidb_model::partition::UpdateIndexInfo {
+                        index_name: update.name.clone(),
+                        global: update.global,
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+            }
             table.partition = Some(GoShared::new(metadata.clone()));
             // Go `buildTablePartitionInfo`.
             if table
@@ -1080,14 +1101,16 @@ pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
 }
 
 /// Go `checkTableInfoValid`: Go also loads the table (`TableFromMeta`), which
-/// this port's loader does when the table is opened; the observable half is
+/// this port's loader does when the table is opened. What the DDL sees of it
+/// is that the CHECK constraints of missing columns leave `tbl_info`, and
 /// `checkInvisibleIndexOnPK`, since a change can turn an invisible unique
 /// index into the implicit primary key.
 ///
 /// # Errors
 ///
 /// 3522 for an invisible primary key.
-pub fn check_table_info_valid(tbl_info: &TableInfo) -> Refusal<()> {
+pub fn check_table_info_valid(tbl_info: &mut TableInfo) -> Refusal<()> {
+    tidb_table::table_from_meta::remove_invalid_check_constraints_info(tbl_info);
     check_invisible_index_on_pk(tbl_info)
 }
 
@@ -2673,7 +2696,7 @@ fn expression_default_origin(
     let rewritten = tidb_expr::column_resolver::rewrite_expr(&expression)
         .map_err(|error| failed(format!("{error:?}")))?;
     let value = tidb_expr::eval_expression_once(&rewritten, context.get_expr_ctx().get_eval_ctx())
-        .map_err(|error| failed(format!("{error:?}")))?;
+        .map_err(|error| DdlAdmissionError::from_mysql_error(error.to_mysql_error()))?;
     if value.is_null() {
         return Ok(String::new());
     }

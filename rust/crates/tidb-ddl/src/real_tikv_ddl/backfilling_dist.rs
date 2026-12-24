@@ -22,8 +22,41 @@ fn plain(message: impl Into<String>) -> Error {
 pub(crate) struct BackfillDdl<S: StoreClient> {
     pub opener: Arc<TikvStorage<S>>,
     pub timeout: Duration,
-    pub backfiller: Arc<dyn Fn() -> Arc<dyn IndexBackfiller> + Send + Sync>,
+    /// The DDL's backfiller, over the given region store when a task's
+    /// keyspace is not this node's.
+    pub backfiller: Arc<dyn Fn(Option<Arc<dyn tidb_kv::region_map::RegionStore>>) -> Arc<dyn IndexBackfiller> + Send + Sync>,
     pub etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
+    /// The region store of [`Self::for_task`]'s store.
+    pub task_region_store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>,
+}
+impl<S: StoreClient> BackfillDdl<S> {
+    /// Go hands a task's steps `TaskRuntime.Store()`: on a next-gen service
+    /// node the task's keyspace is not the node's.
+    fn for_task(self: &Arc<Self>, runtime: Option<&tidb_dxf_dxfutil::TaskRuntime>) -> Result<Arc<Self>, Error> {
+        let Some(runtime) = runtime else { return Ok(Arc::clone(self)) };
+        if runtime.store_keyspace() == self.opener.store().get_keyspace() {
+            return Ok(Arc::clone(self));
+        }
+        let storage = runtime.store();
+        let opener = storage
+            .as_any()
+            .and_then(|storage| storage.downcast_ref::<TikvStorage<S>>())
+            .ok_or_else(|| plain("the task's store is not this node's kind of store"))?;
+        Ok(Arc::new(Self {
+            opener: Arc::new(opener.clone()),
+            timeout: self.timeout,
+            backfiller: Arc::clone(&self.backfiller),
+            etcd: self.etcd.clone(),
+            task_region_store: Some(Arc::new(tidb_kv::tikv_region_store::TikvRegionStore::new(
+                opener.store().clone(),
+                Vec::new(),
+            ))),
+        }))
+    }
+    /// The DDL's backfiller over [`Self::opener`]'s store.
+    fn new_backfiller(&self) -> Arc<dyn IndexBackfiller> {
+        (self.backfiller)(self.task_region_store.clone())
+    }
 }
 /// Go `ddl.registerDistTask`'s backfill factories and its
 /// `RegisterCleanerFactory(proto.Backfill, newBackfillCleaner)`.
@@ -166,11 +199,12 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
         }
         let meta: BackfillTaskMeta =
             serde_json::from_slice(&task.meta).map_err(|e| Arc::new(e) as Error)?;
-        let table = get_tbl_info(&self.ddl, &meta.job)?;
+        let ddl = self.ddl.for_task(self.base.param.task_runtime.as_ref())?;
+        let table = get_tbl_info(&ddl, &meta.job)?;
         let reorg = reorg_for_task(&meta, table);
         match next_step {
             BACKFILL_STEP_READ_INDEX => {
-                generate_read_index_plan(ctx, &self.ddl, &meta, &reorg, node_cnt)
+                generate_read_index_plan(ctx, &ddl, &meta, &reorg, node_cnt)
             }
             BACKFILL_STEP_MERGE_SORT => {
                 let metas = generate_merge_sort_plan(ctx, task_handle, task, node_cnt, &meta.cloud_storage_uri)?;
@@ -178,7 +212,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
             }
             BACKFILL_STEP_WRITE_AND_INGEST if !meta.cloud_storage_uri.is_empty() => {
                 let (metas, total_kv_size) =
-                    generate_global_sort_ingest_plan(ctx, &self.ddl, task_handle, task, node_cnt, &meta.cloud_storage_uri)?;
+                    generate_global_sort_ingest_plan(ctx, &ddl, task_handle, task, node_cnt, &meta.cloud_storage_uri)?;
                 let mut meta = meta;
                 meta.summary = Some(crate::backfilling_dist_executor::BackfillTaskSummary {
                     index_kv_size: total_kv_size,
@@ -189,7 +223,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
             }
             BACKFILL_STEP_WRITE_AND_INGEST => Ok(Vec::new()),
             BACKFILL_STEP_MERGE_TEMP_INDEX => {
-                generate_merge_temp_index_plan(ctx, &self.ddl, &reorg, node_cnt)
+                generate_merge_temp_index_plan(ctx, &ddl, &reorg, node_cnt)
             }
             _ => Ok(Vec::new()),
         }
@@ -249,7 +283,7 @@ fn generate_read_index_plan<S: StoreClient>(
     reorg: &AddIndexReorg,
     node_count: usize,
 ) -> Result<Vec<Vec<u8>>, Error> {
-    let backfiller = (ddl.backfiller)();
+    let backfiller = ddl.new_backfiller();
     let mut metas = Vec::new();
     for id in &reorg.physical_ids {
         let range = reorg_transaction(
@@ -1116,7 +1150,7 @@ fn generate_merge_temp_index_plan<S: StoreClient>(
     reorg: &AddIndexReorg,
     node_count: usize,
 ) -> Result<Vec<Vec<u8>>, Error> {
-    let backfiller = (ddl.backfiller)();
+    let backfiller = ddl.new_backfiller();
     let mut all_meta = Vec::new();
     for id in &reorg.index_ids {
         let index = reorg
@@ -1263,7 +1297,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         // Go `job.ReorgMeta.GetBatchSize()` and `GetResource().CPU.Capacity()`.
         let batch_cnt = reorg.batch_size;
         let concurrency = (self.get_resource().cpu.capacity() as usize).max(1);
-        let backfiller = (self.ddl.backfiller)().shared();
+        let backfiller = self.ddl.new_backfiller().shared();
         let region_store = backfiller.region_store();
         let merge = Arc::new(super::operators::MergeContext {
             opener: Arc::clone(&self.ddl.opener),
@@ -1380,6 +1414,19 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
     result
 }
 
+/// Go `backfillDistExecutor.Init`'s decode of the task's meta. DXF has its own
+/// resources and metering in NextGen: the execution copy does not run under
+/// the submitter's resource group.
+fn execution_meta(task_meta: &[u8]) -> Result<BackfillTaskMeta, Error> {
+    let meta: BackfillTaskMeta = serde_json::from_slice(task_meta).map_err(|e| Arc::new(e) as Error)?;
+    if tidb_config_kerneltype::is_next_gen() {
+        if let Some(reorg) = &meta.job.reorg_meta {
+            reorg.write().resource_group_name = tidb_model::resource_group::DEFAULT_RESOURCE_GROUP_NAME.into();
+        }
+    }
+    Ok(meta)
+}
+
 /// Go `backfillDistExecutor`.
 struct BackfillDistExecutor<S: StoreClient> {
     base: BaseTaskExecutor,
@@ -1390,8 +1437,7 @@ struct BackfillDistExecutor<S: StoreClient> {
 impl<S: StoreClient> TaskExecutor for BackfillDistExecutor<S> {
     fn init(&self, ctx: &Context) -> Result<(), Error> {
         self.base.init(ctx)?;
-        *self.meta.write().unwrap() =
-            Some(serde_json::from_slice(&self.task.meta).map_err(|e| Arc::new(e) as Error)?);
+        *self.meta.write().unwrap() = Some(execution_meta(&self.task.meta)?);
         Ok(())
     }
     fn run(&self) {
@@ -1421,9 +1467,9 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
         true
     }
     fn get_step_executor(&self, task: &Task) -> Result<Arc<dyn StepExecutor>, Error> {
-        let meta: BackfillTaskMeta =
-            serde_json::from_slice(&task.meta).map_err(|e| Arc::new(e) as Error)?;
-        let table = get_tbl_info(&self.ddl, &meta.job)?;
+        let meta = execution_meta(&task.meta)?;
+        let ddl = self.ddl.for_task(self.base.param.task_runtime.as_ref())?;
+        let table = get_tbl_info(&ddl, &meta.job)?;
         for id in meta.ele_ids.as_deref().unwrap_or_default() {
             if !table.indices.iter_deref().any(|i| i.read().id == *id) {
                 return Err(Arc::new(IndexInfoNotFound {
@@ -1442,7 +1488,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                     info: FrameworkInfoSlot::default(),
                     exec_id: self.base.get_exec_id().to_owned(),
                     runtime_slots: task.base.get_runtime_slots() as i64,
-                    ddl: self.ddl.clone(),
+                    ddl,
                     table,
                     meta: RwLock::new(meta),
                     backend: Mutex::new(None),
@@ -1452,14 +1498,14 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
             }
             BACKFILL_STEP_MERGE_TEMP_INDEX => Ok(Arc::new(MergeTempIndexStepExecutor {
                 info: FrameworkInfoSlot::default(),
-                ddl: self.ddl.clone(),
+                ddl,
                 table,
                 meta: RwLock::new(meta),
                 summary: Arc::new(SubtaskSummary::default()),
             })),
             BACKFILL_STEP_MERGE_SORT => Ok(Arc::new(MergeSortStepExecutor {
                 info: FrameworkInfoSlot::default(),
-                ddl: self.ddl.clone(),
+                ddl,
                 indexes: task_indexes(&table, &meta),
                 table,
                 cloud_store_uri: meta.cloud_storage_uri.clone(),
@@ -1471,7 +1517,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
             }
             BACKFILL_STEP_WRITE_AND_INGEST => Ok(Arc::new(CloudImportStepExecutor {
                 info: FrameworkInfoSlot::default(),
-                ddl: self.ddl.clone(),
+                ddl,
                 indexes: task_indexes(&table, &meta),
                 table,
                 cloud_store_uri: meta.cloud_storage_uri.clone(),
@@ -1618,7 +1664,7 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
         let scan = Arc::new(super::operators::ScanContext {
             opener: Arc::clone(&self.ddl.opener),
             timeout: self.ddl.timeout,
-            backfiller: (self.ddl.backfiller)().shared(),
+            backfiller: self.ddl.new_backfiller().shared(),
             reorg: Arc::new(reorg),
             physical_id: sm.physical_table_id,
             warnings: Arc::default(),
@@ -1796,7 +1842,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             let scan = Arc::new(super::operators::ScanContext {
                 opener: Arc::clone(&self.ddl.opener),
                 timeout: self.ddl.timeout,
-                backfiller: (self.ddl.backfiller)().shared(),
+                backfiller: self.ddl.new_backfiller().shared(),
                 reorg: Arc::new(reorg.clone()),
                 physical_id: sm.physical_table_id,
                 warnings: Arc::default(),
@@ -1988,6 +2034,26 @@ mod cloud_storage_uri_tests {
 #[cfg(test)]
 mod modification_tests {
     use super::*;
+
+    /// A paused task whose job runs is resumed, never counted as finished;
+    /// a task still pausing is waited for.
+    #[test]
+    fn a_paused_task_does_not_finish_the_reorganization() {
+        let wait = |state: TaskState, error: Option<tidb_terror::TerrorError>| {
+            let mut task = Task::default();
+            task.base.state = state;
+            task.error = error.map(|error| Arc::new(error) as _);
+            TaskWait::of(&task)
+        };
+        assert_eq!(wait(TASK_STATE_RUNNING, None), TaskWait::Pending);
+        assert_eq!(wait(TASK_STATE_PAUSING, None), TaskWait::Pending);
+        assert_eq!(wait(TASK_STATE_PAUSED, None), TaskWait::Resume);
+        let full = tidb_ingestor_errdef::ERR_KV_DISK_FULL.gen_with_stack("the remaining storage capacity of TiKV is less than 10%");
+        assert_eq!(wait(TASK_STATE_PAUSED, Some(full)), TaskWait::AutoPaused);
+        assert_eq!(wait(TASK_STATE_SUCCEED, None), TaskWait::Finished);
+        assert_eq!(wait(TASK_STATE_REVERTED, None), TaskWait::Finished);
+    }
+
     /// Go `addindextest2.TestAlterJobOnDXF`: 32->256 batch, 16->1024 write
     /// speed on the already-running job; global sort only changes the batch.
     #[test]
@@ -2218,6 +2284,35 @@ pub(super) fn execute_dist_task<S: StoreClient>(
     })
 }
 
+/// What the job does next about its task's state.
+#[derive(Debug, PartialEq, Eq)]
+enum TaskWait {
+    /// The task still runs, or is on its way to another state.
+    Pending,
+    /// The task is paused though the job runs: the pause of an earlier run of
+    /// the job took effect after the job was resumed. (Go waits it out in the
+    /// `reorgCtx` the resumed job finds again.)
+    Resume,
+    /// The task paused itself on a full disk, and the job follows it.
+    AutoPaused,
+    /// The task succeeded, was reverted or failed.
+    Finished,
+}
+
+impl TaskWait {
+    fn of(task: &Task) -> Self {
+        if task.base.is_done() {
+            Self::Finished
+        } else if task.base.state != TASK_STATE_PAUSED {
+            Self::Pending
+        } else if task.error.as_ref().is_some_and(|error| tidb_ingestor_errdef::is_kv_disk_full_error(error.as_ref())) {
+            Self::AutoPaused
+        } else {
+            Self::Resume
+        }
+    }
+}
+
 /// Go `executeDistTask`'s wait and its `checkRunnableOrHandlePauseOrCanceled`
 /// loop, while [`crate::index::modify_task_param_loop`] runs beside it.
 #[allow(clippy::too_many_arguments)]
@@ -2253,15 +2348,14 @@ fn wait_dist_task<S: StoreClient>(
         let current = manager
             .get_task_by_id_with_history(&ctx, task.base.id)
             .map_err(|e| ClusterDdlError::backfill(&e))?;
-        if current.base.state == TASK_STATE_PAUSED
-            && current
-                .error
-                .as_ref()
-                .is_some_and(|error| tidb_ingestor_errdef::is_kv_disk_full_error(error.as_ref()))
-        {
+        let next = TaskWait::of(&current);
+        if next == TaskWait::AutoPaused {
             return Ok(auto_pause_result(&current));
         }
-        if current.base.is_done() || current.base.state == TASK_STATE_PAUSED {
+        if next == TaskWait::Resume {
+            tidb_dxf_handle::resume_task(ctx, key).map_err(|e| ClusterDdlError::backfill(&e))?;
+        }
+        if next == TaskWait::Finished {
             let rows = manager
                 .get_subtask_row_count(&ctx, task.base.id, BACKFILL_STEP_READ_INDEX)
                 .map_err(|e| ClusterDdlError::backfill(&e))?;

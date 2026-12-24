@@ -374,6 +374,10 @@ where
         Some(self)
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn begin(
         &self,
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {

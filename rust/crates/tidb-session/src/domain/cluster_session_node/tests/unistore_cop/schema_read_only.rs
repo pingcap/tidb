@@ -247,3 +247,94 @@ fn test_schema_read_only_rollback_retries() {
         rows(&mut tk, "set global tidb_ddl_error_count_limit = default");
     }
 }
+
+/// Go `TestSchemaReadOnlyIncompleteTransactionScan`: a node whose transactions
+/// cannot be read fails the job, on the first scan and while it polls.
+#[test]
+fn test_schema_read_only_incomplete_transaction_scan() {
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+    for polling in [false, true] {
+        let (stack, _users) = cop_backed_stack();
+        let mut txn = stack.factory.open_session(session_context(150)).expect("session opens");
+        let mut alter = stack.factory.open_session(session_context(151)).expect("session opens");
+        for sql in ["create database ro", "create table ro.t(a int)"] {
+            rows(&mut txn, sql);
+        }
+        rows(&mut alter, "set global tidb_ddl_error_count_limit = 1");
+        if polling {
+            for sql in ["begin optimistic", "insert into ro.t values (1)"] {
+                rows(&mut txn, sql);
+            }
+        }
+        let _scan = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", move |scan| {
+            if let Some(scan) = scan.downcast_mut::<tidb_ddl::cluster_ddl::alter_schema::ReadOnlyTxnScan>() {
+                if scan.sql.starts_with("SELECT ID ") == polling {
+                    scan.rows.clear();
+                    scan.warnings.push(tidb_context::SqlWarn::with_code(
+                        tidb_context::WarningLevel::Warning,
+                        tidb_mysql::errors::errcode::ErrUnknown,
+                        "remote TiDB transaction scan unavailable",
+                    ));
+                }
+            }
+        });
+        let (_, error) = query_error(&mut alter, "alter database ro read only = 1");
+        assert!(error.contains("remote TiDB transaction scan unavailable"), "polling={polling}: {error}");
+        assert_eq!(
+            displayed(rows(&mut alter, "show create database ro")),
+            [["ro", "CREATE DATABASE `ro` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"]]
+        );
+        if polling {
+            rows(&mut txn, "rollback");
+        }
+    }
+}
+
+/// Go `TestSchemaReadOnlyReviewFixes`' `BatchTransaction` and
+/// `BatchDeleteTransaction`: a batch DML statement's next transaction sees
+/// the database turned read-only after its first batch committed. The ALTER
+/// does not wait for the batch statement: the committed transaction no longer
+/// uses the old schema.
+#[test]
+fn test_batch_dml_transaction_checks_the_latest_read_only_state() {
+    for (failpoint, batch_variable, seed, statement, left) in [
+        ("afterBatchInsertNewTxn", "tidb_batch_insert", None, "insert into ro.t values (1), (2)", "1"),
+        (
+            "afterBatchDeleteNewTxn",
+            "tidb_batch_delete",
+            Some("insert into ro.t values (1), (2)"),
+            "delete from ro.t order by a",
+            "2",
+        ),
+    ] {
+        let _fp =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+        let (stack, _users) = cop_backed_stack();
+        let mut writer = stack.factory.open_session(session_context(160)).expect("session opens");
+        let alter = stack.factory.open_session(session_context(161)).expect("session opens");
+        rows(&mut writer, "create database ro");
+        rows(&mut writer, "create table ro.t(a int primary key)");
+        if let Some(seed) = seed {
+            rows(&mut writer, seed);
+        }
+        rows(&mut writer, "set global tidb_enable_batch_dml = 1");
+        rows(&mut writer, &format!("set {batch_variable} = 1"));
+        rows(&mut writer, "set tidb_dml_batch_size = 1");
+        let alter = std::sync::Mutex::new(Some(alter));
+        let hook = tidb_failpoint::enable_call_for_test(
+            &format!("github.com/pingcap/tidb/pkg/executor/{failpoint}"),
+            move |_| {
+                let once = alter.lock().unwrap().take();
+                if let Some(mut alter) = once {
+                    rows(&mut alter, "alter database ro read only = 1");
+                }
+            },
+        );
+        let (code, message) = query_error(&mut writer, statement);
+        drop(hook);
+        rows(&mut writer, "set global tidb_enable_batch_dml = 0");
+        assert_eq!(code, 3989, "{statement}: {message}");
+        assert!(message.contains("read only mode"), "{statement}: {message}");
+        assert_eq!(displayed(rows(&mut writer, "select * from ro.t")), [[left]], "{statement}");
+    }
+}

@@ -43,9 +43,19 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// statistics stop collecting; its other options stay.
     fn clear_snapshot_runtime_stats(&self) {}
 
+    /// The snapshot the running statement reads, of a handle whose snapshot
+    /// changes with the statement.
+    fn statement_snapshot(&self) -> Option<std::sync::Arc<dyn ClusterSnapshot>> {
+        None
+    }
+
     /// Go `snapshot.SetOption(kv.RequestSourceInternal / RequestSourceType,
     /// ...)`, as `meta.NewReader` labels a metadata snapshot.
     fn set_request_source(&self, _source: &crate::RequestSource) {}
+
+    /// Go `snapshot.SetOption(kv.NotFillCache, ...)`: whether this handle's
+    /// transaction reads without filling TiKV's block cache.
+    fn set_not_fill_cache(&self, _not_fill_cache: bool) {}
 
     /// Go read committed's `checkTSInWriteStmt`, which
     /// `AdviseOptimizeWithPlan` sets for a write whose plan keeps the last

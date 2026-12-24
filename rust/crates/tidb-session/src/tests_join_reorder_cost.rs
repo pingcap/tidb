@@ -494,3 +494,34 @@ fn a_table_less_join_hint_warns_with_its_name_as_written() {
         );
     }
 }
+
+/// Go `injectExpr` (`rule_join_reorder.go`): a join key over a projected
+/// `RAND()` is computed from the projection's output, not by a second
+/// `RAND()`, so every row satisfies the join condition.
+#[test]
+fn a_join_key_through_a_projection_does_not_evaluate_rand_again() {
+    let mut session = Session::new();
+    for sql in [
+        "create table a (id int primary key, x int)",
+        "create table b (id int primary key, x int)",
+        "create table c (id int primary key, x int)",
+        "set tidb_opt_join_reorder_through_proj = 1",
+        "set tidb_opt_enable_advanced_join_reorder = 0",
+        "set tidb_opt_join_reorder_threshold = 10",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let values = (0..60).map(|id| format!("({id},{id})")).collect::<Vec<_>>().join(",");
+    for table in ["a", "b", "c"] {
+        session.run(&format!("insert into {table} values {values}")).unwrap();
+    }
+    let sql = "select z.k, c.id, a2.id from c join (select d.v+d.v k, b.x bx, d.v dv from \
+        (select id, x, floor(rand()*20) v from a) d join b on d.id = b.id) z on c.id = z.k join a a2 on a2.id = z.k";
+    let StmtResult::Rows(rows) = session.run(sql).unwrap() else { panic!("rows") };
+    assert_eq!(rows.len(), 60);
+    for row in rows {
+        // `floor(rand() * 20)` is a DOUBLE, the ids are INT.
+        let Datum::Real(k) = row[0] else { panic!("{row:?}") };
+        assert_eq!([&row[1], &row[2]], [&Datum::Int(k as i64); 2], "{row:?}");
+    }
+}

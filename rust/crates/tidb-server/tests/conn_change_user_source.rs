@@ -139,7 +139,15 @@ fn serve_low_priv_in(
     keyspace: Option<tidb_keyspace::KeyspaceContext>,
     accounts: Vec<LoadedUser>,
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
-    let users = ConfiguredUserStore::from_accounts(registry_from_user_rows(accounts));
+    serve_low_priv_on(keyspace, registry_from_user_rows(accounts))
+}
+
+/// [`serve_low_priv`] over an account table the test goes on changing.
+fn serve_low_priv_on(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
+    registry: tidb_privilege::PrivilegeRegistry,
+) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    let users = ConfiguredUserStore::from_accounts(registry);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let factory = Arc::new(RecordingFactory { keyspace: keyspace.map(Arc::new), ..Default::default() });
@@ -307,6 +315,33 @@ fn a_reset_after_a_change_of_user_keeps_the_user_and_its_keyspace() {
         factory.contexts.lock().unwrap().iter().map(|context| context.identity.username().to_owned()).collect();
     // Every session, the resets' included, opened through ks_a's factory.
     assert_eq!(users, ["ks_a.low_priv", "ks_a.low_priv", "ks_a.user1", "ks_a.user1"]);
+    quit(wire, worker);
+}
+
+/// Go `AuthWithoutVerification` matches the account again on a reset: a
+/// dropped one gets no new session, and an account the login now matches
+/// first is the one the session runs as.
+#[test]
+fn a_reset_matches_the_account_again() {
+    let registry = registry_from_user_rows(vec![account("low_priv", NATIVE, "")]);
+    let (mut wire, factory, worker) = serve_low_priv_on(None, registry.clone());
+    let reset = |wire: &mut Wire| {
+        write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
+        wire.read(1)
+    };
+    let mut local = account("low_priv", NATIVE, "");
+    local.host = "127.0.0.1".to_owned();
+    registry.replace_from(&registry_from_user_rows(vec![account("low_priv", NATIVE, ""), local]));
+    assert_eq!(reset(&mut wire)[0], 0, "OK");
+    let hosts: Vec<_> =
+        factory.contexts.lock().unwrap().iter().map(|context| context.identity.host().to_owned()).collect();
+    assert_eq!(hosts, ["%", "127.0.0.1"]);
+
+    registry.replace_from(&registry_from_user_rows(vec![account("someone_else", NATIVE, "")]));
+    let refused = reset(&mut wire);
+    assert_eq!(refused[0], 0xff, "the account is gone");
+    assert!(String::from_utf8_lossy(&refused).ends_with("Could not reset connection"), "{refused:?}");
+    assert_eq!(factory.contexts.lock().unwrap().len(), 2, "no session for a dropped account");
     quit(wire, worker);
 }
 

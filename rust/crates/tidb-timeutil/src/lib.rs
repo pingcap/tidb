@@ -54,9 +54,9 @@ mod tests {
     fn test_sleep() {
         let context_timeout = Duration::from_millis(10);
         let sleep_time = Duration::from_secs(10);
+        let now = std::time::Instant::now();
         let (ctx, _cancel) =
             tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), context_timeout);
-        let now = std::time::Instant::now();
 
         let err = sleep(&ctx, sleep_time);
 

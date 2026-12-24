@@ -175,17 +175,14 @@ pub(super) fn eval(
                             let expression = super::string_with_ctx(arg, ctx).unwrap_or_default();
                             ctx.append_go_warning(
                                 &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                                &format!("Truncated incorrect DECIMAL value: '{expression}'"),
+                                &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &expression),
                             );
                         }
                         crate::ErrorLevel::Ignore => {}
                     },
                     Some(DecimalError::TruncatedWrongValue) => {
                         return Err(EvalError::Conversion(
-                            tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
-                                "Truncated incorrect DECIMAL value: '{}'",
-                                tidb_datatype::format_float_g_shortest(value),
-                            )),
+                            tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", tidb_datatype::format_float_g_shortest(value))),
                         ));
                     }
                     Some(DecimalError::BadNumber) => {
@@ -505,7 +502,7 @@ fn decimal_int_overflow_warning(bytes: [u8; MYDECIMAL_STRUCT_SIZE]) -> String {
     let [integer, fraction, result_fraction, negative]: [u8; 4] =
         bytes[..4].try_into().expect("decimal header");
     let mut out = format!(
-        "Truncated incorrect DECIMAL value: '{{%!s(int8={integer:0128}) %!s(int8={fraction:0128}) %!s(int8={result_fraction:0128}) %!s(bool={}) [",
+        "{{%!s(int8={integer:0128}) %!s(int8={fraction:0128}) %!s(int8={result_fraction:0128}) %!s(bool={}) [",
         negative != 0
     );
     for (i, word) in bytes[4..].as_chunks::<4>().0.iter().enumerate() {
@@ -514,8 +511,14 @@ fn decimal_int_overflow_warning(bytes: [u8; MYDECIMAL_STRUCT_SIZE]) -> String {
         }
         write!(out, "%!s(int32={:0128})", i32::from_ne_bytes(*word)).unwrap();
     }
-    out.push_str("]}'");
-    out
+    out.push_str("]}");
+    tidb_mysql::errors::SqlError::new_f(
+        tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
+        "Truncated incorrect DECIMAL value: '%s'",
+        &[0],
+        &[out.into()],
+    )
+    .message
 }
 
 /// The warning-free part of Go `ProduceDecWithSpecifiedTp`, on packed words.

@@ -37,7 +37,7 @@ pub fn sql_query_error(error: tidb_driver_error::DriverError) -> SqlQueryError {
 
 /// Builds what a commit reads off the server, for the schema version the
 /// statement planned against.
-pub type CommitHooksFactory = Box<dyn Fn(&Session, i64) -> Box<dyn CommitHooks> + Send>;
+pub type CommitHooksFactory = std::sync::Arc<dyn Fn(&Session, i64) -> Box<dyn CommitHooks> + Send + Sync>;
 
 /// Go `sessiontxn.GetTxnManager(sctx)` as the `SimpleExec` transaction arms
 /// reach it: the store session's [`TxnManager`] with the snapshot slot, the

@@ -167,6 +167,15 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     /// `body` unwinds, so a caught panic would leave a HALF-APPLIED statement
     /// in the in-process rows.
     fn with_staged_catalog<T>(&mut self, body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>, ) -> Result<T, DriverError>;
+    /// [`Self::with_staged_catalog`] for an INSERT or DELETE, which may commit
+    /// in batches.
+    fn with_batch_dml_catalog<T>(
+        &mut self,
+        body: impl FnOnce(
+            &mut SessionExtendedInfoSchema,
+            Option<&mut crate::driver::batch_dml::BatchDml<'_>>,
+        ) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError>;
     /// [`Self::require_statement_table_privileges`] for the statement inside
     /// an EXPLAIN, which Go plans under `StmtCtx.InExplainStmt`: every view
     /// `BuildDataSourceFromView` expands then needs SHOW VIEW, and a view

@@ -25,8 +25,11 @@ use regex_syntax::ast::{self, Ast, Visitor};
 use std::borrow::Cow;
 use std::cell::RefCell;
 
+use parse::normalize_pattern;
+
 mod fallback;
 mod literal;
+mod parse;
 mod unicode_class;
 
 const MAX_CACHED_PATTERN_BYTES: usize = 256;
@@ -126,12 +129,6 @@ impl Visitor for GoRegexpVisitor<'_> {
 
     fn visit_pre(&mut self, node: &Ast) -> Result<(), Self::Err> {
         match node {
-            Ast::Flags(flags) => validate_flags(&flags.flags)?,
-            Ast::Group(group) => {
-                if let ast::GroupKind::NonCapturing(flags) = &group.kind {
-                    validate_flags(flags)?;
-                }
-            }
             Ast::Repetition(repetition) => {
                 // Go rejects adjacent repeat operators, but permits grouped
                 // repeats. The AST preserves that distinction.
@@ -211,23 +208,6 @@ fn rewrite_ast<'a>(normalized: Cow<'a, str>, ast: &Ast) -> Result<Cow<'a, str>, 
     })
 }
 
-fn validate_flags(flags: &ast::Flags) -> Result<(), String> {
-    for item in &flags.items {
-        if let ast::FlagsItemKind::Flag(flag) = &item.kind {
-            if !matches!(
-                flag,
-                ast::Flag::CaseInsensitive
-                    | ast::Flag::MultiLine
-                    | ast::Flag::DotMatchesNewLine
-                    | ast::Flag::SwapGreed
-            ) {
-                return Err("invalid or unsupported Perl syntax".to_owned());
-            }
-        }
-    }
-    Ok(())
-}
-
 fn counted_repeat_limit(repetition: &ast::Repetition) -> Option<u32> {
     match &repetition.op.kind {
         ast::RepetitionKind::Range(
@@ -264,130 +244,6 @@ fn validate_repeats(root: &Ast) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-// Normalize Go's bracket grammar before the backend AST parser: '&', '~',
-// and nested '[' are ordinary class literals, never Rust set operations.
-// Preserve POSIX classes and escapes as syntactic units. Go's quoted literal
-// regions are escaped once here, before any class/flag rewriting.
-fn normalize_pattern(pattern: &str) -> Result<Cow<'_, str>, String> {
-    if !pattern.bytes().any(|byte| matches!(byte, b'\\' | b'[' | b'{')) {
-        return Ok(Cow::Borrowed(pattern));
-    }
-    let mut output = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars().peekable();
-    let mut in_class = false;
-    let mut first = false;
-    let mut negated = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            let escaped = chars
-                .next()
-                .ok_or_else(|| "trailing backslash".to_owned())?;
-            if escaped == 'Q' && !in_class {
-                let mut quoted = String::new();
-                while let Some(ch) = chars.next() {
-                    if ch == '\\' && chars.peek() == Some(&'E') {
-                        chars.next();
-                        break;
-                    }
-                    quoted.push(ch);
-                }
-                output.push_str(&regex::escape(&quoted));
-            } else {
-                if matches!(escaped, 'u' | 'U')
-                    || (('1'..='7').contains(&escaped)
-                        && !chars.peek().is_some_and(|ch| ('0'..='7').contains(ch)))
-                {
-                    return Err("invalid escape sequence".to_owned());
-                }
-                output.push('\\');
-                output.push(escaped);
-                // `\p{Greek}`, `\x{61}`: the braces belong to the escape.
-                if matches!(escaped, 'p' | 'P' | 'x') && chars.peek() == Some(&'{') {
-                    for part in chars.by_ref() {
-                        output.push(part);
-                        if part == '}' {
-                            break;
-                        }
-                    }
-                }
-            }
-            first = false;
-        } else if in_class {
-            match ch {
-                ']' if !first => {
-                    output.push(ch);
-                    in_class = false;
-                }
-                '^' if first && !negated => {
-                    negated = true;
-                    output.push(ch);
-                    continue;
-                }
-                '[' if chars.peek() == Some(&':') => {
-                    output.push(ch);
-                    for part in chars.by_ref() {
-                        output.push(part);
-                        if part == ']' {
-                            break;
-                        }
-                    }
-                }
-                '-' if first => output.push_str(r"\x2D"),
-                '-' if chars.peek() == Some(&'-') => {
-                    // The first hyphen is Go's range operator; the second
-                    // is its literal endpoint, never set subtraction.
-                    chars.next();
-                    output.push_str(r"-\x2D");
-                }
-                '[' | ']' | '&' | '~' => {
-                    output.push('\\');
-                    output.push(ch);
-                }
-                _ => output.push(ch),
-            }
-            first = false;
-        } else {
-            if ch == '[' {
-                in_class = true;
-                first = true;
-                negated = false;
-            }
-            // Go `regexp/syntax.parseRepeat`: a `{` that does not open a valid
-            // `{n}`, `{n,}` or `{n,m}` is an ordinary literal, where the Rust
-            // `regex` crate rejects it.
-            if ch == '{' && !is_counted_repeat(chars.clone()) {
-                output.push('\\');
-            }
-            output.push(ch);
-        }
-    }
-    Ok(Cow::Owned(output))
-}
-
-/// Whether the text after a `{` is `digits [, [digits]] }`, the only shape
-/// Go reads as a counted repetition.
-fn is_counted_repeat(mut rest: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
-    let take_digits = |rest: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-        let leading_zero = rest.peek() == Some(&'0');
-        let mut digits = 0;
-        while rest.peek().is_some_and(char::is_ascii_digit) {
-            rest.next();
-            digits += 1;
-        }
-        (!leading_zero || digits == 1).then_some(digits)
-    };
-    if !take_digits(&mut rest).is_some_and(|digits| digits != 0) {
-        return false;
-    }
-    if rest.peek() == Some(&',') {
-        rest.next();
-        if take_digits(&mut rest).is_none() {
-            return false;
-        }
-    }
-    rest.next() == Some('}')
 }
 
 /// Compile using Go's character classes and syntax boundary, with options

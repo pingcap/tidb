@@ -172,13 +172,13 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             } else {
                 &alter.users
             };
-        // Go `alterUserHasPrivilegedOptions`: statement-level options beyond
-        // the per-spec password / dual-password clauses. Resource limits and
-        // RESOURCE GROUP -- the other two members of Go's allowlist -- were
-        // refused above, so the three that can still be present are these.
+        // Go `alterUserHasPrivilegedOptions`: any statement-level option
+        // beyond the per-spec password / dual-password clauses.
         let has_other_stmt_options = !alter.tls_options.is_empty()
+            || !alter.resource_options.is_empty()
             || !alter.password_options.is_empty()
-            || alter.comment_or_attribute.is_some();
+            || alter.comment_or_attribute.is_some()
+            || alter.resource_group.is_some();
         // Go resolves `default_authentication_plugin` once per statement and
         // treats a read failure as "" (-> mysql_native_password); it feeds
         // `effectiveAuthPlugin`, which normalizes plugin names for the
@@ -273,6 +273,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             }
             if need_admin_check {
                 self.require_system_user_privilege_over(&user, &host, privileges)?;
+                self.require_restricted_user_admin_over(&user, &host, privileges.1)?;
             }
             // Go `executeAlterUser` refuses, while composing the account's
             // UPDATE (before any write), to expire the anonymous account.

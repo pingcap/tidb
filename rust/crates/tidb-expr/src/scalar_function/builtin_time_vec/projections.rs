@@ -4,6 +4,7 @@
 
 use super::super::{vec_eval, ScalarFunction};
 use super::week::invalid_date;
+use crate::arg_eval_type::{eval_string_bytes, eval_time};
 use crate::expression::Expression;
 use crate::{Columns, EvalError};
 use std::borrow::Cow;
@@ -258,10 +259,7 @@ fn format_date(
         return Ok(false);
     }
     date.append_date_format(layout, output).map_err(|_| {
-        EvalError::TruncatedWrongValue(format!(
-            "Incorrect time value: '{}'",
-            date.core_time().month()
-        ))
+        EvalError::TruncatedWrongValue(tidb_datatype::types_errors::wrong_value_text("time", date.core_time().month()))
     })?;
     Ok(true)
 }
@@ -273,15 +271,15 @@ pub(in crate::scalar_function) fn format_row(
     let [date, layout] = values else {
         return Err(EvalError::WrongParameterCount("date_format"));
     };
-    if let (Datum::Time(date), layout @ (Datum::String(_) | Datum::Bytes(_))) = (date, layout) {
-        let mut output = String::new();
-        let layout = utf8_layout(layout.go_bytes());
-        if format_date(*date, &layout, ctx, &mut output)? {
-            return Ok(Datum::new_string_datum(output));
-        }
+    let (Some(date), Some(layout)) = (eval_time(date)?, eval_string_bytes(layout)?) else {
         return Ok(Datum::Null);
-    }
-    crate::time_fn::calendar::date_format_in(date, layout, Some(ctx))
+    };
+    let mut output = String::new();
+    Ok(if format_date(date, &utf8_layout(layout), ctx, &mut output)? {
+        Datum::new_string_datum(output)
+    } else {
+        Datum::Null
+    })
 }
 
 pub(super) fn format(

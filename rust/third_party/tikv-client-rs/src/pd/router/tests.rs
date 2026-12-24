@@ -35,6 +35,8 @@ struct RegionState {
     stall: AtomicBool,
     /// Map the keys to IDs but carry no regions.
     omit_regions: AtomicBool,
+    /// Answers without the keys' and previous keys' region IDs.
+    omit_id_maps: AtomicBool,
 }
 
 impl RegionState {
@@ -90,6 +92,10 @@ impl RegionState {
         }
         for id in &request.ids {
             region(*id, Vec::new());
+        }
+        if self.omit_id_maps.load(Ordering::SeqCst) {
+            response.key_id_map.clear();
+            response.prev_key_id_map.clear();
         }
         if self.omit_regions.load(Ordering::SeqCst) {
             response.regions_by_id.clear();
@@ -636,28 +642,33 @@ async fn router_client_request_deadline_ends_the_wait() {
     cli.close().await;
 }
 
-/// Go's dispatcher panics on a request that is neither a key, a previous
-/// key nor an ID; the unrecovered panic ends the process (exit status 2).
+/// `buildQueryRegionRequest` sends whatever is neither a key nor a previous
+/// key as an ID, 0 included; PD knows no such region.
 #[tokio::test]
-async fn router_client_invalid_request_panic_ends_the_process() {
+async fn router_client_answers_none_for_region_id_zero() {
     let leader = Server::start(false).await;
+    leader.state.omit_regions.store(true, Ordering::SeqCst);
     let discovery = FakeDiscovery::new(&leader.url, vec![(leader.url.clone(), leader.channel())]);
     let cli = Cli::new(&Cancellation::default(), discovery, None, options(TIMEOUT));
-    let exits = crate::logutil::exits_for_test()
-        .iter()
-        .filter(|code| **code == 2)
-        .count();
-    let _ = cli
-        .get_region_by_id(0, GetRegionOp::default(), Duration::from_millis(300))
-        .await;
-    wait_until("the process exit", || {
-        crate::logutil::exits_for_test()
-            .iter()
-            .filter(|code| **code == 2)
-            .count()
-            > exits
-    })
-    .await;
+    let region = cli.get_region_by_id(0, GetRegionOp::default(), TIMEOUT).await;
+    assert_eq!(region.unwrap(), None);
+    assert_eq!(leader.state.requests.lock().unwrap()[0].ids, [0]);
+    cli.close().await;
+}
+
+/// `requestFinisher`: a key the response's ID map leaves out has no region.
+#[tokio::test]
+async fn router_client_answers_none_for_a_key_the_id_map_leaves_out() {
+    let leader = Server::start(false).await;
+    leader.state.omit_id_maps.store(true, Ordering::SeqCst);
+    let discovery = FakeDiscovery::new(&leader.url, vec![(leader.url.clone(), leader.channel())]);
+    let cli = Cli::new(&Cancellation::default(), discovery, None, options(TIMEOUT));
+    let (key, prev) = tokio::join!(
+        cli.get_region(vec![1], GetRegionOp::default(), TIMEOUT),
+        cli.get_prev_region(vec![2], GetRegionOp::default(), TIMEOUT),
+    );
+    assert_eq!(key.unwrap(), None);
+    assert_eq!(prev.unwrap(), None);
     cli.close().await;
 }
 

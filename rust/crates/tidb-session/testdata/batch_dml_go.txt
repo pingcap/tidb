@@ -1,0 +1,238 @@
+## batch_dml
+create database bd
+use bd
+create table t(id int primary key, v int)
+create table s(id int primary key, v int)
+insert into s values(1,1),(2,2),(3,3),(4,4),(5,5)
+set global tidb_enable_batch_dml=on
+set tidb_batch_insert=1
+set tidb_batch_delete=1
+set tidb_dml_batch_size=2
+insert into t values(1,1),(2,2),(3,3),(1,4)
+=> ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '1' for key 't.PRIMARY'
+select * from t order by id
+=> RS 1|1;2|2
+delete from t
+insert into t values(1,1),(1,2),(3,3)
+=> ERR 1062 Duplicate entry '1' for key 't.PRIMARY'
+select * from t order by id
+=> RS 
+insert into t values(1,1),(2,2),(3,3),(4,4)
+select * from t order by id
+=> RS 1|1;2|2;3|3;4|4
+delete from t
+insert into t select * from s
+select * from t order by id
+=> RS 1|1;2|2;3|3;4|4;5|5
+insert into t select id+5, v from t
+select * from t order by id
+=> RS 1|1;2|2;3|3;4|4;5|5;6|1;7|2;8|3;9|4;10|5
+insert ignore into t values(1,1),(2,2),(11,3),(12,4),(1,7)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 't.PRIMARY';Warning|1062|Duplicate entry '1' for key 't.PRIMARY';Warning|1062|Duplicate entry '2' for key 't.PRIMARY'
+select count(*) from t
+=> RS 12
+insert into t values(1,100),(2,200),(13,3) on duplicate key update v=values(v)
+select * from t where id in (1,2,13) order by id
+=> RS 1|100;2|200;13|3
+replace into t values(1,7),(2,8),(3,9)
+select * from t where id<4 order by id
+=> RS 1|7;2|8;3|9
+delete from t where id>2 order by id limit 5
+select * from t order by id
+=> RS 1|7;2|8;8|3;9|4;10|5;11|3;12|4;13|3
+create table g(id int primary key auto_increment, v int, w int as (v+1) stored)
+insert into g(v) values(1),(2),(3),(4),(5)
+select * from g order by id
+=> RS 1|1|2;2|2|3;3|3|4;4|4|5;5|5|6
+select last_insert_id()
+=> RS 1
+insert into g(id,v) values(100,1),(101,'x'),(102,2)
+=> ERR 1366 Incorrect int value: 'x' for column 'v' at row 2
+insert into g(id,v) values(200,1),(201,2),(202,'x')
+=> ERR 1366 Incorrect int value: 'x' for column 'v' at row 3
+select * from g order by id
+=> RS 1|1|2;2|2|3;3|3|4;4|4|5;5|5|6;200|1|2;201|2|3
+begin
+insert into s values(10,1),(11,1),(12,1),(10,2)
+=> ERR 1062 Duplicate entry '10' for key 's.PRIMARY'
+rollback
+select * from s order by id
+=> RS 1|1;2|2;3|3;4|4;5|5
+insert into s values(10,1),(11,1),(12,1),(10,2)
+=> ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '10' for key 's.PRIMARY'
+select * from s order by id
+=> RS 1|1;2|2;3|3;4|4;5|5;10|1;11|1
+create table p(id int primary key)
+create table c(id int primary key, pid int, foreign key(pid) references p(id) on delete cascade)
+insert into p values(1),(2),(3),(4),(5)
+insert into c values(1,1),(2,2),(3,3),(4,4),(5,5),(6,9)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`bd`.`c`, CONSTRAINT `fk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`) ON DELETE CASCADE)
+select * from c order by id
+=> RS 1|1;2|2;3|3;4|4;5|5;6|9
+insert into c values(1,1),(2,2),(3,3),(4,4),(5,5)
+=> ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '1' for key 'c.PRIMARY'
+=> NEXTGEN ERR 8119 BatchInsert failed with error: [tikv:8141]assertion failed: key: 7480000000000000115f698000000000000001038000000000000001038000000000000001, assertion: NotExist, start_ts: N, existing start ts: N, existing commit ts: N
+select * from c order by id
+=> RS 1|1;2|2;3|3;4|4;5|5;6|9
+delete from p where id<5
+select * from p
+=> RS 5
+select * from c order by id
+=> RS 5|5;6|9
+explain analyze insert into p values(20),(21),(22),(20)
+=> ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '20' for key 'p.PRIMARY'
+select * from p order by id
+=> RS 5;20;21
+delete p, c from p left join c on p.id=c.pid
+select count(*) from p
+=> RS 0
+set tidb_dml_batch_size=0
+insert into p values(1),(2),(1)
+=> ERR 1062 Duplicate entry '1' for key 'p.PRIMARY'
+select * from p
+=> RS 
+set global tidb_enable_batch_dml=off
+set tidb_dml_batch_size=1
+insert into p values(1),(2),(1)
+=> ERR 1062 Duplicate entry '1' for key 'p.PRIMARY'
+select * from p
+=> RS 
+## batch_dml_statements
+create database be
+use be
+create table t(id int primary key, v int)
+set global tidb_enable_batch_dml=on
+set tidb_batch_insert=1
+set tidb_batch_delete=1
+set tidb_dml_batch_size=2
+insert into t values(1,1),(2,2),(3,3),(4,4),(5,5)
+update t set v=v+1
+delete from t where id in (select v from (select v from t where v<5) x)
+select * from t order by id
+=> RS 1|2;5|6
+insert into t select a.id*100+b.id, 1 from t a, t b
+select count(*) from t
+=> RS 6
+delete from t where v=1
+select * from t order by id
+=> RS 1|2;5|6
+prepare i from 'insert into t values(?,1),(?,2),(?,3)'
+set @a=20,@b=21,@c=20
+execute i using @a,@b,@c
+=> ERR 1062 Duplicate entry '20' for key 't.PRIMARY'
+select * from t order by id
+=> RS 1|2;5|6;20|1;21|2
+set @c=22,@a=23,@b=24
+execute i using @a,@b,@c
+execute i using @a,@b,@c
+=> ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '23' for key 't.PRIMARY'
+=> NEXTGEN ERR 8119 BatchInsert failed with error: [tikv:8141]assertion failed: key: 7480000000000000095f728000000000000017, assertion: NotExist, start_ts: N, existing start ts: N, existing commit ts: N
+select * from t order by id
+=> RS 1|2;5|6;20|1;21|2;22|3;23|1;24|2
+prepare d from 'delete from t where id>=?'
+set @a=20
+execute d using @a
+select * from t order by id
+=> RS 1|2;5|6
+set autocommit=0
+insert into t values(30,1),(31,1),(32,1),(30,1)
+=> ERR 1062 Duplicate entry '30' for key 't.PRIMARY'
+select * from t order by id
+=> RS 1|2;5|6
+insert into t values(30,1),(31,1),(32,1)
+rollback
+set autocommit=1
+select * from t order by id
+=> RS 1|2;5|6
+create table n(id int primary key, v int not null, unique key(v))
+insert into n values(1,1),(2,2),(3,null)
+=> ERR 1048 Column 'v' cannot be null
+select * from n order by id
+=> RS 1|1;2|2
+insert into n values(4,4),(5,5),(6,6),(7,4)
+=> ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '4' for key 'n.v'
+select * from n order by id
+=> RS 1|1;2|2;4|4;5|5
+replace into n values(8,4),(9,5),(10,6)
+select * from n order by id
+=> RS 1|1;2|2;8|4;9|5;10|6
+create temporary table tt(id int primary key)
+insert into tt values(1),(2),(3),(1)
+=> ERR 1062 Duplicate entry '1' for key 'tt.PRIMARY'
+select * from tt order by id
+=> RS 1;2
+insert into tt values(4),(5),(6)
+delete from tt where id<6
+select * from tt order by id
+=> RS 6
+set global tidb_enable_batch_dml=off
+## batch_delete_cascade
+set global tidb_enable_batch_dml=1
+set tidb_batch_delete=1
+set tidb_dml_batch_size=2
+create table p(id int primary key)
+create table c(pid int primary key, foreign key(pid) references p(id) on delete cascade)
+insert into p values (1),(2),(3),(4),(5),(6)
+insert into c select id from p
+delete from p where id<=3
+select * from p
+=> RS 4;5;6
+select * from c
+=> RS 4;5;6
+delete from p
+select count(*) from p
+=> RS 0
+select count(*) from c
+=> RS 0
+create table gp(id int primary key)
+create table pp(id int primary key, g int, foreign key(g) references gp(id) on delete cascade)
+create table cc(pid int primary key, foreign key(pid) references pp(id) on delete cascade)
+insert into gp values (1)
+insert into pp values (1,1),(2,1),(3,1),(4,1),(5,1)
+insert into cc select id from pp
+delete from gp
+select count(*) from pp
+=> RS 0
+select count(*) from cc
+=> RS 0
+create table n(id int primary key, pid int, foreign key(pid) references q(id) on delete set null)
+=> ERR 1824 Failed to open the referenced table 'q'
+create table q(id int primary key)
+create table n(id int primary key, pid int, foreign key(pid) references q(id) on delete set null)
+insert into q values (1),(2),(3),(4),(5)
+insert into n select id,id from q
+delete from q where id<5
+select * from n order by id
+=> RS 1|NULL;2|NULL;3|NULL;4|NULL;5|5
+## batch_source_reads
+set global tidb_enable_batch_dml=1
+set tidb_batch_insert=1
+set tidb_batch_delete=1
+set tidb_dml_batch_size=2
+create table s(id int primary key, b int, c int, key(b))
+insert into s values (1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5),(6,6,6),(7,7,7)
+create table d(id int primary key, x int)
+insert into d select id, (select /*+ no_decorrelate() */ c from s s2 where s2.id = s.id) from s
+select * from d order by id
+=> RS 1|1;2|2;3|3;4|4;5|5;6|6;7|7
+insert into d select /*+ inl_join(s2) */ s.id+10, s2.c from s join s s2 on s.b = s2.id
+select count(*) from d
+=> RS 14
+insert into d select id+20, c from s where id in (1,2,3,4,5,6,7)
+select count(*) from d
+=> RS 21
+insert into d select /*+ use_index(s, b) */ id+30, c from s where b > 0
+select count(*) from d
+=> RS 28
+insert into d select id+40, x from d
+select count(*), sum(id) from d
+=> RS 56|2184
+create table e(k varchar(10) primary key, v int, unique key(v))
+insert into e select concat('k', id), id from s
+insert into d select v+100, (select /*+ no_decorrelate() */ v from e e2 where e2.v = e.v) from e
+select count(*) from d
+=> RS 63
+delete from d where id > (select min(b) from s)
+select * from d
+=> RS 1|1

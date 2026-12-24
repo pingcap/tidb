@@ -1,0 +1,42 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+OK
+RS:  │   └─TableFullScan|cop[tikv]|table:x3|keep order:false, stats:pseudo;  │ └─Selection|cop[tikv]||not(isnull(test.t4.b));  └─IndexReader(Probe)|root||index:IndexFullScan;  ├─TableReader(Build)|root||data:Selection;Projection|root||Column, test.t4.b;└─HashJoin|root||inner join, equal:[eq(test.t4.b, test.t1.a)];└─IndexFullScan|cop[tikv]|table:t1, index:b(b)|keep order:false, stats:pseudo
+RS:1|1;1|1;2|2;<nil>|3
+RS:1|1;1|1;2|2;<nil>|3
+RS:2|1;2|1;3|2;<nil>|3
+RS:4|3;6|2
+RS:1|1;1|1;2|2
+RS:1|1;1|1
+RS:1|1;1|1
+RS:1|1;1|1
+RS:1|1;1|1
+RS:1|1;1|1;2|2;<nil>|3
+RS:1|1;2|1;2|1;3|1;5|1;<nil>|1
+RS:1;2;2;3;5;<nil>
+RS:1;1;2;<nil>
+ERR: 1052 Column 'a' in field list is ambiguous
+RS:1|1;2|2;3|<nil>;4|2;5|5;6|3
+RS:1|1;1|1;2|2;<nil>|3
+RS:1|1;1|1;2|2;2|<nil>;3|<nil>;5|<nil>;<nil>|3
+RS:1|1;1|1;2|2;<nil>|3;<nil>|<nil>;<nil>|<nil>
+RS:1|1;1|1;2|2;<nil>|3;<nil>|<nil>;<nil>|<nil>
+RS:1;2;<nil>
+RS:1;2;2;3;5;<nil>
+RS:2;3;4;6;<nil>
+RS:1;1;1;1;2;2;<nil>
+RS:
+RS:
+RS:1;1;1;1;2;2
+RS:1|a;2|a;4|1;5|e;6|<nil>;6|b
+RS:
+RS:1;2;2;3;<nil>;<nil>
+RS:2;<nil>;<nil>;<nil>;<nil>;<nil>

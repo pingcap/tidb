@@ -544,17 +544,21 @@ fn source_table(table: GoShared<TableInfo>) -> SourceTable {
         })
         .unwrap_or_default();
     { let mut fixture = SourceTable {
-        db_info: Some(GoShared::new(DBInfo {
-            name: CiString::new("test"),
-            state: SchemaState::PUBLIC,
-            ..DBInfo::default()
-        })),
+        db_info: Some(test_db_info()),
         table_info: Some(table.clone()),
         db_name: "test".to_owned(),
         physical_table_id: info.id,
         columns,
         ..SourceTable::default()
     }; fixture.set_is_partitioned(info.partition.is_some()); fixture.set_partition_definition_names(partition_definition_names); fixture.set_partition_definition_ids(partition_definition_ids); fixture }
+}
+
+fn test_db_info() -> GoShared<DBInfo> {
+    GoShared::new(DBInfo {
+        name: CiString::new("test"),
+        state: SchemaState::PUBLIC,
+        ..DBInfo::default()
+    })
 }
 
 /// Rust infoschema counterpart for the package fixtures.
@@ -577,6 +581,8 @@ impl MockInfoSchema {
             if let Some(view) = &info.view {
                 let view = view.read();
                 views.push(SourceView {
+                    db_info: Some(test_db_info()),
+                    table_info: Some(table.clone()),
                     db_name: "test".to_owned(),
                     view_name: info.name.original().to_owned(),
                     select_sql: view.select_stmt.clone(),

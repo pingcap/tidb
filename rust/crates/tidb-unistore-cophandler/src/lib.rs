@@ -2724,4 +2724,16 @@ mod tests {
             .expect("one datum");
         assert_eq!(second, vec![tidb_datatype::Datum::Int(64)]);
     }
+
+    /// Go `TestDefaultEncodingWideDecimal`: a partial SUM may exceed its
+    /// declared width before the final aggregation.
+    #[test]
+    fn default_encoding_keeps_a_wide_decimal() {
+        let sum = tidb_datatype::Decimal::from_literal("140000000000000000000000000000000000.000000000000000000000000000000");
+        let rows = vec![vec![tidb_datatype::Datum::Decimal(sum)]];
+        let mut chunks = Vec::new();
+        use_default_encoding(&rows, &RequestEvalContext::new(zone(), 4, 0), &mut chunks).expect("encodes");
+        let got = tidb_codec::decode(chunks[0].rows_data.as_deref().expect("rows"), 1).expect("one datum");
+        assert_eq!(got, rows[0]);
+    }
 }

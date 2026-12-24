@@ -1294,19 +1294,23 @@ impl CachedAutoIdAllocator {
         // `(base=21, increment=1, offset=30)` must allocate 30, not 22.
         let offset_base = offset.saturating_sub(1);
         if exceeds(offset_base, cache.base, self.unsigned) {
+            let mut base = offset_base;
             if exceeds(offset_base, cache.end, self.unsigned) {
                 // Go `alloc4Signed`'s offset arm rebases with allocIDs=true,
                 // reserving a window in the same transaction.
                 if let Some(stats) = stats {
                     stats.record_rebase();
                 }
-                let (_, end) = self
+                // The store's counter may stand above `offset_base`, and the
+                // window starts there.
+                let end;
+                (base, end) = self
                     .store()
                     .rebase_alloc(offset_base, cache.step, self.unsigned, stats)
                     .map_err(AutoIdError::Store)?;
                 cache.end = end;
             }
-            cache.base = offset_base;
+            cache.base = base;
         }
         let mut needed = calc_needed_batch_size(cache.base, n, increment, offset, self.unsigned);
         if headroom(cache.base, self.unsigned) <= u128::from(needed) {

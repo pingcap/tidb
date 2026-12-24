@@ -75,3 +75,33 @@ pub(crate) fn eval_int(v: &Datum) -> Result<Option<i64>, EvalError> {
         _ => Err(EvalError::Unsupported("un-cast types.ETInt argument")),
     }
 }
+
+/// The `EvalReal` of an argument already cast to `types.ETReal`. A binary
+/// literal is not cast; Go's `Constant.EvalReal` reads its number.
+pub(crate) fn eval_real(v: &Datum, ctx: &dyn crate::Columns) -> Result<Option<f64>, EvalError> {
+    match v {
+        Datum::Null => Ok(None),
+        Datum::Real(value) | Datum::Float32(value) => Ok(Some(*value)),
+        _ => crate::cast::str_to_real_for_cast(v, ctx).map(Some),
+    }
+}
+
+/// The `EvalTime` of an argument already cast to `types.ETDatetime`.
+pub(crate) fn eval_time(v: &Datum) -> Result<Option<tidb_datatype::Time>, EvalError> {
+    match v {
+        Datum::Null => Ok(None),
+        Datum::Time(value) => Ok(Some(*value)),
+        _ => Err(EvalError::Unsupported("un-cast types.ETDatetime argument")),
+    }
+}
+
+/// The `EvalDuration` of an argument already cast to `types.ETDuration`.
+pub(crate) fn eval_duration(
+    v: &Datum,
+) -> Result<Option<tidb_datatype::MySqlDuration>, EvalError> {
+    match v {
+        Datum::Null => Ok(None),
+        Datum::Duration(value) => Ok(Some(*value)),
+        _ => Err(EvalError::Unsupported("un-cast types.ETDuration argument")),
+    }
+}

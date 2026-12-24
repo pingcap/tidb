@@ -18,9 +18,12 @@
 //! This module owns the scalar value-domain portions of
 //! `REGEXP_SUBSTR`, `REGEXP_INSTR`, and `REGEXP_REPLACE`.  TiDB's Go
 //! signatures additionally select collations, issue statement warnings, and
-//! expose vectorized/DAG paths. This evaluator accepts evaluated UTF-8 scalar
-//! values; its scalar-function caller supplies the source's context-keyed
-//! compiled-pattern and replacement-instruction caches.
+//! expose vectorized/DAG paths. The scalar-function caller supplies the source's
+//! context-keyed compiled-pattern and replacement-instruction caches.
+//!
+//! Go matches over the subject's bytes, where a byte that is not valid UTF-8
+//! is one character. [`Subject`] keeps those bytes beside the text the matcher
+//! reads, so a result is always cut out of the original value.
 
 use std::{
     borrow::{Borrow, Cow},
@@ -31,10 +34,12 @@ use std::{
 use regex::Regex;
 
 use super::BuiltinFuncCache;
-use crate::coerce::coerce_str;
+use crate::coerce::borrow_str_bytes;
 use crate::regexp::{
-    compile_regexp, find_ascii_folded, is_plain_regexp, PositionalRegexp, RegexpMemorizedSig,
+    compile_regexp, find_ascii_folded, is_plain_regexp, pattern_text, PositionalRegexp,
+    RegexpMemorizedSig,
 };
+use crate::string_signature::go_utf8_text;
 use crate::{Datum, EvalError};
 
 const INVALID_INDEX: &str = "Index out of bounds in regular expression search";
@@ -92,7 +97,7 @@ pub(crate) fn dispatch_with_cache(
             })
             .map(MemoizedValue::Cached)
     };
-    let resolve_replacement = |value: &str| {
+    let resolve_replacement = |value: &[u8]| {
         if !cache_replacement {
             return Ok(MemoizedValue::Local(replacement_parts(value)));
         }
@@ -126,43 +131,65 @@ fn integer(value: &Datum) -> Result<Option<i64>, EvalError> {
     }
 }
 
-/// Returns the byte offset at which one-indexed character position `pos`
-/// starts.  TiDB's non-binary regexp signatures count UTF-8 characters, while
-/// Go's regexp engine reports byte offsets internally and converts them back
-/// to character positions for `REGEXP_INSTR`.
-fn trim_at(text: &str, pos: i64) -> Result<(usize, &str), EvalError> {
-    if pos < 1 {
-        return Err(crate::regexp::err_regexp(INVALID_INDEX));
-    }
-    // Position one is valid even for the empty string.
-    if pos == 1 {
-        return Ok((0, text));
-    }
-    let Some((byte, _)) = usize::try_from(pos - 1)
-        .ok()
-        .and_then(|skip| text.char_indices().nth(skip))
-    else {
-        return Err(crate::regexp::err_regexp(INVALID_INDEX));
-    };
-    Ok((byte, &text[byte..]))
+/// The string a pattern is matched against: the original bytes, and the text
+/// the matcher reads, which spells each byte that is not valid UTF-8 as
+/// U+FFFD.
+struct Subject<'a> {
+    bytes: &'a [u8],
+    text: Cow<'a, str>,
+    /// Offsets in `text` of the characters that stand for one invalid byte.
+    replaced: Vec<usize>,
 }
 
-fn optional_string(value: &Datum) -> Result<Option<Cow<'_, str>>, EvalError> {
-    let bytes = match value {
-        Datum::String(value) => value.bytes(),
-        Datum::Bytes(value) => value,
-        _ => return coerce_str(value).map(|value| value.map(Cow::Owned)),
-    };
-    Ok(Some(lossy_text(bytes)))
-}
-
-fn lossy_text(bytes: &[u8]) -> Cow<'_, str> {
-    if bytes.len() >= 64 {
-        if let Ok(text) = simdutf8::basic::from_utf8(bytes) {
-            return Cow::Borrowed(text);
+impl<'a> Subject<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        let text = go_utf8_text(bytes);
+        let mut replaced = Vec::new();
+        if matches!(text, Cow::Owned(_)) {
+            let mut at = 0;
+            for (offset, character) in text.char_indices() {
+                let encoded = character.len_utf8();
+                if bytes[at..].starts_with(&text.as_bytes()[offset..offset + encoded]) {
+                    at += encoded;
+                } else {
+                    replaced.push(offset);
+                    at += 1;
+                }
+            }
         }
+        Self { bytes, text, replaced }
     }
-    String::from_utf8_lossy(bytes)
+
+    /// The bytes that the characters in `range` of the text stand for.
+    fn source(&self, range: Range<usize>) -> &'a [u8] {
+        let byte = |offset| {
+            offset - 2 * self.replaced.partition_point(|&replaced| replaced < offset)
+        };
+        &self.bytes[byte(range.start)..byte(range.end)]
+    }
+
+    /// Splits the value before character `pos`, counted from one. As Go's
+    /// `stringutil.TrimUtf8String` does, a character is as long as its first
+    /// byte says.
+    fn split_at(bytes: &'a [u8], pos: i64) -> Result<(&'a [u8], Self), EvalError> {
+        let invalid = || crate::regexp::err_regexp(INVALID_INDEX);
+        let skip = pos.checked_sub(1).and_then(|skip| usize::try_from(skip).ok()).ok_or_else(invalid)?;
+        // Position one is valid even for the empty string.
+        if skip == 0 {
+            return Ok((b"", Self::new(bytes)));
+        }
+        let mut at = 0;
+        for _ in 0..skip {
+            let first = *bytes.get(at).ok_or_else(invalid)?;
+            at += first.leading_ones().max(1) as usize;
+        }
+        // Go counts the characters of the whole value for this check.
+        if at > bytes.len() || skip >= go_utf8_text(bytes).chars().count() {
+            return Err(invalid());
+        }
+        let (head, tail) = bytes.split_at(at);
+        Ok((head, Self::new(tail)))
+    }
 }
 
 /// An ASCII literal cannot match an invalid UTF-8 byte or a replacement
@@ -182,7 +209,7 @@ pub(crate) fn find_ascii_literal(text: &[u8], pattern: &[u8], position: bool) ->
         memchr::memmem::find(&text[first..], pattern).map(|offset| first + offset)
     });
     Some(match (found, position) {
-        (Some(byte), true) => Datum::Int(1 + lossy_text(&text[..byte]).chars().count() as i64),
+        (Some(byte), true) => Datum::Int(1 + go_utf8_text(&text[..byte]).chars().count() as i64),
         (Some(_), false) => Datum::new_string_datum(pattern),
         (None, true) => Datum::Int(0),
         (None, false) => Datum::Null,
@@ -193,14 +220,15 @@ pub(crate) fn replace_plain_literal(text: &[u8], pattern: &[u8], replacement: &[
     if !is_plain_regexp(pattern) || memchr::memchr(b'\\', replacement).is_some() {
         return None;
     }
-    let pattern = std::str::from_utf8(pattern).ok()?;
-    let text = lossy_text(text);
-    let replacement = lossy_text(replacement);
-    Some(Datum::new_string_datum(text.replace(pattern, replacement.as_ref())))
-}
-
-fn required_string(value: &Datum) -> Result<Option<Cow<'_, str>>, EvalError> {
-    optional_string(value)
+    std::str::from_utf8(pattern).ok()?;
+    let mut output = Vec::new();
+    Some(Datum::new_string_datum(
+        if crate::string_fn::replace_bytes_into(text, pattern, replacement, &mut output) {
+            output
+        } else {
+            text.to_vec()
+        },
+    ))
 }
 
 fn regexp_substr_with_compiler(
@@ -208,8 +236,8 @@ fn regexp_substr_with_compiler(
     compile: impl FnOnce(&str, &str) -> Result<MemoizedValue<RegexpMemorizedSig>, EvalError>,
 ) -> Result<Datum, EvalError> {
     let (Some(text), Some(pattern)) = (
-        required_string(vals[0].borrow())?,
-        required_string(vals[1].borrow())?,
+        borrow_str_bytes(vals[0].borrow())?,
+        borrow_str_bytes(vals[1].borrow())?,
     ) else {
         return Ok(Datum::Null);
     };
@@ -230,20 +258,20 @@ fn regexp_substr_with_compiler(
         1
     };
     let match_type = if vals.len() == 5 {
-        let Some(match_type) = optional_string(vals[4].borrow())? else {
+        let Some(match_type) = borrow_str_bytes(vals[4].borrow())? else {
             return Ok(Datum::Null);
         };
         match_type
     } else {
-        Cow::Borrowed("")
+        Cow::Borrowed(b"".as_slice())
     };
 
-    let (_, trimmed) = trim_at(&text, pos)?;
-    let regexp = compile(&pattern, &match_type)?;
+    let (_, subject) = Subject::split_at(&text, pos)?;
+    let regexp = compile(pattern_text(&pattern)?, &go_utf8_text(&match_type))?;
     let matched = regexp
         .regexp()?
-        .find_nth(trimmed, (occurrence - 1) as usize)
-        .map(|matched| &trimmed[matched]);
+        .find_nth(&subject.text, (occurrence - 1) as usize)
+        .map(|matched| subject.source(matched));
     Ok(matched.map_or(Datum::Null, Datum::new_string_datum))
 }
 
@@ -252,8 +280,8 @@ fn regexp_instr_with_compiler(
     compile: impl FnOnce(&str, &str) -> Result<MemoizedValue<RegexpMemorizedSig>, EvalError>,
 ) -> Result<Datum, EvalError> {
     let (Some(text), Some(pattern)) = (
-        required_string(vals[0].borrow())?,
-        required_string(vals[1].borrow())?,
+        borrow_str_bytes(vals[0].borrow())?,
+        borrow_str_bytes(vals[1].borrow())?,
     ) else {
         return Ok(Datum::Null);
     };
@@ -285,22 +313,22 @@ fn regexp_instr_with_compiler(
         0
     };
     let match_type = if vals.len() == 6 {
-        let Some(match_type) = optional_string(vals[5].borrow())? else {
+        let Some(match_type) = borrow_str_bytes(vals[5].borrow())? else {
             return Ok(Datum::Null);
         };
         match_type
     } else {
-        Cow::Borrowed("")
+        Cow::Borrowed(b"".as_slice())
     };
 
-    let (_, trimmed) = trim_at(&text, pos)?;
-    let regexp = compile(&pattern, &match_type)?;
-    let Some(matched) = regexp.regexp()?.find_nth(trimmed, (occurrence - 1) as usize) else {
+    let (_, subject) = Subject::split_at(&text, pos)?;
+    let regexp = compile(pattern_text(&pattern)?, &go_utf8_text(&match_type))?;
+    let Some(matched) = regexp.regexp()?.find_nth(&subject.text, (occurrence - 1) as usize) else {
         return Ok(Datum::Int(0));
     };
 
     let byte = if return_option == 0 { matched.start } else { matched.end };
-    Ok(Datum::Int(pos + trimmed[..byte].chars().count() as i64))
+    Ok(Datum::Int(pos + subject.text[..byte].chars().count() as i64))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,8 +341,7 @@ pub(crate) enum ReplacementPart {
 /// tokenizes a backslash followed by one ASCII digit as a capture reference;
 /// every other escaped byte is inserted literally and a trailing backslash is
 /// ignored.  This is copied from `getInstructions` in the Go source.
-pub(crate) fn replacement_parts(replacement: &str) -> Vec<ReplacementPart> {
-    let bytes = replacement.as_bytes();
+pub(crate) fn replacement_parts(bytes: &[u8]) -> Vec<ReplacementPart> {
     let mut parts = Vec::new();
     let mut literal = Vec::new();
     let mut index = 0;
@@ -343,100 +370,101 @@ pub(crate) fn replacement_parts(replacement: &str) -> Vec<ReplacementPart> {
     parts
 }
 
+/// Go `copyReplacement`: `capture` answers the bytes of a group, or `None`
+/// for a group the pattern does not have.
 fn render_replacement<'a>(
-    output: &mut String,
-    matched: &str,
-    capture: impl Fn(usize) -> Option<&'a str>,
+    output: &mut Vec<u8>,
+    matched: &'a [u8],
+    capture: impl Fn(usize) -> Option<&'a [u8]>,
     parts: &[ReplacementPart],
 ) -> Result<(), EvalError> {
     for part in parts {
-        let text = match part {
-            ReplacementPart::Literal(literal) => std::str::from_utf8(literal)
-                .map_err(|_| EvalError::Unsupported("invalid UTF-8 regexp replacement"))?,
+        output.extend_from_slice(match part {
+            ReplacementPart::Literal(literal) => literal,
             ReplacementPart::Group(0) => matched,
             ReplacementPart::Group(group) => {
                 capture(*group).ok_or(EvalError::Unsupported(INVALID_SUBSTITUTION))?
             }
-        };
-        output.push_str(text);
+        });
     }
     Ok(())
 }
 
 fn replace_matches(
-    text: &str,
-    start: usize,
+    head: &[u8],
+    subject: &Subject<'_>,
     regexp: &PositionalRegexp,
     parts: &[ReplacementPart],
     occurrence: i64,
-) -> Result<String, EvalError> {
-    let suffix = &text[start..];
+) -> Result<Vec<u8>, EvalError> {
+    let mut output = Vec::with_capacity(head.len() + subject.bytes.len());
+    output.extend_from_slice(head);
+    let text = subject.text.as_ref();
     match regexp {
         PositionalRegexp::Literal(finder) => replace_iter(
-            text, start, parts, occurrence,
-            finder.find_iter(suffix.as_bytes()).map(|at| at..at + finder.needle().len()),
+            output, subject, parts, occurrence,
+            finder.find_iter(text.as_bytes()).map(|at| at..at + finder.needle().len()),
         ),
-        PositionalRegexp::AsciiFolded(literal) => replace_iter(
-            text, start, parts, occurrence, find_ascii_folded(suffix, literal),
-        ),
+        PositionalRegexp::AsciiFolded(literal) => {
+            replace_iter(output, subject, parts, occurrence, find_ascii_folded(text, literal))
+        }
         PositionalRegexp::Regex(regexp)
             if !parts.iter().any(|part| matches!(part, ReplacementPart::Group(1..))) =>
         {
             replace_iter(
-                text, start, parts, occurrence,
-                regexp.find_iter(suffix).map(|matched| matched.range()),
+                output, subject, parts, occurrence,
+                regexp.find_iter(text).map(|matched| matched.range()),
             )
         }
-        PositionalRegexp::Regex(regexp) => replace_captures(text, start, regexp, parts, occurrence),
+        PositionalRegexp::Regex(regexp) => {
+            replace_captures(output, subject, regexp, parts, occurrence)
+        }
     }
 }
 
 fn replace_iter(
-    text: &str,
-    start: usize,
+    mut output: Vec<u8>,
+    subject: &Subject<'_>,
     parts: &[ReplacementPart],
     occurrence: i64,
     matches: impl Iterator<Item = Range<usize>>,
-) -> Result<String, EvalError> {
-    let mut output = String::with_capacity(text.len());
+) -> Result<Vec<u8>, EvalError> {
     let mut copied_until = 0;
     let count = if occurrence == 0 { usize::MAX } else { 1 };
     let skip = usize::try_from(occurrence.max(1) - 1).unwrap_or(usize::MAX);
     for matched in matches.skip(skip).take(count) {
-        let absolute = start + matched.start..start + matched.end;
-        output.push_str(&text[copied_until..absolute.start]);
-        copied_until = absolute.end;
-        render_replacement(&mut output, &text[absolute], |_| None, parts)?;
+        output.extend_from_slice(subject.source(copied_until..matched.start));
+        copied_until = matched.end;
+        render_replacement(&mut output, subject.source(matched), |_| None, parts)?;
     }
-    output.push_str(&text[copied_until..]);
+    output.extend_from_slice(subject.source(copied_until..subject.text.len()));
     Ok(output)
 }
 
 fn replace_captures(
-    text: &str,
-    start: usize,
+    mut output: Vec<u8>,
+    subject: &Subject<'_>,
     regexp: &Regex,
     parts: &[ReplacementPart],
     occurrence: i64,
-) -> Result<String, EvalError> {
-    let suffix = &text[start..];
+) -> Result<Vec<u8>, EvalError> {
+    let text = subject.text.as_ref();
     let mut locations = regexp.capture_locations();
     let mut previous_end = None;
-    let mut output = String::with_capacity(text.len());
     let mut copied_until = 0;
     let mut skip = occurrence.max(1) - 1;
     while let Some(mut matched) =
-        regexp.captures_read_at(&mut locations, suffix, previous_end.unwrap_or(0))
+        regexp.captures_read_at(&mut locations, text, previous_end.unwrap_or(0))
     {
         // Both the Go and Rust match iterators skip empty matches at the end
         // of a preceding match. Resume at the next UTF-8 boundary.
         if matched.is_empty() && previous_end == Some(matched.end()) {
             let at = matched.end();
-            if at == suffix.len() {
+            if at == text.len() {
                 break;
             }
-            let next = suffix.ceil_char_boundary(at + 1);
-            let Some(found) = regexp.captures_read_at(&mut locations, suffix, next) else {
+            let next = text.ceil_char_boundary(at + 1);
+            let Some(found) = regexp.captures_read_at(&mut locations, text, next) else {
                 break;
             };
             matched = found;
@@ -446,31 +474,31 @@ fn replace_captures(
             skip -= 1;
             continue;
         }
-        output.push_str(&text[copied_until..start + matched.start()]);
-        copied_until = start + matched.end();
+        output.extend_from_slice(subject.source(copied_until..matched.start()));
+        copied_until = matched.end();
         render_replacement(
             &mut output,
-            matched.as_str(),
-            |group| locations.get(group).map(|(lo, hi)| &suffix[lo..hi]),
+            subject.source(matched.range()),
+            |group| locations.get(group).map(|(lo, hi)| subject.source(lo..hi)),
             parts,
         )?;
         if occurrence != 0 {
             break;
         }
     }
-    output.push_str(&text[copied_until..]);
+    output.extend_from_slice(subject.source(copied_until..text.len()));
     Ok(output)
 }
 
 fn regexp_replace_with_compiler(
     vals: &[impl Borrow<Datum>],
     compile: impl FnOnce(&str, &str) -> Result<MemoizedValue<RegexpMemorizedSig>, EvalError>,
-    resolve_replacement: impl FnOnce(&str) -> Result<MemoizedValue<Vec<ReplacementPart>>, EvalError>,
+    resolve_replacement: impl FnOnce(&[u8]) -> Result<MemoizedValue<Vec<ReplacementPart>>, EvalError>,
 ) -> Result<Datum, EvalError> {
     let (Some(text), Some(pattern), Some(replacement)) = (
-        required_string(vals[0].borrow())?,
-        required_string(vals[1].borrow())?,
-        required_string(vals[2].borrow())?,
+        borrow_str_bytes(vals[0].borrow())?,
+        borrow_str_bytes(vals[1].borrow())?,
+        borrow_str_bytes(vals[2].borrow())?,
     ) else {
         return Ok(Datum::Null);
     };
@@ -495,19 +523,19 @@ fn regexp_replace_with_compiler(
         0
     };
     let match_type = if vals.len() == 6 {
-        let Some(match_type) = optional_string(vals[5].borrow())? else {
+        let Some(match_type) = borrow_str_bytes(vals[5].borrow())? else {
             return Ok(Datum::Null);
         };
         match_type
     } else {
-        Cow::Borrowed("")
+        Cow::Borrowed(b"".as_slice())
     };
 
-    let (byte, _) = trim_at(&text, pos)?;
-    let regexp = compile(&pattern, &match_type)?;
+    let (head, subject) = Subject::split_at(&text, pos)?;
+    let regexp = compile(pattern_text(&pattern)?, &go_utf8_text(&match_type))?;
     let regexp = regexp.regexp()?;
     let parts = resolve_replacement(&replacement)?;
-    let output = replace_matches(&text, byte, regexp, parts.as_ref(), occurrence)?;
+    let output = replace_matches(head, &subject, regexp, parts.as_ref(), occurrence)?;
     Ok(Datum::new_string_datum(output))
 }
 
@@ -527,6 +555,32 @@ mod tests {
         assert!(super::find_ascii_literal(b"abc", b"a.c", false).is_none());
         assert!(super::find_ascii_literal(b"abc", b"", true).is_none());
         assert!(super::replace_plain_literal(b"abc", b"a", b"\\0").is_none());
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_kept_and_count_as_one_character() {
+        let subject = Datum::new_string_datum(b"\xe9A\xe9".to_vec());
+        let bytes = |value: &[u8]| Datum::new_string_datum(value.to_vec());
+        for (name, args, expected) in [
+            ("REGEXP_REPLACE", vec![string("A"), string("B")], bytes(b"\xe9B\xe9")),
+            ("REGEXP_REPLACE", vec![string("(.)A"), string(r"\1-")], bytes(b"\xe9-\xe9")),
+            ("REGEXP_REPLACE", vec![string("^|$"), bytes(b"\xff")], bytes(b"\xff\xe9A\xe9\xff")),
+            ("REGEXP_SUBSTR", vec![string(".A")], bytes(b"\xe9A")),
+            ("REGEXP_INSTR", vec![string("A")], Datum::Int(2)),
+            // Go skips three bytes for the first character, as 0xE9 begins a
+            // three-byte one.
+            ("REGEXP_INSTR", vec![string("A"), Datum::Int(2)], Datum::Int(0)),
+        ] {
+            let mut values = vec![subject.clone()];
+            values.extend(args);
+            assert_eq!(call(name, &values).unwrap(), expected, "{name}({values:?})");
+        }
+        // One truncated character is two invalid bytes, so two characters.
+        assert_eq!(
+            call("REGEXP_INSTR", &[bytes(b"\xe4\xb8A"), string("A.*")]).unwrap(),
+            Datum::Int(3),
+        );
+        assert!(call("REGEXP_SUBSTR", &[string("a"), bytes(b"\xe9")]).is_err());
     }
 
     /// Go's builtin test door over a context-free session.

@@ -41,8 +41,9 @@ pub(crate) enum Operand {
 }
 
 /// Evaluates `TIMEDIFF` through the signature `kinds` selects. `fsp` is the
-/// result type's decimal (`max(getExpressionFsp(args))`), which is also the
-/// precision `convertStringToDuration` parses a string side at.
+/// result type's decimal (`max(getExpressionFsp(args))`), the precision
+/// `convertStringToDuration` parses a string side at. The result has the
+/// precision of the operands read, as Go's row form returns it.
 pub(crate) fn time_diff(
     vals: &[Datum],
     kinds: [TimeDiffArg; 2],
@@ -65,15 +66,7 @@ pub(crate) fn time_diff(
     let Some(right) = operand(right, kinds[1], fsp, cols)? else {
         return Ok(Datum::Null);
     };
-    let Some(difference) = difference(left, right, cols)? else {
-        return Ok(Datum::Null);
-    };
-    // The chunk column carries the result type's decimal, which is what Go
-    // reads the value back with.
-    Ok(Datum::Duration(MySqlDuration::from_raw_parts(
-        difference.nanoseconds(),
-        if fsp >= 0 { fsp } else { difference.fsp() },
-    )))
+    Ok(difference(left, right, cols)?.map_or(Datum::Null, Datum::Duration))
 }
 
 pub(crate) fn difference(left: Operand, right: Operand, cols: &dyn Columns) -> Result<Option<MySqlDuration>, EvalError> {
@@ -164,7 +157,7 @@ pub(crate) fn convert_string_to_duration(
                 if converted.event.is_some() {
                     cols.append_go_warning(
                         &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                        &format!("Truncated incorrect datetime value: '{trimmed}'"),
+                        &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &trimmed),
                     );
                 }
                 Ok(Operand::Time(time))
@@ -190,9 +183,7 @@ pub(crate) fn convert_string_to_duration(
 }
 
 fn truncated_time(text: &str, cols: &dyn Columns) -> Result<(), EvalError> {
-    cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
-        "Truncated incorrect time value: '{}'", tidb_datatype::warning_subject_byte_cap(text),
-    )))
+    cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", &text)))
 }
 
 /// The tail of `calculateTimeDiff` / `calculateDurationTimeDiff`:
@@ -240,6 +231,6 @@ pub(crate) fn truncate_duration_difference(nanos: i64, ctx: &dyn Columns) -> Res
 fn time_difference_overflow(nanos: i64, ctx: &dyn Columns) -> Result<(), EvalError> {
     let value = tidb_model::go_duration::format_go_duration(nanos);
     ctx.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(
-        format!("Truncated incorrect time value: '{value}'"),
+        tidb_datatype::types_errors::truncated_wrong_value_text("time", &value),
     ))
 }

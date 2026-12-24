@@ -55,6 +55,8 @@ pub struct PreparedAst {
     /// The statement's parameter markers in binding order, once asked
     /// ([`Self::marker_orders`]); shared by clones.
     marker_orders: Arc<std::sync::OnceLock<Vec<usize>>>,
+    /// The statement's locking clauses, which each EXECUTE's path depends on.
+    lock_clauses: crate::access_path::LockClauses,
 }
 
 pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
@@ -101,6 +103,7 @@ impl PreparedAst {
         Self {
             schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
             sql: sql.into(),
+            lock_clauses: crate::access_path::LockClauses::of(&statement),
             statement: Arc::new(statement),
             parameter_count,
             privilege_requests: privilege_requests.into(),
@@ -122,6 +125,12 @@ impl PreparedAst {
     pub fn marker_orders(&self) -> &[usize] {
         self.marker_orders
             .get_or_init(|| tidb_planner::plan_cache::statement_marker_orders(&self.statement))
+    }
+
+    /// The statement's locking clauses.
+    #[must_use]
+    pub const fn lock_clauses(&self) -> crate::access_path::LockClauses {
+        self.lock_clauses
     }
 
     /// Go `PlanCacheStmt.dbName` / `tblName`.
@@ -300,6 +309,13 @@ pub trait PreparedAstCompile: super::CompilerSession {
         sql: &str,
         mut statement: Stmt,
     ) -> Result<PreparedAst, DriverError> {
+        // Go `GeneratePlanCacheStmtWithAST`: DDL statements can not accept
+        // parameters.
+        if matches!(statement, Stmt::Ddl(_)) && crate::parsed_parameter_count(&statement) > 0 {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_PREPARE_DDL.gen_with_stack_by_args(&[]),
+            ));
+        }
         // Go `GeneratePlanCacheStmtWithAST` preprocesses the node first
         // (`handleTableName` pins every unqualified name to the current
         // database), then collects the `VisitInfos` from it -- so the retained

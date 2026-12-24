@@ -466,6 +466,13 @@ pub trait RangerEvaluator {
     /// Evaluates one constant-foldable expression.
     fn eval(&self, expression: &Expression) -> Result<Datum, tidb_exprctx::EvalError>;
 
+    /// Go `RangerContext.ExprCtx`: the context conditions are built under. A
+    /// comparison built without the statement's takes a parameter's value for
+    /// good, and a cached plan would read that value again.
+    fn expr_ctx(&self) -> &dyn tidb_exprctx::Columns {
+        &tidb_exprctx::NoColumns
+    }
+
     /// Go `TypeCtx.Location()`.
     fn location(&self) -> tidb_datatype::SessionTimeZone {
         tidb_datatype::SessionTimeZone::utc()
@@ -527,6 +534,10 @@ impl RangerEvaluator for QuietRangerEvaluator<'_> {
         self.0.eval(expression)
     }
 
+    fn expr_ctx(&self) -> &dyn tidb_exprctx::Columns {
+        self.0.expr_ctx()
+    }
+
     fn location(&self) -> tidb_datatype::SessionTimeZone {
         self.0.location()
     }
@@ -544,6 +555,10 @@ pub struct StatementRangerEvaluator<'a>(pub &'a dyn tidb_exprctx::Columns);
 impl RangerEvaluator for StatementRangerEvaluator<'_> {
     fn eval(&self, expression: &Expression) -> Result<Datum, tidb_exprctx::EvalError> {
         tidb_expr::eval_expression_once(expression, self.0)
+    }
+
+    fn expr_ctx(&self) -> &dyn tidb_exprctx::Columns {
+        self.0
     }
 
     fn location(&self) -> tidb_datatype::SessionTimeZone {

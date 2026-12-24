@@ -483,6 +483,20 @@ pub struct TopNRows {
     collators: Vec<Collation>,
 }
 
+/// Go `compareByItem`: two ORDER BY values as a plain ORDER BY compares them,
+/// ENUM and SET by their number and not by their name.
+fn compare_by_item(
+    left: &Datum,
+    right: &Datum,
+    collation: Collation,
+) -> Result<Ordering, tidb_exprctx::EvalError> {
+    match (left, right) {
+        (Datum::Enum(left, _), Datum::Enum(right, _)) => Ok(left.value().cmp(&right.value())),
+        (Datum::Set(left, _), Datum::Set(right, _)) => Ok(left.value().cmp(&right.value())),
+        _ => tidb_expr::compare_datums_with_collation(left, right, collation),
+    }
+}
+
 impl TopNRows {
     fn new(desc: Vec<bool>, limit_size: u64, sep_size: u64, collators: Vec<Collation>) -> Self {
         Self {
@@ -500,7 +514,7 @@ impl TopNRows {
     /// answers false, as Go's does.
     fn less(desc: &[bool], collators: &[Collation], a: &SortRow, b: &SortRow) -> bool {
         for k in 0..a.by_items.len() {
-            let Ok(mut ret) = tidb_expr::compare_datums_with_collation(&a.by_items[k], &b.by_items[k], collators[k]) else {
+            let Ok(mut ret) = compare_by_item(&a.by_items[k], &b.by_items[k], collators[k]) else {
                 return false;
             };
             if desc[k] {

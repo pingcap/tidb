@@ -26,7 +26,8 @@
 //! [`crate::Columns::handle_allowed_packet_overflowed`] are the one seam all
 //! of them read.
 
-use crate::coerce::{borrow_str_bytes, coerce_str, coerce_str_bytes};
+use crate::coerce::{borrow_str_bytes, coerce_str_bytes};
+use crate::string_signature::StrUnits;
 use crate::{Datum, EvalError};
 
 /// [`repeat`] with Go's body choice: `vec_flen` is `Some(bf.tp.GetFlen())`
@@ -132,6 +133,7 @@ pub(crate) fn space_output_len(
 pub(crate) fn pad(
     vals: &[Datum],
     left: bool,
+    binary: bool,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
     const MAX_BLOB_WIDTH: i64 = 16_777_216;
@@ -145,10 +147,6 @@ pub(crate) fn pad(
         // 'x', 2) answer '' with `Truncated incorrect INTEGER value: 'x'`).
         value => crate::cast::to_i64_signed_with_warnings(value, ctx)?,
     };
-    // `lpadFunctionClass.getFunction` tests BOTH string arguments, so a binary
-    // pad string makes the whole call byte-based.
-    let binary = crate::string_signature::is_binary_str(&vals[0])
-        || crate::string_signature::is_binary_str(&vals[2]);
     // The packet check comes FIRST in both signatures, before the negative /
     // MaxBlobWidth rejections, and is the only one of the three that warns.
     // The byte signature compares the target length itself; the rune one
@@ -168,57 +166,27 @@ pub(crate) fn pad(
     if !(0..=MAX_BLOB_WIDTH).contains(&len) {
         return Ok(Datum::Null);
     }
-    if binary {
-        let (Some(s), Some(padstr)) = (coerce_str_bytes(&vals[0])?, coerce_str_bytes(&vals[2])?)
-        else {
-            return Ok(Datum::Null);
-        };
-        return Ok(pad_bytes(&s, len as usize, &padstr, left));
-    }
-    let (s, padstr) = match (coerce_str(&vals[0])?, coerce_str(&vals[2])?) {
-        (Some(s), Some(p)) => (s, p),
-        (None, _) | (_, None) => return Ok(Datum::Null),
+    let (Some(text), Some(pad)) = (
+        StrUnits::of(&vals[0], binary)?,
+        StrUnits::of(&vals[2], binary)?,
+    ) else {
+        return Ok(Datum::Null);
     };
-    let chars: Vec<char> = s.chars().collect();
     let len = len as usize;
-    if chars.len() >= len {
-        return Ok(Datum::new_string_datum(
-            chars.into_iter().take(len).collect::<String>(),
-        ));
+    let Some(need) = len.checked_sub(text.len()).filter(|need| *need > 0) else {
+        return Ok(text.pack(text.slice(0, len).to_vec()));
+    };
+    let width = pad.len();
+    if width == 0 {
+        return Ok(text.pack(Vec::new()));
     }
-    let pad_chars: Vec<char> = padstr.chars().collect();
-    if pad_chars.is_empty() {
-        return Ok(Datum::new_string_datum(String::new()));
-    }
-    let need = len - chars.len();
-    let fill: String = pad_chars.iter().cycle().take(need).collect();
-    Ok(Datum::new_string_datum(if left {
-        format!("{fill}{s}")
-    } else {
-        format!("{s}{fill}")
-    }))
-}
-/// Binary LPAD/RPAD keeps the source's byte signature instead of decoding it
-/// as UTF-8. The Go `builtinLpadSig`/`builtinRpadSig` paths count bytes, return
-/// the first `len` bytes on truncation, and preserve arbitrary pad octets.
-fn pad_bytes(source: &[u8], len: usize, pad: &[u8], left: bool) -> Datum {
-    if source.len() >= len {
-        return Datum::new_bytes_datum(source[..len].to_vec());
-    }
-    if pad.is_empty() {
-        return Datum::new_bytes_datum(Vec::new());
-    }
-    let need = len - source.len();
-    let mut fill = Vec::with_capacity(need);
-    fill.extend(pad.iter().copied().cycle().take(need));
+    let mut out = if left { Vec::new() } else { text.bytes().to_vec() };
+    out.extend(pad.bytes().repeat(need / width));
+    out.extend_from_slice(pad.slice(0, need % width));
     if left {
-        fill.extend_from_slice(source);
-        Datum::new_bytes_datum(fill)
-    } else {
-        let mut result = source.to_vec();
-        result.extend_from_slice(&fill);
-        Datum::new_bytes_datum(result)
+        out.extend_from_slice(text.bytes());
     }
+    Ok(text.pack(out))
 }
 /// `WEIGHT_STRING(str [AS {CHAR|BINARY}(n)])`, ported from
 /// `builtinWeightStringSig.evalString` in `pkg/expression/builtin_string.go`:
@@ -288,10 +256,7 @@ pub(crate) fn weight_string(
             if length < bytes.len() {
                 ctx.append_go_warning(
                     &crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE,
-                    &format!(
-                        "Truncated incorrect BINARY({length}) value: '{}'",
-                        tidb_datatype::warning_subject_byte_cap(&String::from_utf8_lossy(&bytes))
-                    ),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text(format_args!("BINARY({length})"), &String::from_utf8_lossy(&bytes)),
                 );
                 (bytes[..length].to_vec(), tidb_charset::Collation::Binary)
             } else {
@@ -447,12 +412,12 @@ mod space_tests {
             ]
         };
         let ctx = Packet::new(1_000);
-        assert!(pad(&lpad_args(250), true, &ctx).unwrap() != Datum::Null);
+        assert!(pad(&lpad_args(250), true, false, &ctx).unwrap() != Datum::Null);
         assert!(ctx.warnings().is_empty());
         let ctx = Packet::new(1_000);
-        over("lpad", pad(&lpad_args(251), true, &ctx).unwrap(), &ctx);
+        over("lpad", pad(&lpad_args(251), true, false, &ctx).unwrap(), &ctx);
         let ctx = Packet::new(1_000);
-        over("rpad", pad(&lpad_args(251), false, &ctx).unwrap(), &ctx);
+        over("rpad", pad(&lpad_args(251), false, false, &ctx).unwrap(), &ctx);
 
         // `base64NeededEncodedLength` is the 4/3 expansion plus one newline
         // per 76 output characters: 741 input bytes need exactly 1000 and fit,
@@ -525,30 +490,30 @@ mod space_tests {
         };
         // Truncation: the target length wins over the source.
         assert_eq!(
-            pad(&args("hi", 1, "??"), true, &ctx).unwrap(),
+            pad(&args("hi", 1, "??"), true, false, &ctx).unwrap(),
             Datum::new_string_datum("h".to_string())
         );
         assert_eq!(
-            pad(&args("hi", 1, "??"), false, &ctx).unwrap(),
+            pad(&args("hi", 1, "??"), false, false, &ctx).unwrap(),
             Datum::new_string_datum("h".to_string())
         );
         // Padding: `??` repeats left/right to the target length.
         assert_eq!(
-            pad(&args("hi", 5, "??"), true, &ctx).unwrap(),
+            pad(&args("hi", 5, "??"), true, false, &ctx).unwrap(),
             Datum::new_string_datum("???hi".to_string())
         );
         assert_eq!(
-            pad(&args("hi", 5, "??"), false, &ctx).unwrap(),
+            pad(&args("hi", 5, "??"), false, false, &ctx).unwrap(),
             Datum::new_string_datum("hi???".to_string())
         );
         // The rune signature counts CHARACTERS: `好` is one character even
         // though it is three bytes.
         assert_eq!(
-            pad(&args("好", 2, "xy"), true, &ctx).unwrap(),
+            pad(&args("好", 2, "xy"), true, false, &ctx).unwrap(),
             Datum::new_string_datum("x好".to_string())
         );
         // A negative target length yields NULL (Go's out-of-range arm).
-        assert_eq!(pad(&args("hi", -1, "??"), true, &ctx).unwrap(), Datum::Null);
+        assert_eq!(pad(&args("hi", -1, "??"), true, false, &ctx).unwrap(), Datum::Null);
     }
 }
 #[cfg(test)]

@@ -692,8 +692,12 @@ fn ddl_visit_batch_partition_and_fk_visits_follow_go_order() {
             vec![
                 ("test", "t", Alter),
                 ("test", "t", Drop),
-                ("test", "u", Create),
-                ("test", "u", Insert),
+                ("other", "u", Create),
+                ("other", "u", Insert),
+                ("test", "t", Insert),
+                ("test", "t", Create),
+                ("other", "u", Alter),
+                ("other", "u", Drop),
             ],
         ),
         (
@@ -1145,21 +1149,27 @@ fn a_built_statement_is_refused_for_the_privileges_its_build_visited() {
     bob.run("ROLLBACK").unwrap();
 }
 
-/// Go's `getInsertColExpr` has a value receiver, so what rewriting a VALUES
-/// (or SET) item appends to `visitInfo` -- a subquery's tables -- never
-/// reaches `CheckPrivilege`: an INSERT whose value reads a table the account
-/// cannot read is accepted. Go testkit probe.
+/// Go master's `getInsertColExpr` (16d765369e) has a pointer receiver, so what
+/// rewriting a VALUES (or SET) item appends to `visitInfo` -- a subquery's
+/// tables -- reaches `CheckPrivilege`: an INSERT whose value reads a table the
+/// account cannot read is refused, and writes nothing.
 #[test]
-fn an_insert_value_subquery_is_not_checked_for_privileges() {
+fn an_insert_value_subquery_is_checked_for_privileges() {
     let (mut boot, mut bob) = plan_order_scoped();
-    bob.run("INSERT INTO t3 VALUES ((SELECT a FROM secret WHERE a = 2), 1)")
-        .unwrap();
-    bob.run("INSERT INTO t3 SET a = (SELECT a FROM secret WHERE a = 1) + 10, b = 1")
-        .unwrap();
-    assert_eq!(
-        query_text(&mut boot, "SELECT a, b FROM t3 ORDER BY a").1,
-        vec![vec!["2", "1"], vec!["11", "1"]]
-    );
+    for sql in [
+        "INSERT INTO t3 VALUES ((SELECT a FROM secret WHERE a = 2), 1)",
+        "INSERT INTO t3 SET a = (SELECT a FROM secret WHERE a = 1) + 10, b = 1",
+    ] {
+        let error = bob.run(sql).unwrap_err().to_mysql_error();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (1142, "SELECT command denied to user 'bob'@'%' for table 'secret'"),
+            "{sql}"
+        );
+    }
+    assert!(query_text(&mut boot, "SELECT a, b FROM t3").1.is_empty());
+    bob.run("INSERT INTO t3 VALUES ((SELECT a FROM t2 WHERE a = 2), 1)").unwrap();
+    assert_eq!(query_text(&mut boot, "SELECT a, b FROM t3").1, vec![vec!["2", "1"]]);
 }
 
 /// Go `GeneratePlanCacheStmtWithAST` checks `checkPreparedPriv` over the

@@ -169,6 +169,11 @@ pub trait SessionContext: Send + Sync + 'static {
     fn with_session_vars(&self, _f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> bool {
         false
     }
+    /// Go `GetSessionVars().StmtCtx.GetWarnings()`: the last statement's
+    /// warnings (a test double keeps none).
+    fn statement_warnings(&self) -> Vec<tidb_context::SqlWarn> {
+        Vec::new()
+    }
     /// Copies the session location to the statement context.
     fn set_statement_timezone_to_session_location(&self);
     /// Sets `DiskFullOpt_AllowedOnAlmostFull`.

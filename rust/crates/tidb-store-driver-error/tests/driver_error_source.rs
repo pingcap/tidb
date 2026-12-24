@@ -68,6 +68,24 @@ fn test_convert_error() {
     }
 }
 
+/// Whatever left a commit's result unknown is not its outcome: a client told
+/// of a timeout or a kill runs the transaction again.
+#[test]
+fn an_undetermined_result_hides_its_cause() {
+    for cause in [
+        tikv_client::Error::from(StaticError::TiKvServerTimeout),
+        StaticError::TiKvServerBusy.into(),
+        StaticError::RegionUnavailable.into(),
+        interrupted(1),
+    ] {
+        let error = tikv_client::Error::UndeterminedError(Box::new(cause));
+        match to_tidb_err(&error) {
+            ConvertedDriverError::Terror(converted) => assert_eq!(converted.code(), CODE_RESULT_UNDETERMINED, "{error}"),
+            ConvertedDriverError::Passthrough => panic!("{error}"),
+        }
+    }
+}
+
 /// Go `TestMemBufferOversizeError`.
 #[test]
 fn test_mem_buffer_oversize_error() {

@@ -1,0 +1,26 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+RS:IndexLookUp_7|10.00|root||;└─TableRowIDScan_6(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan_5(Build)|10.00|cop[tikv]|table:t, index:b(b)|range:["\xff","\xff"], keep order:false, stats:pseudo
+RS:IndexLookUp_10|250.00|root||;└─TableRowIDScan_9(Probe)|250.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan_8(Build)|250.00|cop[tikv]|table:t, index:b(b)|range:("\xff\x00","\xff\xfe"), keep order:false, stats:pseudo
+RS:Projection_3|10000.00|root||concat(test.t.b, 0xff)->Column#8;└─IndexFullScan_6|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;└─IndexReader_7|10000.00|root||index:IndexFullScan_6
+RS:TableReader_7|8000.00|root||data:Selection_6;└─Selection_6|8000.00|cop[tikv]||eq(concat(test.t.b, ""), "0xff");└─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:Projection_3|10000.00|root||0xff->Column#8, 0xff->Column#9;└─IndexFullScan_6|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;└─IndexReader_7|10000.00|root||index:IndexFullScan_6
+RS:IndexLookUp_7|10.00|root||;└─TableRowIDScan_6(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan_5(Build)|10.00|cop[tikv]|table:t, index:s(s)|range:["中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文","中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文"], keep order:false, stats:pseudo
+RS:TableReader_7|8000.00|root||data:Selection_6;└─Selection_6|8000.00|cop[tikv]||eq(concat(test.t.s, ""), "中文中文中文中文中文中文中文中文中文中文中�...(len:120)");└─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:TableReader_7|8000.00|root||data:Selection_6;└─Selection_6|8000.00|cop[tikv]||eq(concat(test.t.s, ""), "a中文中文中文中文中文中文中文中文中文中文中...(len:121)");└─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:TableReader_7|8000.00|root||data:Selection_6;└─Selection_6|8000.00|cop[tikv]||eq(concat(test.t.s, ""), "ab中文中文中文中文中文中文中文中文中文中文�...(len:122)");└─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:Projection_3|10000.00|root||concat(test.t.s, ab中文中文中文中文中文中文中文中文中文中文�...(len:122))->Column#8;└─IndexFullScan_6|10000.00|cop[tikv]|table:t, index:s(s)|keep order:false, stats:pseudo;└─IndexReader_7|10000.00|root||index:IndexFullScan_6
+RS:TableReader_7|8000.00|root||data:Selection_6;└─Selection_6|8000.00|cop[tikv]||eq(test.t.j, cast("{"a":"中文中文中文中文中文中文中文中文中文中�...(len:128)", json BINARY));└─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:TableReader_7|19.99|root||data:Selection_6;└─Selection_6|19.99|cop[tikv]||or(eq(test.t.e, "é"), eq(test.t.bt, 65535));└─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:TableReader_7|2666.67|root||data:Selection_6;└─Selection_6|2666.67|cop[tikv]||eq(plus(test.t.bt, 0), 65535), like(test.t.b, "0xff25", 92);└─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:TableReader_7|8000.00|2294794.51|root||data:Selection_6;└─Selection_6|8000.00|8380957.59|cop[tikv]||eq(concat(test.t.b, ""), "0xff");└─TableFullScan_5|10000.00|7881957.59|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:    └─TableReader|10000.00|root||data:TableFullScan;  └─Projection|10000.00|root||test.t.id, test.t.b, test.t.s, test.t.j, test.t.e, test.t.bt, concat(test.t.b, 0x80)->Column#8;Projection|10000.00|root||test.t.id, test.t.b, test.t.s, test.t.j, test.t.e, test.t.bt;└─Sort|10000.00|root||Column#8;└─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+RS:  └─IndexReader_15|10000.00|root||index:IndexFullScan_14;HashAgg_7|8000.00|root||group by:Column#12, funcs:max(Column#11)->Column#8;└─IndexFullScan_14|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;└─Projection_16|10000.00|root||concat(test.t.b, 0x80)->Column#11, concat(test.t.b, 0x81)->Column#12
+RS:          └─IndexReader_14|10000.00|root||index:IndexFullScan_13;        └─Projection_10|10000.00|root||concat(test.t.b, 0x80)->Column#9, concat(test.t.b, 0x81)->Column#10;      └─ShuffleReceiver_17|10000.00|root||;    └─Sort_15|10000.00|root||Column#9, Column#10;  └─Window_9|10000.00|root||row_number()->Column#11 over(partition by Column#9 order by Column#10 rows between current row and current row);Projection_7|10000.00|root||Column#11->Column#12;└─IndexFullScan_13|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;└─Shuffle_16|10000.00|root||execution info: concurrency:5, data sources:[Projection_10]
+RS:Insert_1|N/A|root||N/A
+RS:Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+ERR: 1193 Unknown system variable 'tidb_redact_log'
+RS:IndexLookUp_8|8.00|root||;└─Selection_7(Probe)|8.00|cop[tikv]||eq(concat(test.t.b, ""), "0xff");└─TableRowIDScan_6|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan_5(Build)|10.00|cop[tikv]|table:t, index:s(s)|range:["中","中"], keep order:false, stats:pseudo
+ERR: 1193 Unknown system variable 'tidb_redact_log'
+RS:IndexLookUp_8|8.00|root||;└─Selection_7(Probe)|8.00|cop[tikv]||eq(concat(test.t.b, ""), "0xff");└─TableRowIDScan_6|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan_5(Build)|10.00|cop[tikv]|table:t, index:s(s)|range:["中","中"], keep order:false, stats:pseudo

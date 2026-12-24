@@ -319,6 +319,29 @@ impl PrivilegeRegistry {
         {
             return true;
         }
+        self.match_db(user, host, database) & mask != 0
+    }
+
+    /// Go `MySQLPrivilege.matchUser`: the global privileges of the account
+    /// row that serves `user` at `host`. A session carries the host its
+    /// account row was stored with, so that row is looked up first.
+    fn match_user(&self, user: &str, host: &str) -> u64 {
+        let users = self.read_users();
+        if let Some(record) = users.get(&(user, host) as &dyn AccountRef) {
+            return record.privs;
+        }
+        users
+            .iter()
+            .filter(|((row_user, row_host), _)| row_user == user && host_matches(row_host, host))
+            .min_by(|((_, left), _), ((_, right), _)| compare_host(left, right))
+            .map_or(0, |(_, record)| record.privs)
+    }
+
+    /// Go `MySQLPrivilege.matchDB`: the privileges of the first `mysql.db`
+    /// row, in Go's record order, whose host pattern matches `host` and
+    /// whose database pattern matches `database`. Rows after it do not add
+    /// to it.
+    fn match_db(&self, user: &str, host: &str, database: &str) -> u64 {
         self.lock_db()
             .iter()
             .filter(|((row_user, row_host, row_database), _)| {
@@ -326,13 +349,29 @@ impl PrivilegeRegistry {
                     && host_matches(row_host, host)
                     && database_matches(row_database, database)
             })
-            .min_by(
-                |((_, left_host, left_database), _), ((_, right_host, right_database), _)| {
-                    compare_host(left_host, right_host)
-                        .then_with(|| left_database.cmp(right_database))
-                },
-            )
-            .is_some_and(|(_, privileges)| privileges & mask != 0)
+            .min_by(|((_, left_host, left_db), _), ((_, right_host, right_db), _)| {
+                compare_host(left_host, right_host).then_with(|| left_db.cmp(right_db))
+            })
+            .map_or(0, |(_, privileges)| *privileges)
+    }
+
+    /// Go `MySQLPrivilege.matchTables`: as [`Self::match_db`] over
+    /// `mysql.tables_priv`, whose names are not patterns.
+    fn match_tables(&self, user: &str, host: &str, database: &str, table: &str) -> u64 {
+        self.lock_table()
+            .iter()
+            .filter(|((row_user, row_host, row_database, row_table), _)| {
+                row_user == user
+                    && host_matches(row_host, host)
+                    && row_database.go_equal_fold(database)
+                    && row_table.go_equal_fold(table)
+            })
+            .min_by(|((_, left_host, left_db, left), _), ((_, right_host, right_db, right), _)| {
+                compare_host(left_host, right_host)
+                    .then_with(|| left_db.cmp(right_db))
+                    .then_with(|| left.cmp(right))
+            })
+            .map_or(0, |(_, privileges)| *privileges)
     }
 
     /// Go's `userExists` + `ErrCannotUser("CREATE USER", ...)`: creating an
@@ -1039,9 +1078,7 @@ impl PrivilegeRegistry {
     }
 
     fn has_global_priv_mask(&self, user: &str, host: &str, mask: u64) -> bool {
-        self.lock()
-            .get(&(user, host) as &dyn AccountRef)
-            .is_some_and(|record| record.privs & mask != 0)
+        self.match_user(user, host) & mask != 0
     }
 
     /// Go `MySQLPrivilege.RequestVerification`'s global-scope arm: the
@@ -1102,10 +1139,13 @@ impl PrivilegeRegistry {
         name: &str,
         with_grant: bool,
     ) -> bool {
+        let name = go_to_upper(name);
+        // Go `record.match(u, h)`: any row whose host pattern matches counts.
         self.lock_dynamic()
-            .get(&(user, host) as &dyn AccountRef)
-            .and_then(|privs| privs.get(&go_to_upper(name)))
-            .is_some_and(|grantable| !with_grant || *grantable)
+            .iter()
+            .filter(|((row_user, row_host), _)| row_user == user && host_matches(row_host, host))
+            .filter_map(|(_, privs)| privs.get(&name))
+            .any(|grantable| !with_grant || *grantable)
     }
 
     /// Go `MySQLPrivilege.RequestDynamicVerification` -- the check every
@@ -1326,38 +1366,9 @@ impl PrivilegeRegistry {
         table: &str,
         mask: u64,
     ) -> bool {
-        if self
-            .read_users()
-            .get(&(user, host) as &dyn AccountRef)
-            .is_some_and(|record| record.privs & mask != 0)
-        {
-            return true;
-        }
-        // Schema and table names are stored as the `GRANT` (or the
-        // `mysql.db` row) spelled them, while the statement spells them its
-        // own way, so the scopes are matched case-insensitively rather than
-        // by key -- which is how Go compares them too.
-        let scoped = |row_user: &str, row_host: &str, row_database: &str| {
-            row_user == user
-                && row_host == host
-                && row_database.go_to_upper() == database.go_to_upper()
-        };
-        if self
-            .lock_db()
-            .iter()
-            .any(|((row_user, row_host, row_database), privs)| {
-                scoped(row_user, row_host, row_database) && privs & mask != 0
-            })
-        {
-            return true;
-        }
-        self.lock_table()
-            .iter()
-            .any(|((row_user, row_host, row_database, row_table), privs)| {
-                scoped(row_user, row_host, row_database)
-                    && row_table.go_equal_fold(table)
-                    && privs & mask != 0
-            })
+        self.match_user(user, host) & mask != 0
+            || self.match_db(user, host, database) & mask != 0
+            || self.match_tables(user, host, database, table) & mask != 0
     }
 
     /// Go `MySQLPrivilege.RequestVerification`'s last step, `MatchColumns`
@@ -1377,16 +1388,25 @@ impl PrivilegeRegistry {
         mask: u64,
     ) -> bool {
         let _view = self.read_view();
-        let matches = |row_user: &str, row_host: &str| {
-            self.lock_column().iter().any(|row| {
-                row.user == row_user
-                    && row.host == row_host
-                    && row.database.go_equal_fold(database)
-                    && row.table.go_equal_fold(table)
-                    && (row.column.go_equal_fold(column)
-                        || column == "*" && row.privs & tidb_mysql::SelectPriv.0 != 0)
-                    && row.privs & mask != 0
-            })
+        // Go `MatchColumns` returns the first matching row in record order.
+        let matches = |user: &str, host: &str| {
+            self.lock_column()
+                .iter()
+                .filter(|row| {
+                    row.user == user
+                        && host_matches(&row.host, host)
+                        && row.database.go_equal_fold(database)
+                        && row.table.go_equal_fold(table)
+                        && (row.column.go_equal_fold(column)
+                            || column == "*" && row.privs & tidb_mysql::SelectPriv.0 != 0)
+                })
+                .min_by(|left, right| {
+                    compare_host(&left.host, &right.host)
+                        .then_with(|| left.database.cmp(&right.database))
+                        .then_with(|| left.table.cmp(&right.table))
+                        .then_with(|| left.column.cmp(&right.column))
+                })
+                .is_some_and(|row| row.privs & mask != 0)
         };
         matches(user, host)
             || self
@@ -1576,33 +1596,28 @@ impl PrivilegeRegistry {
     /// measured against Go.
     #[must_use]
     pub fn db_is_visible(&self, user: &str, host: &str, database: &str) -> bool {
-        if let Some(record) = self.lock().get(&(user, host) as &dyn AccountRef) {
-            if record.privs & global_db_visible() != 0 {
-                return true;
-            }
-            if record.privs & tidb_mysql::ProcessPriv.bit() != 0
-                && database.go_equal_fold("metrics_schema")
-            {
-                return true;
-            }
+        let global = self.match_user(user, host);
+        if global & global_db_visible() != 0 {
+            return true;
+        }
+        if global & tidb_mysql::ProcessPriv.bit() != 0
+            && database.go_equal_fold("metrics_schema")
+        {
+            return true;
         }
         if database.go_equal_fold("information_schema") {
             return true;
         }
-        let scoped = |row_user: &str, row_host: &str, row_database: &str| {
-            row_user == user
-                && row_host == host
-                && row_database.go_to_upper() == database.go_to_upper()
-        };
-        if self
-            .lock_db()
-            .iter()
-            .any(|((row_user, row_host, row_database), privs)| {
-                scoped(row_user, row_host, row_database) && *privs != 0
-            })
-        {
+        if self.match_db(user, host, database) != 0 {
             return true;
         }
+        // Go compares the names of these rows with `strings.EqualFold`; they
+        // are not patterns.
+        let scoped = |row_user: &str, row_host: &str, row_database: &str| {
+            row_user == user
+                && host_matches(row_host, host)
+                && row_database.go_equal_fold(database)
+        };
         if self
             .lock_table()
             .iter()
@@ -2132,6 +2147,36 @@ impl PrivilegeRegistry {
 mod tests {
     use super::database_matches;
     use crate::{PrivilegeRegistry, PrivilegeTypeExt};
+
+    /// Go `dbRecord.match` and `baseRecord.match`: a stored database name is
+    /// a LIKE pattern, a stored host is a pattern in every grant table, and
+    /// only the first matching row in record order counts.
+    #[test]
+    fn grants_match_by_database_and_host_pattern() {
+        let registry = PrivilegeRegistry::default();
+        let select = tidb_mysql::SelectPriv.bit();
+        let insert = tidb_mysql::InsertPriv.bit();
+        assert!(registry.create_user("u", "127.0.0.1", ""));
+        assert!(registry.create_user("u", "%", ""));
+        registry.grant_db("u", "127.0.0.1", r"a08\_x1", select);
+        registry.grant_db("u", "%", "wild%", select);
+        registry.grant_table("u", "%", "td", "t", select);
+        registry.grant_column("u", "%", "cd", "t", "a", select);
+        registry.grant_dynamic("u", "%", "BACKUP_ADMIN", false);
+        let may = |db: &str, mask| registry.has_priv_mask("u", "127.0.0.1", db, "t", mask);
+        assert!(may("a08_x1", select) && may("A08_X1", select));
+        assert!(!may("a08yx1", select));
+        assert!(may("wildcat", select) && may("td", select) && !may("tdx", select));
+        assert!(registry.has_column_priv_mask_with_roles("u", "127.0.0.1", &[], "cd", "t", "a", select));
+        assert!(registry.request_dynamic_verification("u", "127.0.0.1", "backup_admin", false));
+        for db in ["a08_x1", "wildcat", "td", "cd"] {
+            assert!(registry.db_is_visible("u", "127.0.0.1", db), "{db}");
+        }
+        assert!(!registry.db_is_visible("u", "127.0.0.1", "other"));
+        // The more specific host's row hides the one granted to every host.
+        registry.grant_db("u", "127.0.0.1", "wildcat", insert);
+        assert!(may("wildcat", insert) && !may("wildcat", select));
+    }
 
     #[test]
     fn database_matching_folds_non_ascii_like_go_strings_to_upper() {

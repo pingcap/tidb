@@ -318,6 +318,25 @@ impl Constant {
         self.eval_lazy_in(ctx, |expression| expression.eval(ctx, row))
     }
 
+    /// What a function reads of a constant argument: Go's typed `EvalInt`,
+    /// `EvalString` and their kin over `getLazyDatum`, which take a deferred
+    /// value as it is. Only the generic [`Self::eval_in`] converts it to the
+    /// constant's own type.
+    pub(crate) fn eval_arg(
+        &self,
+        ctx: &dyn crate::Columns,
+        row: tidb_chunk::row::Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        match self.deferred_expr.as_deref() {
+            Some(deferred) if self.param_marker.is_none() => deferred
+                .eval_arg(ctx, row)
+                .map(|value| adjust_decimal(value, self.ret_type.as_deref())),
+            _ => self
+                .eval_on_row_with_error_value(ctx, row)
+                .map_err(|(_, error)| error),
+        }
+    }
+
     fn eval_lazy_in(
         &self,
         ctx: &dyn crate::Columns,
@@ -335,19 +354,12 @@ impl Constant {
         } else if let Some(deferred) = self.deferred_expr.as_deref() {
             evaluate_deferred(deferred).map_err(|error| (self.value.clone(), error))?
         } else {
-            // Go `Constant.EvalDecimal` runs `adjustDecimal` on every
-            // constant: a folded value whose fraction is shorter than its
-            // result type's scale is padded to it.
-            if let (Datum::Decimal(value), Some(target)) = (&self.value, self.ret_type.as_deref()) {
-                if target.code() == tidb_datatype::FieldTypeCode::NewDecimal
-                    && i64::from(value.precision_and_frac().1) < target.decimal()
-                {
-                    return Ok(Datum::Decimal(
-                        value.round_to_scale(target.decimal() as i32),
-                    ));
-                }
-            }
-            return Ok(self.value.clone());
+            // Go `Constant.EvalDecimal` runs `adjustDecimal` on every constant.
+            let target = self
+                .ret_type
+                .as_deref()
+                .filter(|target| target.code() == tidb_datatype::FieldTypeCode::NewDecimal);
+            return Ok(adjust_decimal(self.value.clone(), target));
         };
         if self.deferred_expr.is_none() || value.is_null() {
             return Ok(value);
@@ -358,16 +370,8 @@ impl Constant {
                 EvalError::Unsupported("deferred constant has no result type"),
             )
         })?;
-        if let Datum::Decimal(value) = value {
-            // Go adjustDecimal only pads a short fraction. It neither
-            // narrows precision nor rounds away existing fractional digits.
-            return Ok(Datum::Decimal(
-                if i64::from(value.precision_and_frac().1) < target.decimal() {
-                    value.round_to_scale(target.decimal() as i32)
-                } else {
-                    value
-                },
-            ));
+        if matches!(value, Datum::Decimal(_)) {
+            return Ok(adjust_decimal(value, Some(target)));
         }
         let warnings = ConversionWarnings(ctx);
         let zone = ctx.time_zone();
@@ -466,7 +470,7 @@ impl Constant {
     }
 }
 
-fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
+pub(crate) fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
     use tidb_datatype::DecimalError;
     EvalError::Conversion(match error {
         DecimalError::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
@@ -474,6 +478,18 @@ fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
         DecimalError::BadNumber => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
         DecimalError::TruncatedWrongValue => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.clone(),
     })
+}
+
+/// Go `Constant.adjustDecimal`: a decimal whose fraction is shorter than its
+/// result type's scale is padded to it. It neither narrows precision nor
+/// rounds away existing fractional digits.
+fn adjust_decimal(value: Datum, target: Option<&FieldType>) -> Datum {
+    match (value, target) {
+        (Datum::Decimal(value), Some(target)) if i64::from(value.precision_and_frac().1) < target.decimal() => {
+            Datum::Decimal(value.round_to_scale(target.decimal() as i32))
+        }
+        (value, _) => value,
+    }
 }
 
 /// Borrow the active evaluator's warning sink; no per-conversion warning store.

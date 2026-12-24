@@ -63,8 +63,7 @@ pub fn check_can_convert_in_point_get(column: &FieldType, value: &Datum) -> bool
 /// string keeps its best-effort value silently. The fast-plan builders use
 /// [`name_value_pair_value`] and [`get_point_get_value`], which apply
 /// the statement's type context as Go does; this one serves callers that
-/// reuse the rule outside planning (a cached plan's parameters, join probe
-/// keys).
+/// reuse the rule outside planning (join probe keys).
 #[must_use]
 pub fn point_get_value(column: &FieldType, value: &Datum) -> Option<Datum> {
     if value.is_null() {
@@ -207,8 +206,27 @@ pub fn get_point_get_value(
     column: &FieldType,
     value: &Datum,
 ) -> Option<Datum> {
+    convert_constant_to_datum(ctx, column, value).ok()
+}
+
+/// Why a constant is no key of a point plan.
+#[derive(Clone, Debug)]
+pub enum ConvertConstantError {
+    /// The conversion to the column's type failed under the statement's flags.
+    Conversion(tidb_terror::TerrorError),
+    /// The converted value is not the constant any more.
+    Changed,
+}
+
+/// [`get_point_get_value`] with the reason of a refusal, which a cached
+/// plan's rebuild reports (Go `convertConstant2Datum`).
+pub fn convert_constant_to_datum(
+    ctx: &dyn Columns,
+    column: &FieldType,
+    value: &Datum,
+) -> Result<Datum, ConvertConstantError> {
     if value.is_null() || !check_can_convert_in_point_get(column, value) {
-        return None;
+        return Err(ConvertConstantError::Changed);
     }
     let value = in_column_collation(column, value);
     let warnings = StatementWarnings(ctx);
@@ -218,12 +236,47 @@ pub fn get_point_get_value(
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &warnings,
     );
-    let converted = value.convert_to_in_context(column, &context, &zone).ok()?;
-    if converted.error.is_some() {
+    let converted = value
+        .convert_to_in_context(column, &context, &zone)
+        .map_err(|_| ConvertConstantError::Changed)?;
+    if let Some(error) = converted.error {
+        return Err(ConvertConstantError::Conversion(error));
+    }
+    if compares_equal(ctx, &converted.value, &value, column, &context, &zone) {
+        Ok(converted.value)
+    } else {
+        Err(ConvertConstantError::Changed)
+    }
+}
+
+/// [`convert_constant_to_datum`] for a lookup that has no statement yet:
+/// `None` when the answer depends on one, because the conversion reports
+/// something a statement ignores, warns about or fails with, or because it
+/// reads the session time zone.
+pub fn convert_constant_without_statement(
+    column: &FieldType,
+    value: &Datum,
+) -> Option<Result<Datum, ConvertConstantError>> {
+    if value.is_null() || !check_can_convert_in_point_get(column, value) {
+        return Some(Err(ConvertConstantError::Changed));
+    }
+    if column.code() == FieldTypeCode::Timestamp {
         return None;
     }
-    compares_equal(ctx, &converted.value, &value, column, &context, &zone)
-        .then_some(converted.value)
+    let value = &*in_column_collation(column, value);
+    let converted = value
+        .convert_to_in_context(
+            column,
+            &tidb_datatype::ConversionContext::strict(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
+        )
+        .ok()
+        .filter(|converted| converted.error.is_none())?
+        .value;
+    Some(match converted.compare(value, column.collation()) {
+        Ok(std::cmp::Ordering::Equal) => Ok(converted),
+        _ => Err(ConvertConstantError::Changed),
+    })
 }
 
 /// Go's `dVal.Compare(tc, &d, collate.GetCollator(col.GetCollate()))` and its
@@ -232,7 +285,8 @@ pub fn get_point_get_value(
 /// `compare_with_context` hands the comparison's own truncation -- the string
 /// operand read as a number -- back for the caller's policy, which in Go is
 /// the `HandleTruncate` inside `StrToFloat`: a warning, nothing, or the error
-/// that refuses the pair. Any other comparison error refuses it directly.
+/// that refuses the pair. Any other comparison error, a time or duration text
+/// that does not parse among them, refuses it directly.
 fn compares_equal(
     ctx: &dyn Columns,
     converted: &Datum,
@@ -246,7 +300,8 @@ fn compares_equal(
     match error {
         None => {}
         Some(tidb_datatype::DatumValueError::Comparison(message))
-            if message.starts_with("Truncated incorrect ") =>
+            if message.starts_with("Truncated incorrect DOUBLE value")
+                || message.starts_with("Truncated incorrect DECIMAL value") =>
         {
             if tidb_expr::expression_errors::handle_truncate(ctx, &message).is_err() {
                 return false;

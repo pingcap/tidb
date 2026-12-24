@@ -284,6 +284,6 @@ impl FunctionContext for ExtensionFnContext<'_> {
     }
 
     fn eval_args(&self, row: Row<'_>) -> Result<Vec<Datum>, EvalError> {
-        self.args.iter().map(|arg| arg.eval(self.ctx, row)).collect()
+        self.args.iter().map(|arg| arg.eval_arg(self.ctx, row)).collect()
     }
 }

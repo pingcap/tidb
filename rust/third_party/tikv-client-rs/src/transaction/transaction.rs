@@ -1342,11 +1342,18 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
 /// Both interceptor forms observe the same result.
 struct PrimaryCommitAmbiguity {
     tracked_undetermined: Arc<atomic::AtomicBool>,
+    /// client-go `c.mu.committed`: the primary's batch succeeded, whatever
+    /// becomes of a batch its region's split left to commit after it.
+    committed: Arc<atomic::AtomicBool>,
 }
 
 impl PrimaryCommitAmbiguity {
     fn observe(&self, request: &dyn crate::store::Request, result: &crate::interceptor::RpcDispatchResult) {
-        if request.as_any().downcast_ref::<kvrpcpb::CommitRequest>().is_none() {
+        let is_primary = request
+            .as_any()
+            .downcast_ref::<kvrpcpb::CommitRequest>()
+            .is_some_and(|request| request.commit_role == kvrpcpb::CommitRole::Primary as i32);
+        if !is_primary {
             return;
         }
         match result {
@@ -1363,6 +1370,9 @@ impl PrimaryCommitAmbiguity {
                         self.tracked_undetermined.store(true, atomic::Ordering::SeqCst);
                     } else if response.region_error.is_none() {
                         self.tracked_undetermined.store(false, atomic::Ordering::SeqCst);
+                        if response.error.is_none() {
+                            self.committed.store(true, atomic::Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -3269,15 +3279,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     // whatever context the reader is in.
                     Some(io) => crate::io_runtime::block_on(io, read),
                     // A transaction built without a client.
-                    None => std::thread::spawn(move || {
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|_| crate::error::StaticError::Unknown)?
-                            .block_on(read)
-                    })
-                    .join()
-                    .map_err(|_| crate::error::StaticError::Unknown)?,
+                    None => crate::go::block_on(read),
                 }
             });
         self.buffer
@@ -8558,9 +8560,27 @@ impl crate::interceptor::RpcInterceptor for LargeTxnHeartbeatInterceptor {
 #[derive(Clone)]
 pub(crate) struct PrewriteAmbiguityHook {
     tracked_state: Arc<(atomic::AtomicBool, Mutex<BTreeSet<Vec<u8>>>)>,
+    /// client-go `twoPhaseCommitter.prewriteCancelled`.
+    cancelled: Arc<atomic::AtomicBool>,
 }
 
 impl PrewriteAmbiguityHook {
+    /// The batch of `request` failed for good, and the others are cancelled:
+    /// the transaction did not commit, so an RPC error that ends one of them
+    /// (its cancellation is one) leaves nothing unknown. The failed batch's
+    /// own unanswered requests still count (client-go
+    /// `prewrite1BatchReqHandler.drop`).
+    pub(crate) fn cancels_others(&self, request: &dyn std::any::Any) {
+        let Some(request) = request.downcast_ref::<kvrpcpb::PrewriteRequest>() else {
+            return;
+        };
+        let mut ambiguous = self.tracked_state.1.lock().unwrap();
+        self.cancelled.store(true, atomic::Ordering::Release);
+        let own = request.mutations.iter().filter_map(|mutation| ambiguous.take(&mutation.key)).collect();
+        *ambiguous = own;
+        self.tracked_state.0.store(!ambiguous.is_empty(), atomic::Ordering::Release);
+    }
+
     pub(crate) fn observe_response(
         &self,
         request: &dyn crate::store::Request,
@@ -8576,6 +8596,9 @@ impl PrewriteAmbiguityHook {
         match result {
             Err(error) if is_transaction_transport_error(error) => {
                 let mut ambiguous = self.tracked_state.1.lock().unwrap();
+                if self.cancelled.load(atomic::Ordering::Acquire) {
+                    return;
+                }
                 ambiguous.extend(
                     prewrite_req
                         .mutations
@@ -9112,7 +9135,7 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.settings.pipelined.enable {
             self.options.async_commit = false;
             self.options.try_one_pc = false;
-            return crate::go::block_on(crate::async_util::box_built(|| self.execute_pipelined_commit()));
+            return self.execute_pipelined_commit_blocking();
         }
         if self.should_use_txn_file() {
             self.options.async_commit = false;
@@ -9330,7 +9353,9 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(Some(commit_ts))
     }
 
-    async fn execute_pipelined_commit(&mut self) -> Result<Option<Timestamp>> {
+    /// client-go `commitFlushedMutations`.
+    #[inline(never)]
+    fn execute_pipelined_commit_blocking(&mut self) -> Result<Option<Timestamp>> {
         if self.mutations.iter().any(|mutation| {
             matches!(
                 kvrpcpb::Op::try_from(mutation.op),
@@ -9344,8 +9369,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let pending = self.mutations.to_vec();
         if !pending.is_empty() {
             let generation = self.pipelined_state.generation.saturating_add(1);
-            self.flush_pipelined_generation(pending, generation, None)
-                .await?;
+            crate::go::block_on(self.flush_pipelined_generation(pending, generation, None))?;
         }
         if self.pipelined_state.range_start.is_none() || self.pipelined_state.range_end.is_none() {
             return Err(Error::StringError(
@@ -9353,56 +9377,31 @@ impl<PdC: PdClient> Committer<PdC> {
             ));
         }
 
-        let commit_timestamp = self.prepare_txn_file_commit_timestamp().await?;
-        if crate::util::eval_failpoint_async("pipelinedCommitFail", |_| ()).await.ok().flatten().is_some() {
+        let commit_timestamp = crate::go::block_on(self.prepare_txn_file_commit_timestamp())?;
+        if crate::util::eval_failpoint_blocking("pipelinedCommitFail", |_| ()).ok().flatten().is_some() {
             return Err(Error::StringError("pipelined DML commit failed".to_owned()));
         }
-        let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
-        let mut request = new_commit_request(
-            std::iter::once(primary_key.clone()),
-            self.start_version.clone(),
-            commit_timestamp.clone(),
-        );
-        request.primary_key = primary_key.into();
-        request.commit_role = kvrpcpb::CommitRole::Primary as i32;
-        self.attach_resource_group_name(&mut request);
-        self.settings
-            .apply_request(&mut request, MAX_WRITE_EXECUTION_TIME);
         let source_retry_owner =
             self.source_retry_owner(COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
-        let plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            self.rpc_interceptor.clone(),
-            self.resource_group_name.as_deref(),
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        )
-        .priority(self.options.priority);
-        if let Some(owner) = source_retry_owner {
-            plan.retry_multi_region_with_source_retry_owner(
-                self.options.retry_options.region_backoff.clone(),
-                owner,
-            )
-            .extract_error()
-            .plan()
-            .execute()
-            .await?;
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .extract_error()
-                    .plan()
-                    .execute(),
-            )
-            .await?;
-        }
+        let commit_bo = match &source_retry_owner {
+            Some(owner) => owner
+                .try_lock()
+                .expect("a new commit Backoffer is idle")
+                .client_span_slot(),
+            None => crate::trace::BoSpanSlot::from_current(),
+        };
+        // client-go commits the primary through `commitMutations`, as an
+        // ordinary 2PC does.
+        let mut discard_values: Option<fn()> = None;
+        let commit_timestamp = self
+            .commit_mutations_blocking(commit_timestamp, &mut discard_values, source_retry_owner, &commit_bo)
+            .map_err(|error| match self.undetermined {
+                true => Error::UndeterminedError(Box::new(error)),
+                false => error,
+            })?;
         self.committed = true;
 
-        if crate::util::eval_failpoint_async("pipelinedSkipResolveLock", |_| ()).await.ok().flatten().is_some() {
+        if crate::util::eval_failpoint_blocking("pipelinedSkipResolveLock", |_| ()).ok().flatten().is_some() {
             return Ok(Some(commit_timestamp));
         }
         let secondary = self.clone().detached();
@@ -11424,7 +11423,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let rpc_interceptor = match ambiguous_prewrite_keys.as_ref().map(Arc::clone) {
             Some(tracked_state) => {
                 let mut chain = rpc_interceptor.unwrap_or_default();
-                chain.set_prewrite_ambiguity(PrewriteAmbiguityHook { tracked_state });
+                chain.set_prewrite_ambiguity(PrewriteAmbiguityHook { tracked_state, cancelled: Arc::default() });
                 Some(chain)
             }
             None => rpc_interceptor,
@@ -11648,8 +11647,9 @@ impl<PdC: PdClient> Committer<PdC> {
         *retained_request = Some(req.clone());
         let primary_undetermined = Arc::new(atomic::AtomicBool::new(self.undetermined));
         let tracked_undetermined = Arc::clone(&primary_undetermined);
+        let primary_committed = Arc::new(atomic::AtomicBool::new(false));
         let ambiguity_interceptor: crate::interceptor::RpcInterceptorHandle =
-            Arc::new(PrimaryCommitAmbiguity { tracked_undetermined });
+            Arc::new(PrimaryCommitAmbiguity { tracked_undetermined, committed: Arc::clone(&primary_committed) });
         let mut rpc_interceptor = RpcInterceptorChain::new();
         rpc_interceptor.link(ambiguity_interceptor);
         if let Some(existing) = self.rpc_interceptor.clone() {
@@ -11658,14 +11658,25 @@ impl<PdC: PdClient> Committer<PdC> {
         let result = self
             .commit_primary_send_blocking(req, rpc_interceptor, source_retry_owner);
         self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
-        if let Err(error) = &result {
-            if has_undetermined_region_error(error) {
-                self.undetermined = true;
+        match result {
+            Ok(_) => Ok(commit_version),
+            // client-go `execute`: "got some exceptions, but 2PC was
+            // successful"; readers resolve the locks left behind.
+            Err(error) if primary_committed.load(atomic::Ordering::SeqCst) => {
+                log::debug!(
+                    txnStartTS = self.start_version.version(),
+                    error:% = error;
+                    "got some exceptions, but 2PC was successful"
+                );
+                Ok(commit_version)
+            }
+            Err(error) => {
+                if has_undetermined_region_error(&error) {
+                    self.undetermined = true;
+                }
+                Err(error)
             }
         }
-        result?;
-
-        Ok(commit_version)
     }
 
     /// [`Self::commit_primary_send`] run on the caller's goroutine (Part F).
@@ -11716,6 +11727,11 @@ impl<PdC: PdClient> Committer<PdC> {
     /// primary key -- the region's keys in key order, cut once their sizes
     /// reach `TxnCommitBatchSize`.
     async fn primary_commit_batch(&self, primary_key: &Key) -> Result<Vec<Key>> {
+        // A pipelined commit names the primary alone; the flushed locks are
+        // resolved by range (client-go `commitFlushedMutations`).
+        if self.settings.pipelined.enable {
+            return Ok(vec![primary_key.clone()]);
+        }
         let region = self.rpc.region_for_key(primary_key).await?;
         let mut keys: Vec<&Key> = self
             .mutations
@@ -13721,7 +13737,7 @@ mod tests {
             if pipelined {
                 committer.pipelined_state.range_start = Some(vec![1]);
                 committer.pipelined_state.range_end = Some(vec![20]);
-                committer.execute_pipelined_commit().await.unwrap();
+                crate::go::run_sync(|| committer.execute_pipelined_commit_blocking()).unwrap();
             } else {
                 committer.mutations = vec![
                     source_test_mutation(vec![1], kvrpcpb::Op::Put),
@@ -14310,6 +14326,64 @@ mod tests {
         let error = committer.prewrite().await.unwrap_err();
         assert!(committer.undetermined);
         assert!(matches!(error, Error::UndeterminedError(_)));
+    }
+
+    /// client-go `prewriteCancelled`: a batch that failed for good cancels
+    /// the others, whose lost answers, before or after, leave nothing
+    /// unknown. Its own lost answer does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prewrite_cancelled_by_another_batch_leaves_nothing_unknown() {
+        for own_answer_lost in [false, true] {
+            let sent = Arc::new(Mutex::new((0, 0)));
+            let seen = Arc::clone(&sent);
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |request: &dyn Any| {
+                    let Some(request) = request.downcast_ref::<kvrpcpb::PrewriteRequest>() else {
+                        return Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>);
+                    };
+                    let lost = || Err(Error::GrpcAPI(tonic::Status::unavailable("prewrite response lost")));
+                    if request.mutations[0].key != vec![1] {
+                        // Region 2 never answers: it retries until cancelled.
+                        seen.lock().unwrap().1 += 1;
+                        return lost();
+                    }
+                    let nth = {
+                        let mut sent = seen.lock().unwrap();
+                        sent.0 += 1;
+                        sent.0
+                    };
+                    while seen.lock().unwrap().1 == 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if own_answer_lost && nth == 1 {
+                        return lost();
+                    }
+                    Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        errors: vec![kvrpcpb::KeyError {
+                            abort: "refused".to_owned(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                },
+            )));
+            let mut committer = source_test_committer(
+                rpc,
+                Some(Key::from(vec![1])),
+                vec![
+                    kvrpcpb::Mutation { op: kvrpcpb::Op::Put as i32, key: vec![1], value: vec![1], ..Default::default() },
+                    kvrpcpb::Mutation { op: kvrpcpb::Op::Put as i32, key: vec![20], value: vec![1], ..Default::default() },
+                ],
+                TransactionOptions::new_optimistic().use_async_commit().retry_options(RetryOptions::new(
+                    Backoff::no_jitter_backoff(1, 1, 1000),
+                    Backoff::no_backoff(),
+                )),
+                CommitSettings::default(),
+            );
+            let error = committer.prewrite().await.unwrap_err();
+            assert_eq!(committer.undetermined, own_answer_lost, "{error:?}");
+            assert_eq!(matches!(error, Error::UndeterminedError(_)), own_answer_lost, "{error:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -21559,6 +21633,82 @@ mod tests {
         );
     }
 
+    /// client-go's `batchExecutor.process` cancels the other batches only for a
+    /// prewrite or a flush. A lock batch that failed lets the others finish,
+    /// and the statement gets the first failure, whichever region it is in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_pessimistic_lock_batch_leaves_the_others_running() {
+        for (first, second) in [(1_u8, 20_u8), (20, 1)] {
+            let first_done = Arc::new(AtomicBool::new(false));
+            let second_sends = Arc::new(AtomicUsize::new(0));
+            let (done, sends) = (first_done.clone(), second_sends.clone());
+            let rpc = Arc::new(MockPdClient::with_client_and_regions(
+                MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                    let Some(request) = request.downcast_ref::<kvrpcpb::PessimisticLockRequest>() else {
+                        return Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>);
+                    };
+                    let key = request.mutations[0].key.clone();
+                    let mut response = kvrpcpb::PessimisticLockResponse::default();
+                    if key == [second] && sends.fetch_add(1, Ordering::SeqCst) == 0 {
+                        while !done.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        // Time for the first failure to reach the fan-out.
+                        std::thread::sleep(Duration::from_millis(50));
+                        response.region_error = Some(Box::new(crate::proto::errorpb::Error {
+                            stale_command: Some(crate::proto::errorpb::StaleCommand::default()),
+                            ..Default::default()
+                        }));
+                    } else if key == [first] || key == [second] {
+                        response.errors = vec![kvrpcpb::KeyError {
+                            already_exist: Some(kvrpcpb::AlreadyExist { key: key.clone() }),
+                            ..Default::default()
+                        }];
+                    }
+                    if key == [first] {
+                        done.store(true, Ordering::SeqCst);
+                    }
+                    Ok(Box::new(response) as Box<dyn Any>)
+                }),
+                vec![
+                    MockPdClient::region1(),
+                    MockPdClient::region2(),
+                    MockPdClient::region3(),
+                ],
+            ));
+            let mut transaction = Transaction::new(
+                Timestamp::from_version(1),
+                rpc,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            );
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            // The primary key's batch goes first, alone.
+            transaction
+                .lock_keys_with_context(&mut context, [vec![250, 250]])
+                .await
+                .unwrap();
+            let error = transaction
+                .lock_keys_with_context(&mut context, [vec![1], vec![20]])
+                .await
+                .unwrap_err();
+            transaction.set_status(TransactionStatus::Rolledback);
+
+            let error = match error {
+                Error::PessimisticLockError { inner, .. } => *inner,
+                error => error,
+            };
+            let text = format!("{error:?}");
+            assert_eq!(second_sends.load(Ordering::SeqCst), 2, "{text}");
+            assert!(
+                text.contains("KeyExists") && text.contains(&format!("[{first}]")),
+                "{text}"
+            );
+        }
+    }
+
     /// client-go `actionPessimisticLock` charges `lockCtx.Stats`: the region
     /// groups of the call, every lock RPC and the slowest successful one.
     #[tokio::test(flavor = "multi_thread")]
@@ -22760,7 +22910,7 @@ mod tests {
         assert_eq!(completed.min_commit_ts, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn source_managed_pipelined_flush_enriches_key_exists_value() {
         let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |request: &dyn Any| {
@@ -24720,6 +24870,75 @@ mod tests {
         definitive.commit_primary_with_retry().await.unwrap_err();
         assert!(calls.load(Ordering::SeqCst) >= 2);
         assert!(!definitive.undetermined);
+    }
+
+    /// client-go `commitFlushedMutations` commits the primary through
+    /// `commitMutations`: a lost answer leaves the result undetermined and the
+    /// flushed locks alone, and `CommitTsExpired` takes a new commit ts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipelined_commit_handles_its_primary_as_an_ordinary_one() {
+        let commit = |answer: fn(u64) -> crate::Result<kvrpcpb::CommitResponse>| {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&requests);
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |request: &dyn Any| {
+                    if let Some(request) = request.downcast_ref::<kvrpcpb::CommitRequest>() {
+                        seen.lock().unwrap().push("commit");
+                        let nth = seen.lock().unwrap().len() as u64;
+                        return answer(nth).map(|response| Box::new(response) as Box<dyn Any>);
+                    }
+                    if request.is::<kvrpcpb::ResolveLockRequest>() {
+                        seen.lock().unwrap().push("resolve");
+                        return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+                    }
+                    seen.lock().unwrap().push("broadcast");
+                    Ok(Box::<kvrpcpb::BroadcastTxnStatusResponse>::default() as Box<dyn Any>)
+                },
+            )));
+            rpc.set_timestamp(Timestamp::from_version(10));
+            let mut settings = CommitSettings::default();
+            settings.pipelined.enable = true;
+            let mut committer = source_test_committer(
+                rpc,
+                Some(Key::from(vec![1])),
+                vec![],
+                TransactionOptions::new_optimistic().retry_options(RetryOptions::new(
+                    Backoff::no_jitter_backoff(0, 0, 1),
+                    Backoff::no_backoff(),
+                )),
+                settings,
+            );
+            committer.pipelined_state.range_start = Some(vec![1]);
+            committer.pipelined_state.range_end = Some(vec![20]);
+            (committer, requests)
+        };
+
+        let (lost, requests) =
+            commit(|_| Err(Error::GrpcAPI(tonic::Status::unavailable("primary response lost"))));
+        let error = lost.commit().await.unwrap_err();
+        assert!(matches!(error, Error::UndeterminedError(_)), "{error:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests.iter().all(|request| *request == "commit"), "{requests:?}");
+
+        let (expired, requests) = commit(|nth| {
+            Ok(kvrpcpb::CommitResponse {
+                error: (nth == 1).then(|| {
+                    Box::new(kvrpcpb::KeyError {
+                        commit_ts_expired: Some(kvrpcpb::CommitTsExpired {
+                            key: vec![1],
+                            attempted_commit_ts: 10,
+                            min_commit_ts: 11,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                }),
+                ..Default::default()
+            })
+        });
+        expired.commit().await.unwrap();
+        assert_eq!(requests.lock().unwrap()[..2], ["commit", "commit"]);
     }
 
     fn source_txn_file_retry_backoff(max_sleep_ms: u64) -> super::TxnFileRetryBackoff {

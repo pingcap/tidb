@@ -46,7 +46,7 @@ use tidb_session::domain::real_tikv_node::{
 /// same store. Go budgets the same surface with `tikvGRPCTimeout`-scale
 /// deadlines (tens of seconds), and a request queued past ITS deadline failed
 /// with `timeout_ms: 0` -- the admission-time zero the old constant produced.
-const TRANSACTION_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TRANSACTION_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 use tidb_session::domain::cluster_session_node::{RealClusterDdl, RealClusterTransactions, CONTROL_PLANE_TIMEOUT};

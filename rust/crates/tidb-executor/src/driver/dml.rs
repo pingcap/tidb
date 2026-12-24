@@ -20,7 +20,7 @@
 
 pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt, build_prepared_dml_plan};
 pub(crate) use tidb_planner::dml_optimize::*;
-use crate::KvTableReader;
+use crate::RowDecodeContextExt;
 use super::*;
 use tidb_table::tables::AutoRandomError;
 use tidb_table::tables::AutoRandom;
@@ -105,7 +105,7 @@ pub fn run_insert_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<(u64, Option<u64>), DriverError> {
-    run_insert_stmt_with_physical(insert, catalog, current_db, ctx, None)
+    run_insert_stmt_with_physical(insert, catalog, current_db, ctx, None, None)
 }
 
 /// The ordinary INSERT executor with an optional already-selected physical
@@ -117,8 +117,9 @@ pub fn run_insert_stmt_with_physical(
     current_db: &str,
     ctx: &crate::StmtContext,
     physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
-    run_insert_stmt_with_physical_and_visits(insert, catalog, current_db, ctx, physical_plan, None)
+    run_insert_stmt_with_physical_and_visits(insert, catalog, current_db, ctx, physical_plan, None, batch)
 }
 
 /// Go `InsertExec`: execute the plan and expressions of one build. EXPLAIN
@@ -130,10 +131,11 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
     ctx: &crate::StmtContext,
     physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     built: Option<PlannedInsert>,
+    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
     let Some(physical) = physical_plan else {
         let mut compiled = compile_insert_plan(insert, catalog, current_db, ctx)?;
-        return run_compiled_insert(insert, catalog, current_db, ctx, &mut compiled);
+        return run_compiled_insert(insert, catalog, current_db, ctx, &mut compiled, batch);
     };
     let optimize = super::start_optimize_region();
     // A cache hit's plan, or EXPLAIN ANALYZE's completed build. Its target
@@ -161,7 +163,7 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
         tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     }
     optimize.end();
-    execute_insert_plan(insert, catalog, current_db, ctx, physical, &planned)
+    execute_insert_plan(insert, catalog, current_db, ctx, physical, &planned, batch)
 }
 
 /// Go `Compiler.Compile` for an INSERT: `buildInsert`'s target resolution,
@@ -210,8 +212,9 @@ pub fn run_compiled_insert(
     current_db: &str,
     ctx: &crate::StmtContext,
     compiled: &mut CompiledInsert,
+    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
-    execute_insert_plan(insert, catalog, current_db, ctx, &mut compiled.physical, &compiled.planned)
+    execute_insert_plan(insert, catalog, current_db, ctx, &mut compiled.physical, &compiled.planned, batch)
 }
 
 fn execute_insert_plan(
@@ -221,6 +224,7 @@ fn execute_insert_plan(
     ctx: &crate::StmtContext,
     plan: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     planned: &PlannedInsert,
+    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     super::physical_builder::prepare_execution_plan(PhysicalPlan::make_unique(plan), catalog, ctx)?;
@@ -248,6 +252,7 @@ fn execute_insert_plan(
             Some(FkTriggerSite { triggers: &mut fk_triggers, plan_id: root.plan_id }),
             None,
             Some(&dml),
+            batch,
         )
     });
     // `EXPLAIN ANALYZE` shows the cascades the statement built.
@@ -308,6 +313,7 @@ fn handle_plan_foreign_key_trigger(
     plan: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
+    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(), DriverError> {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     if !fk.has_work() {
@@ -317,7 +323,7 @@ fn handle_plan_foreign_key_trigger(
         unreachable!("a written DML plan has a DML root");
     };
     let root = &mut **root;
-    crate::foreign_key::handle_stmt_foreign_key_trigger(fk, &mut root.fk_triggers, root.plan_id, catalog, ctx)
+    crate::foreign_key::handle_stmt_foreign_key_trigger(fk, &mut root.fk_triggers, root.plan_id, catalog, ctx, batch)
 }
 
 /// The foreign-key checks and cascades a DML plan selected, which its
@@ -355,6 +361,7 @@ pub(crate) fn run_fk_cascade(
     plan: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
+    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<crate::foreign_key::WithForeignKeyTrigger, DriverError> {
     mark_dml_point_source_lock(plan, ctx.pessimistic_transaction());
     super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
@@ -373,6 +380,7 @@ pub(crate) fn run_fk_cascade(
                 root.delete_col_pos.as_ref(),
                 &root.delete_tables,
                 &dml,
+                batch,
             )?;
             Ok(fk)
         }
@@ -803,6 +811,13 @@ pub fn check_and_insert_one_batch(
     ctx: &crate::StmtContext,
 ) -> Result<(LoadDataCounts, Option<u64>), DriverError> {
     let mut counts = LoadDataCounts::default();
+    // Go `batchCheckAndInsert`'s and the normal arm's `Txn(true)`: the rows
+    // are staged in an open transaction. A start timestamp of zero is an
+    // activation that failed, which the second call reports.
+    let store = crate::statement_store_ref(ctx);
+    if store.start_ts() == 0 {
+        store.stmt_for_update_ts()?;
+    }
     // Go's LOAD DATA `InsertValues` carries no foreign-key checks.
     let (_, first_allocated) = run_insert_rows(
         insert,
@@ -813,6 +828,8 @@ pub fn check_and_insert_one_batch(
         None,
         None,
         Some((rows, &mut counts)),
+        None,
+        // Go's LOAD DATA commits its own batches.
         None,
     )?;
     Ok((counts, first_allocated))
@@ -829,6 +846,7 @@ fn run_insert_rows(
     fk_site: Option<FkTriggerSite<'_>>,
     load: Option<(LoadDataRows<'_>, &mut LoadDataCounts)>,
     dml: Option<&super::physical_builder::DmlExec>,
+    mut batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
     let (mut load_rows, mut load_counts) = match load {
         Some((rows, counts)) => (Some(rows), Some(counts)),
@@ -887,7 +905,9 @@ fn run_insert_rows(
             let physical = physical_source.ok_or_else(|| {
                 DriverError::unsupported("INSERT SELECT has no retained physical child")
             })?;
-            let exec = super::physical_builder::build_prepared_dml_source(physical, catalog, ctx)?;
+            let source_ctx = super::batch_dml::source_context(batch.as_deref(), ctx);
+            let source_ctx = source_ctx.as_ref().unwrap_or(ctx);
+            let exec = super::physical_builder::build_prepared_dml_source(physical, catalog, source_ctx)?;
             Some(super::DmlSourceCursor::open(exec, ctx.statement_memory(), dml, ctx.chunk_allocator())?)
         }
         None => None,
@@ -1125,16 +1145,36 @@ fn run_insert_rows(
     };
     // Go `InsertValues.insertRows` executes the whole VALUES list (or a LOAD
     // DATA batch) once; `insertRowsFromSelect` executes each source chunk.
+    // Batch DML executes at each multiple of `tidb_dml_batch_size` rows too,
+    // and commits there.
+    let batch_size = batch.as_deref().and_then(super::batch_dml::BatchDml::insert_size);
+    // The chunk's rows a full batch left for the next one, and the memory the
+    // chunk holds until its last row is written.
+    let mut chunk_rest: Option<Vec<Vec<Datum>>> = None;
+    let mut mem_usage_of_chk = 0;
     loop {
-        let (mut source_rows, mem_usage_of_chk) = match source.as_mut() {
-            Some(cursor) => match cursor.next_chunk()? {
-                Some((rows, mem_usage)) => (Some(rows), mem_usage),
-                None => break,
-            },
-            None if load_rows.is_some() => (Some(Vec::new()), 0),
-            None => (None, 0),
+        let rows_to_batch_end = batch_size.map(|size| size - row_base % size);
+        let mut source_rows = match source.as_mut() {
+            Some(cursor) => {
+                let mut rows = match chunk_rest.take() {
+                    Some(rows) => rows,
+                    None => match cursor.next_chunk()? {
+                        Some((rows, mem_usage)) => {
+                            mem_tracker.consume_checked(mem_usage).map_err(DriverError::from)?;
+                            mem_usage_of_chk = mem_usage;
+                            rows
+                        }
+                        None => break,
+                    },
+                };
+                chunk_rest = rows_to_batch_end
+                    .filter(|&end| rows.len() > end)
+                    .map(|end| rows.split_off(end));
+                Some(rows)
+            }
+            None if load_rows.is_some() => Some(Vec::new()),
+            None => None,
         };
-        mem_tracker.consume_checked(mem_usage_of_chk).map_err(DriverError::from)?;
         // The fields Go appended for ON DUPLICATE ride past the row's own values.
         let source_extras: Vec<Vec<Datum>> = match (source_rows.as_mut(), actual_col_len) {
             (Some(rows), Some(actual)) => rows
@@ -1144,7 +1184,15 @@ fn run_insert_rows(
             _ => Vec::new(),
         };
         let value_rows = source_rows.as_deref().unwrap_or_default();
-        let row_count = source_rows.as_ref().map_or(insert.rows.len(), Vec::len);
+        // A VALUES list's rows of this batch follow the earlier batches'.
+        let first_value_row = if values_insert { row_base } else { 0 };
+        let row_count = source_rows.as_ref().map_or_else(
+            || {
+                let rest = insert.rows.len() - row_base;
+                rows_to_batch_end.map_or(rest, |end| rest.min(end))
+            },
+            Vec::len,
+        );
         if source.is_some() {
             // INSERT SELECT still performs the same arity check, but has no
             // AST values to lower.
@@ -1205,7 +1253,7 @@ fn run_insert_rows(
             let width = match source_rows.as_ref() {
                 _ if load_row.is_some() => load_row.as_ref().map_or(0, Vec::len),
                 Some(_) => value_rows.get(index).map_or(0, Vec::len),
-                None => insert.rows[index].len(),
+                None => insert.rows[first_value_row + index].len(),
             };
             let mut row = vec![Datum::Null; column_list.len()];
             assigned.fill(false);
@@ -1228,7 +1276,7 @@ fn run_insert_rows(
                 let value = match source_rows.as_ref() {
                     Some(_) if load_row.is_some() => load_row.as_ref().unwrap()[position].clone(),
                     Some(_) => value_rows[index][position].clone(),
-                    None => match &prepared_value_rows[index][position] {
+                    None => match &prepared_value_rows[first_value_row + index][position] {
                         None => continue,
                         Some(expression) => {
                             let input = match eval_buffer.as_ref() {
@@ -1259,12 +1307,12 @@ fn run_insert_rows(
                     lenient,
                 ) {
                     Ok(value) => value,
-                    // Go `InsertValues.handleErr` hands a LOAD DATA row's cast
-                    // error to the duplicate-key error group
+                    // Go `InsertValues.handleErr` hands a row's cast error to
+                    // the duplicate-key error group
                     // (`HandleErrorWithAlias(kv.ErrKeyExists, ...)`), a warning
-                    // unless the load is restrictive; the value stays the
-                    // failed conversion's zero datum.
-                    Err(error) if lenient && load_restrictive.is_some() => {
+                    // under IGNORE and in a LOAD DATA that is not restrictive;
+                    // the value stays the failed conversion's zero datum.
+                    Err(error) if lenient => {
                         let rendered = error.to_mysql_error();
                         ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
                 tidb_context::WarningLevel::Warning,
@@ -1367,7 +1415,7 @@ fn run_insert_rows(
                         std::mem::replace(&mut row[offset], Datum::Null),
                         field_type,
                         name,
-                        new_rows.len(),
+                        first_value_row + new_rows.len(),
                         ctx,
                         lenient,
                     )?;
@@ -1410,7 +1458,7 @@ fn run_insert_rows(
                     &mut row,
                     ctx,
                     GeneratedWrite::Insert {
-                        row_index: new_rows.len(),
+                        row_index: first_value_row + new_rows.len(),
                         null_level: bad_null_level,
                     },
                     planned_generated,
@@ -1698,15 +1746,11 @@ fn run_insert_rows(
             }
         }
         // Go `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go`):
-        // only a NORMAL insert -- no REPLACE, no ON DUPLICATE KEY, no IGNORE --
-        // may defer its duplicate key check to the pessimistic lock / prewrite
-        // constraint check. The moment a statement must RESOLVE a conflict rather
-        // than report one, every prior read stays eager, exactly as Go keeps the
-        // in-place mode for those statements.
-        let lazy_dup_check = (!ctx.constraint_check_in_place() || ctx.pessimistic_lazy_dup_check())
-            && !insert.replace
-            && !has_on_duplicate
-            && !insert.ignore;
+        // the row write defers its duplicate key check to the pessimistic lock /
+        // prewrite constraint check. REPLACE and ON DUPLICATE KEY UPDATE have
+        // resolved their conflicts by then and add the row the same way.
+        let lazy_dup_check =
+            (!ctx.constraint_check_in_place() || ctx.pessimistic_lazy_dup_check()) && !insert.ignore;
         // Go resolves a conflict per row, before the row is written, only when
         // the statement needs the conflicting handle: REPLACE deletes every row
         // it collides with, ON DUPLICATE KEY UPDATE applies its assignments to
@@ -1768,7 +1812,7 @@ fn run_insert_rows(
                     batch_started = insert_stats.map(|_| std::time::Instant::now());
                     let rows = new_rows[batch_start..end]
                         .iter()
-                        .map(|candidate| split_candidate(candidate, extra_handle_offset, ctx))
+                        .map(|candidate| split_candidate(candidate, extra_handle_offset, ctx).0)
                         .collect::<Vec<_>>();
                     // Go `InsertExec.exec` / `ReplaceExec.exec`, after
                     // `AddRecordRows`.
@@ -1780,7 +1824,7 @@ fn run_insert_rows(
                     if fk_checks_batch && fk.borrow().has_triggers(&database, &table_name) {
                         let mut checked: Vec<_> = rows
                             .iter()
-                            .map(|(row, _)| crate::foreign_key::ToBeCheckedRow {
+                            .map(|row| crate::foreign_key::ToBeCheckedRow {
                                 row: row.to_vec(),
                                 ignored: false,
                             })
@@ -1802,7 +1846,7 @@ fn run_insert_rows(
                             )
                         });
                     }
-                    if resolves_conflicts && !lazy_dup_check {
+                    if resolves_conflicts {
                         let table = target(catalog, &database, &table_name);
                         let prefetch_start = std::time::Instant::now();
                         if has_on_duplicate || insert.replace {
@@ -1863,16 +1907,14 @@ fn run_insert_rows(
                     continue;
                 }
             }
-            // A lazy normal insert reads nothing here -- Go's addRecord never
-            // resolves conflicts it only reports, and the deferred check needs no
-            // old-row handles.
-            let conflicts = if lazy_dup_check || !resolves_conflicts {
+            // A normal insert reads nothing here: Go's addRecord never resolves
+            // conflicts it only reports.
+            let conflicts = if !resolves_conflicts {
                 Vec::new()
             } else {
-                match crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| table.row_conflicts_with_row_id(store, row,
-                    written_row_id,
-                    ctx,
-                )) {
+                match crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| {
+                    table.insert_row_conflicts(store, row, ctx)
+                }) {
                     Ok(conflicts) => conflicts,
                     Err(error) => {
                         handle_partition_write_error(kv_write_error(error), partition_warns, ctx)?;
@@ -1899,9 +1941,13 @@ fn run_insert_rows(
                             let handle = &conflict.handle;
                             let table = target(catalog, &database, &table_name);
                             let existing = table
-                                .get_row_by_handle(crate::statement_store_ref(ctx), handle, &ctx.session_zone())
+                                .conflicting_row(
+                                    crate::statement_store_ref(ctx),
+                                    conflict,
+                                    &tidb_table::tables::RowDecodeContext::legacy_default(&ctx.session_zone()),
+                                )
                                 .map_err(|e| kv_read_error("row read failed", e))?;
-                            if existing.as_deref() == Some(row) {
+                            if update_record::equal_datums_as_binary(&existing, row)? {
                                 // Go `removeRow`: the identical row stays, its keys
                                 // locked as an unchanged row's.
                                 let mut key_set = update_record::LOCK_ROW_KEY;
@@ -1927,7 +1973,7 @@ fn run_insert_rows(
                                 &database,
                                 &table_name,
                                 &handle,
-                                existing.as_deref().expect("conflicting row exists"),
+                                &existing,
                                 insert.ignore,
                                 ctx,
                             )?;
@@ -1940,7 +1986,7 @@ fn run_insert_rows(
                             }
                         }
                         conflicts = crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| {
-                                table.row_conflicts_with_row_id(store, row, written_row_id, ctx)
+                                table.insert_row_conflicts(store, row, ctx)
                             })
                             .map_err(kv_write_error)?;
                     }
@@ -1960,7 +2006,7 @@ fn run_insert_rows(
                     let applied = apply_on_duplicate(
                         catalog,
                         &database,
-                        &conflicts[0].handle,
+                        &conflicts[0],
                         candidate_values,
                         source_extras.get(position).map_or(&[][..], Vec::as_slice),
                         &prepared_on_duplicate,
@@ -2091,12 +2137,16 @@ fn run_insert_rows(
         crate::txn_may_flush(ctx)?;
         // Go releases the batch's rows, and the chunk they came from, once they
         // were written.
+        let released_chk = if chunk_rest.is_none() { std::mem::take(&mut mem_usage_of_chk) } else { 0 };
         mem_tracker
-            .consume_checked(-(mem_usage_of_rows + mem_usage_of_chk))
+            .consume_checked(-(mem_usage_of_rows + released_chk))
             .map_err(DriverError::from)?;
         records += row_count as u64;
         row_base += new_rows.len();
-        if source.is_none() {
+        if let (Some(batch), true) = (batch.as_deref_mut(), rows_to_batch_end == Some(row_count)) {
+            batch.do_batch_insert(ctx, &database)?;
+        }
+        if source.is_none() && (load_restrictive.is_some() || row_base == insert.rows.len()) {
             break;
         }
     }
@@ -2114,6 +2164,7 @@ fn run_insert_rows(
             site.plan_id,
             catalog,
             ctx,
+            batch,
         )?;
     }
     // Go `InsertExec.setMessage` / `ReplaceExec.setMessage`: an
@@ -2556,6 +2607,11 @@ pub(crate) fn kv_read_error(operation: &str, error: tidb_table::tables::KvTableE
         // `ErrInconsistentIndexedValue`, `ErrTempTableFull`, ...) keeps the
         // identity Go returns it with.
         tidb_table::tables::KvTableError::Mysql(error) => DriverError::Exec(ExecError::Mysql(error)),
+        // A generated column or partition expression's own error.
+        tidb_table::tables::KvTableError::Generation {
+            eval: Some(eval), ..
+        } => DriverError::Exec(ExecError::Eval(eval)),
+        tidb_table::tables::KvTableError::PartitionEval(eval) => DriverError::Exec(ExecError::Eval(eval)),
         // A row that could not be READ is a runtime storage/decode failure;
         // Go surfaces it through its generic 1105 path -- never a 1064, which
         // would tell the client its SQL TEXT was at fault.
@@ -2600,7 +2656,7 @@ struct PreparedOnDuplicate {
 fn apply_on_duplicate(
     catalog: &mut SessionExtendedInfoSchema,
     database: &str,
-    handle: &tidb_table::tables::TableHandle,
+    conflict: &tidb_table::tables::RowConflict,
     candidate: &[Datum],
     extras: &[Datum],
     prepared: &PreparedOnDuplicate,
@@ -2617,12 +2673,14 @@ fn apply_on_duplicate(
     };
     let auto_increment_offset = table.auto_increment_column_offset();
     let store = crate::statement_store(ctx);
-    let Some(existing) = table
-        .get_row_by_handle(&*store, handle, &ctx.session_zone())
-        .map_err(|e| kv_read_error("row read failed", e))?
-    else {
-        return Ok(OnDuplicateApplied::default());
-    };
+    let handle = &conflict.handle;
+    let existing = table
+        .conflicting_row(
+            &*store,
+            conflict,
+            &tidb_table::tables::RowDecodeContext::legacy_default(&ctx.session_zone()),
+        )
+        .map_err(|e| kv_read_error("row read failed", e))?;
     let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
     let extra_handle = prepared.extra_handle;
     let sql_row = |row: &[Datum]| {
@@ -2861,7 +2919,9 @@ pub fn run_update_stmt_with_physical(
     )?;
     crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
     let (written, _execution) = run_prepared_update(update, catalog, current_db, ctx, plan)?;
-    handle_plan_foreign_key_trigger(written.fk, plan, catalog, ctx)?;
+    // An UPDATE commits once: only INSERT and DELETE batch, and its
+    // cascades are UPDATEs too.
+    handle_plan_foreign_key_trigger(written.fk, plan, catalog, ctx, None)?;
     // Go `UpdateExec.setMessage` from its `Close`.
     set_update_message(ctx, written.matched);
     // Go reads `StmtCtx.AffectedRows` once the statement, its foreign-key
@@ -3514,7 +3574,7 @@ pub fn run_delete_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<u64, DriverError> {
-    run_delete_stmt_with_physical(delete, catalog, current_db, ctx, None)
+    run_delete_stmt_with_physical(delete, catalog, current_db, ctx, None, None)
 }
 
 /// The ordinary DELETE executor, optionally consuming the cached
@@ -3600,11 +3660,12 @@ pub fn run_delete_stmt_with_physical(
     current_db: &str,
     ctx: &crate::StmtContext,
     physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+    mut batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<u64, DriverError> {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     let Some(plan) = physical_plan else {
         let mut plan = compile_delete_plan(delete, catalog, current_db, ctx)?;
-        return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut plan));
+        return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut plan), batch);
     };
     let prepared = PhysicalPlan::make_unique(plan);
     mark_dml_point_source_lock(prepared, ctx.pessimistic_transaction());
@@ -3626,8 +3687,9 @@ pub fn run_delete_stmt_with_physical(
         root.delete_col_pos.as_ref(),
         &root.delete_tables,
         &dml,
+        batch.as_deref_mut(),
     )?;
-    handle_plan_foreign_key_trigger(fk, plan, catalog, ctx)?;
+    handle_plan_foreign_key_trigger(fk, plan, catalog, ctx, batch)?;
     // Go reads `StmtCtx.AffectedRows` once the statement, its foreign-key
     // cascades included, has run.
     Ok(ctx.affected_rows())
@@ -3646,6 +3708,7 @@ fn run_delete_with_physical(
     delete_col_pos: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
     delete_tables: &[tidb_planner_core_operator_physicalop::DeleteTablePos],
     dml: &super::physical_builder::DmlExec,
+    mut batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, crate::foreign_key::WithForeignKeyTrigger), DriverError> {
     // `DELETE IGNORE` differs from a plain `DELETE` only in what it does with
     // a referential violation: Go downgrades it from a statement error to a
@@ -3695,15 +3758,24 @@ fn run_delete_with_physical(
     // Go `deleteSingleTableByChunk`'s `recordWriteCPUWork` of each chunk's
     // rows, summed: the work is linear in them.
     let mut processed_rows = 0u64;
+    let batch_size = batch.as_deref().and_then(super::batch_dml::BatchDml::delete_size);
+    let source_ctx = super::batch_dml::source_context(batch.as_deref(), ctx);
+    let mut row_count = 0;
     stream_physical_write_rows(
         physical,
         catalog,
         &database,
         &name,
-        ctx,
+        source_ctx.as_ref().unwrap_or(ctx),
         dml,
         delete_col_pos,
         |catalog, row, _| {
+            if let (Some(batch), Some(size)) = (batch.as_deref_mut(), batch_size) {
+                if row_count >= size {
+                    batch.do_batch_delete(ctx, &database)?;
+                    row_count = 0;
+                }
+            }
             processed_rows += 1;
             // Go `DeleteExec.removeRow`'s `AddAffectedRows(1)`.
             if records.write(
@@ -3716,6 +3788,7 @@ fn run_delete_with_physical(
                 ctx,
             )? {
                 ctx.add_affected_rows(1);
+                row_count += 1;
             }
             Ok(())
         },

@@ -452,3 +452,31 @@ fn block_list_skips_storage_class_interval_recalculation() {
     assert!(ddl_job_block_list_rule(&job(ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL)));
     assert!(!ddl_job_block_list_rule(&job(ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE)));
 }
+
+/// Go `filterRestoreFiles`: materialized views, their logs and shadow tables
+/// are not restored, and a base table comes back without its links to them.
+#[test]
+fn filter_restore_files_skips_materialized_views() {
+    use tidb_model::table::{
+        MaterializedViewBaseInfo, MaterializedViewInfo, MaterializedViewLogInfo, MaterializedViewShadowInfo,
+    };
+    let table = |id: i64, name: &str| TableInfo { id, name: CiString::new(name), ..Default::default() };
+    let mut base = table(1, "base");
+    base.materialized_view_base = Some(GoShared::new(MaterializedViewBaseInfo { mlog_id: 3, ..Default::default() }));
+    let mut view = table(2, "mv");
+    view.materialized_view = Some(GoShared::new(MaterializedViewInfo::default()));
+    let mut log = table(3, "$mlog$base");
+    log.materialized_view_log = Some(GoShared::new(MaterializedViewLogInfo::default()));
+    let mut shadow = table(4, "mv_shadow");
+    shadow.materialized_view_shadow = Some(GoShared::new(MaterializedViewShadowInfo::default()));
+    let db = DBInfo { id: 9, name: CiString::new("test"), ..Default::default() };
+    let tables = [base, view, log, shadow, table(5, "plain")]
+        .into_iter()
+        .map(|info| metautil::Table::with_schema(db.clone(), info))
+        .collect();
+    let databases = [metautil::Database::new(db, tables)];
+    let (tables, dbs) = filter_restore_files(&databases, &zero_config("noop://"), false).unwrap();
+    assert_eq!(tables.keys().copied().collect::<Vec<_>>(), [1, 5]);
+    assert!(tables[&1].info.as_ref().unwrap().materialized_view_base.is_none());
+    assert_eq!(dbs.keys().copied().collect::<Vec<_>>(), [9]);
+}

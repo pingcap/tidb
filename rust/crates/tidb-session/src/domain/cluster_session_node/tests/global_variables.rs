@@ -79,8 +79,9 @@ impl PendingSysvarChange for BackoffSysvarChange {
     }
 }
 
-fn factory_with_globals(node: &MockNode, globals: GlobalSysvars) -> Domain {
-    let domain = Domain::new(
+/// A domain whose session layer has not bound its services yet.
+fn unbound_domain(node: &MockNode, globals: GlobalSysvars) -> Domain {
+    Domain::new(
         Arc::new(MockTransactions(Arc::clone(&node.cluster))),
         Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
         Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
@@ -94,9 +95,45 @@ fn factory_with_globals(node: &MockNode, globals: GlobalSysvars) -> Domain {
         ),
         Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
         crate::domain::cluster_session_node::open_pool_session,
-    );
-    crate::domain::cluster_session_node::NodeServices::new(Arc::new(MockAnalyze)).bind(&domain);
+    )
+}
+
+fn bind_services(domain: &Domain) {
+    crate::domain::cluster_session_node::NodeServices::new(Arc::new(MockAnalyze)).bind(domain);
+}
+
+fn factory_with_globals(node: &MockNode, globals: GlobalSysvars) -> Domain {
+    let domain = unbound_domain(node, globals);
+    bind_services(&domain);
     domain
+}
+
+/// The schema reloader runs before the node can open internal sessions, so
+/// a reload in that window leaves the masking policies alone (it used to
+/// panic there and leave their load in flight, which every later statement
+/// waited for). Binding the session services warms the schema in force, as
+/// Go's first `LoadWithTS` does.
+#[test]
+fn a_reload_before_the_node_opens_sessions_leaves_the_policies_to_the_binding() {
+    let policies = created_table("mysql", tidb_metadef::system_tables_def::CREATE_TI_DBMASKING_POLICY_TABLE, 400);
+    let node = MockNode::over(SessionExtendedInfoSchema::init_with_db_infos(
+        vec![tidb_model::GoShared::new(tidb_model::DBInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("mysql"),
+            deprecated_tables: vec![policies].into(),
+            ..tidb_model::DBInfo::default()
+        })],
+        Vec::new(),
+        Vec::new(),
+        11,
+    ));
+    let domain = unbound_domain(&node, GlobalSysvars::from_cluster_rows([]))
+        .with_kv_client(node.coprocessor())
+        .shared();
+    domain.catalog.refresh_snapshot_ts(42);
+    assert!(!domain.catalog.get_latest().masking_policies_loaded());
+    bind_services(&domain);
+    assert!(domain.catalog.get_latest().masking_policies_loaded());
 }
 
 /// Go `loadCommonGlobalVariablesIfNeeded`: a session copies the global tier

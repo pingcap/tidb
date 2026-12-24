@@ -460,7 +460,8 @@
             ..Default::default()
         };
         let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&a)).with_stats_load_policy(0, true, 0);
-        load_needed_items(&a_catalog, &context, &usage).expect("queue the asynchronous load");
+        load_needed_items(&a_catalog, &context, &a_catalog.statistics_demand(context.stats_handle(), &usage))
+            .expect("queue the asynchronous load");
         let queued = |handle: &StatsHandle| {
             needed(handle)
                 .async_load_items()

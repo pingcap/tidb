@@ -497,6 +497,23 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
+    /// A transaction never opened wrote nothing for TiCDC to read.
+    fn set_txn_source(&mut self, source: u64) {
+        if let Some(transaction) = self.shared.state().open.as_mut() {
+            transaction.set_txn_source(source);
+        }
+    }
+
+    /// A transaction never opened wrote nothing, so it prewrites nothing.
+    fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        if let Some(transaction) = self.shared.state().open.as_mut() {
+            transaction.set_prewrite_encounter_lock_policy(policy);
+        }
+    }
+
     /// A transaction never opened wrote nothing, so it has no commit to
     /// check.
     fn set_commit_ts_upper_bound_check(
@@ -569,6 +586,12 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         let mut state = self.shared.state();
         Shared::activate_in(&mut state)?;
         state.open.as_ref().expect("just activated").set_for_update_ts(timestamp)
+    }
+
+    fn reset_statement_reads(&self) {
+        if let Some(transaction) = self.shared.state().open.as_ref() {
+            transaction.reset_statement_reads();
+        }
     }
 
     fn retry_fair_locking(&self) -> Result<(), String> {

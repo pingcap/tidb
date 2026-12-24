@@ -1,0 +1,1 @@
+select * from information_schema.storage_class_transitions

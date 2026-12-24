@@ -1234,7 +1234,7 @@ fn exhaust_physical_plans(
             // the table, which is costly for wide tables. ... compute them
             // lazily, at most once per call."
             let constant_cols = std::cell::OnceCell::new();
-            let get_constant_cols = || constant_cols.get_or_init(|| plan.extract_fd().constant_cols()).clone();
+            let get_constant_cols = || constant_cols.get_or_init(|| plan.extract_fd(ctx.expression_evaluator.expr_ctx()).constant_cols()).clone();
             let all_join_candidates = crate::find_best_task::exhaust_join(
                 &reduced,
                 prop,
@@ -2390,6 +2390,38 @@ impl OrderMatch {
     pub(super) fn matched(&self) -> bool {
         self.result.matched()
     }
+
+    /// Go `convertToBatchPointGet`: "we don't try to satisfy the sort
+    /// property with an extra merge sort", which more than one point needs.
+    fn allows_point_get(&self, points: usize) -> bool {
+        points == 1
+            || self.result != tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort
+    }
+}
+
+/// Go `BatchPointGetPlan.PrunePartitionsAndValues` under `SinglePartition`: a
+/// batch over one partition reads only the keys that route to it. The
+/// partition may hold rows of other keys (EXCHANGE PARTITION WITHOUT
+/// VALIDATION), which are not its to return. `offsets` names the key's columns.
+fn ranges_of_single_partition(
+    ds: &tidb_planner_core_operator_logicalop::DataSource,
+    physical_id: i64,
+    mut ranges: tidb_ranger::types::Ranges,
+    ctx: &dyn tidb_exprctx::Columns,
+    offsets: impl FnOnce(&tidb_table::tables::TableCommon) -> Vec<usize>,
+) -> tidb_ranger::types::Ranges {
+    let Some(table) = ds.table.as_ref().filter(|table| physical_id != ds.table_id() && table.partition().is_some()) else {
+        return ranges;
+    };
+    let offsets = offsets(table);
+    let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
+    ranges.retain(|range| {
+        for (offset, value) in offsets.iter().zip(&range.low_val) {
+            row[*offset] = value.clone();
+        }
+        table.row_partition_route(&row, ctx).is_some_and(|(_, id)| id == physical_id)
+    });
+    ranges
 }
 
 /// Go `matchProperty`'s sort-item walk over `idxCols` (Cases 1-4) and the
@@ -2514,9 +2546,13 @@ pub(super) fn property_range_groups(
 /// one group. Go collects a map's values, so its group order is
 /// unspecified; the first-appearance order used here is one valid order.
 ///
+/// The grouping holds only where those columns have one value in each range.
+/// New parameters can break that: `c = ? OR c = ?` has two point ranges for
+/// (1, 3) and one range [1,2] for (1, 2).
+///
 /// # Errors
-/// A range narrower than its group columns (Go's index panics), or a value
-/// that does not encode.
+/// A range that is not a point on a group column, with which a cached plan is
+/// abandoned and the statement planned again; or a value that does not encode.
 pub fn group_ranges_by_cols(
     ranges: &[tidb_ranger::types::Range],
     group_by_col_idxs: &[usize],
@@ -2526,8 +2562,10 @@ pub fn group_ranges_by_cols(
     for range in ranges {
         let datums = group_by_col_idxs
             .iter()
-            .map(|index| {
-                range.low_val.get(*index).cloned().ok_or_else(|| "a grouped range is narrower than its group columns".to_owned())
+            .map(|&index| {
+                range_col_is_point(range, index)
+                    .then(|| range.low_val[index].clone())
+                    .ok_or_else(|| format!("unexpected range {} when grouping by index column {index}", range.to_display_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         // We just use it to group the values, so any time zone is ok.
@@ -2539,6 +2577,16 @@ pub fn group_ranges_by_cols(
         groups[position].push(range.clone());
     }
     Ok(groups)
+}
+
+/// Go `rangeColIsPoint`: whether the range restricts index column `index` to
+/// one value.
+fn range_col_is_point(range: &tidb_ranger::types::Range, index: usize) -> bool {
+    let (Some(low), Some(high)) = (range.low_val.get(index), range.high_val.get(index)) else {
+        return false;
+    };
+    let collation = range.collators.get(index).copied().unwrap_or(tidb_charset::Collation::Binary);
+    matches!(low.compare(high, collation), Ok(std::cmp::Ordering::Equal))
 }
 
 /// The ranges Case 3 may group. A correlated access condition's ranges are
@@ -4130,11 +4178,10 @@ fn find_best_task_4_logical_data_source_paths(
                     // prefix order required by the executor.
                     continue 'paths;
                 }
-                if (!ordered && path.force_keep_order)
-                    || (ordered && path.force_no_keep_order)
-                {
-                    continue 'paths;
-                }
+                // Go `convertToTableScan` refuses a scan against an order
+                // hint; `convertToPointGet`, tried first, does not look at it.
+                let order_refused = (!ordered && path.force_keep_order)
+                    || (ordered && path.force_no_keep_order);
                 // Go `getBestIndexJoinInnerTaskByProp` builds the inner cop task
                 // whatever single/multi-read kind the parent asked for; only a
                 // root request converts it afterwards.
@@ -4365,11 +4412,14 @@ fn find_best_task_4_logical_data_source_paths(
                 });
                 let convertable_schema = is_point_get_convertable_schema(ds, ranges.len() == 1);
                 if prop.index_join_prop.is_none()
+                    && order_match.allows_point_get(ranges.len())
                     && ctx.enable_point_get_conversion
                     && convertable_schema
                     // Go: a point get cannot read the commit timestamp.
                     && !accesses_extra_commit_ts_column(ds)
                     && point_handle_ok
+                    // Go `convertToPointGet`: `metadef.IsMemDB(ds.DBName.L)`.
+                    && !tidb_metadef::is_mem_db(&tidb_hack::go_to_lower_cow(&ds.db_name))
                     // Go disallows ordinary partitioned batches in dynamic
                     // prune mode, including an explicit PARTITION(p), and
                     // without a HASH/KEY column under static pruning.
@@ -4461,7 +4511,16 @@ fn find_best_task_4_logical_data_source_paths(
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
                             index_id: None,
                             access_cols: Some(ds.table_columns.clone()),
-                            ranges: ranges.into_inner(),
+                            ranges: ranges_of_single_partition(
+                                ds,
+                                explicit_physical_id.unwrap_or(ds.physical_table_id),
+                                ranges.into_inner(),
+                                tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink),
+                                |table| match table.pk_handle_offset() {
+                                    Some(offset) => vec![offset],
+                                    None => table.common_handle_offsets().to_vec(),
+                                },
+                            ),
                             unsigned_handle: handle_type.is_unsigned(),
                             partition_ids: None,
                             partition_names: ds.partition_names.clone(),
@@ -4502,7 +4561,7 @@ fn find_best_task_4_logical_data_source_paths(
                     // (`compareTaskCost(pointGetTask, t)`).
                     break 'table_path Task::Root(root);
                 }
-                if skipped_by_store_hint {
+                if skipped_by_store_hint || order_refused {
                     continue 'paths;
                 }
                 base.base.set_id(ctx.allocator.alloc());
@@ -5095,11 +5154,10 @@ fn find_best_task_4_logical_data_source_paths(
                 {
                     continue 'paths;
                 }
-                if (!keep_order && path.force_keep_order)
-                    || (keep_order && path.force_no_keep_order)
-                {
-                    continue 'paths;
-                }
+                // Go `convertToIndexScan` refuses a scan against an order
+                // hint; `convertToPointGet`, tried first, does not look at it.
+                let order_refused = (!keep_order && path.force_keep_order)
+                    || (keep_order && path.force_no_keep_order);
                 let order_match = if let Some(order_match) = probe_order_match {
                     if order_match.matched() { order_match } else { OrderMatch::NOT_MATCHED }
                 } else if ordered {
@@ -5260,7 +5318,10 @@ fn find_best_task_4_logical_data_source_paths(
                 // as the ordinary root Selection above it.
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
+                    // Go `convertToPointGet`: `metadef.IsMemDB(ds.DBName.L)`.
+                    && !tidb_metadef::is_mem_db(&tidb_hack::go_to_lower_cow(&ds.db_name))
                     && is_point_get_convertable_schema(ds, ranges.len() == 1)
+                    && order_match.allows_point_get(ranges.len())
                     // Go `convertToPointGet`: a partitioned table converts
                     // one range (the executor routes the key to its
                     // partition, a global index carries it), and a batch
@@ -5359,7 +5420,13 @@ fn find_best_task_4_logical_data_source_paths(
                             } else {
                                 ds.table_columns.clone()
                             }),
-                            ranges: ranges.to_vec(),
+                            ranges: ranges_of_single_partition(
+                                ds,
+                                ds.physical_table_id,
+                                ranges.to_vec(),
+                                tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink),
+                                |_| source_index.read().columns.iter_deref().map(|column| column.read().offset as usize).collect(),
+                            ),
                             unsigned_handle: false,
                             partition_ids: None,
                             partition_names: ds.partition_names.clone(),
@@ -5397,7 +5464,7 @@ fn find_best_task_4_logical_data_source_paths(
                     root.set_plan(point);
                     break 'index_path Task::Root(root);
                 }
-                if skipped_by_store_hint {
+                if skipped_by_store_hint || order_refused {
                     continue 'paths;
                 }
                 base.base.set_id(ctx.allocator.alloc());

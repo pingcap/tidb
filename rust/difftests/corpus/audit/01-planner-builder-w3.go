@@ -1,0 +1,39 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+RS:<nil>
+OK
+RS:<nil>
+OK
+ERR: 1146 Table 'test.nosuch' doesn't exist
+OK
+RS:<nil>
+OK
+ERR: 1146 Table 'test.nosuch' doesn't exist
+OK
+RS:1|1;2|1;3|1
+RS:<nil>
+OK
+RS:<nil>
+RS:1
+RS:<nil>
+RS:<nil>
+OK
+RS:1
+RS:1|1|a;2|1|1
+OK
+OK
+OK
+OK
+OK
+OK
+RS:
+OK
+RS:
+OK
+OK
+OK
+RS:1|1
+OK
+RS:10|0;12|1;13|1;1|1;20|0;21|1;22|2;23|9;2|1;3|1

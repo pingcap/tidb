@@ -57,6 +57,10 @@ pub(super) fn parse(parser: &mut Parser) -> PResult<Option<AdminAlterDdlJobsStmt
         }
     }
 
+    // Go `parser.y`'s `AlterJobOptionList` holds at least one option.
+    if options.is_empty() {
+        return Err(parser.err_here("expected an ADMIN ALTER DDL JOBS option"));
+    }
     Ok(Some(AdminAlterDdlJobsStmt {
         job_number,
         options,

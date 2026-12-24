@@ -772,6 +772,7 @@ impl DataSource {
     #[must_use]
     pub fn add_prefix_4_shard_indexes(
         &self,
+        ctx: &dyn tidb_exprctx::context::Columns,
         conds: Vec<Expression>,
         regard_null_as_point: bool,
     ) -> Vec<Expression> {
@@ -786,7 +787,7 @@ impl DataSource {
             let Some(index) = path.index_info() else {
                 continue;
             };
-            match self.add_expr_prefix_cond(index, new_conds, regard_null_as_point) {
+            match self.add_expr_prefix_cond(ctx, index, new_conds, regard_null_as_point) {
                 Ok(rewritten) => new_conds = rewritten,
                 Err(_) => return conds,
             }
@@ -798,6 +799,7 @@ impl DataSource {
     /// (`IndexInfo2PrefixCols`) drive `exprPrefixAdder.addExprPrefix4ShardIndex`.
     fn add_expr_prefix_cond(
         &self,
+        ctx: &dyn tidb_exprctx::context::Columns,
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
         conds: Vec<Expression>,
         regard_null_as_point: bool,
@@ -815,6 +817,7 @@ impl DataSource {
         if let [Expression::ScalarFunction(function)] = conds.as_slice() {
             if function.func_name.lowercase() == "or" {
                 return Ok(add_expr_prefix4_dnf_cond(
+                    ctx,
                     function,
                     &idx_cols,
                     regard_null_as_point,
@@ -822,6 +825,7 @@ impl DataSource {
             }
         }
         tidb_ranger::detacher::add_expr4_eq_and_in_condition(
+            ctx,
             &conds,
             &idx_cols,
             regard_null_as_point,
@@ -1650,6 +1654,7 @@ pub fn is_shard_column(column: &Column) -> bool {
 /// its CNF list, an EQ or IN item alone, and any other item kept; an error
 /// in any item keeps the whole condition.
 fn add_expr_prefix4_dnf_cond(
+    ctx: &dyn tidb_exprctx::context::Columns,
     condition: &tidb_expr::expression::SharedScalarFunction,
     idx_cols: &[Column],
     regard_null_as_point: bool,
@@ -1672,6 +1677,7 @@ fn add_expr_prefix4_dnf_cond(
             }
         };
         match tidb_ranger::detacher::add_expr4_eq_and_in_condition(
+            ctx,
             &accesses,
             idx_cols,
             regard_null_as_point,

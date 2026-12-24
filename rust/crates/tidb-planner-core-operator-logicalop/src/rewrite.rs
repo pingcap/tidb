@@ -168,6 +168,14 @@ pub fn get_proj(
     if matches!(child, LogicalPlan::Projection(_)) {
         return Ok(());
     }
+    wrap_with_projection(ctx, child)
+}
+
+/// The pass-through projection of [`get_proj`], over whatever `child` is.
+pub fn wrap_with_projection(
+    ctx: &RuleContext<'_>,
+    child: &mut LogicalPlan,
+) -> Result<(), PlanError> {
     let schema = child
         .schema_shared()
         .cloned()
@@ -838,6 +846,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 let predicates = apply_predicate_simplification(self.ctx, predicates, true, None);
                 // Go adds the `tidb_shard()` prefix for shard indexes here.
                 let predicates = op.add_prefix_4_shard_indexes(
+                    self.ctx.eval_context,
                     predicates,
                     self.ctx.estimator_options.regard_null_as_point,
                 );

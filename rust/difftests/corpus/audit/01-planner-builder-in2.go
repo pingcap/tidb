@@ -1,0 +1,28 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+OK
+RS:1
+RS:1
+RS:1
+RS:1
+RS:1
+OK
+OK
+ERR: 1062 Duplicate entry '1' for key 'd.PRIMARY'
+OK
+OK
+RS:1|5
+RS:1
+OK
+OK
+OK
+OK
+RS:1|2020-01-01
+OK
+OK
+OK
+OK
+RS:1|1.50
+RS:1|1.50

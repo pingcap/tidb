@@ -109,6 +109,8 @@ pub struct SessionTransactionOptions {
     pub commit_hook: Option<CommitHook>,
 }
 
+pub use tikv_client::PrewriteEncounterLockPolicy;
+
 /// Go `kv.CommitHook`'s `func(info string, err error)`. Equal when they are
 /// the same hook.
 #[derive(Clone)]

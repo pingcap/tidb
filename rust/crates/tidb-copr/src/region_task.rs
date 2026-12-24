@@ -37,7 +37,6 @@ use tidb_proto::{
 };
 
 use tidb_kv::KvRequestMetadata;
-use crate::read_bytes_ema::ReadBytesEma;
 use tidb_kv::Key;
 use tidb_kv::KeyRange;
 use tidb_kv::PartitionedKeyRanges;
@@ -275,17 +274,6 @@ impl RegionTaskEnvelope {
         let concurrency =
             (count_as_float / (1.0 + 0.5 * (2.0 * count_as_float.ln()).sqrt())) as usize;
         concurrency.min(20 * num_cpus.max(1))
-    }
-
-    /// Returns the EMA prediction when row paging or request-level byte
-    /// paging is active for this task.
-    #[must_use]
-    pub fn predicted_read_bytes(&self, request_paging_size_bytes: u64, ema: &ReadBytesEma) -> u64 {
-        if self.paging || request_paging_size_bytes > 0 {
-            ema.predict()
-        } else {
-            0
-        }
     }
 }
 

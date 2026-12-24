@@ -28,10 +28,19 @@ use crate::ExecError;
 pub fn recover_executor_panic<T>(
     operation: impl FnOnce() -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
-    catch_unwind(AssertUnwindSafe(operation)).map_err(|payload| {
+    recover_panic(operation, |error| error)
+}
+
+/// Go's deferred `if r := recover(); r != nil { err = util.GetRecoverError(r) }`
+/// around `operation`, whose error type `to_error` makes from the panic's.
+pub fn recover_panic<T, E>(
+    operation: impl FnOnce() -> Result<T, E>,
+    to_error: impl FnOnce(ExecError) -> E,
+) -> Result<T, E> {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|payload| {
         tidb_traceevent::dump_flight_recorder_to_logger("GetRecoverError");
-        get_recover_error(payload.as_ref())
-    })?
+        Err(to_error(get_recover_error(payload.as_ref())))
+    })
 }
 
 /// Go `util.GetRecoverError`: a panic value that is an `error` is that

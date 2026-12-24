@@ -619,17 +619,8 @@ fn rand_seed(value: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
         Datum::UInt(value) => Ok(*value as i64),
         Datum::Decimal(value) => value.round_to_i64().ok_or(EvalError::IntOverflow),
         Datum::Real(value) => Ok(*value as i64),
-        Datum::String(value) => {
-            let text = value
-                .as_utf8()
-                .map_err(|_| EvalError::Unsupported("invalid UTF-8 string datum"))?;
-            rand_string_seed(text, &Datum::String(value.clone()), cols)
-        }
-        Datum::Bytes(value) => {
-            let text = std::str::from_utf8(value)
-                .map_err(|_| EvalError::Unsupported("invalid UTF-8 byte datum"))?;
-            rand_string_seed(text, &Datum::Bytes(value.clone()), cols)
-        }
+        Datum::String(text) => rand_string_seed(text.bytes(), value, cols),
+        Datum::Bytes(text) => rand_string_seed(text, value, cols),
         Datum::MinNotNull | Datum::MaxValue => {
             Err(EvalError::Unsupported("range sentinel RAND seed"))
         }
@@ -647,8 +638,8 @@ fn rand_seed(value: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
 /// exactly that 1292 warning). The value half is [`str_int_prefix`]'s scan
 /// and the warning half is [`report_int_truncation`]'s -- the SAME pair the
 /// string-cast tier already verifies, so the two callers cannot drift.
-fn rand_string_seed(text: &str, datum: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
-    let seed = crate::cast::str_int_prefix(text);
+fn rand_string_seed(text: &[u8], datum: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
+    let seed = crate::cast::str_int_prefix(&crate::string_signature::go_utf8_text(text));
     crate::cast::report_int_truncation(datum, cols)?;
     Ok(seed)
 }

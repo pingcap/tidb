@@ -973,7 +973,7 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<T, SqlQueryError> {
         self.prepare_statement_context(
             resource_group,
-            shape != StatementReadShape::AutocommitWrite,
+            shape != StatementReadShape::Write,
         )?;
         self.lifecycle()
             .with_bound_statement(shape, resource_group, true, is_dml, run)
@@ -1002,22 +1002,6 @@ impl<'s> ClusterServerSession<'s> {
             .with_bound_statement(shape, resource_group, false, false, run)
     }
 
-    /// [`StatementReadShape::AutocommitWrite`] for an autocommit INSERT,
-    /// UPDATE or DELETE (Go `isDMLStatement`): it runs in the implicit
-    /// transaction (Go's `LazyTxn`) that `decideTxnMode` makes optimistic or
-    /// pessimistic and `handlePessimisticDML` locks.
-    fn autocommit_dml_shape(&self, stmt: &Stmt) -> Option<StatementReadShape> {
-        let dml = matches!(
-            stmt,
-            Stmt::Dml(dml) if matches!(
-                dml.as_ref(),
-                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
-            )
-        );
-        (dml && self.node.txn.explicit().is_none() && !self.session.in_transaction())
-            .then_some(StatementReadShape::AutocommitWrite)
-    }
-
     /// Runs an ordinary write statement (INSERT, UPDATE, DELETE and the like)
     /// through the statement lifecycle and answers its affected-row count and
     /// last insert id.
@@ -1028,19 +1012,12 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<(u64, u64), SqlQueryError> {
         let owned = sql.to_owned();
         let resource_group = self.session.statement_resource_group(stmt).into_owned();
-        // An INSERT / UPDATE / DELETE whose implicit transaction Go's
-        // `decideTxnMode` makes pessimistic runs as an autocommit write, as
-        // the binary protocol's does. Otherwise a write declares nothing: its
-        // read-before-write reaches the snapshot as the same `get` a
-        // point-get SELECT issues, which is exactly why the declaration is
-        // made from the statement rather than from the read.
-        //
         // Go's pessimistic point write folds its row read INTO its lock inside
         // execution (`PointGetExecutor.getAndLock`,
         // `pkg/executor/point_get.go:612-624`): the executor locks the keys its
-        // plan names through `TableStorage::lock_keys`, so nothing is
-        // classified or locked here before the statement compiles.
-        let shape = self.autocommit_dml_shape(stmt).unwrap_or(StatementReadShape::Unknown);
+        // plan names through `TableStorage::lock_keys`, so nothing is locked
+        // here before the statement compiles.
+        let shape = self.session.statement_read_shape_bound(stmt);
         // Go `executorBuilder.getSnapshotTS`: an INSERT / UPDATE / DELETE,
         // and Go master's materialized view merge and delta apply
         // (`inMViewDeltaMergeStmt`, `inMViewCompleteDeltaApplyStmt`), read at
@@ -1498,6 +1475,14 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &Stmt,
     ) -> Result<WriteOutcome, SqlQueryError> {
         if Session::simple_exec_new_txn_in_stmt(stmt) {
+            // `GrantExec` checks its table first: a GRANT refused there does
+            // not commit the open transaction.
+            if let Stmt::Admin(admin) = stmt {
+                if let tidb_ast::AdminStmt::Grant(grant) = &**admin {
+                    tidb_executor::simple::account::AccountExec::check_grant_table_level(&*self.session, grant)
+                        .map_err(map_error)?;
+                }
+            }
             self.new_txn_in_stmt()?;
             self.record_new_txn_in_stmt();
         }
@@ -1666,7 +1651,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     }
 
     /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
-    fn ddl_to_err(&mut self, error: SqlQueryError, stmt_schema_ver: i64) -> SqlQueryError {
+    fn ddl_to_err(&mut self, error: SqlQueryError, start_ts: tidb_executor::ddl_exec::StartTsFuture, stmt_schema_ver: i64) -> SqlQueryError {
         let in_queue = self
             .session
             .process_plan_info
@@ -1678,12 +1663,12 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             return error;
         }
         // Go `e.Ctx().Txn(true)`'s start timestamp.
-        let check_ts = match self.node.transactions.fresh_timestamp() {
+        let start_ts = match start_ts() {
             Ok(ts) => ts,
             Err(active_error) => {
                 tidb_logutil::bg_logger().error(
                     "active txn failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error.to_string()))],
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error))],
                 );
                 return error;
             }
@@ -1691,7 +1676,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         let Some(checker) = self.commit_hooks().schema_lease_checker(&[]) else {
             return error;
         };
-        match checker.check_schema_ver(check_ts, stmt_schema_ver) {
+        match checker.check_schema_ver(start_ts, stmt_schema_ver) {
             Err(schema_info_err) => SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema_info_err.error)),
             Ok(()) => error,
         }
@@ -1848,6 +1833,10 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
 
     fn new_txn_in_stmt(&mut self) -> Result<(), SqlQueryError> {
         ClusterServerSession::new_txn_in_stmt(self)
+    }
+
+    fn new_txn_start_ts(&mut self) -> tidb_executor::ddl_exec::StartTsFuture {
+        self.node.transactions.timestamp_future()
     }
 
     fn record_new_txn_in_stmt(&mut self) {
@@ -2150,12 +2139,16 @@ impl<'s> ClusterServerSession<'s> {
         }
     }
 
-    /// Finishes the parked `LOAD DATA LOCAL` with the file `data` the client sent.
-    pub fn finish_local_infile(&mut self, data: &[u8]) -> Result<(), SqlQueryError> {
+    /// Finishes the parked statement over the client's file, which it reads
+    /// through `file`.
+    pub fn finish_local_infile(
+        &mut self,
+        file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
+    ) -> Result<(), SqlQueryError> {
         let parked = self.node.parked_local_infile.take().ok_or_else(|| {
             SqlQueryError::unknown("statement did not request a client-local file")
         })?;
-        self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, data)?;
+        self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
         Ok(())
     }
 
@@ -2168,6 +2161,8 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+        // Go's PREPARE reports no warning its plan raises; EXECUTE does.
+        let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         // Transaction control carries no markers and answers with no columns,
         // so there is nothing to probe -- and probing it would RUN it, which
         // for `ROLLBACK` means publishing the buffer this connection is about
@@ -2334,7 +2329,6 @@ impl<'s> ClusterServerSession<'s> {
         }
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
-        let params = crate::domain::pipeline_session::prepared_parameters(values);
         let sql = statement.sql();
         let prepared_ast = statement.prepared_ast();
         let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
@@ -2424,6 +2418,16 @@ impl<'s> ClusterServerSession<'s> {
                 .update_prepared_tables_for_plan_cache(template, kept)
                 .map_err(map_error)?;
         }
+        // Go `ExecuteStmt`'s `ExecBinaryParam`, under the statement context
+        // reset above. Its error is the statement's, reported inside the
+        // statement lifecycle that opens below.
+        let (params, mut generate_new_plan_error) = match self.session.exec_binary_param(effective, values) {
+            Ok(params) => (params, None),
+            Err(error) => (
+                Vec::new(),
+                Some(tidb_executor::compiler::GenerateNewPlanError { error, warnings: Vec::new() }),
+            ),
+        };
         // A stale read plans afresh, as every other stale read here does
         // (`prepared_plan_cache_environment`).
         let cache_allowed = snapshot_ts_evaluator.is_none()
@@ -2435,9 +2439,8 @@ impl<'s> ClusterServerSession<'s> {
         // TryFastPlan this shape; the point plan it returns is what later
         // cache hits rebuild. Do not substitute the generic SELECT tree for
         // that point plan merely because both descriptors were retained.
-        // Go `generateNewPlan`'s error is the statement's; it is reported
-        // inside the statement lifecycle that opens below.
-        let mut generate_new_plan_error = None;
+        // Go `generateNewPlan`'s error is the statement's; it too is
+        // reported inside that lifecycle.
         // Go `ExecuteStmt` binds the transaction context (`PrepareTxnCtx`)
         // before `Compile` consults the plan cache, so a miss planned there
         // -- an uncorrelated subquery evaluated during optimization included
@@ -2463,7 +2466,7 @@ impl<'s> ClusterServerSession<'s> {
         let checked_unbound = fast_select
             && matches!(effective_template, Some(std::borrow::Cow::Borrowed(_)))
             && prepared_ast.is_some();
-        if checked_unbound {
+        if checked_unbound && generate_new_plan_error.is_none() {
             if let Some(prepared) = prepared_ast {
                 if let Err(error) = tidb_executor::check_bind(prepared.marker_orders(), &params) {
                     generate_new_plan_error = Some(tidb_executor::compiler::GenerateNewPlanError {
@@ -2473,7 +2476,7 @@ impl<'s> ClusterServerSession<'s> {
                 }
             }
         }
-        let bound_template = if (direct && !fast_select) || checked_unbound {
+        let bound_template = if (direct && !fast_select) || checked_unbound || generate_new_plan_error.is_some() {
             None
         } else {
             // A statement whose values do not bind fails inside the
@@ -2495,19 +2498,18 @@ impl<'s> ClusterServerSession<'s> {
             // fresh for-update snapshot and lock-value cache on every replay.
             // The shape is structural: the unbound template has the bound
             // statement's.
-            bound_template.as_ref().or(effective.filter(|_| checked_unbound)).map_or(
-                StatementReadShape::Unknown,
-                |bound| self.session.statement_read_shape_bound(bound),
-            )
+            match prepared_ast.filter(|_| checked_unbound) {
+                Some(prepared) => prepared.lock_clauses().query_shape(self.session.vars().shared_lock_promotion()),
+                None => bound_template.as_ref().map_or(StatementReadShape::Unknown, |bound| {
+                    self.session.statement_read_shape_bound(bound)
+                }),
+            }
         } else if direct_dml {
-            StatementReadShape::AutocommitWrite
+            StatementReadShape::Write
         } else {
             bound_template.as_ref().map_or_else(
                 || self.session.statement_read_shape(&sql, &params),
-                |bound| {
-                    self.autocommit_dml_shape(bound)
-                        .unwrap_or_else(|| self.session.statement_read_shape_bound(bound))
-                },
+                |bound| self.session.statement_read_shape_bound(bound),
             )
         };
         if effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))) {
@@ -2832,19 +2834,23 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-        data: &[u8],
+        path: &str,
+        file: &std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
     ) -> Result<WriteOutcome, SqlQueryError> {
         self.session.clear_statement_message();
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::LoadData(_)))
         {
-            // The load is an ordinary write over the client's bytes.
-            self.session.set_local_infile_data(data.to_vec());
+            // The load is an ordinary write over the client's file.
+            self.session.set_load_data_reader_builder(std::sync::Arc::downgrade(file));
             let outcome = self.observe_routed_write(sql, stmt, |node| {
                 node.execute_ordinary_write_parsed(sql, stmt)
             });
             self.session.clear_local_infile();
             return outcome;
         }
+        // Go `getDataFromPath`.
+        let data = &tidb_executor::load_data::get_data_from_path(&**file, path)
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))?[..];
         if plan_replayer_dump_file(stmt).is_some() {
             tidb_executor::plan_replayer::PlanReplayerExec::handle_plan_replayer_dump(&mut *self.session, data).map_err(map_error)?;
             return Ok(WriteOutcome::default());
@@ -2944,6 +2950,26 @@ impl<'s> ClusterServerSession<'s> {
         ),
         SqlQueryError,
     > {
+        let stmt = self
+            .session
+            .parse_at_statement_boundary(sql)
+            .map_err(map_error)?;
+        self.execute_internal_stmt(sql, &stmt)
+    }
+
+    /// [`Self::execute_internal_fields`] of a statement whose boundary is
+    /// already open (Go `ExecuteInternalStmt`).
+    pub(super) fn execute_internal_stmt(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+    ) -> Result<
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_executor::adapter::ResultFieldMetadata>,
+        ),
+        SqlQueryError,
+    > {
         // Go `ExecuteInternalStmt` defers SetGoroutineLabels(ctx), including
         // errors and panics. Internal system-table SQL must not replace the
         // enclosing DDL job's profiling identity after it returns.
@@ -2954,11 +2980,7 @@ impl<'s> ClusterServerSession<'s> {
             }
         }
         let _labels = RestoreLabels(tidb_cpuprofile::labels::goroutine_labels());
-        let stmt = self
-            .session
-            .parse_at_statement_boundary(sql)
-            .map_err(map_error)?;
-        let Some(mut result) = self.reborrow().execute_stmt(sql, &stmt)? else {
+        let Some(mut result) = self.reborrow().execute_stmt(sql, stmt)? else {
             return Ok((Vec::new(), Vec::new()));
         };
         let to_sql_error = |error: tidb_terror::MysqlError| SqlQueryError::from(error);
@@ -3551,7 +3573,7 @@ fn with_exec_option_of<H, T>(
     let original_observation = if option.use_cur_session { session.statement_observation.take() } else { None };
     // The enclosing statement's pending fold warnings stay its own: Go runs
     // the restricted statement under a statement context of its own.
-    let outer_fold_warnings = tidb_context::fold_warnings::take_fold_warnings();
+    let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
     let prev_stats_ver = previous(session, TIDB_ANALYZE_VERSION);
     let prev_analyze_snapshot = previous(session, TIDB_ENABLE_ANALYZE_SNAPSHOT);
     let prev_prune_mode = previous(session, TIDB_PARTITION_PRUNE_MODE);
@@ -3613,7 +3635,6 @@ fn with_exec_option_of<H, T>(
         session.last_ruv2_metrics = original_ruv2;
         session.statement_observation = original_observation;
     }
-    tidb_context::fold_warnings::restore_fold_warnings(outer_fold_warnings);
     result
 }
 

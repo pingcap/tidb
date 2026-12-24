@@ -2002,21 +2002,26 @@ impl futures::Stream for BatchResponses {
     }
 }
 
+/// Takes the failed stream out of service and answers the IDs of the requests
+/// still waiting for it to open.
 async fn begin_batch_recovery(
     reconnect_gate: Arc<AsyncMutex<()>>,
     state: &AsyncMutex<BatchStreamState>,
     outbound_ready: &AtomicBool,
     ready: &tokio::sync::Notify,
-) -> tokio::sync::OwnedMutexGuard<()> {
+) -> (tokio::sync::OwnedMutexGuard<()>, Vec<u64>) {
     // client-go's lockForRecreate first excludes batchSendLoop and only then
     // makes the stream unavailable. Clearing `outbound` before this gate can
     // make a finite-limit sender wait for readiness while it holds the same
     // gate, preventing recovery forever.
     let reconnect_guard = reconnect_gate.lock_owned().await;
-    state.lock().await.outbound = None;
+    let unsent = match state.lock().await.outbound.take() {
+        Some(BatchOutbound::Opening(waiting)) => waiting.into_iter().flat_map(|request| request.request_ids).collect(),
+        _ => Vec::new(),
+    };
     outbound_ready.store(false, Ordering::Release);
     ready.notify_waiters();
-    reconnect_guard
+    (reconnect_guard, unsent)
 }
 
 /// A stream's opening: on a raw stream, its writer too.
@@ -2142,8 +2147,13 @@ impl BatchCommandsStream {
                 Vec::new()
             }
         };
-        for request in waiting {
-            writer.write(&request).await.map_err(crate::Error::from)?;
+        let mut waiting = waiting.into_iter();
+        while let Some(request) = waiting.next() {
+            if let Err(status) = writer.write(&request).await {
+                // The recovery fails the unsent requests with the stream.
+                state.outbound = Some(BatchOutbound::Opening(std::iter::once(request).chain(waiting).collect()));
+                return Err(status.into());
+            }
         }
         state.outbound = Some(BatchOutbound::Direct(writer));
         Ok(())
@@ -2223,7 +2233,7 @@ impl BatchCommandsStream {
             // direct/forwarded streams cannot simultaneously run independent
             // transport retry loops. They still each reopen their own stream
             // once the shared channel is available.
-            let _reconnect_guard = begin_batch_recovery(
+            let (_reconnect_guard, unsent) = begin_batch_recovery(
                 reconnect_gate.clone(),
                 &state,
                 &outbound_ready,
@@ -2242,6 +2252,9 @@ impl BatchCommandsStream {
                 if cancellation.is_cancelled() {
                     return;
                 }
+                // Requests that never reached the stream are client-go's
+                // failed `Send`s (`failRequestsByIDs`).
+                pending.fail_ids(&unsent, || duplicate_batch_failure(&failure));
                 // client-go `streamClient.recreate`: a new stream on the
                 // same connection, opened without waiting for TiKV; an open
                 // that fails surfaces as this stream's next receive error.
@@ -2252,6 +2265,7 @@ impl BatchCommandsStream {
                     queue_capacity,
                 );
                 state.lock().await.outbound = Some(outbound);
+                outbound_ready.store(true, Ordering::Release);
                 ready.notify_waiters();
                 progress.reset();
                 observe_batch_client_unavailable(unavailable_started.elapsed());
@@ -5387,6 +5401,86 @@ mod tests {
         assert!(receive >= 1);
         assert!(receive_tail >= 1);
         assert!(tikv_send_tail >= 1);
+    }
+
+    /// client-go `recreateStreamingClient`: the stream that did not win the
+    /// connection's epoch is recreated too, and sends again.
+    #[tokio::test]
+    async fn a_sibling_stream_sends_again_after_another_stream_won_the_recovery() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server port");
+        let address = listener.local_addr().expect("test server address");
+        drop(listener);
+        let (_shutdown, shutdown_requested) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            Server::builder()
+                .add_service(BatchOnlyServer {
+                    service: BatchOnlyService {
+                        metadata: Arc::default(),
+                        client_send_times: Arc::default(),
+                        core: Arc::new(super::super::mockserver::MockServerCore::default()),
+                        close_after_first_stream: true,
+                        served_streams: Arc::new(AtomicUsize::new(0)),
+                    },
+                })
+                .serve_with_shutdown(address, async move {
+                    let _ = shutdown_requested.await;
+                })
+                .await
+        });
+        let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("valid test endpoint");
+        let channel = loop {
+            match endpoint.connect().await {
+                Ok(channel) => break channel,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        };
+        let dispatcher = Arc::new(BatchCommandsDispatcher::new(
+            KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
+            8,
+        ));
+        let mut config = crate::config::TiKvClient::default();
+        config.max_batch_size = 8;
+        let worker = dispatcher.clone().spawn_worker(&config);
+        // The server closes this stream after its answer. The epoch keeps
+        // moving meanwhile, so another stream always won the recovery.
+        let epoch = dispatcher.connection_epoch(0);
+        let winner = tokio::spawn(async move {
+            loop {
+                epoch.fetch_add(1, Ordering::AcqRel);
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut first = worker.submit(empty(11), 0, "").await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), first.recv()).await.expect("answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        winner.abort();
+        for id in 12..15 {
+            let mut again = worker.submit(empty(id), 0, "").await;
+            assert!(
+                matches!(tokio::time::timeout(Duration::from_secs(5), again.recv()).await, Ok(Ok(Ok(_)))),
+                "request {id} is answered on the recreated stream"
+            );
+        }
+    }
+
+    /// Requests that wait for a stream's opening when it fails never reached
+    /// the store: they fail with the stream instead of waiting for an answer.
+    #[tokio::test]
+    async fn a_failed_opening_hands_back_the_requests_waiting_for_it() {
+        let waiting = [vec![5, 6], vec![7]]
+            .map(|request_ids| EncodedBatchCommandsRequest { request_ids, ..Default::default() });
+        let state = AsyncMutex::new(BatchStreamState {
+            outbound: Some(BatchOutbound::Opening(waiting.into())),
+        });
+        let (_guard, unsent) = begin_batch_recovery(
+            Arc::new(AsyncMutex::new(())),
+            &state,
+            &AtomicBool::new(true),
+            &tokio::sync::Notify::new(),
+        )
+        .await;
+        assert_eq!(unsent, [5, 6, 7]);
+        assert!(state.lock().await.outbound.is_none());
     }
 
     #[tokio::test]

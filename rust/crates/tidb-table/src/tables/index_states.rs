@@ -35,7 +35,7 @@ use tidb_tablecodec::{
     temp_index_key_to_index_key, TempIndexValueElem,
 };
 use tidb_kv::storage::TableStorage;
-use tidb_kv::{AssertionOp, Key};
+use tidb_kv::{AssertionOp, Handle, Key};
 
 use tidb_kv::storage::StorageError;
 
@@ -150,7 +150,7 @@ impl TableCommon {
         &self,
         store: &dyn TableStorage,
         key: &[u8],
-    ) -> Result<Option<TableHandle>, KvTableError> {
+    ) -> Result<Option<Handle>, KvTableError> {
         if tidb_tablecodec::table_key::is_temp_index_key(key) {
             return Ok(self.fetch_duplicated_handle_for_temp_index_key(store, key)?.0);
         }
@@ -159,7 +159,7 @@ impl TableCommon {
         };
         let handle = decode_handle_in_index_value(&value).map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
         let handle = handle.ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))?;
-        Ok(Some(convert_handle(&handle)))
+        Ok(Some(handle))
     }
 
     /// Go `getKeyInTxn`: the value the transaction sees, `None` for absent
@@ -180,7 +180,7 @@ impl TableCommon {
         &self,
         store: &dyn TableStorage,
         temp_key: &[u8],
-    ) -> Result<(Option<TableHandle>, Option<Vec<u8>>), KvTableError> {
+    ) -> Result<(Option<Handle>, Option<Vec<u8>>), KvTableError> {
         let mut origin_key = temp_key.to_vec();
         temp_index_key_to_index_key(&mut origin_key)
             .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
@@ -190,7 +190,7 @@ impl TableCommon {
                 return Ok((None, None));
             };
             let handle = decode_handle_in_index_value(&origin).map_err(decode_error)?;
-            return Ok((handle.as_ref().map(convert_handle), None));
+            return Ok((handle, None));
         };
         let Some(current) = decode_current_temp_index_value(&temp_raw).map_err(decode_error)? else {
             return Ok((None, Some(temp_raw)));
@@ -204,23 +204,27 @@ impl TableCommon {
             else {
                 return Ok((None, Some(temp_raw)));
             };
+            // A global index's entries of two partitions may carry one row id.
+            let same_partition = current.handle.as_ref().and_then(Handle::partition_id) == origin_handle.partition_id();
             let deleted = current.handle.as_ref().map(convert_handle);
-            if deleted.as_ref() == Some(&convert_handle(&origin_handle)) {
+            if same_partition && deleted == Some(convert_handle(&origin_handle)) {
                 // The key was deleted: not a duplicate.
                 return Ok((None, Some(temp_raw)));
             }
             // Several modifications hit the key; the origin's row decides.
             let row_key = tidb_tablecodec::table_key::encode_row_key(
-                tidb_tablecodec::table_key::decode_table_id(temp_key),
+                origin_handle
+                    .partition_id()
+                    .unwrap_or_else(|| tidb_tablecodec::table_key::decode_table_id(temp_key)),
                 &origin_handle.clone().encoded(),
             );
             if self.get_key_in_txn(store, &row_key)?.is_none() {
                 return Ok((None, Some(temp_raw)));
             }
-            return Ok((Some(convert_handle(&origin_handle)), Some(temp_raw)));
+            return Ok((Some(origin_handle), Some(temp_raw)));
         }
         let handle = decode_handle_in_index_value(current.value).map_err(decode_error)?;
-        Ok((handle.as_ref().map(convert_handle), Some(temp_raw)))
+        Ok((handle, Some(temp_raw)))
     }
 
     /// Go `index.create` for a non-public index (never from backfill):

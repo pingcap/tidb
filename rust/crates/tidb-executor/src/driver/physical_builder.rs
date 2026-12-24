@@ -71,10 +71,48 @@ use tidb_planner_core_operator_physicalop::{
 
 use super::{SessionExtendedInfoSchema, DriverError};
 
-struct CteBuildSlot {
-    result: SharedCteStorage,
-    iter_in: SharedCteStorage,
-    producer: Option<SharedCteProducer>,
+/// Go `CTEStorages`: what one CTE's readers share.
+#[derive(Default)]
+struct CteStorages {
+    /// Go `IterInTbl`, which the recursive part reads while the producer is
+    /// still being built.
+    iter_in: Mutex<Option<SharedCteStorage>>,
+    /// Go `initOnce` and `Producer`: held while the producer is built, so
+    /// that the other builders of this CTE wait for it.
+    producer: Mutex<Option<SharedCteProducer>>,
+}
+
+/// Go `StmtCtx.CTEStorageMap`: a statement's CTE storages by
+/// `IDForStorage`, shared by every builder of its executors -- those of a
+/// parallel Apply's workers and of an index join's tasks too. A statement
+/// without either allocates none.
+#[derive(Default)]
+struct CteStorageMap(std::sync::OnceLock<Arc<Mutex<HashMap<i32, Arc<CteStorages>>>>>);
+
+impl CteStorageMap {
+    /// The same map for another builder of the statement.
+    fn share(&self) -> Self {
+        Self(std::sync::OnceLock::from(Arc::clone(self.0.get_or_init(Arc::default))))
+    }
+
+    /// Go `loadCTEStorages`.
+    fn load(&self, id: i32) -> Option<Arc<CteStorages>> {
+        self.0.get()?.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Go `loadOrStoreCTEStorages`.
+    fn load_or_store(&self, id: i32) -> Arc<CteStorages> {
+        Arc::clone(self.0.get_or_init(Arc::default).lock().unwrap().entry(id).or_default())
+    }
+
+    /// Every producer built so far.
+    fn producers(&self) -> Vec<SharedCteProducer> {
+        let Some(map) = self.0.get() else {
+            return Vec::new();
+        };
+        let storages: Vec<_> = map.lock().unwrap().values().cloned().collect();
+        storages.iter().filter_map(|storages| storages.producer.lock().unwrap().clone()).collect()
+    }
 }
 
 #[derive(Default)]
@@ -86,7 +124,7 @@ struct BuildState {
     /// executors, so the copy records no `exec.Next` regions and no runtime
     /// statistics.
     untraced: bool,
-    cte_slots: HashMap<i32, CteBuildSlot>,
+    cte_storages: CteStorageMap,
     executor_runtime_stats_source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// Go `executorStats`' Top SQL registration of the statement being built.
     top_profiling: Option<Arc<dyn tidb_sessionctx::StatementHooks>>,
@@ -258,7 +296,9 @@ impl DmlExec {
     /// child and writes every row. A driver that opens or closes the child
     /// inside the region -- one that reads its whole source before writing --
     /// has that time recorded by [`Self::open`] / [`Self::close`], not here.
-    pub(crate) fn next<T>(&self, next: impl FnOnce() -> T) -> T {
+    /// As in Go, a panic in it is the statement's error.
+    pub(crate) fn next<T>(&self, next: impl FnOnce() -> Result<T, DriverError>) -> Result<T, DriverError> {
+        let next = || tidb_driver_error::panic_recovery::recover_panic(next, DriverError::from);
         let Some(calls) = &self.calls else {
             return next();
         };
@@ -2492,6 +2532,8 @@ struct DataReaderBuilder {
     logical_table_id: i64,
     usage_index_id: Option<i64>,
     stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
+    /// The statement's CTE storages, for a CTE a task's hash join reads.
+    cte_storages: CteStorageMap,
     /// Where each task's executors record their basic stats.
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
 }
@@ -2576,6 +2618,7 @@ impl DataReaderBuilder {
             logical_table_id: table.table_id(),
             usage_index_id,
             stats: crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
+            cte_storages: state.cte_storages.share(),
             runtime_stats: (!state.untraced).then(|| ctx.executor_runtime_stats_source().cloned()).flatten(),
         }))
     }
@@ -2690,7 +2733,11 @@ impl DataReaderBuilder {
                     .ok_or_else(|| crate::ExecError::internal("index join inner hash join cannot locate lookup child"))?;
                 let mut children: [Option<Box<dyn Executor>>; 2] = [None, None];
                 children[child_idx] = Some(self.build_internal(&plan.children()[child_idx], probes)?);
-                let mut state = BuildState { untraced: self.runtime_stats.is_none(), ..BuildState::default() };
+                let mut state = BuildState {
+                    untraced: self.runtime_stats.is_none(),
+                    cte_storages: self.cte_storages.share(),
+                    ..BuildState::default()
+                };
                 let mut other = build_with_state(&plan.children()[1 - child_idx], &self.is, &self.ctx, &mut state)
                     .map_err(driver)?;
                 other.open()?;
@@ -4066,14 +4113,12 @@ fn build_apply(
                     projection_workers_allowed: state.projection_workers_allowed,
                     has_lock: state.has_lock,
                     executor_runtime_stats_source: state.executor_runtime_stats_source.clone(),
+                    // Every worker's CTE reads the producer the first build
+                    // set up.
+                    cte_storages: state.cte_storages.share(),
                     ..BuildState::default()
                 };
-                // Go's CTE storages are statement-wide (`StmtCtx.CTEStorageMap`):
-                // every worker's CTE reads the producer the first build set up.
-                worker_state.cte_slots = std::mem::take(&mut state.cte_slots);
-                let built = build_with_state(&cloned, catalog, &worker_ctx, &mut worker_state);
-                state.cte_slots = std::mem::take(&mut worker_state.cte_slots);
-                let Ok(worker_inner) = built else {
+                let Ok(worker_inner) = build_with_state(&cloned, catalog, &worker_ctx, &mut worker_state) else {
                     workers.clear();
                     break;
                 };
@@ -4710,6 +4755,11 @@ fn select_lock_executor(
     };
     use tidb_planner_core_operator_logicalop::SelectLockType;
     use tidb_kv::transaction::LockWaitTime;
+    // Go `SelectLockExec.Next`: `if !logicalop.IsSupportedSelectLockType(e.Lock.LockType)`
+    // it returns the child's rows and locks nothing (SKIP LOCKED).
+    if !tidb_planner_core_operator_logicalop::lock::is_supported_select_lock_type(lock.lock.lock_type) {
+        return Ok(child);
+    }
     if matches!(
         lock.lock.lock_type,
         SelectLockType::ForShare | SelectLockType::ForShareNoWait
@@ -4920,15 +4970,18 @@ fn with_select_lock(
 /// point plan locks its record keys with inside `Next`, before reading them.
 /// `None` outside a pessimistic transaction's statement (which has no
 /// selected-lock owner) and for a plan that does not lock. A locking
-/// SELECT's own `NOWAIT` / `WAIT n` choose the wait.
+/// SELECT's own `NOWAIT` / `WAIT n` choose the wait. A temporary table's
+/// keys are never locked: its rows are this session's alone, and a local
+/// one's are not in the store at all.
 fn point_lock(
+    table: &tidb_table::tables::TableCommon,
     lock: bool,
     select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
     ctx: &crate::StmtContext,
 ) -> Option<crate::access_path::PointLock> {
     use tidb_planner_core_operator_logicalop::SelectLockType;
     use tidb_kv::transaction::LockWaitTime;
-    if !lock {
+    if !lock || table.is_temporary() {
         return None;
     }
     let selected = ctx.selected_lock_keys()?;
@@ -5089,7 +5142,7 @@ fn build_point_get(
                 RowDecodeContext::for_query(ctx),
             )
             .with_partition_names(allowed)
-            .with_lock(point_lock(point.lock, point.select_lock, ctx))
+            .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
             .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
@@ -5118,7 +5171,7 @@ fn build_point_get(
             output.clone(),
             RowDecodeContext::for_query(ctx),
         )
-        .with_lock(point_lock(point.lock, point.select_lock, ctx))
+        .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
             .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
@@ -5185,7 +5238,7 @@ fn build_batch_point_get(
                 RowDecodeContext::for_query(ctx),
             )
             .with_partition_names(allowed)
-            .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+            .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
             .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
@@ -5236,7 +5289,7 @@ fn build_batch_point_get(
             RowDecodeContext::for_query(ctx),
         )
         .with_partition_ids(partition_ids)
-        .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+        .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
             .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
@@ -6099,19 +6152,10 @@ fn build_cte(
             ti.use_recursive = true;
         }
     }
-    if let Some(producer) = state
-        .cte_slots
-        .get(&id_for_storage)
-        .and_then(|slot| slot.producer.as_ref())
-        .cloned()
-    {
-        return cte_reader(plan, cte, producer, ctx);
-    }
-    if state.cte_slots.contains_key(&id_for_storage) {
-        return Err(DriverError::unsupported(format!(
-            "producer should already be set up by CTEExec(id: {})",
-            id_for_storage
-        )));
+    let storages = state.cte_storages.load_or_store(id_for_storage);
+    let mut producer_slot = storages.producer.lock().unwrap();
+    if let Some(producer) = producer_slot.as_ref() {
+        return cte_reader(plan, cte, Arc::clone(producer), ctx);
     }
 
     let mut cor_cols = tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(&cte.seed_plan);
@@ -6142,34 +6186,16 @@ fn build_cte(
         return Err(error.into());
     }
     let iter_in = Arc::new(Mutex::new(iter_in_storage));
-    state.cte_slots.insert(
-        id_for_storage,
-        CteBuildSlot {
-            result: Arc::clone(&result),
-            iter_in: Arc::clone(&iter_in),
-            producer: None,
-        },
-    );
+    *storages.iter_in.lock().unwrap() = Some(Arc::clone(&iter_in));
 
-    let recursive = match cte.recur_plan.as_deref() {
-        Some(recursive) => match build_with_state(recursive, catalog, ctx, state) {
-            Ok(executor) => Some(executor),
-            Err(error) => {
-                state.cte_slots.remove(&id_for_storage);
-                return Err(error);
-            }
-        },
-        None => None,
-    };
+    let recursive = cte
+        .recur_plan
+        .as_deref()
+        .map(|recursive| build_with_state(recursive, catalog, ctx, state))
+        .transpose()?;
     if let Some(recursive) = cte.recur_plan.as_deref() {
         cor_cols.extend(tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(recursive));
     }
-    let slot = state
-        .cte_slots
-        .get(&id_for_storage)
-        .expect("CTE slot inserted before recursive executor build");
-    let result = Arc::clone(&slot.result);
-    let iter_in = Arc::clone(&slot.iter_in);
     let producer = Arc::new(Mutex::new(CteProducer::new(
         seed,
         recursive,
@@ -6184,11 +6210,7 @@ fn build_cte(
         cor_cols,
     )
     .with_storage_parents(storage_parents)));
-    state
-        .cte_slots
-        .get_mut(&id_for_storage)
-        .expect("CTE slot inserted before recursive executor build")
-        .producer = Some(Arc::clone(&producer));
+    *producer_slot = Some(Arc::clone(&producer));
     cte_reader(plan, cte, producer, ctx)
 }
 
@@ -6198,15 +6220,19 @@ fn build_cte_table(
     state: &BuildState,
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    let slot = state.cte_slots.get(&table.id_for_storage).ok_or_else(|| {
-        DriverError::unsupported(format!(
-            "iterInTbl should already be set up by CTEExec(id: {})",
-            table.id_for_storage
-        ))
-    })?;
+    let iter_in = state
+        .cte_storages
+        .load(table.id_for_storage)
+        .and_then(|storages| storages.iter_in.lock().unwrap().clone())
+        .ok_or_else(|| {
+            DriverError::unsupported(format!(
+                "iterInTbl should already be set up by CTEExec(id: {})",
+                table.id_for_storage
+            ))
+        })?;
     Ok(Box::new(CteTableReaderExec::new(
         meta(ctx, plan, plan_schema(plan)?),
-        Arc::clone(&slot.iter_in),
+        iter_in,
     )))
 }
 
@@ -7161,11 +7187,7 @@ fn build_with_state(
             let data = build_with_state(data_plan, catalog, ctx, state)?;
             let count = build_with_state(count_plan, catalog, ctx, state)?;
             // Go `StmtCtx.CTEStorageMap`: the producers both builds set up.
-            let cte_producers = state
-                .cte_slots
-                .values()
-                .filter_map(|slot| slot.producer.clone())
-                .collect();
+            let cte_producers = state.cte_storages.producers();
             let schema = data.schema().clone();
             Ok(Box::new(crate::calc_found_rows::CalcFoundRowsExec::new(
                 meta(ctx, plan, schema),
@@ -7320,11 +7342,12 @@ fn build_mem_index_merge_reader(
     let conditions = resolve_expressions(&conditions, schema)?;
     let table_meta = table.meta();
     let table_info = table.read_meta();
-    let columns = merge
+    // Under static pruning the reader's table is one partition.
+    let (columns, physical_table_id) = merge
         .table_plan
         .as_deref()
         .and_then(embedded_table_scan)
-        .map(|scan| scan.columns.clone())
+        .map(|scan| (scan.columns.clone(), scan.physical_table_id))
         .ok_or_else(|| DriverError::unsupported("an index merge's table plan has no table scan"))?;
     // Go `partitionTableMode`, `prunedPartitions` and a global index's
     // `partitionIDMap`.
@@ -7372,7 +7395,6 @@ fn build_mem_index_merge_reader(
             })
             .collect();
     let is_intersection = merge.is_intersection_type;
-    let physical_table_id = table.table_id();
     let ctx = ctx.clone();
     Ok(Box::new(move |_child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
         let internal = |error: crate::mem_reader::MemReaderError| crate::ExecError::internal(format!("{error:?}"));
@@ -7923,14 +7945,8 @@ fn build_union_scan_from_reader(
                 .column_offsets
                 .iter()
                 .filter_map(|offset| {
-                    let name = table.columns().get(*offset)?.read().name.original().to_owned();
-                    schema.columns.iter().position(|column| {
-                        column
-                            .orig_name
-                            .rsplit('.')
-                            .next()
-                            .is_some_and(|column_name| column_name.go_lower_eq(&name))
-                    })
+                    let id = table.columns().get(*offset)?.read().id;
+                    schema.columns.iter().position(|column| column.id == id)
                 })
                 .collect::<Vec<_>>()
         })
@@ -8485,7 +8501,7 @@ fn recreate_point_get(
             table: Arc::as_ptr(table),
             handle,
             idx,
-            lock: point_lock(point.lock, point.select_lock, ctx),
+            lock: point_lock(table, point.lock, point.select_lock, ctx),
             decode_context: RowDecodeContext::for_query(ctx),
             masking: point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())),
         }),
@@ -8773,8 +8789,10 @@ use super::*;
             dml.next(|| {
                 dml.open(|| tidb_goruntime::proc::sleep(pause));
                 dml.close(|| tidb_goruntime::proc::sleep(pause));
-            });
-            dml.next(|| ());
+                Ok(())
+            })
+            .unwrap();
+            dml.next(|| Ok(())).unwrap();
             dml.mem_tracker.consume_checked(100).unwrap();
             let tracker = ctx
                 .statement_memory()

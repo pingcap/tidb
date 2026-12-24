@@ -258,10 +258,25 @@ fn keep_cheapest_round(
     Ok(())
 }
 
+/// Go `optimizeNoCache`'s deferred recover: a panic while a statement is
+/// planned is that statement's error, and the connection goes on.
+fn recover_planner_panic<T>(operation: impl FnOnce() -> Result<T, PlanError>) -> Result<T, PlanError> {
+    tidb_driver_error::panic_recovery::recover_panic(operation, |error| {
+        tidb_driver_error::DriverError::from(error).to_mysql_error().into()
+    })
+}
+
 /// Go `optimize`'s logical-plan rounds: the first round, then each enabled
 /// alternative round, the cheapest plan winning. Every alternative round is
 /// off without `tidb_opt_enable_alternative_logical_plans`.
 pub fn optimize(
+    ctx: &StmtContext,
+    rounds: &mut dyn LogicalPlanRounds,
+) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
+    recover_planner_panic(|| optimize_rounds(ctx, rounds))
+}
+
+fn optimize_rounds(
     ctx: &StmtContext,
     rounds: &mut dyn LogicalPlanRounds,
 ) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
@@ -480,7 +495,7 @@ impl BuilderParts<'_> {
                 tidb_mysql::to_lowercase(view),
             ));
         }
-        let built = build(&mut builder)?;
+        let built = recover_planner_panic(|| build(&mut builder))?;
         // Go `PlanBuilder.Build`: "An expression that is invalid for its
         // original column, and was not built for the value of a masking
         // policy instead."
@@ -1298,6 +1313,26 @@ impl NonPreparedPlanCache {
     }
 }
 
+/// The infoschema a plan-cache lookup reads: the session's own, or a copy
+/// with its local temporary tables attached while it has any.
+pub enum PlanCacheCatalog<'a> {
+    /// The session's catalog, locked.
+    Session(tidb_goruntime::sync::MutexGuard<'a, tidb_infoschema::SessionExtendedInfoSchema>),
+    /// The catalog with the session's local temporary tables.
+    Extended(Box<tidb_infoschema::SessionExtendedInfoSchema>),
+}
+
+impl std::ops::Deref for PlanCacheCatalog<'_> {
+    type Target = tidb_infoschema::SessionExtendedInfoSchema;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Session(catalog) => catalog,
+            Self::Extended(catalog) => catalog,
+        }
+    }
+}
+
 /// Go `getPlanFromNonPreparedPlanCache` and `NonPreparedPlanCacheableWithCtx` over the session.
 /// What Go `GetPlanFromPlanCache` and `getPlanFromNonPreparedPlanCache` read
 /// and write on `sctx`.
@@ -1338,18 +1373,14 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         &self,
         requests: &[crate::privilege_check::TablePrivilegeRequest],
     ) -> Result<(), DriverError>;
-    /// The statement's infoschema, locked.
+    /// The statement's infoschema with the session's local temporary tables
+    /// (Go `sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()`), in which a
+    /// cached plan's tables are resolved.
     ///
     /// # Errors
     ///
     /// When the catalog is unavailable.
-    fn plan_cache_catalog(
-        &self,
-    ) -> Result<tidb_goruntime::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError>;
-    /// The domain's infoschema.
-    fn plan_cache_domain_info_schema(
-        &self,
-    ) -> std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_infoschema::SessionExtendedInfoSchema>>;
+    fn plan_cache_catalog(&self) -> Result<PlanCacheCatalog<'_>, DriverError>;
     /// A statement context for a non-DML statement.
     fn non_prepared_statement_context(&self) -> StmtContext;
     /// The context a prepared EXECUTE's plan-cache miss plans `statement`
@@ -1549,9 +1580,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             value if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
             _ => MAX_NUM_PARAM,
         };
-        let domain = self.plan_cache_domain_info_schema();
-        let catalog = domain
-            .lock()
+        let catalog = self
+            .plan_cache_catalog()
             .map_err(|_| Refusal::fast("the catalog is unavailable"))?;
         get_param_sql_from_ast(
             stmt,
@@ -1603,8 +1633,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             value if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
             _ => MAX_NUM_PARAM,
         };
-        let domain = self.plan_cache_domain_info_schema();
-        let catalog = domain.lock().ok()?;
+        let catalog = self.plan_cache_catalog().ok()?;
         parameterize_dml(
             stmt,
             &catalog,

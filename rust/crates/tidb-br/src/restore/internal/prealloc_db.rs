@@ -184,7 +184,12 @@ impl DB {
             );
             return Ok(());
         }
-        if table_info.is_some() {
+        // ALTER DATABASE READ ONLY and charset or collation changes may omit the
+        // database name, so they are replayed in the recorded schema too.
+        if table_info.is_some()
+            || ddl_job.type_ == ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
+            || ddl_job.type_ == ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
+        {
             let switch_db_sql = format!("use {};", enclose_name(&ddl_job.schema_name.to_string()));
             if let Err(err) = se.execute(ctx, &switch_db_sql) {
                 tidb_log::error(

@@ -9,7 +9,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
 };
 use std::time::{Duration, Instant};
 
@@ -176,7 +176,7 @@ struct ManagedPipelinedState {
     flush: Option<ManagedFlushFunction>,
     remote_batch_get: Option<ManagedRemoteBatchGetFunction>,
     flushing: Option<Arc<MemDb>>,
-    completion: Option<Mutex<mpsc::Receiver<ManagedPipelinedFlushOutcome>>>,
+    completion: Option<tokio::sync::oneshot::Receiver<ManagedPipelinedFlushOutcome>>,
     is_flushing: Arc<AtomicBool>,
     generation: u64,
     accumulated_len: usize,
@@ -850,21 +850,17 @@ impl MemDb {
         self.art.select_value_history(key, predicate)
     }
 
-    /// Waits for the generation in flight, if any: `Ok(None)` when none
-    /// was, else its flush result. The caller notifies the memory change
-    /// once the pipelined lock is dropped.
-    fn wait_for_managed_flush_in(
-        state: &mut ManagedPipelinedState,
-    ) -> Result<Option<Result<(), PipelinedError>>, PipelinedError> {
-        let Some(completion) = state.completion.take() else {
-            return Ok(None);
+    /// Go `PipelinedMemDB.FlushWait`: waits for the generation in flight, if
+    /// any, and answers its result. The wait parks the goroutine without the
+    /// pipelined lock: the flush may need work queued on this worker.
+    fn wait_for_managed_flush(&self) -> Result<(), PipelinedError> {
+        let Some(completion) = self.pipelined().and_then(|mut state| state.completion.take()) else {
+            return Ok(());
         };
         let started = Instant::now();
-        let outcome = completion
-            .into_inner()
-            .map_err(|_| PipelinedError::message("pipelined flush completion lock poisoned"))?
-            .recv()
+        let outcome = crate::go::block_on(completion)
             .map_err(|_| PipelinedError::message("pipelined flush worker disconnected"))?;
+        let mut state = self.pipelined().expect("managed pipelined state remains installed");
         state.flush_wait_duration += started.elapsed();
         state.apply_metadata(outcome.metadata);
         let elapsed_ms = outcome.flush_duration.as_secs_f64() * 1_000.0;
@@ -887,17 +883,7 @@ impl MemDb {
             result => result,
         };
         state.flushing = None;
-        Ok(Some(result))
-    }
-
-    fn wait_for_managed_flush(&self) -> Result<(), PipelinedError> {
-        let waited = match self.pipelined() {
-            Some(mut state) => Self::wait_for_managed_flush_in(&mut state)?,
-            None => None,
-        };
-        let Some(result) = waited else {
-            return Ok(());
-        };
+        drop(state);
         self.notify_managed_memory_change();
         result
     }
@@ -929,14 +915,11 @@ impl MemDb {
             {
                 return Ok(false);
             }
-            if let Some(result) = Self::wait_for_managed_flush_in(&mut state)? {
-                drop(state);
-                self.notify_managed_memory_change();
-                result?;
-                state = self
-                    .pipelined()
-                    .expect("managed pipelined state remains installed");
-            }
+            drop(state);
+            self.wait_for_managed_flush()?;
+            state = self
+                .pipelined()
+                .expect("managed pipelined state remains installed");
         }
 
         let ratio = state.write_throttle_ratio;
@@ -969,7 +952,7 @@ impl MemDb {
         let is_flushing = state.is_flushing.clone();
         state.flushing = Some(old.clone());
         is_flushing.store(true, Ordering::Release);
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             if let Some(duration) = throttle_sleep {
                 std::thread::sleep(duration);
@@ -979,7 +962,7 @@ impl MemDb {
             is_flushing.store(false, Ordering::Release);
             let _ = sender.send(outcome);
         });
-        state.completion = Some(Mutex::new(receiver));
+        state.completion = Some(receiver);
         drop(state);
         self.notify_managed_memory_change();
         Ok(true)
@@ -1828,7 +1811,7 @@ impl From<PipelinedError> for crate::Error {
 pub struct PipelinedMemDb {
     mem: MemDb,
     flushing: Option<Arc<MemDb>>,
-    completion: Option<mpsc::Receiver<Result<(), PipelinedError>>>,
+    completion: Option<tokio::sync::oneshot::Receiver<Result<(), PipelinedError>>>,
     flush: FlushFunction,
     remote_batch_get: RemoteBatchGetter,
     accumulated_len: usize,
@@ -2159,8 +2142,7 @@ impl PipelinedMemDb {
             return Ok(());
         };
         let start = Instant::now();
-        let result = completion
-            .recv()
+        let result = crate::go::block_on(completion)
             .map_err(|_| PipelinedError::message("pipelined flush worker disconnected"))?;
         self.flush_wait_duration += start.elapsed();
         let result = match result {
@@ -2217,7 +2199,7 @@ impl PipelinedMemDb {
         let flush_len = old.len();
         let flush_size = old.size();
         is_flushing.store(true, Ordering::Release);
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let _ = crate::util::eval_failpoint("beforePipelinedFlush", |_| ());
             let started = Instant::now();
@@ -3224,11 +3206,42 @@ mod tests {
         .is_err());
     }
 
+    /// Go `PipelinedMemDB.FlushWait` waits on its channel alone: other work on
+    /// the buffer, the flush's own included, goes on meanwhile.
+    #[test]
+    fn a_flush_wait_leaves_the_buffer_usable() {
+        let db = Arc::new(MemDb::new());
+        let (read, was_read) = std::sync::mpsc::sync_channel::<()>(1);
+        let was_read = Mutex::new(was_read);
+        db.configure_managed_pipelined_flush(move |generation, _, _| ManagedPipelinedFlushOutcome {
+            metadata: ManagedPipelinedFlushMetadata { generation, ..Default::default() },
+            result: was_read
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| PipelinedError::message("nothing read the buffer during the wait")),
+            flush_duration: Duration::from_millis(1),
+        });
+        db.set(b"k", b"v").unwrap();
+        assert!(db.flush(true).unwrap());
+        let reader = std::thread::spawn({
+            let db = Arc::clone(&db);
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let value = db.get_entry(b"k", &[]).map(|entry| entry.value);
+                read.send(()).unwrap();
+                value
+            }
+        });
+        db.flush_wait().unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), b"v");
+    }
+
     #[test]
     fn pipelined_flush_skip_wait_and_worker_error_match_source_scheduling() {
         let remote: RemoteBatchGetter = Arc::new(|_| Ok(BTreeMap::new()));
-        let (started_sender, started_receiver) = mpsc::sync_channel(1);
-        let (release_sender, release_receiver) = mpsc::sync_channel(1);
+        let (started_sender, started_receiver) = std::sync::mpsc::sync_channel(1);
+        let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(1);
         let release_receiver = Arc::new(std::sync::Mutex::new(release_receiver));
         let flush: FlushFunction = Arc::new(move |_, _| {
             started_sender.send(()).unwrap();

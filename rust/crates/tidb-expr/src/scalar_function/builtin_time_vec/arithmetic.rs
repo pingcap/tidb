@@ -3,7 +3,7 @@
 use super::{vec_eval, ScalarFunction};
 use crate::{time_fn::time_diff, Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{types_errors, EvalType, MySqlDuration, Time, TimeType};
+use tidb_datatype::{types_errors, EvalType, MySqlDuration, SessionTimeZone, Time, TimeType};
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(super) fn eval(
@@ -25,12 +25,7 @@ pub(super) fn eval(
             vec_eval::eval_into(left, EvalType::Duration, ctx, input, result)?;
             let right = vec_eval::read_argument(right, EvalType::Duration, ctx, input)?;
             update_left(result, right, |a, b| {
-                let nanos = if subtract {
-                    time_diff::subtract_duration(a, b)?
-                } else {
-                    a.checked_add(b).ok_or_else(|| time_diff::duration_overflow(a, b))?
-                };
-                Ok(Some(nanos.to_ne_bytes()))
+                Ok(Some(shift_duration(a, b, subtract)?.to_ne_bytes()))
             })
         }
         DurationDurationTimeDiff => vec_eval::with_argument_pair(
@@ -123,6 +118,16 @@ fn update_left(
     })
 }
 
+/// Go `Duration.Add` / `Duration.Sub` of the nanoseconds.
+#[inline]
+pub(super) fn shift_duration(a: i64, b: i64, subtract: bool) -> Result<i64, EvalError> {
+    if subtract {
+        time_diff::subtract_duration(a, b)
+    } else {
+        a.checked_add(b).ok_or_else(|| time_diff::duration_overflow(a, b))
+    }
+}
+
 pub(super) fn add_to_datetime(
     time: Time,
     duration: MySqlDuration,
@@ -142,21 +147,30 @@ pub(super) fn shift_datetime(
     // Calendar arithmetic produced normalized fields. Go rejects
     // results past year 9999 and also validates TIMESTAMP instants.
     if time.core_time().year() > 9999 {
-        return Err(wrong_time(time));
+        return Err(EvalError::Conversion(check_error(time, &ctx.time_zone())));
     }
-    if time.kind() == TimeType::Timestamp && time.validate(false, false, &ctx.time_zone()).is_err()
-    {
-        return Err(wrong_time(time));
+    if time.kind() == TimeType::Timestamp {
+        let zone = ctx.time_zone();
+        if time.validate(false, false, &zone).is_err() {
+            return Err(EvalError::Conversion(check_error(time, &zone)));
+        }
     }
     Ok(time)
 }
 
+/// The error of Go `Time.Check`: a TIMESTAMP inside a daylight-saving gap has
+/// its own.
 #[cold]
-fn wrong_time(time: Time) -> EvalError {
-    EvalError::Conversion(
-        types_errors::ERR_WRONG_VALUE
-            .generate(format!("Incorrect time value: '{}'", time.core_time(),)),
-    )
+pub(super) fn check_error(time: Time, zone: &SessionTimeZone) -> tidb_terror::TerrorError {
+    let core = time.core_time();
+    if time.kind() == TimeType::Timestamp
+        && core.to_datetime(zone).is_err()
+        && core.adjusted_datetime(zone).is_ok()
+    {
+        return types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
+            .fast_gen_by_args(&[core.to_string().into(), zone.dag_zone().0.into()]);
+    }
+    types_errors::ERR_WRONG_VALUE.generate(tidb_datatype::types_errors::wrong_value_text("time", &core))
 }
 
 #[cfg(test)]

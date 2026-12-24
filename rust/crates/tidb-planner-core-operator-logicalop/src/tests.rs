@@ -423,7 +423,7 @@ fn a_childless_outer_join_panics_when_extracting_fd_like_go() {
     )));
     // Go `ExtractFDForOuterJoin` reads `p.Children()[0]` and `[1]`.
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd() })).is_err()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd(&tidb_exprctx::NoColumns) })).is_err()
     );
 }
 
@@ -434,7 +434,7 @@ fn a_single_child_inner_join_panics_when_extracting_fd_like_go() {
     let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
     // Go `ExtractFDForInnerJoin` reads `child[1]` before `child[0]`.
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd() })).is_err()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd(&tidb_exprctx::NoColumns) })).is_err()
     );
     join.dismantle();
 }
@@ -446,7 +446,7 @@ fn a_default_join_type_answers_an_empty_fdset_without_touching_children_like_go(
         LogicalJoinType::LeftOuterSemi,
     )));
     // Go's switch default returns the empty set before any child access.
-    let fd = join.extract_fd();
+    let fd = join.extract_fd(&tidb_exprctx::NoColumns);
     assert!(fd.not_null_cols.is_empty());
     assert!(fd.group_by_cols.is_empty());
 }
@@ -459,7 +459,7 @@ fn a_childless_apply_panics_when_extracting_fd_like_go() {
     )));
     // Go indexes `la.Children()[1]` before its join-type switch.
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { apply.extract_fd() })).is_err()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { apply.extract_fd(&tidb_exprctx::NoColumns) })).is_err()
     );
 }
 
@@ -471,7 +471,7 @@ fn a_childless_selection_panics_when_extracting_fd_like_go() {
     )));
     // Go indexes `p.Children()[0]` before the `*LogicalJoin` assertion.
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { selection.extract_fd() }))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { selection.extract_fd(&tidb_exprctx::NoColumns) }))
             .is_err()
     );
 }

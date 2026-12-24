@@ -819,7 +819,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             for (name, new_name) in names.iter_mut().zip(&col_name_list) {
                 name.names.column = IdentifierMetadata::new(new_name);
-                name.names.original_column = IdentifierMetadata::new(new_name);
+                if name.names.original_column.original.is_empty() {
+                    name.names.original_column = IdentifierMetadata::new(new_name);
+                }
             }
         }
         set_own_output_names(plan, names);

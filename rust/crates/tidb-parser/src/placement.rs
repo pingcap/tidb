@@ -116,6 +116,11 @@ impl<'sql> Parser<'sql> {
                 self.advance();
             }
         }
+        // Go `parser.y`'s `PlacementOptionList` holds at least one option: an
+        // ALTER with none would erase every setting of the policy.
+        if options.is_empty() {
+            return Err(self.err_here("expected a placement option"));
+        }
         Ok(options)
     }
 

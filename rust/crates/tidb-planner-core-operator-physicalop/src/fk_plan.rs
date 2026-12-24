@@ -64,7 +64,7 @@ pub trait ForeignKeyCatalog {
 }
 
 /// What a DML statement asks of the trigger builder for one affected table.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FkPlanSpec {
     /// The affected table's database (Go `tnW.DBInfo.Name.L`).
     pub database: String,
@@ -113,16 +113,7 @@ pub fn build_fk_triggers(
     // included (the caller's `Update.OrderedList` / `Insert.OnDuplicate`).
     let own_table = catalog.table(&spec.database, &spec.table);
     let mut nodes = Vec::new();
-    let parent_change = match operator {
-        "Delete" => Some((true, &[][..])),
-        "Update" if !spec.updated_cols.is_empty() => Some((false, spec.updated_cols.as_slice())),
-        "Insert" if !spec.on_duplicate_cols.is_empty() => {
-            Some((false, spec.on_duplicate_cols.as_slice()))
-        }
-        "Insert" if spec.replace => Some((true, &[][..])),
-        _ => None,
-    };
-    if let Some((on_delete, updated)) = parent_change {
+    if let Some((on_delete, updated)) = parent_change(operator, spec) {
         for (child_db, child_table, fk) in catalog.referring(&spec.database, &spec.table) {
             let fk = fk.read();
             if !on_delete && !touches(updated, &fk.ref_cols.snapshot()) {
@@ -139,11 +130,7 @@ pub fn build_fk_triggers(
                     ));
                 }
             }
-            let action = ReferOptionType::from(if on_delete {
-                fk.on_delete
-            } else {
-                fk.on_update
-            });
+            let action = parent_action(&fk, on_delete);
             let kind = match action {
                 ReferOptionType::Cascade | ReferOptionType::SetNull => FkTriggerKind::Cascade {
                     on_delete,
@@ -208,8 +195,34 @@ pub fn build_fk_triggers(
     Ok(nodes)
 }
 
+/// What a write does to its table's rows as a foreign key's parent: whether
+/// it deletes them, and otherwise the columns it updates.
+#[must_use]
+pub fn parent_change<'a>(operator: &str, spec: &'a FkPlanSpec) -> Option<(bool, &'a [String])> {
+    match operator {
+        "Delete" => Some((true, &[][..])),
+        "Update" if !spec.updated_cols.is_empty() => Some((false, spec.updated_cols.as_slice())),
+        "Insert" if !spec.on_duplicate_cols.is_empty() => {
+            Some((false, spec.on_duplicate_cols.as_slice()))
+        }
+        "Insert" if spec.replace => Some((true, &[][..])),
+        _ => None,
+    }
+}
+
+/// Go `buildOnDeleteOrUpdateFKTrigger`'s `fkReferOption`: a foreign key that
+/// is not public yet restricts its parent, whatever its action.
+#[must_use]
+pub fn parent_action(fk: &FKInfo, on_delete: bool) -> ReferOptionType {
+    if fk.state != tidb_model::SchemaState::PUBLIC {
+        return ReferOptionType::Restrict;
+    }
+    ReferOptionType::from(if on_delete { fk.on_delete } else { fk.on_update })
+}
+
 /// Go `isMapContainAnyCols`.
-fn touches(updated: &[String], columns: &[CiString]) -> bool {
+#[must_use]
+pub fn touches(updated: &[String], columns: &[CiString]) -> bool {
     columns
         .iter()
         .any(|column| updated.iter().any(|name| name.go_lower_eq(column.lowercase())))
@@ -362,6 +375,7 @@ mod tests {
         tables: BTreeMap<(String, String), GoShared<TableInfo>>,
         indexed: Vec<(String, String)>,
         action: ReferOptionType,
+        state: tidb_model::SchemaState,
     }
 
     /// Go `model.TableInfo` with public `columns` and `foreign_keys`.
@@ -418,6 +432,7 @@ mod tests {
                 .map(|name| ("test".to_owned(), (*name).to_owned()))
                 .collect(),
             action,
+            state: tidb_model::SchemaState::PUBLIC,
         }
     }
 
@@ -430,7 +445,9 @@ mod tests {
 
         fn referring(&self, database: &str, table: &str) -> Vec<(String, String, GoShared<FKInfo>)> {
             if (database, table) == ("test", "parent") {
-                vec![("test".to_owned(), "child".to_owned(), fk(self.action))]
+                let fk = fk(self.action);
+                fk.write().state = self.state;
+                vec![("test".to_owned(), "child".to_owned(), fk)]
             } else {
                 Vec::new()
             }
@@ -537,6 +554,23 @@ mod tests {
                 1,
                 "{state:?}"
             );
+        }
+    }
+
+    /// Go `buildOnDeleteOrUpdateFKTrigger`: "if fk.State != StatePublic", the
+    /// parent's write is restricted, not cascaded.
+    #[test]
+    fn a_foreign_key_that_is_not_public_restricts_its_parent() {
+        let ids = PlanIdAllocator::new();
+        let mut catalog = fake(ReferOptionType::Cascade, &["child", "parent"]);
+        catalog.state = tidb_model::SchemaState::WRITE_ONLY;
+        let mut update = spec("parent");
+        update.updated_cols = vec!["id".to_owned()];
+        for (operator, spec) in [("Delete", spec("parent")), ("Update", update)] {
+            let triggers = build_fk_triggers(&catalog, true, operator, &spec, &ids).unwrap();
+            assert_eq!(triggers.len(), 1, "{operator}");
+            assert_eq!(triggers[0].kind, FkTriggerKind::ParentCheck, "{operator}");
+            assert_eq!(triggers[0].info, "foreign_key:fk_child, check_not_exist", "{operator}");
         }
     }
 

@@ -188,11 +188,11 @@ pub(crate) fn eval_numeric_cast_with_type(
                 let (decimal, error) = MyDecimal::from_string(text.as_bytes());
                 let error = error.map(|error| match error {
                     DecimalError::Truncated => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                        .generate(format!("Truncated incorrect DECIMAL value: '{text}'")),
+                        .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text)),
                     DecimalError::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
                     DecimalError::BadNumber => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
                     DecimalError::TruncatedWrongValue => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                        .generate(format!("Truncated incorrect DECIMAL value: '{text}'")),
+                        .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text)),
                 });
                 handle(error)?;
                 Decimal::from_my_decimal(&decimal)
@@ -210,11 +210,8 @@ pub(crate) fn eval_numeric_cast_with_type(
                         }
                         crate::ErrorLevel::Warn => ctx.append_go_warning(
                             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                            &format!(
-                                "Truncated incorrect DECIMAL value: '{}'",
-                                arg.and_then(|arg| crate::scalar_function::string_with_ctx(arg, ctx))
-                                    .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(value))
-                                )),
+                            &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", arg.and_then(|arg| crate::scalar_function::string_with_ctx(arg, ctx))
+                                    .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(value)))),
                                 crate::ErrorLevel::Ignore => {}
                                 },
                                 Some(_) => {
@@ -259,10 +256,7 @@ pub(crate) fn eval_numeric_cast_with_type(
                                 .map_err(|_| EvalError::Unsupported("real cast source"))?;
                                 if converted.event.is_some() {
                                 handle(Some(tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(
-                                format!(
-                                "Truncated incorrect FLOAT value: '{}'",
-                                datum_sql_string(&value)?
-                                ),
+                                tidb_datatype::types_errors::truncated_wrong_value_text("FLOAT", datum_sql_string(&value)?),
                                 )))?;
                                 }
                                 // Go `builtinCastRealAsRealSig`.
@@ -358,7 +352,7 @@ pub(crate) fn eval_numeric_cast_with_type(
                                 crate::ErrorLevel::Error => return Err(EvalError::Conversion(error)),
                                 crate::ErrorLevel::Warn => ctx.append_go_warning(
                                     &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                                    &format!("Truncated incorrect DECIMAL value: '{value}'"),
+                                    &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &value),
                                 ),
                                 crate::ErrorLevel::Ignore => {}
                                 }
@@ -812,7 +806,7 @@ pub(crate) fn cast_to_duration_in(
     fsp: i64,
     vectorized: bool,
 ) -> Result<Datum, EvalError> {
-    let input = v.sql_string().unwrap_or_else(|_| "<binary>".to_owned());
+    let input = String::from_utf8_lossy(&datum_binary_bytes(v)?).into_owned();
     let target = FieldType::new(FieldTypeCode::Duration).with_decimal(fsp);
     let source_eval_type = source.map(FieldType::eval_type);
 
@@ -848,18 +842,11 @@ pub(crate) fn cast_to_duration_in(
                     Ok(parsed) => parsed.value,
                     Err(_) => tidb_datatype::MySqlDuration::from_raw_parts(0, 0),
                 };
-                crate::expression_errors::handle_truncate(ctx, &format!(
-                    "Truncated incorrect time value: '{}'",
-                    tidb_datatype::warning_subject_byte_cap(&text)
-                ))?;
+                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", &text))?;
                 return Ok(Datum::Duration(value));
             }
             _ => {
-                crate::expression_errors::handle_truncate(ctx, &format!(
-                    "Truncated incorrect {} value: '{}'",
-                    if vectorized { "time" } else { "TIME" },
-                    tidb_datatype::warning_subject_byte_cap(&input)
-                ))?;
+                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text(if vectorized { "time" } else { "TIME" }, &input))?;
                 return Ok(Datum::Null);
             }
         }
@@ -908,20 +895,14 @@ pub(crate) fn cast_to_duration_in(
     match converted {
         Ok((value, None | Some(ScalarConversionEvent::RoundedToScale))) => Ok(value),
         Ok((value, Some(_))) => {
-            crate::expression_errors::handle_truncate(ctx, &format!(
-                "Truncated incorrect time value: '{}'",
-                tidb_datatype::warning_subject_byte_cap(&input)
-            ))?;
+            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", &input))?;
             Ok(if numeric { Datum::Null } else { value })
         }
         Err(DatumValueError::Unsupported(_, _)) => {
             Err(EvalError::Unsupported("CAST AS TIME source datum"))
         }
         Err(_) => {
-            crate::expression_errors::handle_truncate(ctx, &format!(
-                "Truncated incorrect time value: '{}'",
-                tidb_datatype::warning_subject_byte_cap(&input)
-            ))?;
+            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", &input))?;
             Ok(Datum::Null)
         }
     }
@@ -987,6 +968,18 @@ fn year_zero_string(value: &Datum, source: Option<&tidb_datatype::FieldType>) ->
     matches!(value, Datum::Int(0) | Datum::UInt(0)).then(|| "0000".to_owned())
 }
 
+/// A string value as the text Go's numeric and temporal parsers scan. Go scans
+/// the bytes; the parsers here take `str`, and no byte that is invalid UTF-8 is
+/// part of a number or a time, so decoding it as U+FFFD stops them where Go
+/// stops.
+fn string_text(value: &Datum) -> Option<std::borrow::Cow<'_, str>> {
+    match value {
+        Datum::String(value) => Some(String::from_utf8_lossy(value.bytes())),
+        Datum::Bytes(value) => Some(String::from_utf8_lossy(value)),
+        _ => None,
+    }
+}
+
 /// Returns the byte payload used by Go's `builtinCast*AsStringSig` binary
 /// target.  String/bytes datums already carry the source bytes; only numeric
 /// values need SQL stringification first.
@@ -995,6 +988,9 @@ fn datum_binary_bytes(value: &Datum) -> Result<Vec<u8>, EvalError> {
         Datum::String(value) => Ok(value.bytes().to_vec()),
         Datum::Bytes(value) => Ok(value.clone()),
         Datum::BinaryLiteral(value) | Datum::Bit(value) => Ok(value.as_bytes().to_vec()),
+        // Go `builtinCastDecimalAsStringSig`: `MyDecimal.ToString`, every
+        // stored fraction digit.
+        Datum::Decimal(value) => Ok(value.storage_string().into_bytes()),
         _ => Ok(datum_sql_string(value)?.into_bytes()),
     }
 }
@@ -1052,8 +1048,9 @@ pub(crate) fn to_i64_signed_in(v: &Datum, zone: &tidb_datatype::SessionTimeZone)
         Datum::UInt(i) => *i as i64,
         Datum::Decimal(d) => d.round_to_i64_saturating(),
         Datum::Real(f) => f.round_ties_even() as i64,
-        Datum::String(s) => s.as_utf8().map(str_int_prefix).unwrap_or(0),
-        Datum::Bytes(s) => std::str::from_utf8(s).map(str_int_prefix).unwrap_or(0),
+        Datum::String(_) | Datum::Bytes(_) => {
+            str_int_prefix(&string_text(v).expect("a string value"))
+        }
         Datum::Null | Datum::MinNotNull | Datum::MaxValue => unreachable!("guarded by caller"),
         other => other.to_i64_in(zone).map_or(0, |converted| converted.value),
     }
@@ -1150,7 +1147,7 @@ fn to_u64_unsigned(v: &Datum, ctx: &dyn crate::Columns) -> u64 {
             if d.round_to_i64_saturating() < 0 {
                 ctx.append_go_warning(
                     &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                    &format!("Truncated incorrect DECIMAL value: '{d}'"),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &d),
                 );
             }
             d.round_to_u64_saturating()
@@ -1306,19 +1303,13 @@ fn report_signed_overflow(v: &Datum, ctx: &dyn crate::Columns) {
         }
         Datum::Decimal(value) if value.round_to_i64().is_none() => ctx.append_go_warning(
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-            &format!("Truncated incorrect DECIMAL value: '{value}'"),
+            &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &value),
         ),
-        Datum::String(value) => {
-            if let Ok(text) = value.as_utf8() {
-                report_positive_string_signed_complement(text, ctx);
+        _ => {
+            if let Some(text) = string_text(v) {
+                report_positive_string_signed_complement(&text, ctx);
             }
         }
-        Datum::Bytes(value) => {
-            if let Ok(text) = std::str::from_utf8(value) {
-                report_positive_string_signed_complement(text, ctx);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1351,10 +1342,7 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
     // document without an integer prefix warns exactly like a string one
     // (captured: CAST(a AS UNSIGNED) over the object document warns
     // `Truncated incorrect INTEGER value: '{...}'`).
-    let json_text;
     let text = match v {
-        Datum::String(value) => value.as_utf8().ok(),
-        Datum::Bytes(value) => std::str::from_utf8(value).ok(),
         // Only the STRUCTURED documents (object/array) re-read through the
         // string scanner: go converts a JSON boolean/number directly (the
         // `false` document casts to 0 silently -- captured g-json2), so
@@ -1365,12 +1353,11 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
                 tidb_datatype::JSON_TYPE_CODE_OBJECT | tidb_datatype::JSON_TYPE_CODE_ARRAY
             ) =>
         {
-            json_text = value.to_string();
-            Some(json_text.as_str())
+            Some(std::borrow::Cow::Owned(value.to_string()))
         }
-        _ => None,
+        _ => string_text(v),
     };
-    match text {
+    match text.as_deref() {
         // Go `StrToInt`/`StrToUint` report an out-of-range operand as
         // `ErrOverflow` (1690) naming the integer type, not as a truncation;
         // a read statement downgrades it to the same warning, while a strict
@@ -1392,10 +1379,7 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
         Some(text)
             if !int_prefix_consumed_all(text) || signed_string_integer_parse_overflows(text) =>
         {
-            crate::expression_errors::handle_truncate(ctx, &format!(
-                "Truncated incorrect INTEGER value: '{}'",
-                tidb_datatype::warning_subject_byte_cap(text.trim())
-            ))
+            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", text.trim()))
         }
         _ => Ok(()),
     }
@@ -1407,12 +1391,7 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
 /// succeeds. A malformed or out-of-range prefix therefore keeps the normal
 /// truncation/overflow warning and does not add a second 8031 event.
 fn report_negative_string_unsigned(v: &Datum, ctx: &dyn crate::Columns) {
-    let text = match v {
-        Datum::String(value) => value.as_utf8().ok(),
-        Datum::Bytes(value) => std::str::from_utf8(value).ok(),
-        _ => None,
-    };
-    let Some(text) = text else {
+    let Some(text) = string_text(v) else {
         return;
     };
     let trimmed = text.trim();
@@ -1547,7 +1526,7 @@ fn exponent_prefix(s: &str) -> i32 {
 /// silently (`getValidFloatPrefix`'s early return), matching the explicit
 /// `CAST` this arm implements.
 #[inline(never)]
-fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Result<f64, EvalError> {
+pub(crate) fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Result<f64, EvalError> {
     if matches!(v, Datum::Json(_)) {
         let warnings = crate::constant::ConversionWarnings(ctx);
         let zone = ctx.time_zone();
@@ -1567,21 +1546,12 @@ fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Result<f64, Eval
             _ => Err(EvalError::Unsupported("JSON real conversion result")),
         };
     }
-    let (text, type_word) = match v {
-        Datum::String(value) => (
-            String::from_utf8_lossy(value.bytes()).into_owned(),
-            "DOUBLE",
-        ),
-        Datum::Bytes(value) => (String::from_utf8_lossy(value).into_owned(), "DOUBLE"),
-        _ => return Ok(to_f64_for_cast(v)),
+    let Some(text) = string_text(v) else {
+        return Ok(to_f64_for_cast(v));
     };
     let converted = tidb_datatype::str_to_float(&text, true);
     if converted.event.is_some() {
-        crate::expression_errors::handle_truncate(ctx, &format!(
-            "Truncated incorrect {} value: '{}'",
-            type_word,
-            tidb_datatype::float_warning_input(&text)
-        ))?;
+        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&text)))?;
     }
     Ok(converted.value)
 }
@@ -1592,10 +1562,9 @@ pub(crate) fn to_f64_for_cast(v: &Datum) -> f64 {
         Datum::UInt(i) => *i as f64,
         Datum::Decimal(d) => d.to_f64(),
         Datum::Real(f) => *f,
-        Datum::String(s) => s.as_utf8().map(decimal_prefix).map_or(0.0, |d| d.to_f64()),
-        Datum::Bytes(s) => std::str::from_utf8(s)
-            .map(decimal_prefix)
-            .map_or(0.0, |d| d.to_f64()),
+        Datum::String(_) | Datum::Bytes(_) => {
+            decimal_prefix(&string_text(v).expect("a string value")).to_f64()
+        }
         Datum::Null | Datum::MinNotNull | Datum::MaxValue => unreachable!("guarded by caller"),
         other => other.to_f64().map_or(0.0, |converted| converted.value),
     }
@@ -1736,7 +1705,9 @@ fn cast_to_time_value_in(
                 let duration = value
                     .as_duration()
                     .map_err(|_| EvalError::Unsupported("JSON duration payload"))?;
-                return cast_to_time_value(&Datum::Duration(duration), None, ctx, kind, fsp);
+                // Both of Go's JSON signatures convert at the duration's own
+                // fsp and round.
+                return cast_to_time_value_in(&Datum::Duration(duration), None, ctx, kind, fsp, false);
             }
             JSON_TYPE_CODE_STRING => {
                 json_string = Datum::new_string_datum(
@@ -1752,7 +1723,7 @@ fn cast_to_time_value_in(
                     tidb_datatype::TimeType::DateTime => "datetime",
                     tidb_datatype::TimeType::Timestamp => "timestamp",
                 };
-                crate::expression_errors::handle_truncate(ctx, &format!("Truncated incorrect {label} value: '{value}'"))?;
+                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text(&label, &value))?;
                 return Ok(None);
             }
         }
@@ -1770,7 +1741,7 @@ fn cast_to_time_value_in(
         ) {
             Ok(value) => value,
             Err(_) => {
-                crate::expression_errors::handle_truncate(ctx, &format!("Incorrect time value: '{:?}'", value.core_time()))?;
+                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::wrong_value_text("time", format_args!("{:?}", value.core_time())))?;
                 return Ok(None);
             }
         };
@@ -1843,6 +1814,16 @@ fn cast_to_time_value_in(
         let Some(stamp) = chrono::DateTime::from_timestamp(utc_secs, nanos) else {
             return Ok(None);
         };
+        // Go `builtinCastDurationAsTimeSig.vecEvalTime` gives the duration the
+        // target's fsp BEFORE the conversion, so `RoundFrac` has nothing to do
+        // and the digits past it stay in the value, unprinted; `evalTime`
+        // converts at the duration's own fsp and rounds.
+        let duration = match fsp {
+            Some(fsp) if vectorized => {
+                tidb_datatype::MySqlDuration::from_raw_parts(duration.nanoseconds(), fsp)
+            }
+            _ => *duration,
+        };
         return Ok(duration
             .convert_to_time(
                 stamp.with_timezone(&zone),
@@ -1888,39 +1869,45 @@ fn cast_to_time_value_in(
             handle_invalid_time_error(
                 ctx,
                 tidb_errno::errcode::ErrIncorrectDatetimeValue,
-                &format!("Incorrect datetime value: '{s}'"),
+                &tidb_datatype::types_errors::wrong_value_text("datetime", &s),
             )?;
             return Ok(None);
         }
         Err(_) => {
-            // go routes each source TYPE to its own parser and its own warning:
-            // the STRING sources warn `Incorrect datetime value: '<text>'`; the
-            // numeric sources parse the INT64/FLOAT reinterpretations and warn
-            // `Incorrect time value: '<int64>'` (a u64 overflow reads -1).
-            if matches!(v, Datum::String(_) | Datum::Bytes(_)) {
-                invalid_time_warning(ctx, &s, fsp.unwrap_or(0))?;
-            } else if matches!(v, Datum::Decimal(_) | Datum::Real(_) | Datum::Float32(_)) {
-                // The DECIMAL/REAL sources read the value through
-                // `ParseTimeFromFloatString` -- the same wall-clock TEXT parser
-                // the string sources use -- so a failure names the value with
-                // the DATETIME word and the full decimal text (`cast(2.5 as
-                // datetime)` warns `Incorrect datetime value: '2.5'`, not a
-                // truncated integer).
-                invalid_time_warning(ctx, &s, fsp.unwrap_or(0))?;
+            // Go routes each source TYPE to its own parser: STRING, DECIMAL and
+            // REAL read the text (`ParseTime`, `ParseTimeFromFloatString`),
+            // the integers their value (a u64 overflow reads -1).
+            let is_float = matches!(v, Datum::Decimal(_) | Datum::Real(_) | Datum::Float32(_));
+            if is_float || matches!(v, Datum::String(_) | Datum::Bytes(_)) {
+                let message = tidb_datatype::parse_time_error_text(
+                    &s,
+                    kind,
+                    fsp.unwrap_or(0),
+                    is_float,
+                    ctx.type_flags(),
+                    &ctx.time_zone(),
+                );
+                handle_invalid_time_error(ctx, tidb_errno::errcode::ErrTruncatedWrongValue, &message)?;
             } else {
                 // go ParseTimeFromNum consumes the number's INT64 WRAP: a u64
                 // overflow wraps to -1 (not the saturating i64::MAX).
                 let signed = match v {
-                    Datum::UInt(n) => format!("{}", *n as i64),
-                    _ => v
-                        .to_i64()
-                        .map(|converted| format!("{}", converted.value))
-                        .unwrap_or_else(|_| s.clone()),
+                    Datum::UInt(n) => Ok(*n as i64),
+                    _ => v.to_i64().map(|converted| converted.value),
+                };
+                let message = match signed {
+                    Ok(signed) => tidb_datatype::parse_time_num_error_text(
+                        signed,
+                        kind,
+                        ctx.type_flags(),
+                        &ctx.time_zone(),
+                    ),
+                    Err(_) => tidb_datatype::types_errors::wrong_value_text("time", &s),
                 };
                 handle_invalid_time_error(
                     ctx,
                     tidb_errno::errcode::ErrTruncatedWrongValue,
-                    &format!("Incorrect time value: '{signed}'"),
+                    &message,
                 )?;
             }
             return Ok(None);
@@ -1929,10 +1916,7 @@ fn cast_to_time_value_in(
     if truncated {
         ctx.append_go_warning(
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-            &format!(
-                "Truncated incorrect datetime value: '{}'",
-                tidb_datatype::warning_subject_byte_cap(&s)
-            ),
+            &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &s),
         );
     }
     if dst_adjusted {
@@ -1957,7 +1941,7 @@ fn cast_to_time_value_in(
     {
         // Only the string signature performs this SQL-mode check, using
         // the parsed target's own type and precision in its diagnostic.
-        crate::expression_errors::handle_truncate(ctx, &format!("Incorrect datetime value: '{time}'"))?;
+        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))?;
         return Ok(None);
     }
     Ok(Some(truncate_clock_for_date(time, kind)))
@@ -2309,7 +2293,7 @@ fn parse_time_by_source(
         // (`cast(151113102019.1234567 as datetime(6))` is `.123457`), unlike
         // the write path's `ParseTimeFromDecimal`, which truncates.
         Datum::Decimal(value) => {
-            let text = value.to_string();
+            let text = value.storage_string();
             if text.starts_with("0.0") {
                 // MySQL compatibility: 0.0 is the zero time, not NULL.
                 let mut zero = tidb_datatype::Time::new(
@@ -2426,87 +2410,6 @@ pub(crate) fn handle_invalid_time_error(
         }
         crate::ErrorLevel::Error => Err(EvalError::TruncatedWrongValue(message.to_owned())),
     }
-}
-
-fn invalid_time_warning(ctx: &dyn crate::Columns, input: &str, fsp: i64) -> Result<(), EvalError> {
-    // go splits the failure classes by SHAPE (oracle-captured):
-    //  * the ZERO date renders through the parsed value with its fsp
-    //    (`'0000-00-00 00:00:00.000000'` for fsp 6 -- g-fsp);
-    //  * a part that is not an integer never reaches here: the parser's
-    //    `TimeError::Syntax` is the caller's 8034 (`CAST('2020-01-01x' AS
-    //    DATE)`);
-    //  * a calendar-INVALID date shape renders through its parsed parts
-    //    without zero padding under the truncation class 1292
-    //    (`'2020-2-30'` -- m4);
-    //  * everything else is 1292 with the raw text (`'abc'` -- m1).
-    let trimmed = input.trim();
-    let head: Vec<&str> = trimmed.splitn(3, '-').collect();
-    if head.len() == 3
-        && !head[0].is_empty()
-        && !head[1].is_empty()
-        && head[0].bytes().all(|b| b.is_ascii_digit())
-        && head[1].bytes().all(|b| b.is_ascii_digit())
-    {
-        let digits = |part: &str| -> i64 {
-            part.bytes()
-                .take_while(|byte| byte.is_ascii_digit())
-                .fold(0i64, |acc, byte| acc * 10 + i64::from(byte - b'0'))
-        };
-        let (year, month) = (digits(head[0]), digits(head[1]));
-        let day_digits = head[2]
-            .bytes()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        let day = digits(&head[2][..day_digits]);
-        if year == 0 && month == 0 && day == 0 {
-            let fraction = if fsp > 0 {
-                format!(".{:0width$}", 0, width = fsp as usize)
-            } else {
-                String::new()
-            };
-            return handle_invalid_time_error(
-                ctx,
-                1292,
-                &format!("Incorrect datetime value: '0000-00-00 00:00:00{fraction}'"),
-            );
-        }
-        // Go `checkMonthDay` renders a month past 12 from the parsed parts,
-        // unpadded, like an out-of-range day (`'2024-13-1'`).
-        if month > 12 && head[2].bytes().all(|byte| byte.is_ascii_digit()) {
-            let rendered = crate::time_fn::calendar::go_parse_time_error_value(input, ctx);
-            return handle_invalid_time_error(
-                ctx,
-                1292,
-                &format!("Incorrect datetime value: '{rendered}'"),
-            );
-        }
-        if (1..=12).contains(&month) && (1..=31).contains(&day) {
-            let days_in_month = match month {
-                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-                4 | 6 | 9 | 11 => 30,
-                _ => {
-                    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-                    if leap {
-                        29
-                    } else {
-                        28
-                    }
-                }
-            };
-            if day > days_in_month && head[2].bytes().all(|byte| byte.is_ascii_digit()) {
-                let rendered = crate::time_fn::calendar::go_parse_time_error_value(input, ctx);
-                return handle_invalid_time_error(
-                    ctx,
-                    1292,
-                    &format!("Incorrect datetime value: '{rendered}'"),
-                );
-            }
-        }
-    }
-    // Go `types.ParseTime`'s error: an invalid month or day with a clock
-    // part (`'2020-02-30 10:00:00'`) still names the parsed date.
-    let shown = crate::time_fn::calendar::go_parse_time_error_value(input, ctx);
-    handle_invalid_time_error(ctx, 1292, &format!("Incorrect datetime value: '{shown}'"))
 }
 
 /// `CAST(... AS YEAR)`: the operand's calendar year if it parses as a

@@ -1226,7 +1226,14 @@ fn execute_decodes_every_parameter_family() {
             decode_prepared_statement_execute(&packet, 1, None)
                 .unwrap_or_else(|error| panic!("{name} should decode: {error:?}"))
                 .values,
-            vec![PreparedValue::Temporal(expected.to_owned())],
+            vec![match type_code {
+                0x0a => PreparedValue::Date(expected.to_owned()),
+                0x0b => PreparedValue::Duration {
+                    text: expected.to_owned(),
+                    fsp: if payload[0] == 12 { 6 } else { 0 },
+                },
+                _ => PreparedValue::Datetime(expected.to_owned()),
+            }],
             "{name}"
         );
     }

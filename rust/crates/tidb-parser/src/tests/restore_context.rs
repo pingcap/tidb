@@ -67,10 +67,12 @@ fn string_charset_omission_flags_match_go() {
             base | RestoreFlags::STRING_WITHOUT_DEFAULT_CHARSET,
             "SELECT _utf8'a'",
         ),
+        // Go's parser tests expect `_utf8 x'd0b1'`, which only their
+        // `test_driver` writes; TiDB's own `parser_driver` drops it.
         (
             "select _utf8 X'D0B1'",
             base | RestoreFlags::STRING_WITHOUT_DEFAULT_CHARSET,
-            "SELECT _utf8 x'd0b1'",
+            "SELECT x'd0b1'",
         ),
     ] {
         assert_eq!(

@@ -208,8 +208,9 @@ pub enum NonTransactionalStep {
     /// [`NonTransactionalInput::ShardRows`].
     ShardSelect(String),
     /// One job's DML as a statement of its own (Go `ExecuteStmt`); its
-    /// outcome comes back as [`NonTransactionalInput::JobDone`].
-    Job(String),
+    /// outcome comes back as [`NonTransactionalInput::JobDone`]. The tree is
+    /// what runs: its text does not carry every shard value.
+    Job(String, tidb_ast::Stmt),
     /// The statement's own answer.
     Done(StmtOutput),
 }
@@ -235,9 +236,11 @@ impl Session {
                         )),
                     }),
                 ),
-                Ok(NonTransactionalStep::Job(sql)) => {
-                    NonTransactionalInput::JobDone(self.run_with_columns(&sql).map(|_| ()))
-                }
+                Ok(NonTransactionalStep::Job(sql, stmt)) => NonTransactionalInput::JobDone(
+                    self.reset_context_of_parsed_stmt(&sql, &stmt)
+                        .and_then(|()| self.run_with_columns_parsed(stmt, &sql))
+                        .map(|_| ()),
+                ),
             };
         };
         self.finish_non_transactional_dml(dml);
@@ -886,7 +889,7 @@ impl Session {
                 job.sql = sql;
                 let text = format!("/* job {}/{total} */ {}", job.job_id, job.sql);
                 dml.phase = NonTransactionalPhase::Jobs(run);
-                return Ok(NonTransactionalStep::Job(text));
+                return Ok(NonTransactionalStep::Job(text, dml_stmt(&dml.stmt.dml)));
             }
             run.next += 1;
             if let Some(error) = non_transactional_job_failure(&run, index) {
@@ -1230,7 +1233,7 @@ fn do_one_job(
             ),
         };
         set_where_expr(&mut stmt.dml, condition);
-        Some(restore_dml(&stmt.dml))
+        Some(dml_stmt(&stmt.dml).restore_with_flags(restore_flags()))
     })();
     if restored.is_none() {
         job.err = Some(plain_error(
@@ -1240,9 +1243,21 @@ fn do_one_job(
     restored
 }
 
-/// Go `driver.ValueExpr.Restore` of a job bound typed as the shard column.
-/// `None` is Go's "Not implemented" for the kinds it cannot restore.
+/// Go's `driver.ValueExpr` of a job bound: the shard value itself, typed as
+/// the shard column, and its text.
 fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
+    Some(Expr::Value(tidb_ast::ValueExpr {
+        value: tidb_ast::ParamValue::new(tidb_expr::ValueExprDatum {
+            datum: datum.clone(),
+            field_type: field_type.clone(),
+        }),
+        restored: value_literal(datum, field_type)?.restore_with_flags(restore_flags()),
+    }))
+}
+
+/// The literal Go `driver.ValueExpr.Restore` writes for a job bound. `None`
+/// is Go's "Not implemented" for the kinds it cannot restore.
+fn value_literal(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
     Some(match datum {
         Datum::Null => Expr::Null,
         Datum::Int(value) => {
@@ -1393,14 +1408,14 @@ fn set_where_expr(dml: &mut BatchDml, condition: Expr) {
     }
 }
 
-/// The inner DML restored with Go's split-statement flags.
-fn restore_dml(dml: &BatchDml) -> String {
+/// The inner DML as a statement of its own.
+fn dml_stmt(dml: &BatchDml) -> tidb_ast::Stmt {
     let stmt = match dml.clone() {
         BatchDml::Insert(insert) => tidb_ast::DmlStmt::Insert(insert),
         BatchDml::Update(update) => tidb_ast::DmlStmt::Update(update),
         BatchDml::Delete(delete) => tidb_ast::DmlStmt::Delete(delete),
     };
-    tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(stmt)).restore_with_flags(restore_flags())
+    tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(stmt))
 }
 
 fn accept_dml<V: Visitor>(dml: &mut BatchDml, visitor: &mut V) {

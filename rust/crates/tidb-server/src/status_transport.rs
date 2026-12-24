@@ -333,6 +333,7 @@ mod tests {
 
     #[test]
     fn peer_host_batch_cluster_tls_http_grpc_cn_and_shutdown() {
+        crate::standby_node::SERVER_HEALTH.store(true, std::sync::atomic::Ordering::Release);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls");
         let pem = |name: &str| std::fs::read(dir.join(name)).unwrap();
         let certs = |name: &str| {

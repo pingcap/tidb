@@ -135,7 +135,7 @@ impl ReplaySession for UnistoreSession {
                                 "client file `{path}`: {error}"
                             )))
                         })?;
-                QuerySession::finish_local_infile(&mut self.session, &data)
+                QuerySession::finish_local_infile(&mut self.session, Arc::new(data))
                     .map_err(driver_error)?;
             }
             return Ok(StmtOutput::Affected(QuerySession::affected_rows(
@@ -606,6 +606,8 @@ const STALE_RECORDINGS: &[&str] = &[
     "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8mb4 collate utf8mb4_bin;",
     "[ddl/column_modify] alter table t modify column a varchar(10) charset latin1 collate latin1_bin;",
     "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
+    // Go 8a50dc0273 (#72256) changed the plan; this is its new recording.
+    "[explain_generate_column_substitute] explain format = 'plan_tree' select /*+ agg_to_cop() */ * from t1 where c_decimal in (select c_decimal from t2 where t2.c_int + 1 = 8 + 1);",
     "[expression/noop_functions] SELECT SQL_CALC_FOUND_ROWS * FROM t1 LIMIT 1;",
     "[sessionctx/setvar] select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes;",
     "[sessionctx/setvar] select @@tidb_paging_size_bytes;",

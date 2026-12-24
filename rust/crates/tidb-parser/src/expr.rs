@@ -497,12 +497,11 @@ impl<'sql> Parser<'sql> {
                     charset.to_owned()
                 };
                 match self.peek().kind {
-                    // Go's UNDERSCORE_CHARSET production accepts a string,
-                    // hex, or bit literal after the introducer.  Hex/bit
-                    // payloads deliberately use the ordinary literal AST:
-                    // TiDB's ValueExpr restore drops the charset wrapper and
-                    // emits x'...' / b'...' (the same canonical form for
-                    // `_binary 0x...` and `_utf8mb4 0x...`).
+                    // Go's UNDERSCORE_CHARSET production accepts a string, hex
+                    // or bit literal after the introducer. A hex or bit
+                    // literal stays one, whose charset is a property of its
+                    // type: in a numeric context it is still its number, and
+                    // its bytes need not be valid in the charset.
                     TokenKind::Str => {
                         let value = self.bumped_string();
                         Ok(Expr::CharsetString {
@@ -514,47 +513,12 @@ impl<'sql> Parser<'sql> {
                         let digits = normalize_hex(&self.peek().text)
                             .map_err(|reason| self.err_here(reason))?;
                         self.advance();
-                        if charset == "binary" {
-                            Ok(Expr::Hex(digits))
-                        } else if charset == "utf8mb4" {
-                            // go's `parseCharsetIntroducer` gives the decoded
-                            // hex payload the introducer's charset: `_utf8mb4
-                            // 0xF09DA080` is a utf8mb4 STRING — CHAR_LENGTH
-                            // counts characters (1), COLLATION answers
-                            // utf8mb4_bin, LEFT(.., 1) returns the first
-                            // CHARACTER (all captured on the oracle). Decode
-                            // here so the literal evaluates as text.
-                            let bytes =
-                                hex_to_bytes(&digits).map_err(|reason| self.err_here(&reason))?;
-                            let text = String::from_utf8(bytes).map_err(|_| {
-                                self.err_here("introduced hex literal is not valid charset text")
-                            })?;
-                            Ok(Expr::CharsetString {
-                                charset: restored_charset,
-                                value: text,
-                            })
-                        } else {
-                            // Other charsets keep the byte payload as a
-                            // BINARY literal: `_latin1 0x41 + 0` answers 65
-                            // (the bytes ARE the number), which a text
-                            // re-read would lose.
-                            Ok(Expr::CharsetBinary {
-                                charset: restored_charset,
-                                value: Box::new(Expr::Hex(digits)),
-                            })
-                        }
+                        Ok(introduced(charset, restored_charset, Expr::Hex(digits)))
                     }
                     TokenKind::BitLit => {
                         let value = Expr::Bit(bit_literal_digits(&self.peek().text));
                         self.advance();
-                        if matches!(charset, "binary" | "utf8mb4") {
-                            Ok(value)
-                        } else {
-                            Ok(Expr::CharsetBinary {
-                                charset: restored_charset,
-                                value: Box::new(value),
-                            })
-                        }
+                        Ok(introduced(charset, restored_charset, value))
                     }
                     _ => Err(self.err_here("expected a string, hex, or bit literal")),
                 }
@@ -1154,16 +1118,16 @@ fn normalize_hex(text: &str) -> Result<tidb_ast::Name, &'static str> {
     Ok(lower.finish())
 }
 
-/// Decodes an even-length hex digit string into its bytes, for the
-/// charset-introducer hex literal whose payload IS the charset-encoded text
-/// (`_utf8mb4 0xF09DA080` is a utf8mb4 string, not a byte blob).
-fn hex_to_bytes(digits: &str) -> Result<Vec<u8>, &'static str> {
-    (0..digits.len() / 2)
-        .map(|index| {
-            u8::from_str_radix(&digits[index * 2..index * 2 + 2], 16)
-                .map_err(|_| "invalid hexadecimal format")
-        })
-        .collect()
+/// The hex or bit literal `value` after an introducer. `_binary` gives it the
+/// type it has without one.
+fn introduced(charset: &str, restored_charset: String, value: Expr) -> Expr {
+    if charset == "binary" {
+        return value;
+    }
+    Expr::CharsetBinary {
+        charset: restored_charset,
+        value: Box::new(value),
+    }
 }
 
 /// Extracts the exact bit digits from `0b101` / `b'0101'` syntax.

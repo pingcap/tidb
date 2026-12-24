@@ -1126,15 +1126,20 @@ fn strip_all_parentheses(mut expr: Expr) -> Expr {
     expr
 }
 
-/// The MV WHERE predicate as the stage-1, probe and lookup selects read it:
-/// cloned, unqualified, without parentheses (Go `cloneExprByRestore`, then
-/// `columnQualifierStripper` and `stripAllParentheses`).
-fn stripped_mv_where(sctx: Parse<'_>, mv_sel: &SelectStmt) -> Result<Option<Expr>, String> {
-    mv_sel
-        .where_clause
-        .as_ref()
-        .map(|mv_where| clone_expr_by_restore(sctx, mv_where).map(|mv_where| strip_column_qualifier(&mv_where)))
-        .transpose()
+/// Adds the MV WHERE predicate, cloned and unqualified (Go
+/// `cloneExprByRestore`, `columnQualifierStripper`, `stripAllParentheses`),
+/// to `sel`'s own. The predicate is attached as a tree: without its
+/// parentheses its text would not parse back to the same expression.
+fn and_mv_where(sctx: Parse<'_>, sel: &mut SelectStmt, mv_sel: &SelectStmt) -> Result<(), String> {
+    let Some(mv_where) = &mv_sel.where_clause else {
+        return Ok(());
+    };
+    let mv_where = strip_column_qualifier(&clone_expr_by_restore(sctx, mv_where)?);
+    sel.where_clause = Some(match sel.where_clause.take() {
+        Some(own) => Expr::Binary(tidb_ast::BinaryOp::LogicAnd, Box::new(own), Box::new(mv_where)),
+        None => mv_where,
+    });
+    Ok(())
 }
 
 /// The internal aggregates (Go `aggSumInt`, `aggMaxCount`, `aggMinCount`)
@@ -1195,17 +1200,11 @@ fn build_m_log_delta_select(
     agg_cols: &[AggColInfo],
     opt: BuildOptions,
 ) -> Result<SelectStmt, String> {
-    let build_m_log_where = || -> Result<String, String> {
-        let ts_col = col_expr(tidb_model::column::EXTRA_COMMIT_TS_NAME);
-        let mut r#where = format!("{ts_col} > {}", opt.from_ts);
-        if opt.to_ts > 0 {
-            r#where = and_expr(&r#where, &format!("{ts_col} <= {}", opt.to_ts));
-        }
-        if let Some(mv_where) = stripped_mv_where(sctx, mv_sel)? {
-            r#where = and_expr(&r#where, &mv_where.restore());
-        }
-        Ok(r#where)
-    };
+    let ts_col = col_expr(tidb_model::column::EXTRA_COMMIT_TS_NAME);
+    let mut ts_window = format!("{ts_col} > {}", opt.from_ts);
+    if opt.to_ts > 0 {
+        ts_window = and_expr(&ts_window, &format!("{ts_col} <= {}", opt.to_ts));
+    }
 
     let mut group_key_base_col_by_mv_offset = HashMap::with_capacity(group_key_offsets.len());
     let mut group_by = Vec::with_capacity(group_key_offsets.len());
@@ -1273,14 +1272,14 @@ fn build_m_log_delta_select(
     }
 
     let mlog = qual_table(db_name, mlog_table.name.original());
-    let phase1_where = build_m_log_where()?;
     let sql = format!(
-        "SELECT /*+ {} */ {} FROM {mlog} WHERE {phase1_where} GROUP BY {}",
+        "SELECT /*+ {} */ {} FROM {mlog} WHERE {ts_window} GROUP BY {}",
         build_read_from_storage_tiflash_hint(db_name, mlog_table.name.original()),
         phase1_fields.join(", "),
         group_by.join(", ")
     );
     let mut sel = parse_select_from_sql(sctx, &sql)?;
+    and_mv_where(sctx, &mut sel, mv_sel)?;
     set_internal_aggregates(&mut sel, &internal);
     Ok(sel)
 }
@@ -1476,15 +1475,15 @@ fn build_full_update_lookup_outer_select(
         fields.push(field(&col_expr(&base_col), &alias));
         group_key_alias_by_mv_offset.insert(mv_offset, alias);
     }
-    let r#where = stripped_mv_where(sctx, mv_sel)?.map(|r#where| format!(" WHERE {}", r#where.restore()));
     // Outer side only provides one probe key tuple; runtime will refill real keys per changed group.
     let sql = format!(
-        "SELECT {} FROM {}{} LIMIT 1",
+        "SELECT {} FROM {} LIMIT 1",
         fields.join(", "),
-        qual_table(db_name, base_table.name.original()),
-        r#where.unwrap_or_default()
+        qual_table(db_name, base_table.name.original())
     );
-    Ok((parse_select_from_sql(sctx, &sql)?, group_key_alias_by_mv_offset))
+    let mut sel = parse_select_from_sql(sctx, &sql)?;
+    and_mv_where(sctx, &mut sel, mv_sel)?;
+    Ok((sel, group_key_alias_by_mv_offset))
 }
 
 /// Go master `buildFullUpdateLookupInnerSelect`: the recomputation of one
@@ -1526,19 +1525,19 @@ fn build_full_update_lookup_inner_select(
         }
         fields.push(field(&build_full_update_agg_expr(sctx, ac)?, mv_col.name.original()));
     }
-    let r#where = stripped_mv_where(sctx, mv_sel)?.map(|r#where| format!(" WHERE {}", r#where.restore()));
     let mut group_by = Vec::with_capacity(group_key_offsets.len());
     for &mv_offset in group_key_offsets {
         group_by.push(col_expr(&group_key_base_col_expr_at_offset(mv_sel, mv_offset)?));
     }
     let sql = format!(
-        "SELECT {} FROM {}{} GROUP BY {}",
+        "SELECT {} FROM {} GROUP BY {}",
         fields.join(", "),
         qual_table(db_name, base_table.name.original()),
-        r#where.unwrap_or_default(),
         group_by.join(", ")
     );
-    parse_select_from_sql(sctx, &sql)
+    let mut sel = parse_select_from_sql(sctx, &sql)?;
+    and_mv_where(sctx, &mut sel, mv_sel)?;
+    Ok(sel)
 }
 
 /// Go master `buildFullUpdateAggExpr`.

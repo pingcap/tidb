@@ -244,7 +244,7 @@ fn filter_physical_rows_in_place_with_eval<C: Columns>(
                     continue;
                 }
                 let value = filter.eval(ctx, input.physical_row(row_index))?;
-                let truth = crate::truthy_of(&value)?;
+                let truth = crate::truthy_in(&value, ctx)?;
                 if truth.is_none() && int_type {
                     nulls[row_index] = true;
                 }
@@ -260,7 +260,7 @@ fn filter_physical_rows_in_place_with_eval<C: Columns>(
     let mut is_zero: Vec<i8> = Vec::with_capacity(physical_rows);
     let typed_truth_code = |value: &Datum, filter: &Expression| -> Result<i8, EvalError> {
         Ok(
-            match crate::coerce::vec_truthy_of(value, filter.static_type())? {
+            match crate::coerce::vec_truthy_of(value, filter.static_type(), ctx)? {
                 None => -1,
                 Some(false) => 0,
                 Some(true) => 1,
@@ -370,7 +370,7 @@ fn filter_physical_rows<C: Columns>(
                     continue;
                 }
                 let value = filter.eval(ctx, input.physical_row(row_index))?;
-                let truth = crate::truthy_of(&value)?;
+                let truth = crate::truthy_in(&value, ctx)?;
                 if truth.is_none() && int_type {
                     nulls[row_index] = true;
                 }
@@ -389,7 +389,7 @@ fn filter_physical_rows<C: Columns>(
     // Go `toBool` decides by the filter's type: see `vec_truthy_of`.
     let typed_truth_code = |value: &Datum, filter: &Expression| -> Result<i8, EvalError> {
         Ok(
-            match crate::coerce::vec_truthy_of(value, filter.static_type())? {
+            match crate::coerce::vec_truthy_of(value, filter.static_type(), ctx)? {
                 None => -1,
                 Some(false) => 0,
                 Some(true) => 1,

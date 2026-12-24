@@ -664,7 +664,7 @@ impl LogicalJoin {
             }
             // Go `util.IsNullRejected` normalizes every NOT down first.
             let normalized = push_down_not(predicate, builder);
-            if is_null_rejected(&inner_ids, &normalized) {
+            if is_null_rejected(builder.fold_context(), &inner_ids, &normalized) {
                 join.join_type = LogicalJoinType::Inner;
                 return;
             }
@@ -975,10 +975,10 @@ impl LogicalJoin {
         for predicate in predicates {
             // Go `util.IsNullRejected` normalizes every NOT down first.
             let normalized = push_down_not(predicate, builder);
-            if !left_null_rejected && is_null_rejected(&left_ids, &normalized) {
+            if !left_null_rejected && is_null_rejected(builder.fold_context(), &left_ids, &normalized) {
                 left_null_rejected = true;
             }
-            if !right_null_rejected && is_null_rejected(&right_ids, &normalized) {
+            if !right_null_rejected && is_null_rejected(builder.fold_context(), &right_ids, &normalized) {
                 right_null_rejected = true;
             }
             if left_null_rejected && right_null_rejected {
@@ -1378,7 +1378,7 @@ fn derive_not_null(
     opts: &SubstituteOptions<'_>,
 ) -> Option<Expression> {
     let inner_ids: Vec<i64> = schema.columns.iter().map(|c| c.unique_id).collect();
-    if !is_null_rejected(&inner_ids, predicate) {
+    if !is_null_rejected(opts.builder.fold_context(), &inner_ids, predicate) {
         return None;
     }
     let already_not_null = column

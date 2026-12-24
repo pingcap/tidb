@@ -27,7 +27,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_expr::expression::Expression;
 use tidb_expr::expr_to_pb::{PbConverter, PbConverterContext};
-use tidb_expr::truthy_of;
+use tidb_expr::truthy_in;
 use tidb_exprctx::Columns;
 
 use tidb_driver_error::ExecError;
@@ -200,7 +200,7 @@ impl PushedScanFilter {
             let value = filter
                 .eval(ctx, row)
                 .map_err(tidb_driver_error::coprocessor_evaluation_error)?;
-            if truthy_of(&value)? != Some(true) {
+            if truthy_in(&value, ctx).map_err(tidb_driver_error::coprocessor_evaluation_error)? != Some(true) {
                 return Ok(false);
             }
         }

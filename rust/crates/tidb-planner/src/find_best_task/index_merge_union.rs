@@ -33,7 +33,7 @@ pub fn build_union_index_merge_task(
     ds: &DataSource,
     ctx: &mut DispatchContext<'_>,
 ) -> Result<Option<Task>, PlanError> {
-    crate::access_path::indexmerge_unfinished_path::generate_or_index_merge(ds, &ctx.access_path_derivation_context(), false)?
+    crate::access_path::indexmerge_unfinished_path::generate_or_index_merge(ds, &ctx.access_path_derivation_context())?
         .into_iter()
         .next()
         .map(|path| {
@@ -344,9 +344,9 @@ pub(super) fn converge_union_index_merge_path<'a>(
                     filter,
                     ctx.opt_prefix_index_single_scan,
                 ) && !lead.table_filters.iter().any(|condition| {
-                    condition.canonical_hash_code() == filter.canonical_hash_code()
+                    condition.hash_code_bytes() == filter.hash_code_bytes()
                 }) && lead.access_conds.iter().any(|condition| {
-                    condition.canonical_hash_code() == filter.canonical_hash_code()
+                    condition.hash_code_bytes() == filter.hash_code_bytes()
                 })
             })
         })
@@ -1145,10 +1145,10 @@ fn keeps_phys_tbl_id(ds: &DataSource) -> bool {
     !ds.partition_definition_ids().is_empty() && ds.dynamic_partition_access.is_some()
 }
 
-/// One index partial of a union: its IndexRangeScan, under a Selection for
+/// Go `ConvertToPartialIndexScan`, one index partial of an index merge: its IndexRangeScan, under a Selection for
 /// its index filters or a global index's partition filter.
 #[allow(clippy::too_many_arguments)]
-fn push_index_partial(
+pub(super) fn push_index_partial(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
@@ -1275,7 +1275,7 @@ fn push_index_partial(
 
 /// Go `ConvertToPartialIndexScan`'s `InitSchema` over a merge partial's
 /// path: always a double read.
-pub(super) fn partial_index_schema(
+fn partial_index_schema(
     ds: &DataSource,
     path: &AccessPath,
     ctx: &DispatchContext<'_>,
@@ -1548,7 +1548,7 @@ mod tests {
         let plan_id_before = allocator.current();
         // Go `buildIntoAccessPath`: a union reading through one index is no
         // index merge.
-        assert!(generate_or_index_merge(&ds, &derivation, false)
+        assert!(generate_or_index_merge(&ds, &derivation)
             .unwrap()
             .is_empty());
         assert_eq!(
@@ -1570,7 +1570,7 @@ mod tests {
         choices
             .all_possible_access_paths
             .push(tidb_planner_util::path::AccessPath::index_path(choices.table_indices()[1].clone()).into());
-        let alternatives = generate_or_index_merge(&choices, &derivation, false)
+        let alternatives = generate_or_index_merge(&choices, &derivation)
             .unwrap()
             .into_iter()
             .next()
@@ -1613,7 +1613,7 @@ mod tests {
             only_b.all_conds = only_b.pushed_down_conds.clone();
             only_b
         };
-        assert!(generate_or_index_merge(&only_b, &derivation, false)
+        assert!(generate_or_index_merge(&only_b, &derivation)
             .unwrap()
             .is_empty());
         // Two indexes led by `b` serve the second OR.
@@ -1641,7 +1641,7 @@ mod tests {
             "or", ty.clone(), vec![eq_b(1), eq_b(2)],
         ).unwrap());
         multiple_or.all_conds = multiple_or.pushed_down_conds.clone();
-        let candidates = generate_or_index_merge(&multiple_or, &derivation, false).unwrap();
+        let candidates = generate_or_index_merge(&multiple_or, &derivation).unwrap();
         assert_eq!(candidates.len(), 2, "each top-level OR retains its own candidate");
         assert_ne!(
             candidates[0].index_merge_or_source_filter.as_ref().unwrap().canonical_hash_code(),
@@ -1866,7 +1866,7 @@ mod tests {
         );
         // Restoring the datasource schema changes the derivation inputs.
         // Rebuild candidates instead of reading a later schema during costing.
-        let alternatives = generate_or_index_merge(&choices, &derivation, false)
+        let alternatives = generate_or_index_merge(&choices, &derivation)
             .unwrap()
             .into_iter()
             .next()

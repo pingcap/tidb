@@ -503,7 +503,7 @@ fn number_literals() {
 /// constructor owns bare and charset-introduced literals.
 #[test]
 fn quoted_hex_requires_byte_pairs_while_numeric_hex_pads() {
-    assert_eq!(r("select 0xF, _utf8 0xF"), "SELECT x'0f',_UTF8 x'0f'");
+    assert_eq!(r("select 0xF, _utf8 0xF"), "SELECT x'0f',x'0f'");
     assert_eq!(r("select x'0F', X'0F'"), "SELECT x'0f',x'0f'");
 
     for sql in [
@@ -1432,16 +1432,15 @@ fn trim_func() {
         r("select trim(leading from '   bar')"),
         "SELECT TRIM(LEADING _UTF8MB4' ' FROM _UTF8MB4'   bar')"
     );
-    // An explicit `NULL` remstr, by contrast, is OMITTED from restore
-    // (checked by value, not by whether the source wrote anything) while
-    // the `FROM` keyword itself is preserved.
+    // An explicit `NULL` remstr restores too: without it the result is the
+    // trimmed string instead of NULL.
     assert_eq!(
         r("select trim(null from 'bar')"),
-        "SELECT TRIM(FROM _UTF8MB4'bar')"
+        "SELECT TRIM(NULL FROM _UTF8MB4'bar')"
     );
     assert_eq!(
         r("select trim(leading null from 'bar')"),
-        "SELECT TRIM(LEADING FROM _UTF8MB4'bar')"
+        "SELECT TRIM(LEADING NULL FROM _UTF8MB4'bar')"
     );
     assert_eq!(r("select trim(null)"), "SELECT TRIM(NULL)");
     // Composes with COLLATE on both operands.

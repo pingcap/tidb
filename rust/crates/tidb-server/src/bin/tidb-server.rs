@@ -24,7 +24,8 @@ use tidb_server::{run_configured_node, NodeConfigError};
 
 fn runtime_exit_code<E: std::fmt::Display>(result: Result<(), E>) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        // Go `main`: `exitCodeForSignal(sig)`, the shutdown signal's.
+        Ok(()) => ExitCode::from(tidb_server::shutdown_signal::exit_code()),
         Err(error) => {
             eprintln!("tidb-server startup/runtime failure: {error}");
             ExitCode::FAILURE

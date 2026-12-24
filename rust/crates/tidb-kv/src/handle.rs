@@ -424,6 +424,14 @@ impl Handle {
         }
     }
 
+    /// The physical partition a partition handle names.
+    pub fn partition_id(&self) -> Option<i64> {
+        match self {
+            Self::Int(_) | Self::Common(_) => None,
+            Self::Partition(partition) => Some(partition.partition_id()),
+        }
+    }
+
     /// Returns the delegated integer value.
     pub fn int_value(&self) -> Option<i64> {
         match self {

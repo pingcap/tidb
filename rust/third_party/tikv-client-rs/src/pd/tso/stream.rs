@@ -141,13 +141,6 @@ impl TsoStreamBuilder {
             forwarded_host,
         ))
     }
-
-    /// The stream without the transport check ([`Self::build`]): a
-    /// per-thread stream (`local`) learns of an unreachable server from its
-    /// first request and falls back to the shared dispatcher.
-    pub(crate) fn build_without_check(&self, ctx: &Cancellation) -> Arc<TsoStream> {
-        TsoStream::new(ctx, self.server_url.clone(), self.factory, self.channel.clone(), None)
-    }
 }
 
 const STREAM_STATE_IDLE: i32 = 0;

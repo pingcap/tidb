@@ -327,9 +327,20 @@ impl QuerySession for LocalInfileSession {
         self.parked.clone()
     }
 
-    fn finish_local_infile(&mut self, data: &[u8]) -> Result<(), SqlQueryError> {
-        assert_eq!(self.parked.take().as_deref(), Some("client/stats.json"));
-        *self.received.lock().unwrap() = data.to_vec();
+    fn finish_local_infile(
+        &mut self,
+        file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
+    ) -> Result<(), SqlQueryError> {
+        let path = self.parked.take().expect("a parked request");
+        let mut file = file.build(&path).expect("the request is sent");
+        let mut buf = [0; 1024];
+        loop {
+            let n = std::io::Read::read(&mut file, &mut buf).expect("the client's file");
+            if n == 0 {
+                break;
+            }
+            self.received.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
         Ok(())
     }
 }
@@ -387,9 +398,16 @@ fn load_stats_uses_client_local_infile_packets() {
     let request = reader.read_packet().unwrap();
     assert_eq!(request[0], 0xfb);
     assert_eq!(&request[1..], b"client/stats.json");
-    write_packet(&mut client, 2, br#"{"database_name":"test"}"#);
-    write_packet(&mut client, 3, &[]);
-    reader.set_sequence(4);
+    // Go pipes each packet into the statement as it arrives.
+    write_packet(&mut client, 2, br#"{"database_name":"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while received.lock().unwrap().as_slice() != br#"{"database_name":"# {
+        assert!(std::time::Instant::now() < deadline, "the first packet waits for the whole file");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    write_packet(&mut client, 3, br#""test"}"#);
+    write_packet(&mut client, 4, &[]);
+    reader.set_sequence(5);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
     assert_eq!(
         received.lock().unwrap().as_slice(),

@@ -59,8 +59,12 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
     fn warnings_snapshot(&self) -> Vec<tidb_context::SqlWarn>;
     /// Puts back a [`Self::warnings_snapshot`].
     fn restore_warnings(&mut self, warnings: Vec<tidb_context::SqlWarn>);
-    /// An internal write over the system tables.
-    fn run_internal_write(&mut self, sql: &str) -> Result<Option<u64>>;
+    /// Go `ExecuteInternal` on this session, its rows drained: an internal
+    /// statement with the privileges of the session's user.
+    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>>;
+    /// `ctx` with the check of what `stmt`'s plan reads against the user's
+    /// privileges.
+    fn costed_plan_context(&self, ctx: crate::StmtContext, stmt: &tidb_ast::Stmt) -> Result<crate::StmtContext>;
 
     /// Go `buildRecommendIndex` and `RecommendIndexExec.Next`.
     fn recommend_index_stmt(
@@ -230,6 +234,9 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
             .with_in_explain_stmt(true)
             .with_skip_cte_consumer_counts(true)
             .with_column_stats_usage(None);
+        // Go builds the query with `PlanBuilder.Build` and `CheckPrivilege`
+        // as for the user's own statement.
+        let ctx = self.session.costed_plan_context(ctx, statement)?;
         match statement {
             tidb_ast::Stmt::Query(query) => self.session.with_catalog_mut(|catalog| {
                 crate::query_plan_cost(query, catalog, &current_db, &ctx)
@@ -445,17 +452,8 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
 }
 
 impl<S: RecommendIndexExec> AdvisorSession for SessionOptimizer<'_, S> {
-    fn option_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>> {
-        self.session.user_table_rows(sql)
-    }
-
-    fn stmt_summary_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>> {
-        let ctx = self.session.statement_context(false);
-        self.session.set_value_rows(sql, &ctx)
-    }
-
-    fn exec_write(&mut self, sql: &str) -> Result<()> {
-        self.session.run_internal_write(sql).map(|_| ())
+    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>> {
+        RecommendIndexExec::execute_internal(self.session, sql)
     }
 
     fn current_db(&self) -> String {

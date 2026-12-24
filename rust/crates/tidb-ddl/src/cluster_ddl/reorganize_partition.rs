@@ -547,6 +547,7 @@ fn reorg_table_step(
 /// Go `onReorganizePartition`.
 pub(super) fn on_reorganize_partition(
     txn: &mut JobTxn<'_>,
+    catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
     reorg_outcome: Option<&ReorgOutcome>,
@@ -586,6 +587,27 @@ pub(super) fn on_reorganize_partition(
     let schema = active.job.schema_name.to_string();
     match active.job.schema_state {
         SchemaState::NONE => {
+            // Go `validateReorganizePartition` (#73830).
+            if active.job.type_ == ActionType::ACTION_ALTER_TABLE_PARTITIONING
+                && (info
+                    .foreign_keys
+                    .iter_deref()
+                    .any(|fk| fk.read().version >= tidb_model::table::FK_VERSION1)
+                    || !crate::foreign_key_build::get_table_referred_foreign_keys(
+                        catalog,
+                        &schema,
+                        info.name.lowercase(),
+                    )
+                    .is_empty())
+            {
+                return Err(cancel_ddl_job(
+                    active,
+                    DdlPlanError::from_mysql_error(tidb_terror::MysqlError::from_terror(
+                        &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_ON_PARTITIONED
+                            .gen_with_stack_by_args(&[]),
+                    )),
+                ));
+            }
             // Go master (74567244061): the rules can change after the SQL
             // node checked them for the new key.
             if active.job.type_ == ActionType::ACTION_ALTER_TABLE_PARTITIONING {
@@ -728,7 +750,7 @@ pub(super) fn on_reorganize_partition(
             }
             active.job.schema_state = SchemaState::DELETE_ONLY;
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
-            check_table_info_or_cancel(active, &info)?;
+            check_table_info_or_cancel(active, &mut info)?;
             let mut write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1").is_some_and(|val| val.bool()) {
                 return rollback_reorganize_partition_with_err(
@@ -946,7 +968,7 @@ pub(super) fn on_reorganize_partition(
                 .map(|index| index.read().clone_like_go())
                 .collect::<Vec<_>>();
             for index in &dropped_indexes {
-                super::add_index::remove_index_and_hidden_columns(&mut info, index);
+                super::add_index::remove_index_and_hidden_columns(&mut info, index.id);
                 if index.global {
                     old_global_indexes.push(tidb_model::TableIDIndexID {
                         table_id: info.id,

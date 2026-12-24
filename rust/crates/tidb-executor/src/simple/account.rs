@@ -565,22 +565,39 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         host: &str,
         privileges: (bool, bool),
     ) -> Result<(), DriverError> {
-        if self.privilege_checks_bypassed()
-            || self.privilege_registry().is_none()
-            || self.current_identity().is_none()
-        {
-            return Ok(());
-        }
-        if privileges.0 || privileges.1 {
-            return Ok(());
-        }
-        if self.target_has_dynamic_privilege(user, host, "SYSTEM_USER") {
+        if self.enforces_account_privileges()
+            && !(privileges.0 || privileges.1)
+            && self.target_has_dynamic_privilege(user, host, "SYSTEM_USER") {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
                     .gen_with_stack_by_args(&["SYSTEM_USER or SUPER".into()]),
             ));
         }
         Ok(())
+    }
+
+    /// Go `executeAlterUser`'s extension of that guard under SEM: SUPER does
+    /// not stand in for `RESTRICTED_USER_ADMIN`, so an account that holds it
+    /// is altered only by a caller that holds it too. `DROP USER` checks this
+    /// with the statement's visits.
+    fn require_restricted_user_admin_over(&self, user: &str, host: &str, held: bool) -> Result<(), DriverError> {
+        if self.enforces_account_privileges()
+            && !held
+            && tidb_sem_compat::is_enabled()
+            && self.target_has_dynamic_privilege(user, host, "RESTRICTED_USER_ADMIN")
+        {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                    .gen_with_stack_by_args(&["RESTRICTED_USER_ADMIN".into()]),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this session's account statements are checked: it logged in,
+    /// against accounts, without the skip-grant bypass.
+    fn enforces_account_privileges(&self) -> bool {
+        !self.privilege_checks_bypassed() && self.privilege_registry().is_some() && self.current_identity().is_some()
     }
 
     /// Whether `(user, host)` is the account this session authenticated as --
@@ -1418,6 +1435,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         &mut self,
         grant: &tidb_ast::GrantStmt,
     ) -> Result<(), DriverError> {
+        self.check_grant_table_level(grant)?;
         // Go's GrantExec / RevokeExec never read `ObjectType`: `ON TABLE`,
         // `ON FUNCTION` and `ON PROCEDURE` name the same table-level target.
         let with_grant = if grant.with_grant {
@@ -1507,17 +1525,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     columns,
                 } = self.resolve_table_scope_privs(&grant.privileges)?;
                 let missing = self.grantees_missing(&mut users, no_auto_create_user)?;
-                // Go allows granting on a table that does not exist only
-                // when the privilege list includes `CREATE` (captured:
-                // issues #28533/#29268); otherwise it reports
-                // `ErrTableNotExists` (1146).
-                let table_exists = self.lock_catalog()?.table_in(&database, table).is_some();
-                if !table_exists && !privs.contains(&tidb_mysql::CreatePriv) {
-                    return Err(DriverError::from(
-                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[(&database).into(), table.into()]),
-                    ));
-                }
                 // Go's `checkAndInitColumnPriv` resolves every named column
                 // against the table and reports `Unknown column: <name>`
                 // when it is absent, so a `GRANT` naming a bad column stores
@@ -1525,11 +1532,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 // normalises the spelling to the table's own: `GRANT SELECT
                 // (A)` prints back as `SELECT(a)`.
                 let columns = self.resolve_grant_columns(&database, table, &columns)?;
-                // Go `GrantExec.Next`'s `validateGrantOnSpecialMViewObject`.
                 let target = self.lock_catalog()?.table_info_by_name(&database, table).map(|(_, info)| info.read().clone_like_go());
-                if let Some(target) = &target {
-                    validate_grant_on_special_mview_object(target, &grant.privileges)?;
-                }
                 tls_policy = load_tls_policy()?;
                 // Go `GrantExec.Next` appends a GRANT element under `WITH
                 // GRANT OPTION`; `ALL` is told apart because Go's
@@ -1575,6 +1578,34 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             }
         }
         Ok(())
+    }
+
+    /// Go `GrantExec.Next`'s checks of a table or column level GRANT, which
+    /// come before `NewTxnInStmt`: a GRANT they refuse leaves the open
+    /// transaction as it is.
+    fn check_grant_table_level(&self, grant: &tidb_ast::GrantStmt) -> Result<(), DriverError> {
+        let tidb_ast::GrantLevel::Table { database, table } = &grant.level else {
+            return Ok(());
+        };
+        let database = self.resolve_grant_database(database.as_deref())?;
+        // A dynamic privilege is refused later, for its level.
+        let privileges: Vec<tidb_ast::GrantPrivilege> =
+            grant.privileges.iter().filter(|privilege| !privilege.dynamic).cloned().collect();
+        self.resolve_table_scope_privs(&privileges)?;
+        let catalog = self.lock_catalog()?;
+        // Go allows a GRANT on a table that does not exist only when the
+        // privilege list includes `CREATE` (issues #28533, #29268).
+        let creates = privileges.iter().any(|privilege| matches!(privilege.name.as_str(), "ALL" | "CREATE"));
+        if !creates && catalog.table_in(&database, table).is_none() {
+            return Err(DriverError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[(&database).into(), table.into()]),
+            ));
+        }
+        match catalog.table_info_by_name(&database, table) {
+            Some((_, info)) => validate_grant_on_special_mview_object(&info.read(), &grant.privileges),
+            None => Ok(()),
+        }
     }
 
     /// Go `GrantExec.Next`'s `userExists` pass: the positions of the

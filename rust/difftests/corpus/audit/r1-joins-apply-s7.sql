@@ -1,0 +1,5 @@
+create table t(id int primary key, a int, d int, b int, g int as (a+b) virtual, key ia(a), key ud(d), key ig(g))
+insert into t(id,a,b,d) values (1,1,2,1),(2,2,1,2),(3,3,0,3)
+explain format='brief' select /*+ inl_join(y) */ x.id,y.id from t x left join t y on x.g=y.g where (x.a=1 or x.d=2)
+select /*+ inl_join(y) */ x.id,y.id,y.d from t x left join t y on x.g=y.g where (x.a=1 or x.d=2)
+select /*+ inl_join(y) use_index(x) */ x.id,y.id,y.d from t x left join t y on x.g=y.g where (x.a=1 or x.d=2)

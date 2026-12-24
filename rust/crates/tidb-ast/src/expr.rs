@@ -730,14 +730,7 @@ pub enum Expr {
         /// single-space string literal when a `direction` is given, and
         /// that DEFAULTED space value restores explicitly, e.g. `TRIM(BOTH
         /// FROM x)` restores as `` TRIM(BOTH `` `' '` `` FROM x) ``,
-        /// confirmed via `godump restore`). A genuine restore quirk this
-        /// field must preserve exactly rather than collapsing to `None`:
-        /// an EXPLICIT `Expr::Null` remstr (`TRIM(NULL FROM x)`,
-        /// `TRIM(LEADING NULL FROM x)`) restores with the `NULL` OMITTED
-        /// entirely (`TRIM(FROM x)` / `TRIM(LEADING FROM x)`) — a real,
-        /// narrow special case in real TiDB's own restore (checked by
-        /// VALUE, not by whether the source wrote anything), NOT the same
-        /// as this field being `None`.
+        /// confirmed via `godump restore`).
         remstr: Option<Box<Expr>>,
         /// The trim direction, if given (`None` for both the bare
         /// `TRIM(expr)` form AND the `TRIM(remstr FROM expr)` form with
@@ -1133,6 +1126,31 @@ pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
 }
 
 impl Expr {
+    /// The parts of `x [NOT] IN (SELECT ...)`. `x IN ((SELECT ...))` is one
+    /// too: Go's parser leaves it a one-element list, which the rewriter's
+    /// `PatternInExpr` arm reads as the subquery, however many parentheses
+    /// surround it.
+    #[must_use]
+    pub fn in_subquery(&self) -> Option<(&Box<Self>, &crate::NodeBox<QueryStmt>, bool)> {
+        match self {
+            Self::InSubquery { expr, subquery, not } => Some((expr, subquery, *not)),
+            Self::In { expr, list, not } => {
+                let [only] = list.as_slice() else {
+                    return None;
+                };
+                let mut only = only;
+                while let Self::Paren(inner) = only {
+                    only = inner;
+                }
+                match only {
+                    Self::Subquery(subquery) => Some((expr, subquery, *not)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Go's `*driver.ValueExpr` and `*driver.ParamMarkerExpr`: the node is a
     /// value, with nothing beneath it to rewrite.
     pub const fn is_literal_or_marker(&self) -> bool {

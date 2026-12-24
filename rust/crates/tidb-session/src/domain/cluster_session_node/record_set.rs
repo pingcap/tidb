@@ -53,7 +53,7 @@ impl<'s> ClusterServerSession<'s> {
         // node's, so their failures are filed here.
         self.prepare_statement_context(
             resource_group,
-            shape != StatementReadShape::AutocommitWrite,
+            shape != StatementReadShape::Write,
         )
         .map_err(|error| self.record_statement_failure(error))?;
         let buffers_rows = shape == StatementReadShape::LockingRead
@@ -62,13 +62,16 @@ impl<'s> ClusterServerSession<'s> {
                 .txn
                 .explicit()
                 .is_some_and(|transaction| transaction.is_pessimistic());
-        let (opened, snapshot) = if buffers_rows || shape == StatementReadShape::AutocommitWrite {
+        // An `EXPLAIN ANALYZE` of a write runs as the write (Go
+        // `handleNoDelay`).
+        let is_write = shape == StatementReadShape::Write;
+        let (opened, snapshot) = if buffers_rows || is_write {
             // The drained record set of the latest attempt stays here, outside
             // the attempt loop, until the statement's outcome is known: a step
             // after the drain (the pessimistic lock) can still fail the
             // statement, and only this owner can close it with that error.
             let mut drained: Option<StatementRecordSet> = None;
-            let opened = self.with_bound_statement(shape, resource_group, true, false, |session| {
+            let opened = self.with_bound_statement(shape, resource_group, true, is_write, |session| {
                 // A lock-conflict retry re-executes: Go closes the losing
                 // attempt's executor and finishes the statement once.
                 drained = None;
@@ -109,6 +112,14 @@ impl<'s> ClusterServerSession<'s> {
                         ));
                         let _ = state.close(&mut *self.session);
                     }
+                    return Err(self.record_statement_failure(error));
+                }
+                // The write ran, its commit or its locks failed: the statement
+                // was left unfinished for its rows, which it has none of now.
+                Err(error) if self.session.take_pending_explain_analyze().is_some() => {
+                    let _ = self
+                        .session
+                        .finish_statement_execution(Err(sql_query_error_to_driver(error.clone())));
                     return Err(self.record_statement_failure(error));
                 }
                 Err(error) => return Err(error),

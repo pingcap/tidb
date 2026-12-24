@@ -197,7 +197,7 @@ fn extract_fd_source_projection_and_aggregation_cases() {
 
     let projection = build_with_fd_expression_ids("SELECT a, c, b + 1 FROM t");
     let projection_schema = projection.schema().expect("projection schema");
-    let projection_fd = projection.extract_fd();
+    let projection_fd = projection.extract_fd(&tidb_exprctx::NoColumns);
     assert!(projection_fd.in_closure(
         &FastIntSet::new([1]),
         &FastIntSet::new(
@@ -214,7 +214,7 @@ fn extract_fd_source_projection_and_aggregation_cases() {
 
     let grouped = build_with_fd_expression_ids("SELECT b + 1, SUM(a) FROM t GROUP BY b");
     let grouped_schema = grouped.schema().expect("grouped projection schema");
-    let grouped_fd = grouped.extract_fd();
+    let grouped_fd = grouped.extract_fd(&tidb_exprctx::NoColumns);
     assert!(grouped_fd.in_closure(
         &FastIntSet::new([2]),
         &FastIntSet::new(grouped_schema.columns.iter().map(|column| column.unique_id),),
@@ -227,7 +227,7 @@ fn extract_fd_source_projection_and_aggregation_cases() {
     let (filtered, _) = builder
         .build_select(&parse_select("SELECT a, c FROM t WHERE b = 1"))
         .expect("nullable unique key query builds");
-    let filtered_fd = filtered.extract_fd();
+    let filtered_fd = filtered.extract_fd(&tidb_exprctx::NoColumns);
     assert!(filtered_fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([1, 3])));
 }
 

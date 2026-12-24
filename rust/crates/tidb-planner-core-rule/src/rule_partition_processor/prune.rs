@@ -245,6 +245,7 @@ fn list_columns_pruned_ids(
 
 pub fn partition_pruning(
     partition: &tidb_table::partition_routing::PartitionExpr,
+    table: &tidb_model::TableInfo,
     pi: &tidb_model::partition::PartitionInfo,
     conds: &[Expression],
     partition_names: &[String],
@@ -270,17 +271,15 @@ pub fn partition_pruning(
         .dependencies
         .iter()
         .map(|dependency| {
+            // By ID: a column's qualified name does not tell where its own name
+            // starts, since that name may hold a dot.
             let dependency = tidb_ast::CiString::new(dependency);
-            table_columns
-                .iter()
-                .find(|column| {
-                    column
-                        .orig_name
-                        .rsplit('.')
-                        .next()
-                        .is_some_and(|name| tidb_ast::CiString::new(name) == dependency)
-                })
-                .cloned()
+            let id = table
+                .columns
+                .iter_deref()
+                .find(|column| column.read().name == dependency)
+                .map(|column| column.read().id)?;
+            table_columns.iter().find(|column| column.id == id).cloned()
         })
         .collect::<Option<Vec<_>>>();
     let Some(columns) = columns else {
@@ -407,7 +406,7 @@ pub fn partition_indices(
             ..rule_ctx.estimator_options.ranger_options()
         },
     };
-    partition_pruning(partition, &pi, &source.all_conds, &source.partition_names, &source.table_columns, &ctx)
+    partition_pruning(partition, &table.read_meta(), &pi, &source.all_conds, &source.partition_names, &source.table_columns, &ctx)
 }
 
 /// Go `generateHashPartitionExpr` and `MakePartitionByFnCol` each
@@ -647,6 +646,7 @@ mod list_columns_pruning_tests {
         assert_eq!(
             partition_pruning(
                 &spec,
+                &tidb_model::TableInfo::default(),
                 &pi,
                 &source.all_conds,
                 &source.partition_names,

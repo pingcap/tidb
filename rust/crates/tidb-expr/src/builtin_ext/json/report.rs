@@ -65,7 +65,7 @@ impl JsonSchemaCache {
         let [schema_arg, document_arg] = args else {
             return Err(EvalError::WrongParameterCount("json_schema_valid"));
         };
-        let schema_value = schema_arg.eval(ctx, row)?;
+        let schema_value = schema_arg.eval_arg(ctx, row)?;
         if schema_value.is_null() {
             return Ok(Datum::Null);
         }
@@ -86,14 +86,14 @@ impl JsonSchemaCache {
             let Some(schema) = schema.as_ref().as_ref() else {
                 return Ok(Datum::Null);
             };
-            return validate_json_schema(schema, &document_arg.eval(ctx, row)?);
+            return validate_json_schema(schema, &document_arg.eval_arg(ctx, row)?);
         }
 
         let schema = prepare_json_schema(&schema_value)?;
         let Some(schema) = schema.as_ref() else {
             return Ok(Datum::Null);
         };
-        validate_json_schema(schema, &document_arg.eval(ctx, row)?)
+        validate_json_schema(schema, &document_arg.eval_arg(ctx, row)?)
     }
 }
 
@@ -154,6 +154,11 @@ fn numeric_keyword_error(error: &jsonschema::error::ValidationError<'_>) -> Opti
     None
 }
 
+/// The validator follows the draft 2019-09 standard, checked against its meta
+/// schema. Go's qri-io library departs from it in ways not reproduced here: it
+/// accepts keyword values the meta schema refuses (`"allOf": []`), knows
+/// neither `definitions` nor `dependencies` nor the `uuid` and `duration`
+/// formats, ignores `minContains: 0`, and reads every number as a double.
 fn build_json_schema(schema: &Json) -> Result<jsonschema::Validator, EvalError> {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -164,9 +169,40 @@ fn build_json_schema(schema: &Json) -> Result<jsonschema::Validator, EvalError> 
         // qri-io's Draft2019_09 `Format` keyword is an assertion, while the
         // Rust validator follows the newer annotation default unless enabled.
         .should_validate_formats(true)
+        // Go compiles `pattern` with RE2, which has no look-around.
+        .with_pattern_options(jsonschema::PatternOptions::regex())
+        .with_keyword("multipleOf", |_, divisor, _| {
+            Ok(Box::new(MultipleOf(divisor.as_f64().unwrap_or(f64::NAN))))
+        })
         .with_retriever(LocalSchemaRetriever { client })
         .build(schema)
         .map_err(invalid_json_schema)
+}
+
+/// qri-io's `MultipleOf`: the quotient of the two doubles is an integer, so
+/// 4.35 is not a multiple of 0.01.
+struct MultipleOf(f64);
+
+impl MultipleOf {
+    fn divides(&self, value: &Json) -> bool {
+        value.as_f64().is_none_or(|value| {
+            let quotient = value / self.0;
+            (quotient as i64) as f64 == quotient
+        })
+    }
+}
+
+impl<'i> jsonschema::Keyword<'i> for MultipleOf {
+    fn validate(&self, value: &'i Json) -> Result<(), jsonschema::ValidationError<'i>> {
+        if self.divides(value) {
+            return Ok(());
+        }
+        Err(jsonschema::ValidationError::custom(format!("must be a multiple of {}", self.0)))
+    }
+
+    fn is_valid(&self, value: &'i Json) -> bool {
+        self.divides(value)
+    }
 }
 
 struct LocalSchemaRetriever {
@@ -216,31 +252,18 @@ fn validate_json_schema(schema: &PreparedJsonSchema, document: &Datum) -> Result
 /// String arguments are JSON documents; every non-string, non-JSON SQL value
 /// is the Go `Others` signature and therefore returns zero rather than being
 /// stringified.  `NULL` propagates.
-pub(super) fn json_valid(v: &Datum) -> Result<Datum, EvalError> {
-    match v {
-        Datum::Null => Ok(Datum::Null),
-        // Go `builtinJSONValidStringSig`: `json.Valid` over the string's
-        // bytes -- syntax only, at any depth up to 10000, with no UTF-8 or
-        // surrogate check inside strings.
-        Datum::String(text) => Ok(Datum::Int(i64::from(tidb_datatype::json_scanner::valid(
-            text.bytes(),
-        )))),
-        Datum::Bytes(bytes) => Ok(Datum::Int(i64::from(tidb_datatype::json_scanner::valid(
-            bytes,
-        )))),
-        Datum::Int(_) | Datum::UInt(_) | Datum::Decimal(_) | Datum::Real(_) => Ok(Datum::Int(0)),
-        Datum::Float32(_)
-        | Datum::BinaryLiteral(_)
-        | Datum::Duration(_)
-        | Datum::Enum(_, _)
-        | Datum::Bit(_)
-        | Datum::Set(_, _)
-        | Datum::Time(_)
-        | Datum::Raw(_)
-        | Datum::VectorFloat32(_) => Ok(Datum::Int(0)),
-        Datum::Json(_) => Ok(Datum::Int(1)),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel JSON_VALID argument"))
-        }
-    }
+/// Go `builtinJSONValidStringSig`: `json.Valid` over the string's bytes --
+/// syntax only, at any depth up to 10000, with no UTF-8 or surrogate check
+/// inside strings.
+pub(super) fn json_valid_string(value: &Datum) -> Result<Datum, EvalError> {
+    let text = crate::arg_eval_type::eval_string_bytes(value)?;
+    Ok(text.map_or(Datum::Null, |text| {
+        Datum::Int(i64::from(tidb_datatype::json_scanner::valid(text)))
+    }))
+}
+
+/// Go `builtinJSONValidJSONSig` and `builtinJSONValidOthersSig`: one answer
+/// for every value but NULL.
+pub(super) fn is_not_null(value: &Datum, answer: i64) -> Datum {
+    if value.is_null() { Datum::Null } else { Datum::Int(answer) }
 }

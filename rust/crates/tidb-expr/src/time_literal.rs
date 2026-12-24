@@ -129,17 +129,7 @@ pub fn date_literal(
     if !date_pattern().is_match(text) {
         return Err(wrong_value(1292, "date", text));
     }
-    let time = parse(text, TimeType::Date, 0, zone, modes.allow_invalid_dates).map_err(|()| {
-        // go renders a date-shaped failure through its parsed parts without
-        // zero padding (`DATE'2020-02-30'` fails `Incorrect datetime value:
-        // '2020-2-30'`); every other text keeps the raw form.
-        let message = unpadded_datetime_message(text)
-            .unwrap_or_else(|| format!("Incorrect datetime value: '{text}'"));
-        EvalError::WrongTemporalLiteral {
-            code: 1292,
-            message,
-        }
-    })?;
+    let time = parse(text, TimeType::Date, 0, zone, modes.allow_invalid_dates)?;
     // Go `builtinDateLiteralSig.evalTime` names the parsed literal
     // (`b.literal.String()`), so `DATE '0-0-0'` reports '0000-00-00'.
     if modes.no_zero_date && time.is_zero() {
@@ -154,27 +144,6 @@ pub fn date_literal(
     ft.set_decimal(0);
     ft.set_flen(MAX_DATE_WIDTH);
     Ok((time, ft))
-}
-
-/// go renders a date-shaped failure through its parsed parts without zero
-/// padding (`LAST_DAY('2020-02-30')` and `DATE'2020-02-30'` both name
-/// `'2020-2-30'`); every other text keeps the raw form.
-pub(crate) fn unpadded_datetime_message(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    let parts: Vec<&str> = trimmed.splitn(3, '-').collect();
-    if parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Some(format!(
-            "Incorrect datetime value: '{}-{}-{}'",
-            parts[0].parse::<i64>().unwrap_or(0),
-            parts[1].parse::<i64>().unwrap_or(0),
-            parts[2].parse::<i64>().unwrap_or(0)
-        ));
-    }
-    None
 }
 
 /// Go `builtinTimestampLiteralSig`: the value of `TIMESTAMP 'lit'`, or the
@@ -199,7 +168,7 @@ pub fn timestamp_literal(
         zone,
         modes.allow_invalid_dates,
     )
-    .map_err(|()| wrong_value(1292, "datetime", text))?;
+    ?;
     // Go `setDecimalAndFlenForDatetime(tm.Fsp())`
     // (`pkg/expression/builtin.go:1056`): the base type for the `ETDatetime`
     // return is already `mysql.TypeDatetime`, and only the scale and width
@@ -241,7 +210,7 @@ pub fn time_literal(
     }
     let truncated = || EvalError::WrongTemporalLiteral {
         code: 1292,
-        message: format!("Truncated incorrect time value: '{text}'"),
+        message: tidb_datatype::types_errors::truncated_wrong_value_text("time", &text),
     };
     let fsp = i64::from(tidb_datatype::get_fsp(text));
     let parsed =
@@ -292,10 +261,17 @@ fn parse(
     fsp: i64,
     zone: &tidb_datatype::SessionTimeZone,
     allow_invalid_dates: bool,
-) -> Result<Time, ()> {
-    tidb_datatype::parse_time(text, kind, fsp, false, true, allow_invalid_dates, zone)
+) -> Result<Time, EvalError> {
+    let flags = tidb_datatype::STRICT_FLAGS
+        .with_ignore_zero_date_err(true)
+        .with_ignore_zero_in_date_err(true)
+        .with_ignore_invalid_date_err(allow_invalid_dates);
+    tidb_datatype::parse_time_with_flags(text, kind, fsp, false, flags, zone)
         .map(|parsed| parsed.time)
-        .map_err(|_| ())
+        .map_err(|_| EvalError::WrongTemporalLiteral {
+            code: 1292,
+            message: tidb_datatype::parse_time_error_text(text, kind, fsp, false, flags, zone),
+        })
 }
 
 /// Go `types.ErrWrongValue`/`ErrWrongValue2`, whose message names the target
@@ -303,7 +279,7 @@ fn parse(
 fn wrong_value(code: u16, kind: &str, text: &str) -> EvalError {
     EvalError::WrongTemporalLiteral {
         code,
-        message: format!("Incorrect {kind} value: '{text}'"),
+        message: tidb_datatype::types_errors::wrong_value_text(&kind, &text),
     }
 }
 

@@ -219,9 +219,9 @@ impl Session {
         })
     }
 
-    /// Go `session.Parse` of one statement, after loading the common global
-    /// variables.
-    pub fn parse_at_statement_boundary(&mut self, sql: &str) -> Result<Stmt, DriverError> {
+    /// The statement boundary every command opens before its statement is
+    /// known. Answers the previous statement's warnings.
+    fn open_statement_boundary(&mut self) -> Result<Vec<SqlWarn>, DriverError> {
         // Go `Parse`: "Load the session variables to the context. This is
         // necessary for the parser to get the current sql_mode."
         self.load_common_global_variables_if_needed()?;
@@ -235,8 +235,25 @@ impl Session {
         self.statement_boundary_open = true;
         self.parse_warnings = None;
         self.reset_plan_cache_tracker();
-        let previous = std::mem::take(&mut self.warnings);
         self.pending_observation_parse = None;
+        Ok(std::mem::take(&mut self.warnings))
+    }
+
+    /// [`Self::parse_at_statement_boundary`] for a statement that exists as a
+    /// tree (Go `ExecuteStmt` of a built node); `sql` is its text.
+    pub fn reset_context_of_parsed_stmt(&mut self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
+        let previous = self.open_statement_boundary()?;
+        self.record_observation_parse(sql, std::time::Duration::ZERO);
+        self.observe_statement_node(stmt, false);
+        self.reset_text_prepared_params(stmt);
+        self.install_statement_warning_state(stmt, previous);
+        Ok(())
+    }
+
+    /// Go `session.Parse` of one statement, after loading the common global
+    /// variables.
+    pub fn parse_at_statement_boundary(&mut self, sql: &str) -> Result<Stmt, DriverError> {
+        let previous = self.open_statement_boundary()?;
         let parse_started = std::time::Instant::now();
         let (mut stmt, parse_warnings) = match tidb_parser::parse_with_sql_mode_config_and_warnings(
             sql,
@@ -514,7 +531,7 @@ impl Session {
     /// Finish/Close continue to use the producing statement's variables.
     pub fn restore_statement_variables(&mut self) {
         self.vars
-            .restore_system(std::mem::take(&mut self.set_var_hint_restore));
+            .restore_set_var_hints(std::mem::take(&mut self.set_var_hint_restore));
     }
 
     /// Go `ResetContextOfStmt`'s new `StmtCtx` carries a fresh
@@ -626,6 +643,7 @@ fn decimal_literal_warnings(sql: &str, stmt: &mut Stmt) -> Vec<String> {
             if let Some(tidb_ast::Expr::Decimal(text)) = node.downcast_ref::<tidb_ast::Expr>() {
                 let (value, error) = tidb_datatype::Decimal::parse_mysql(text);
                 if matches!(error, Some(tidb_datatype::DecimalParseError::Overflow)) {
+                    // The parser's catalog masks no argument.
                     self.0
                         .push(format!("Truncated incorrect DECIMAL value: '{value}'"));
                 }

@@ -1,0 +1,17 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+OK
+OK
+OK
+RS:1|144;1|144;1|144;1|144;1|144;1|72;1|72;1|72;1|72;1|72;2|144;2|144;2|144;2|144;2|144;2|72;2|72;2|72;2|72;2|72;<nil>|72;<nil>|72;<nil>|72;<nil>|72;<nil>|72
+RS:1|144;1|144;1|144;1|144;1|144;1|72;1|72;1|72;1|72;1|72;2|144;2|144;2|144;2|144;2|144;2|72;2|72;2|72;2|72;2|72;<nil>|72;<nil>|72;<nil>|72;<nil>|72;<nil>|72
+RS:1|18;1|18;1|18;1|18;1|18;1|9;1|9;1|9;1|9;1|9;2|18;2|18;2|18;2|18;2|18;2|9;2|9;2|9;2|9;2|9;<nil>|9;<nil>|9;<nil>|9;<nil>|9;<nil>|9
+RS:          │ └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;          └─TableReader(Probe)|10000.00|root||data:TableFullScan;          ├─TableReader(Build)|10000.00|root||data:TableFullScan;        └─HashJoin|100000000.00|root||CARTESIAN inner join;      └─ShuffleReceiver|100000000.00|root||;    └─Sort|100000000.00|root||test.t1.a, test.t1.b;  └─Window|100000000.00|root||sum(cast(test.t2.e, decimal(10,0) BINARY))->Column#12 over(partition by test.t1.a order by test.t1.b range between unbounded preceding and current row);Projection|100000000.00|root||test.t1.a, Column#12->Column#14;└─Shuffle|100000000.00|root||execution info: concurrency:5, data sources:[HashJoin];└─TableFullScan|10000.00|cop[tikv]|table:t1|keep order:false, stats:pseudo
+RS:          │ └─TableFullScan|10000.00|cop[tikv]|table:t3|keep order:false, stats:pseudo;          └─TableReader(Probe)|10000.00|root||data:TableFullScan;          ├─TableReader(Build)|10000.00|root||data:TableFullScan;        └─HashJoin|100000000.00|root||CARTESIAN inner join;      └─ShuffleReceiver|100000000.00|root||;    └─Sort|100000000.00|root||test.t1.a, test.t1.b;  └─Window|100000000.00|root||sum(cast(test.t3.b, decimal(10,0) BINARY))->Column#12 over(partition by test.t1.a order by test.t1.b range between unbounded preceding and current row);Projection|100000000.00|root||test.t1.a, Column#12->Column#14;└─Shuffle|100000000.00|root||execution info: concurrency:5, data sources:[HashJoin];└─TableFullScan|10000.00|cop[tikv]|table:t1|keep order:false, stats:pseudo
+RS:          │ └─TableFullScan|10000.00|cop[tikv]|table:t3|keep order:false, stats:pseudo;          └─TableReader(Probe)|10000.00|root||data:TableFullScan;          ├─TableReader(Build)|10000.00|root||data:TableFullScan;        └─HashJoin|100000000.00|root||CARTESIAN inner join;      └─ShuffleReceiver|100000000.00|root||;    └─Sort|100000000.00|root||test.t1.a, test.t1.b;  └─Window|100000000.00|root||sum(cast(test.t3.c, decimal(10,0) BINARY))->Column#12 over(partition by test.t1.a order by test.t1.b range between unbounded preceding and current row);Projection|100000000.00|root||test.t1.a, Column#12->Column#14;└─Shuffle|100000000.00|root||execution info: concurrency:5, data sources:[HashJoin];└─TableFullScan|10000.00|cop[tikv]|table:t1|keep order:false, stats:pseudo
+RS:1|1|72;1|1|72;1|1|72;1|1|72;1|1|72;1|2|144;1|2|144;1|2|144;1|2|144;1|2|144;2|1|72;2|1|72;2|1|72;2|1|72;2|1|72;2|2|144;2|2|144;2|2|144;2|2|144;2|2|144;<nil>|3|72;<nil>|3|72;<nil>|3|72;<nil>|3|72;<nil>|3|72
+RS:1|144;1|144;1|144;1|144;1|144;1|288;1|288;1|288;1|288;1|288;2|144;2|144;2|144;2|144;2|144;2|288;2|288;2|288;2|288;2|288;<nil>|360;<nil>|360;<nil>|360;<nil>|360;<nil>|360
+RS:1|144;1|144;1|144;1|144;1|144;1|144;1|144;1|144;1|144;1|144;2|144;2|144;2|144;2|144;2|144;2|144;2|144;2|144;2|144;2|144;3|72;3|72;3|72;3|72;3|72
+RS:1|14;1|14;1|144;1|144;1|144;1|144;1|74;1|74;1|74;1|74;2|14;2|14;2|144;2|144;2|144;2|144;2|74;2|74;2|74;2|74;3|37;3|37;3|7;3|72;3|72

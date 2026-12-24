@@ -37,12 +37,22 @@ use crate::domain::resultset_source::{ResultSetSource, StatementStatus};
 /// binary-collation comparison against a `utf8mb4` column, which this tier
 /// evaluates locally after fetching the whole scanned range instead of
 /// pushing it to the coprocessor (TPC-C ORDER_STATUS by customer name).
-pub fn prepared_parameters(
+///
+/// A DATE, DATETIME, TIMESTAMP or TIME parameter is parsed from its rendered
+/// text under `context`, whose flags say whether a value that is no date
+/// fails the statement or warns. So does a DECIMAL's text that is no decimal.
+/// Other parameters do not call `context`.
+///
+/// # Errors
+///
+/// The refused time value or decimal.
+pub fn exec_binary_param<'c>(
     values: &[tidb_param::PreparedValue],
-) -> Vec<tidb_datatype::Datum> {
+    context: &dyn Fn() -> &'c dyn tidb_exprctx::Columns,
+) -> Result<Vec<tidb_datatype::Datum>, tidb_terror::TerrorError> {
     values
         .iter()
-        .map(|value| match value {
+        .map(|value| Ok(match value {
             tidb_param::PreparedValue::SignedLongLong(value) => {
                 tidb_datatype::Datum::Int(*value)
             }
@@ -60,27 +70,84 @@ pub fn prepared_parameters(
             }
             tidb_param::PreparedValue::Double(value) => tidb_datatype::Datum::Real(*value),
             tidb_param::PreparedValue::Decimal(digits) => {
-                match std::str::from_utf8(digits) {
-                    Ok(text) => {
-                        tidb_datatype::Datum::Decimal(tidb_datatype::Decimal::from_literal(text))
-                    }
-                    // Go's own FromString reports truncation and keeps
-                    // what it read; digits that are not even text cannot
-                    // be a number at all.
-                    Err(_) => tidb_datatype::Datum::Null,
-                }
+                parse_decimal_param(digits, context)?
             }
             tidb_param::PreparedValue::Null => tidb_datatype::Datum::Null,
-            // Go parses the rendered text into a Time or Duration datum.
-            // This tier keeps temporal values as their formatted text --
-            // the same documented divergence the temporal casts and the
-            // date/time builtins carry -- so the text IS the value here, and
-            // it is the string datum a quoted temporal literal would be.
-            tidb_param::PreparedValue::Temporal(text) => {
-                tidb_datatype::Datum::new_string_datum(text.clone())
+            // "even the type of parameter is TypeTimestamp, the return type
+            // should also be Datetime".
+            tidb_param::PreparedValue::Date(text) => {
+                parse_time_param(context(), text, FieldTypeCode::Date, 0)?
             }
-        })
+            tidb_param::PreparedValue::Datetime(text) => {
+                parse_time_param(context(), text, FieldTypeCode::Datetime, i64::from(tidb_datatype::get_fsp(text)))?
+            }
+            tidb_param::PreparedValue::Duration { text, fsp } => {
+                parse_time_param(context(), text, FieldTypeCode::Duration, i64::from(*fsp))?
+            }
+        }))
         .collect()
+}
+
+/// `ExecBinaryParam`'s `types.ParseDate`, `ParseDatetime` and `ParseDuration`
+/// with its `HandleTruncate`.
+fn parse_time_param(
+    context: &dyn tidb_exprctx::Columns,
+    text: &str,
+    code: FieldTypeCode,
+    fsp: i64,
+) -> Result<Datum, tidb_terror::TerrorError> {
+    let mut target = FieldType::new(code);
+    target.set_decimal(fsp);
+    let warnings = tidb_expr::constant::ConversionWarnings(context);
+    let zone = context.time_zone();
+    let conversion = tidb_datatype::ConversionContext::new(
+        context.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(&zone),
+        &warnings,
+    );
+    let converted = Datum::new_string_datum(text)
+        .convert_to_in_context(&target, &conversion, &zone)
+        .map_err(|error| tidb_datatype::types_errors::ERR_WRONG_VALUE.generate(error.to_string()))?;
+    match conversion.handle_truncate(converted.error) {
+        Some(error) => Err(error),
+        None => Ok(converted.value),
+    }
+}
+
+/// `ExecBinaryParam`'s `MyDecimal.FromString` with its `HandleTruncate`. Text
+/// that is a decimal reads no context. The digits before trailing garbage are
+/// the value: Go passes over `ErrTruncated` itself, which still warns when the
+/// statement takes truncation as a warning.
+fn parse_decimal_param<'c>(
+    digits: &[u8],
+    context: &dyn Fn() -> &'c dyn tidb_exprctx::Columns,
+) -> Result<Datum, tidb_terror::TerrorError> {
+    use tidb_datatype::{types_errors, DecimalParseError};
+    let text = String::from_utf8_lossy(digits);
+    let (value, error) = tidb_datatype::Decimal::parse_mysql(&text);
+    let Some(error) = error else {
+        return Ok(Datum::Decimal(value));
+    };
+    let error = match error {
+        DecimalParseError::Truncated => types_errors::ERR_TRUNCATED.clone(),
+        DecimalParseError::Overflow => types_errors::ERR_OVERFLOW.clone(),
+        DecimalParseError::BadNumber => types_errors::ERR_BAD_NUMBER.clone(),
+        DecimalParseError::TruncatedWrongValue => {
+            types_errors::ERR_TRUNCATED_WRONG_VAL.fast_gen_by_args(&["DECIMAL".into(), text.as_ref().into()])
+        }
+    };
+    let context = context();
+    let warnings = tidb_expr::constant::ConversionWarnings(context);
+    let zone = context.time_zone();
+    let conversion = tidb_datatype::ConversionContext::new(
+        context.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(&zone),
+        &warnings,
+    );
+    match conversion.handle_truncate(Some(error)) {
+        Some(error) if !types_errors::ERR_TRUNCATED.equal(Some(&error)) => Err(error),
+        _ => Ok(Datum::Decimal(value)),
+    }
 }
 
 /// The result fields of a `(name, FieldType)` output schema with no plan
@@ -126,13 +193,17 @@ pub fn result_set_fields(
 }
 
 fn result_field_type(field_type: &FieldType) -> ResultFieldTypeMetadata {
+    // Go `ConvertColumnInfo` of a string type without a charset
+    // (`first_value(enum_column)`): charset ID 0, which the result encoder
+    // replaces by the results' charset, and four bytes a character.
+    let without_charset = field_type.code().is_string() && field_type.charset_name().is_empty();
     ResultFieldTypeMetadata {
         code: field_type.code(),
         // Only the low 16 bits are MySQL wire column flags.
         flags: (field_type.flags() & u32::from(u16::MAX)) as u16,
         flen: length_to_option(field_type.flen()).map(|flen| flen as u32),
         decimal: length_to_option(field_type.decimal()).map(|decimal| decimal as u8),
-        collation: field_type.collation(),
+        collation: if without_charset { tidb_charset::Collation::Utf8Mb4Bin } else { field_type.collation() },
     }
 }
 
@@ -327,12 +398,12 @@ mod tests {
     /// instead made a prepared `WHERE string_col = ?` incomparable to the
     /// coprocessor's own describable form, forcing the whole scanned range
     /// back for a local filter (TPC-C ORDER_STATUS's `c_last = ?` lookup by
-    /// customer name). This must fail before the `prepared_parameters` fix
+    /// customer name). This must fail before the `exec_binary_param` fix
     /// and pass after it.
     #[test]
     fn a_binary_protocol_string_parameter_binds_the_same_datum_kind_as_a_text_literal() {
         let bound =
-            prepared_parameters(&[tidb_param::PreparedValue::String(b"BARBARBAR".to_vec())]);
+            exec_binary_param(&[tidb_param::PreparedValue::String(b"BARBARBAR".to_vec())], &|| &tidb_exprctx::NoColumns).unwrap();
         assert_eq!(bound.len(), 1);
         assert!(
             matches!(bound[0], Datum::String(_)),
@@ -346,7 +417,7 @@ mod tests {
         );
 
         // The BLOB family stays a bytes datum, as Go's `NewBytesDatum` arm is.
-        let blob = prepared_parameters(&[tidb_param::PreparedValue::Bytes(b"raw".to_vec())]);
+        let blob = exec_binary_param(&[tidb_param::PreparedValue::Bytes(b"raw".to_vec())], &|| &tidb_exprctx::NoColumns).unwrap();
         assert_eq!(blob[0], Datum::new_bytes_datum(b"raw".to_vec()));
     }
 }

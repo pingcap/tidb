@@ -309,8 +309,11 @@ impl QuerySession for Session {
     ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
         self.node_conn().execute_stmt(sql, stmt)
     }
-    fn finish_local_infile(&mut self, data: &[u8]) -> Result<(), SqlQueryError> {
-        self.node_conn().finish_local_infile(data)
+    fn finish_local_infile(
+        &mut self,
+        file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
+    ) -> Result<(), SqlQueryError> {
+        self.node_conn().finish_local_infile(file)
     }
     /// The catalog is refreshed first so a schema another node created since
     /// this connection opened is selectable, exactly as it is for a statement.

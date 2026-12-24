@@ -857,11 +857,6 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
             bool,
         ) -> Result<Option<AddIndexSubmission>, DdlPlanError>,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        check_flashback_cluster_job(
-            self.scheduler.session_pool.as_ref(),
-            self.min_job_id_refresher.get_curr_min_job_id(),
-        )
-        .map_err(cluster_ddl_error)?;
         let preparation = SessionTransaction::begin(
             Arc::clone(&self.opener),
             ddl_transaction_options(),
@@ -916,6 +911,13 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                     .with_region_store(self.scheduler.region_store.get().cloned())
                     .with_start_mode(self.scheduler.start_mode),
                     &spec,
+                )
+                .map_err(cluster_ddl_error)?;
+                // Go `SubmitBatch`: only a statement that submits a job is
+                // refused, after its own checks.
+                check_flashback_cluster_job(
+                    self.scheduler.session_pool.as_ref(),
+                    self.min_job_id_refresher.get_curr_min_job_id(),
                 )
                 .map_err(cluster_ddl_error)?;
                 let action = spec.job.type_;

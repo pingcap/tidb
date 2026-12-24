@@ -57,10 +57,10 @@ pub(super) fn tidb_gogc_tuner_threshold(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let float_value = validated.value.parse::<f64>().unwrap_or(0.6);
+    let float_value = parse_float(&validated.value).unwrap_or(0.6);
     let trigger = lookup
         .and_then(|cx| cx.read("tidb_server_memory_limit_gc_trigger"))
-        .and_then(|value| value.parse::<f64>().ok())
+        .and_then(|value| parse_float(&value))
         .unwrap_or(0.7);
     if trigger != 0.0 && trigger < float_value + 0.05 {
         return Err(ValidationError::Refused(
@@ -97,9 +97,8 @@ pub(super) fn timestamp(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if original
-        .parse::<f64>()
-        .is_ok_and(|value| value > f64::from(i32::MAX))
+    if parse_float(original)
+        .is_some_and(|value| value > f64::from(i32::MAX))
     {
         return Err(ValidationError::WrongValue);
     }
@@ -378,10 +377,8 @@ pub(super) fn tiflash_query_spill_ratio(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if validated
-        .value
-        .parse::<f64>()
-        .is_ok_and(|value| value > 0.85)
+    if parse_float(&validated.value)
+        .is_some_and(|value| value > 0.85)
     {
         return Err(ValidationError::Refused(
             "The valid value of tidb_tiflash_auto_spill_ratio is between 0 and 0.85".into(),
@@ -473,18 +470,14 @@ pub(super) fn tidb_server_memory_limit_gc_trigger(
         }
         percent as f64 / 100.0
     } else {
-        text.parse::<f64>().map_err(|_| {
-            ValidationError::Refused(format!(
-                "strconv.ParseFloat: parsing {text:?}: invalid syntax"
-            ))
-        })?
+        crate::varsutil::parse_float(text).map_err(ValidationError::Refused)?
     };
     if !fraction.is_finite() || fraction < 0.51 || fraction > 1.0 {
         return Err(ValidationError::WrongValue);
     }
     let threshold = lookup
         .and_then(|cx| cx.read("tidb_gogc_tuner_threshold"))
-        .and_then(|value| value.parse::<f64>().ok())
+        .and_then(|value| parse_float(&value))
         .unwrap_or(0.6);
     if threshold != 0.0 && fraction < threshold + 0.05 {
         return Err(ValidationError::Refused(
@@ -602,10 +595,7 @@ pub(super) fn tidb_auto_analyze_ratio(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let ratio = validated
-        .value
-        .parse::<f64>()
-        .map_err(|_| ValidationError::WrongType)?;
+    let ratio = parse_float(&validated.value).ok_or(ValidationError::WrongType)?;
     const MIN_RATIO: f64 = 0.00001;
     const TOLERANCE: f64 = 1e-9;
     if ratio < MIN_RATIO && (ratio - MIN_RATIO).abs() > TOLERANCE {
@@ -947,7 +937,7 @@ pub(super) fn max_allowed_packet(
             warn(
                 lookup,
                 Some(&crate::variable_errors::ERR_TRUNCATED_WRONG_VALUE),
-                &format!("Truncated incorrect {} value: '{original}'", def.name),
+                &tidb_datatype::types_errors::truncated_wrong_value_text(&def.name, &original),
             );
         }
         return Err(ValidationError::SqlError(
@@ -1192,7 +1182,7 @@ pub(super) fn tidb_mem_arbitrator_soft_limit(
                 ));
             }
         }
-        if let Ok(ratio) = validated.value.parse::<f64>() {
+        if let Some(ratio) = parse_float(&validated.value) {
             if ratio > 0.0 && ratio <= 1.0 {
                 return Ok(validated);
             }
@@ -1463,7 +1453,7 @@ pub(super) fn tidb_snapshot(
             return Err(ValidationError::SqlError(SqlError::new_f(
                 tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
                 "Incorrect datetime value: '%s'",
-                &[],
+                &[0],
                 &[FormatArg::from(original)],
             )));
         }

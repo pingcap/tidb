@@ -237,6 +237,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                 txn.rollback()
                     .map_err(|error| error.to_string())?;
                 Ok(note_reload(
+                    &reload_catalog,
                     &reload_validator,
                     current.schema_meta_version(),
                     ReloadedCatalogAt {

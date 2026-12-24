@@ -78,8 +78,8 @@ fn exchange_partition_trades_rows_with_the_table() {
 }
 
 /// Go `checkExchangePartitionRecordValidation`: a row of the table that does
-/// not belong to the partition is 1737 unless WITHOUT VALIDATION; HASH is
-/// Go's literal `mod(expr, num) != index`.
+/// not belong to the partition is 1737 unless WITHOUT VALIDATION. HASH is
+/// checked with the remainder rows are routed by: -1 belongs to p1.
 #[test]
 fn exchange_partition_validates_the_rows_exchanged_in() {
     let mut session = Session::new();
@@ -115,10 +115,13 @@ fn exchange_partition_validates_the_rows_exchanged_in() {
     assert_eq!(
         code(
             &mut session,
-            "alter table ph exchange partition p1 with table nh"
+            "alter table ph exchange partition p3 with table nh"
         ),
         mismatch
     );
+    session
+        .run("alter table ph exchange partition p1 with table nh")
+        .unwrap();
     session
         .run("create table pk (a int) partition by key (a) partitions 2")
         .unwrap();

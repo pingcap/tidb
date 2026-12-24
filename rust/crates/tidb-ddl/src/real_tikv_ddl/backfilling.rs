@@ -612,7 +612,9 @@ pub(super) fn write_physical_table_record(
         Some(TableRecordOutcome::Failed(error)) => Ok((TableRecordOutcome::Failed(error), next_key)),
         // A stopped task (the job stopped being runnable).
         Some(_) => Ok((TableRecordOutcome::Interrupted, next_key)),
-        None if stop.load(Ordering::SeqCst) || !all_done || next_key.as_slice() < end_key => {
+        // Go ends when every task's result was consumed. Where the last task
+        // ended is not a condition: its end shrinks to the last row there is.
+        None if stop.load(Ordering::SeqCst) || !all_done => {
             Ok((TableRecordOutcome::Interrupted, next_key))
         }
         None => {

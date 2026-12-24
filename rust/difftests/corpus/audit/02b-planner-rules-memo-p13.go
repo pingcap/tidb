@@ -1,0 +1,32 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+RS:1|2;2|3
+RS:1|2;2|3
+RS:1|2;2|3;3|4
+RS:6
+RS:3
+RS:1|2;2|3
+RS:1|1;2|2
+RS:2|1;3|1
+RS:3
+RS:1|1|1|1|2;2|2|2|2|3
+RS:1|2;2|3
+RS:1|2
+OK
+RS:1|2|1|1|2;2|3|2|2|3;3|3|3|3|4;4|<nil>|<nil>|4|<nil>
+OK
+RS:2|3|2|2|3;3|3|3|3|4;4|<nil>|<nil>|4|<nil>
+OK
+OK
+RS:2|3;9|2
+OK
+RS:  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:w, index:c(c)|range:[1,1], keep order:false, stats:pseudo;  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:w, index:d(d)|range:[2,2], keep order:false, stats:pseudo;Projection|19.99|root||test.w.id, test.w.e;└─IndexMerge|19.99|root||type: union;└─TableRowIDScan(Probe)|19.99|cop[tikv]|table:w|keep order:false, stats:pseudo
+OK
+OK
+RS:1|2;2|3
+RS:1|2
+RS:1|2;2|3
+OK
+OK
+RS:1|2;2|3

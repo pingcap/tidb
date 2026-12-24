@@ -387,3 +387,22 @@ fn out_of_range_point_literal_plans_a_table_dual() {
     let plan = plan_lines(&mut tk, sql);
     assert!(plan.iter().any(|line| line.contains("TableDual")), "{plan:?}");
 }
+
+/// A row in the old format (`tidb_row_format_version = 1`) takes the general
+/// decoder, which reads every column of a table without generated ones.
+#[test]
+fn point_reads_decode_old_format_rows() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 798);
+    exec_all(&mut tk, &[
+        "CREATE TABLE old_rows (id BIGINT PRIMARY KEY, v BIGINT, s VARCHAR(10))",
+        "CREATE TABLE old_generated (id BIGINT PRIMARY KEY, v BIGINT, w BIGINT AS (v + 1), s VARCHAR(10))",
+        "SET tidb_row_format_version = 1",
+        "INSERT INTO old_rows VALUES (1, 10, 'a'), (2, 20, 'b')",
+        "INSERT INTO old_generated (id, v, s) VALUES (1, 10, 'a'), (2, 20, 'b')",
+    ]);
+    assert_eq!(q(&mut tk, "SELECT s, v FROM old_rows WHERE id = 1"), [["a", "10"]]);
+    assert_eq!(q(&mut tk, "SELECT s, v FROM old_rows WHERE id IN (1, 2)"), [["a", "10"], ["b", "20"]]);
+    assert_eq!(q(&mut tk, "SELECT s, w FROM old_generated WHERE id = 1"), [["a", "11"]]);
+    assert_eq!(q(&mut tk, "SELECT s, w FROM old_generated WHERE id IN (1, 2)"), [["a", "11"], ["b", "21"]]);
+}

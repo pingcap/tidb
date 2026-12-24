@@ -57,6 +57,14 @@ pub(crate) fn match_partition_names(allowed: Option<&[i64]>, partition: Option<i
     }
 }
 
+/// The stored columns the plan reads.
+pub(crate) fn stored_columns(output_columns: &[HandleOutputColumn]) -> impl Iterator<Item = usize> + '_ {
+    output_columns.iter().filter_map(|column| match column {
+        HandleOutputColumn::Stored(offset) => Some(*offset),
+        _ => None,
+    })
+}
+
 /// Go `DecodeRowValToChunk` + `fillRowChecksum` for one row: the physical
 /// plan's output columns of `row`, the row `handle` names on `physical_id`.
 #[allow(clippy::too_many_arguments)]
@@ -197,13 +205,15 @@ impl PointMasking {
 }
 
 /// Go `applyMaskingExprs`: evaluates the masking expressions for each row in
-/// the chunk and replaces the original column values with masked values.
+/// the chunk and replaces the original column values with masked values. A
+/// locking read's schema goes on with the handle columns its lock needs,
+/// which stay as they are.
 pub(crate) fn apply_masking_exprs(
     masking: &PointMasking,
     schema: &Schema,
     req: &mut Chunk,
 ) -> Result<(), ExecError> {
-    if masking.exprs.len() != schema.columns.len() {
+    if masking.exprs.len() > schema.columns.len() {
         return Err(ExecError::internal(format!(
             "masking expr count mismatch: got {}, schema has {} columns",
             masking.exprs.len(),
@@ -221,6 +231,9 @@ pub(crate) fn apply_masking_exprs(
         for (col_idx, expr) in masking.exprs.iter().enumerate() {
             let result = expr.eval(&masking.ctx, row)?;
             masked.append_datum(col_idx, &result);
+        }
+        for (col_idx, field_type) in field_types.iter().enumerate().skip(masking.exprs.len()) {
+            masked.append_datum(col_idx, &row.get_datum(col_idx, field_type));
         }
     }
     req.swap_columns(&mut masked);
@@ -639,7 +652,7 @@ impl PointOutput {
             return decoder.decode_to_chunk(table, value, handle, context, req).map_err(ExecError::from);
         }
         let row = datums
-            .get_or_insert_with(|| tidb_table::tables::PointRowDecoder::new(table))
+            .get_or_insert_with(|| tidb_table::tables::PointRowDecoder::new(table, stored_columns(&self.columns)))
             .decode(table, handle, value, context)
             .map_err(ExecError::from)?;
         append_point_row(table, &self.columns, physical_id, context, req, handle, &row, value)

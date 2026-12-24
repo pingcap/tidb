@@ -693,6 +693,7 @@ impl Session {
         // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();
         let scan = tidb_planner::preprocess::preprocess(&mut walked, &*self)
+            .and_then(|scan| scan.check_param_marker().map(|()| scan))
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         // What the build notes is filed by the executor's own compile, which
         // builds the plan again; a DDL job's lowering notes its own.
@@ -879,12 +880,10 @@ impl Session {
         plan: impl FnOnce(&tidb_infoschema::SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         let overlay = |catalog: &tidb_infoschema::SessionExtendedInfoSchema| {
-            if self.local_temporary_tables.is_empty() {
-                return plan(catalog);
+            match self.with_local_temporary_tables(catalog) {
+                Some(extended) => plan(&extended),
+                None => plan(catalog),
             }
-            let mut catalog = catalog.clone();
-            catalog.attach_local_temporary_table_info_schema(self.local_temporary_tables.clone());
-            plan(&catalog)
         };
         self.with_txn_catalog(overlay)?
     }
@@ -903,6 +902,10 @@ impl Session {
     /// implicit commits.
     pub fn validate_ddl_preprocess(&mut self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
         let mut scan = self.ddl_preprocess(stmt)?;
+        if !tidb_planner::preprocess::PreprocessContext::in_prepare(self) {
+            scan.check_param_marker()
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         self.record_preprocess_effects(&mut scan);
         Ok(())
     }

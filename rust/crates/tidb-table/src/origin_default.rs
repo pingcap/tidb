@@ -21,6 +21,7 @@ use tidb_goruntime::GoString;
 use tidb_datatype::RuntimeCollator;
 use tidb_model::{GoAny, GoAnyView};
 use tidb_model::column::ColumnInfo;
+use tidb_terror::MysqlError;
 
 /// Go `ast.CurrentTimestamp`, as a column default stores it.
 pub const CURRENT_TIMESTAMP: &str = "CURRENT_TIMESTAMP";
@@ -70,7 +71,7 @@ pub fn literal_default(column: &ColumnInfo, table: &str) -> Result<Datum, RowEnc
 /// (`pkg/table/column.go`'s `getColDefaultValueFromNil`). Unlike a declared
 /// default this one is always a literal: the DDL that added the column
 /// evaluated any expression once, at that moment, and stored the result.
-pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, RowEncodeError> {
+pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, MysqlError> {
     let default = column.get_origin_default_value();
     // Go `getColDefaultValue` reads a time column's origin through
     // `GetTimeValue`, which evaluates the words `CURRENT_TIMESTAMP` and
@@ -120,11 +121,11 @@ pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, RowEnco
                 time_type,
                 i64::from(fsp),
             )
-            .map_err(|_| unmaterialisable(column, table))?;
+            .map_err(|_| get_default_failed(column))?;
             return Ok(Datum::new_time(time));
         }
     }
-    let datum = materialise(column, &default, table, None)?;
+    let datum = materialise(column, &default, table, None).map_err(|error| MysqlError::unknown(error.0))?;
     // Go `GetColOriginDefaultValueWithoutStrictSQLMode` -> `getColDefaultValue`
     // casts the stored text to the column's type (`CastColumnValue`,
     // non-strict; a time type through `GetTimeValue`), for EVERY type: a
@@ -144,20 +145,48 @@ pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, RowEnco
             | tidb_datatype::ConversionFlags::IGNORE_ZERO_IN_DATE_ERR
             | tidb_datatype::ConversionFlags::IGNORE_INVALID_DATE_ERR,
     );
-    datum
-        .convert_to_in_context(
-            &column.field_type,
-            &tidb_datatype::ConversionContext::new(
-                flags,
-                tidb_datatype::ConversionLocation::UTC,
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ),
-            tidb_datatype::SessionTimeZone::utc_ref(),
-        )
-        .ok()
-        .filter(|converted| converted.error.is_none())
-        .map(|converted| converted.value)
-        .ok_or_else(|| unmaterialisable(column, table))
+    let converted = datum.convert_to_in_context(
+        &column.field_type,
+        &tidb_datatype::ConversionContext::new(
+            flags,
+            tidb_datatype::ConversionLocation::UTC,
+            &tidb_context::IGNORE_CONVERSION_WARNINGS,
+        ),
+        tidb_datatype::SessionTimeZone::utc_ref(),
+    );
+    match converted {
+        Ok(converted) if converted.error.is_none() => Ok(converted.value),
+        // Go `errGetDefaultFailed`.
+        _ if is_time_column(column) => Err(get_default_failed(column)),
+        Ok(converted) => Err(MysqlError::from_terror(&converted.error.expect("matched above"))),
+        Err(error) => Err(MysqlError::unknown(error.to_string())),
+    }
+}
+
+/// Go `errGetDefaultFailed` (8038): a stored default that is no value of its
+/// time column.
+#[must_use]
+pub fn get_default_failed(column: &ColumnInfo) -> MysqlError {
+    MysqlError::from_terror(
+        &crate::table_errors::ERR_GET_DEFAULT_FAILED.gen_with_stack_by_args(&[column.name.original().into()]),
+    )
+}
+
+/// The stored default as it is, for a column that cannot hold it. The table
+/// still loads, as in Go; the cast fails when a row needs the value.
+#[must_use]
+pub fn stored_default(default: &GoAny) -> Datum {
+    match default.view() {
+        Some(GoAnyView::String(bytes)) => stored_text(bytes.as_bytes()),
+        _ => Datum::Null,
+    }
+}
+
+/// Go `types.NewDatum` sets a dynamic string with
+/// `mysql.DefaultCollationName`: it is UTF-8 text, so a later cast into a GBK
+/// column validates it rather than decoding it as GBK.
+fn stored_text(bytes: &[u8]) -> Datum {
+    Datum::new_collation_string_datum(bytes.to_vec(), tidb_charset::Collation::Utf8Mb4Bin)
 }
 
 /// Go `getColDefaultValue` evaluates the clock words through `GetTimeValue`
@@ -210,13 +239,7 @@ pub fn materialise(
         GoAnyView::Bool(value) => Datum::Int(i64::from(value)),
         GoAnyView::Float(value) => Datum::Real(value),
         GoAnyView::String(bytes) => {
-            // Go `types.NewDatum` sets a dynamic string with
-            // `mysql.DefaultCollationName`: it is UTF-8 text, so a later cast
-            // into a GBK column validates it rather than decoding it as GBK.
-            let text = Datum::new_collation_string_datum(
-                bytes.as_bytes().to_vec(),
-                tidb_charset::Collation::Utf8Mb4Bin,
-            );
+            let text = stored_text(bytes.as_bytes());
             // A numeric column's default is stored as its printed form, so it
             // has to be read back as a number before it is encoded as one.
             match column.get_type() {
@@ -226,19 +249,18 @@ pub fn materialise(
                 | FieldTypeCode::Long
                 | FieldTypeCode::LongLong
                 | FieldTypeCode::Year => {
-                    let printed = std::str::from_utf8(bytes.as_bytes()).map_err(|_| refuse())?;
                     // An unsigned default reads in the unsigned domain: a
                     // `BIGINT UNSIGNED DEFAULT '12818995484625953384'` is past
-                    // `i64::MAX`, and refusing it made the session skip the
-                    // whole table, which then did not exist for it.
-                    if column
-                        .field_type
-                        .has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
-                    {
-                        Datum::UInt(printed.trim().parse::<u64>().map_err(|_| refuse())?)
+                    // `i64::MAX`. Text that is no integer (`YEAR DEFAULT
+                    // 1.5` stores `1.5`) is left to the column's cast.
+                    let printed = std::str::from_utf8(bytes.as_bytes()).unwrap_or_default().trim();
+                    let unsigned = column.field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED);
+                    let number = if unsigned {
+                        printed.parse().ok().map(Datum::UInt)
                     } else {
-                        Datum::Int(printed.trim().parse::<i64>().map_err(|_| refuse())?)
-                    }
+                        printed.parse().ok().map(Datum::Int)
+                    };
+                    number.unwrap_or(text)
                 }
                 _ => typed_value(&text, &column.field_type)?,
             }

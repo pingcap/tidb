@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, Offset, TimeZone, Utc};
 use tidb_datatype::{
     core_time_from_datetime, Datum, FieldName, FieldType, FieldTypeCode,
     SessionTimeZone, Time, TimeType,
@@ -107,10 +107,11 @@ fn function_name(function: &ScalarFunction) -> &str {
     function.func_name.lowercase()
 }
 
-/// Go `Datum.ToString`, which fails for NULL and the range sentinels.
+/// Go `Datum.ToString`: NULL is the empty string, and only the range
+/// sentinels fail.
 fn datum_to_string(datum: &Datum) -> Option<String> {
     if matches!(datum, Datum::Null) {
-        return None;
+        return Some(String::new());
     }
     datum.sql_string().ok()
 }
@@ -767,11 +768,16 @@ fn datum_to_unix_nanos(
     if conservative && !matches!(local, chrono::LocalResult::Single(_)) {
         return None;
     }
-    let instant = match local.earliest() {
-        Some(instant) => instant,
-        None => timezone.from_utc_datetime(&naive),
+    // Go `time.Date`: subtract the offset in force at the wall clock read as
+    // UTC, looked up once more at the instant that names. A skipped or
+    // repeated wall clock is what that arithmetic makes of it.
+    let offset = |utc: &chrono::NaiveDateTime| {
+        chrono::Duration::seconds(i64::from(
+            timezone.offset_from_utc_datetime(utc).fix().local_minus_utc(),
+        ))
     };
-    instant.timestamp_nanos_opt()
+    let first = naive.checked_sub_signed(offset(&naive))?;
+    naive.checked_sub_signed(offset(&first))?.and_utc().timestamp_nanos_opt()
 }
 
 /// Go `time.Time.In(tz)`: the wall clock of `instant` in `tz`.
@@ -1969,7 +1975,14 @@ impl TikvRegionPeersExtractor {
             .extract_col(schema, names, remained, "store_id", false);
         self.region_ids = ExtractHelper::parse_uint64(&region_ids);
         self.store_ids = ExtractHelper::parse_uint64(&store_ids);
-        self.skip_request = region_skip || store_skip;
+        // PD region and store IDs are nonzero. An extracted predicate with no
+        // valid ID is unsatisfiable, not an unfiltered request for all peers.
+        self.region_ids.retain(|&id| id != 0);
+        self.store_ids.retain(|&id| id != 0);
+        self.skip_request = region_skip
+            || store_skip
+            || (!region_ids.is_empty() && self.region_ids.is_empty())
+            || (!store_ids.is_empty() && self.store_ids.is_empty());
         if self.skip_request {
             return Vec::new();
         }

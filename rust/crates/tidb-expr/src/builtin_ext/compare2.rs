@@ -256,16 +256,28 @@ pub(crate) fn extremum_with_signature(
         ) {
             return extremum_time(vals, want, signature.ret_date, ctx);
         }
+        // `builtinGreatestIntSig` and `builtinLeastIntSig` compare the
+        // `int64` carriers, of unsigned arguments too.
+        if signature.arg_type == tidb_datatype::EvalType::Int {
+            let mut best = crate::arg_eval_type::eval_int(&vals[0])?;
+            for value in &vals[1..] {
+                let value = crate::arg_eval_type::eval_int(value)?;
+                if value.cmp(&best) == want {
+                    best = value;
+                }
+            }
+            return Ok(best.map_or(Datum::Null, Datum::Int));
+        }
         return extremum_numeric(vals, want, arg_decimals, all_constant);
     }
     if mode != GlCmpStringMode::Directly {
         let cmp_as_date = mode == GlCmpStringMode::AsDate;
-        let mut best: Option<String> = None;
+        let mut best: Option<Vec<u8>> = None;
         for value in vals {
-            let Some(text) = coerce_str(value)? else {
+            let Some(text) = crate::coerce::coerce_str_bytes(value)? else {
                 return Ok(Datum::Null);
             };
-            let text = time_conversion_for_gl(cmp_as_date, &text, ctx)?;
+            let text = time_conversion_for_gl(cmp_as_date, text, ctx)?;
             let wins = match &best {
                 None => true,
                 Some(best) if want == Ordering::Greater => text > *best,
@@ -539,9 +551,10 @@ fn extremum_string_value(value: &Datum) -> Result<Vec<u8>, EvalError> {
 /// truncation warning (`ErrTruncatedWrongVal`) is appended either way.
 pub(crate) fn time_conversion_for_gl(
     cmp_as_date: bool,
-    value: &str,
+    original: Vec<u8>,
     ctx: &dyn crate::Columns,
-) -> Result<String, EvalError> {
+) -> Result<Vec<u8>, EvalError> {
+    let value = &*crate::string_signature::go_utf8_text(&original);
     let (kind, fsp) = if cmp_as_date {
         // `types.ParseDate` asks for `MinFsp`; a DATE carries no fraction.
         (tidb_datatype::TimeType::Date, 0)
@@ -566,10 +579,10 @@ pub(crate) fn time_conversion_for_gl(
             if parsed.truncated {
                 ctx.append_warning(
                     tidb_errno::errcode::ErrTruncatedWrongValue,
-                    &format!("Truncated incorrect datetime value: '{value}'"),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &value),
                 );
             }
-            Ok(parsed.time.to_string())
+            Ok(parsed.time.to_string().into_bytes())
         }
         Err(error) => {
             // Go `checkMonthDay` renders a calendar-invalid date from its
@@ -597,9 +610,9 @@ pub(crate) fn time_conversion_for_gl(
             crate::cast::handle_invalid_time_error(
                 ctx,
                 tidb_errno::errcode::ErrTruncatedWrongValue,
-                &format!("Incorrect datetime value: '{shown}'"),
+                &tidb_datatype::types_errors::wrong_value_text("datetime", &shown),
             )?;
-            Ok(value.to_owned())
+            Ok(original)
         }
     }
 }
@@ -859,13 +872,8 @@ pub(crate) fn inet6_aton_text(text: &str) -> Option<Datum> {
 /// `net.ParseIP(ip) == nil` branch.  Port of
 /// `builtinInet6NtoaSig.evalString` in `pkg/expression/builtin_miscellaneous.go`.
 pub(crate) fn inet6_ntoa(value: &Datum) -> Result<Datum, EvalError> {
-    let bytes = match value {
-        Datum::Null => return Ok(Datum::Null),
-        Datum::String(value) => value.bytes().to_vec(),
-        Datum::Bytes(value) => value.clone(),
-        // The Go function's argument is ETString, so numeric constants are
-        // first rendered by EvalString and then interpreted as raw bytes.
-        _ => coerce_str(value)?.expect("non-NULL scalar").into_bytes(),
+    let Some(bytes) = crate::arg_eval_type::eval_string_bytes(value)? else {
+        return Ok(Datum::Null);
     };
     match bytes.len() {
         4 => Ok(Datum::new_string_datum(
@@ -923,10 +931,10 @@ pub(crate) fn is_ipv4_bytes(value: &[u8]) -> bool {
 /// allowed to contain invalid UTF-8.  Port of
 /// `builtinIsIPv4MappedSig.evalInt` in `pkg/expression/builtin_miscellaneous.go`.
 pub(crate) fn is_ipv4_mapped_value(value: &Datum) -> Result<Datum, EvalError> {
-    let Some(bytes) = eval_string_bytes(value)? else {
+    let Some(bytes) = crate::arg_eval_type::eval_string_bytes(value)? else {
         return Ok(Datum::Null);
     };
-    let mapped = is_ipv4_mapped_bytes(&bytes);
+    let mapped = is_ipv4_mapped_bytes(bytes);
     Ok(Datum::Int(i64::from(mapped)))
 }
 
@@ -939,27 +947,15 @@ pub(crate) fn is_ipv4_mapped_bytes(bytes: &[u8]) -> bool {
 /// prefix by construction).  Port of `builtinIsIPv4CompatSig.evalInt` in
 /// `pkg/expression/builtin_miscellaneous.go`.
 pub(crate) fn is_ipv4_compat_value(value: &Datum) -> Result<Datum, EvalError> {
-    let Some(bytes) = eval_string_bytes(value)? else {
+    let Some(bytes) = crate::arg_eval_type::eval_string_bytes(value)? else {
         return Ok(Datum::Null);
     };
-    let compat = is_ipv4_compat_bytes(&bytes);
+    let compat = is_ipv4_compat_bytes(bytes);
     Ok(Datum::Int(i64::from(compat)))
 }
 
 pub(crate) fn is_ipv4_compat_bytes(bytes: &[u8]) -> bool {
     bytes.len() == 16 && bytes[..12] == [0; 12]
-}
-
-/// Evaluates the ETString argument used by the Go IPv4 binary predicates
-/// without decoding or replacing arbitrary bytes.  Numeric constants still
-/// follow the normal EvalString coercion used by the source signature.
-fn eval_string_bytes(value: &Datum) -> Result<Option<Vec<u8>>, EvalError> {
-    match value {
-        Datum::Null => Ok(None),
-        Datum::String(value) => Ok(Some(value.bytes().to_vec())),
-        Datum::Bytes(value) => Ok(Some(value.clone())),
-        _ => Ok(coerce_str(value)?.map(|text| text.into_bytes())),
-    }
 }
 
 /// `IS_IPV6(expr)`: true for a parseable IPv6 address, including an IPv4

@@ -210,6 +210,8 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         self.rc_check_ts = cx.rc_check_ts();
         self.retry_ts = None;
         self.latest_for_update_ts = None;
+        // Go `getStmtTS` sets the statement's timestamp on the snapshot.
+        self.txn.reset_statement_reads();
         // Go `prepareStmt(!p.isTxnPrepared)`.
         let prepared = crate::txn_future(&*self.txn)
             .and_then(|future| future.upgrade())
@@ -231,6 +233,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
             super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
         }
         self.retry_ts = self.latest_for_update_ts.take();
+        self.txn.reset_statement_reads();
         // Go `prepareStmt(false)`.
         *self.stmt_ts.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)

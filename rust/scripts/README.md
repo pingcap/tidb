@@ -35,6 +35,13 @@ from the repository root:
 python3 rust/scripts/generate-go-simple-case.py --check
 ```
 
+`go-audit.py` prints each Go function beside its Rust port and remembers which
+pairs were audited (`rust/docs/parity/go-audit.tsv`), so an audit reads only
+what changed. `go-sql-diff.py` runs the same SQL on Go and Rust, or Rust alone
+against Go's stored answers (`rust/difftests/corpus/audit/`). `go-commit-sql.py`
+lists the Go commits nobody recorded as ported and writes their tests' SQL for
+it. The method is the `tidb-rust-go-audit` skill in `.agents/skills`.
+
 `go-name-audit.py` lists Rust items whose names do not follow their Go
 counterparts.
 

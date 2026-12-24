@@ -738,6 +738,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             self.cluster_schema_version.as_ref().map_or(0, addr),
             self.process.as_ref().map_or(0, |process| std::ptr::from_ref(process.registry()) as usize),
             self.process.as_ref().map_or(0, |process| process.id() as usize),
+            usize::from(self.latest_info_schema_for_mdl().is_some()),
         ];
         let mut cached = self.statement_handles.mdl_recorder.borrow_mut();
         if let Some((cached_mode, built_from, recorder)) = &*cached {

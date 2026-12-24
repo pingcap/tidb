@@ -87,25 +87,7 @@ fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
 /// or set-operation wrapper, so those statements must populate the MDL map
 /// even under autocommit.
 pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
-    struct LockFinder {
-        found: bool,
-    }
-    impl tidb_ast::VisitorRef for LockFinder {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            if node.is::<tidb_ast::SelectLock>() {
-                self.found = true;
-            }
-            self.found
-        }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            true
-        }
-    }
-
-    let mut finder = LockFinder { found: false };
-    tidb_ast::Visitable::accept_ref(stmt, &mut finder);
-    finder.found
+    tidb_executor::access_path::LockClauses::of(stmt).any()
 }
 
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
@@ -231,6 +213,168 @@ fn cached_dml_plan<'a>(
     }
     Ok(Some(plan))
 }
+/// Whether the statement's planning builds a data source of each table it
+/// names, a view's body included.
+fn plans_its_tables(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Query(_) | Stmt::Dml(_) | Stmt::Session(_) => true,
+        Stmt::Admin(admin) => matches!(&**admin, tidb_ast::AdminStmt::Explain(_)),
+        Stmt::Ddl(_) => false,
+    }
+}
+
+/// One statement's `tryLockMDLAndUpdateSchemaIfNecessary` calls.
+struct MdlTableLocks<'a> {
+    session: &'a Session,
+    sink: &'a dyn crate::MdlRelatedTableSink,
+    latest: Option<&'a dyn crate::LatestInfoSchema>,
+    /// The schema version a table is bound at while nothing refreshes it.
+    version: i64,
+    pessimistic_read_consistency: bool,
+}
+
+impl MdlTableLocks<'_> {
+    /// Binds `db`.`table`, which `catalog` has as `table_id`, at the latest
+    /// schema on the transaction's first use of it. `None` when the statement
+    /// skips its lock or holds it already, else whether the table changed
+    /// since the transaction began and was swapped in.
+    fn lock(
+        &self,
+        catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
+        db: &str,
+        table: &str,
+        table_id: i64,
+        follow_rename: bool,
+    ) -> Result<Option<bool>, DriverError> {
+        // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session skips
+        // (fd418040e3b).
+        if self.session.mdl_statement_locks.skips_lock(
+            || crate::is_ddl_system_table(&tidb_hack::go_to_lower_cow(db), &tidb_hack::go_to_lower_cow(table)),
+            || self.sink.related_table(table_id).is_some(),
+            |read_only| self.sink.record_skipped(table_id, read_only),
+        ) {
+            return Ok(None);
+        }
+        if !self.session.mdl_statement_tables.write().insert(table_id) {
+            return Ok(None);
+        }
+        let bound = self.sink.reserve_table(table_id);
+        let (table_id, version, changed) = match self.latest {
+            Some(latest) if bound.is_none() => {
+                update_schema(catalog, latest, db, table, table_id, self.pessimistic_read_consistency, follow_rename)
+                    .inspect_err(|_| self.sink.forget_table(table_id))?
+            }
+            _ => (table_id, self.version, false),
+        };
+        // The first use wins.
+        if bound.is_none() {
+            self.sink.record_table(table_id, version);
+        }
+        if let Some(process) = &self.session.process {
+            process.transaction_related_table(table_id);
+        }
+        Ok(Some(changed))
+    }
+
+    /// The tables `buildDataSource` reaches through the bodies of `views`,
+    /// whose names a LOCAL temporary table does not hide. As Go's
+    /// `BuildDataSourceFromView` reports it, a base table that is gone or has
+    /// changed makes the outermost view invalid.
+    fn lock_view_tables(
+        &self,
+        catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
+        views: &[(&str, &String)],
+    ) -> Result<bool, DriverError> {
+        let config = self.session.vars.build_parser_config();
+        let mut updated = false;
+        for (db, table) in views {
+            let mut bodies = vec![((*db).to_owned(), (*table).clone())];
+            let mut next = 0;
+            while let Some((db, table)) = bodies.get(next).cloned() {
+                next += 1;
+                let Some(tidb_infoschema::TableEntry::View(view)) = catalog.shared_table_in(&db, &table) else {
+                    continue;
+                };
+                let names = self.session.statement_handles.view_tables.borrow_mut().names(&view.select_sql, config);
+                for (db, table) in names.iter() {
+                    let Some(entry) = catalog.shared_table_in(db, table) else {
+                        continue;
+                    };
+                    let table_id = match entry {
+                        tidb_infoschema::TableEntry::Kv(table) => table.table_id(),
+                        tidb_infoschema::TableEntry::View(view) => {
+                            let body = (db.clone(), table.clone());
+                            if !bodies.contains(&body) {
+                                bodies.push(body);
+                            }
+                            view.id
+                        }
+                        tidb_infoschema::TableEntry::Sequence(_) => 0,
+                    };
+                    if table_id == 0 {
+                        continue;
+                    }
+                    match self.lock(catalog, db, table, table_id, false) {
+                        Ok(changed) => updated |= changed.unwrap_or_default(),
+                        Err(_) => return Err(view_invalid(catalog, &bodies[0])),
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Go `pinAndCheckFKTable` for the tables the foreign keys of `dml`
+    /// reach. Go plans a cascade's own statement when it runs, against the
+    /// schema of that moment; here the children of the children are bound
+    /// with the rest. Returns whether any changed, and the tables bound.
+    fn lock_foreign_key_tables(
+        &self,
+        catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
+        dml: &tidb_ast::DmlStmt,
+        current_db: &str,
+    ) -> Result<(bool, Vec<(String, String)>), DriverError> {
+        use tidb_planner::dml_optimize::{fk_cascades, fk_tables, fk_writes};
+        let mut writes = fk_writes(dml, catalog, current_db);
+        let mut next = 0;
+        let mut updated = false;
+        let mut locked = Vec::new();
+        while next < writes.len() {
+            for (db, table) in fk_tables(catalog, &writes[next]) {
+                let Some(table_id) = catalog.stored_table_id(&db, &table) else {
+                    continue;
+                };
+                match self.lock(catalog, &db, &table, table_id, true) {
+                    Ok(changed) => {
+                        updated |= changed.unwrap_or_default();
+                        locked.push((db, table));
+                    }
+                    // Go plans no check or cascade for a table that is gone.
+                    Err(DriverError::Mysql(error)) if error.code == 1146 => catalog.set_foreign_key_table_gone(table_id),
+                    Err(error) => return Err(error),
+                }
+            }
+            for cascade in fk_cascades(catalog, &writes[next]) {
+                if !writes.contains(&cascade) {
+                    writes.push(cascade);
+                }
+            }
+            next += 1;
+        }
+        Ok((updated, locked))
+    }
+}
+
+/// Go `plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, name.O)`.
+fn view_invalid(catalog: &tidb_infoschema::SessionExtendedInfoSchema, (db, view): &(String, String)) -> DriverError {
+    let db_name = catalog.schema_by_name(db).map_or_else(|| db.clone(), |db| db.read().name.original().to_owned());
+    let view_name = match catalog.shared_table_in(db, view) {
+        Some(tidb_infoschema::TableEntry::View(view)) => view.name.clone(),
+        _ => view.clone(),
+    };
+    DriverError::from(tidb_plannererrors::ERR_VIEW_INVALID.gen_with_stack_by_args(&[db_name.into(), view_name.into()]))
+}
+
 /// Go `tryLockMDLAndUpdateSchemaIfNecessary` for a table the transaction has
 /// not bound yet: the table is read from the latest schema; a public index
 /// the pinned image lacks is demoted to write-reorganization and a public
@@ -239,6 +383,7 @@ fn cached_dml_plan<'a>(
 /// (`UpdateTableInfo`). Returns the table and the latest schema version to
 /// bind it at. `table_id` is the table `db`.`table` is in the transaction's
 /// image.
+#[cfg(test)]
 pub(crate) fn update_schema_if_necessary(
     catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
     latest: &dyn crate::LatestInfoSchema,
@@ -247,6 +392,22 @@ pub(crate) fn update_schema_if_necessary(
     table_id: i64,
     pessimistic_read_consistency: bool,
 ) -> Result<(i64, i64, bool), DriverError> {
+    update_schema(catalog, latest, db, table, table_id, pessimistic_read_consistency, false)
+}
+
+/// [`update_schema_if_necessary`] for `db`.`table`. Go
+/// `resolveCurrentFKTableLookup`: with `follow_rename`, a table renamed since
+/// the transaction began is looked up under its new name; the transaction
+/// keeps reading it under its own.
+fn update_schema(
+    catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
+    latest: &dyn crate::LatestInfoSchema,
+    db: &str,
+    table: &str,
+    table_id: i64,
+    pessimistic_read_consistency: bool,
+    follow_rename: bool,
+) -> Result<(i64, i64, bool), DriverError> {
     // One image: the latest schema answers every name as the transaction's
     // does, so the table is the one already resolved.
     if let Some(version) = catalog.name_resolution_image().and_then(|image| latest.version_of_image(image)) {
@@ -254,21 +415,56 @@ pub(crate) fn update_schema_if_necessary(
     }
     let latest_is = latest.latest();
     let domain_schema_ver = latest_is.schema_meta_version();
-    let Some(entry) = latest_is.table_handle_by_name(db, table) else {
-        return Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
+    let renamed = follow_rename
+        .then(|| latest_is.table_by_id(table_id))
+        .flatten()
+        .map(|(latest_db, latest_table)| (latest_db.to_owned(), latest_table.read_meta().name.lowercase().to_owned()));
+    let (latest_db, latest_table) = renamed.as_ref().map_or((db, table), |(db, table)| (db, table));
+    let not_exists = || {
+        DriverError::Mysql(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .fast_gen_by_args(&[tidb_hack::GoToLower::go_to_lower(&db).into(), table.into()]),
-        )));
+                .fast_gen_by_args(&[tidb_hack::GoToLower::go_to_lower(&latest_db).into(), latest_table.into()]),
+        ))
     };
+    let Some(entry) = latest_is.table_handle_by_name(latest_db, latest_table) else {
+        return Err(not_exists());
+    };
+    let read_only = |schema: &tidb_infoschema::SessionExtendedInfoSchema, db: &str| {
+        schema.schema_by_name(db).map(|db| db.read().read_only)
+    };
+    if read_only(catalog, db) != read_only(&latest_is, latest_db) {
+        return Err(DriverError::from(tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED.gen_with_stack(format!(
+            "public schema {} read only state has changed",
+            tidb_hack::GoToLower::go_to_lower(&latest_db)
+        ))));
+    }
+    // The transaction's own name for the table; a LOCAL temporary table of
+    // that name is not it.
+    let old_entry = catalog.shared_table_in(db, table);
     let (tidb_infoschema::TableEntry::Kv(new_table), Some(tidb_infoschema::TableEntry::Kv(old_table))) =
-        (entry.as_ref(), catalog.get_in(db, table))
+        (entry.as_ref(), old_entry)
     else {
-        return Ok((
-            catalog.related_table_id_for_mdl(db, table).flatten().unwrap_or_default(),
-            domain_schema_ver,
-            false,
-        ));
+        use tidb_infoschema::TableEntry::{Kv, Sequence, View};
+        let changed = match (entry.as_ref(), old_entry) {
+            (View(new), Some(View(old))) => new.id != old.id || new.update_ts != old.update_ts || new.select_sql != old.select_sql,
+            (Sequence(new), Some(Sequence(old))) => new.id != old.id,
+            _ => true,
+        };
+        let new_id = match entry.as_ref() {
+            Kv(table) if table.read_meta().state != tidb_model::SchemaState::PUBLIC => return Err(not_exists()),
+            Kv(table) => table.table_id(),
+            View(view) => view.id,
+            Sequence(_) => 0,
+        };
+        if changed {
+            catalog.update_table_info(db, table, entry);
+        }
+        return Ok((new_id, domain_schema_ver, changed));
     };
+    // "if the table is not in public state, avoid running any queries on it."
+    if new_table.read_meta().state != tidb_model::SchemaState::PUBLIC {
+        return Err(not_exists());
+    }
     // Read in place: the tables are the images every session shares.
     let (new_id, new_revision) = { let info = new_table.read_meta(); (info.id, info.revision) };
     let (old_id, old_revision) = { let info = old_table.read_meta(); (info.id, info.revision) };
@@ -326,7 +522,7 @@ pub(crate) fn update_schema_if_necessary(
             }
         }
         if let Some(copy) = copy {
-            let db_id = latest_is.database_id(db).unwrap_or_default();
+            let db_id = latest_is.database_id(latest_db).unwrap_or_default();
             let rebuilt = latest
                 .table_from_meta(&copy, db_id)
                 .map_err(DriverError::unsupported)?;
@@ -1207,7 +1403,7 @@ impl Session {
             }
             // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`): a write
             // also pins each written table's implicit MLog.
-            self.record_mdl_named_tables(&names, !stmt.is_read_only(true))?;
+            self.record_mdl_named_tables(&names, !stmt.is_read_only(true), Some(stmt))?;
         }
         Ok(())
     }
@@ -1275,7 +1471,7 @@ impl Session {
             crate::MdlStatementLocks::Off
         };
         if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
-            return self.record_mdl_named_tables(names, false);
+            return self.record_mdl_named_tables(names, false, None);
         }
         Ok(false)
     }
@@ -1287,22 +1483,31 @@ impl Session {
     /// implicit MLog is pinned after the named tables, as Go's
     /// `tryLockMDLAndUpdateSchemaIfNecessary` does with the table it just
     /// resolved (see [`Self::implicit_mlog_of`]).
-    fn record_mdl_named_tables(&mut self, names: &[(String, String)], implicit_mlogs: bool) -> Result<bool, DriverError> {
+    ///
+    /// `statement` is the one that wrote the names, whose unnamed tables are
+    /// bound too: the base tables of its views and the tables its foreign
+    /// keys reach. Go binds those as it plans, over a schema its planner may
+    /// still update; here the plan reads one image from start to end.
+    fn record_mdl_named_tables(
+        &mut self,
+        names: &[(String, String)],
+        implicit_mlogs: bool,
+        statement: Option<&Stmt>,
+    ) -> Result<bool, DriverError> {
         // Borrowed, not cloned: the latest schema is the node's, shared by
         // every session, so a count on it would bounce between cores.
         let Some(sink) = self.mdl_related_tables.as_ref() else {
             return Ok(false);
         };
-        let version = self.cluster_schema_version_now();
+        let latest = self.latest_info_schema_for_mdl();
+        let locks = MdlTableLocks {
+            session: self,
+            sink: sink.as_ref(),
+            latest: latest.map(|latest| &**latest),
+            version: self.cluster_schema_version_now(),
+            pessimistic_read_consistency: self.statement_is_pessimistic() && self.is_read_committed(),
+        };
         let current_db = self.current_database();
-        // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s early returns: no MDL,
-        // a `tidb_snapshot` schema, a staleness transaction.
-        let latest_info_schema = self
-            .latest_info_schema
-            .as_ref()
-            .filter(|_| tidb_vardef::is_mdl_enabled(false))
-            .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn());
-        let pessimistic_read_consistency = self.statement_is_pessimistic() && self.is_read_committed();
         let mut catalog = match self.lock_catalog() {
             Ok(catalog) => catalog,
             Err(_) => {
@@ -1311,65 +1516,52 @@ impl Session {
             }
         };
         let mut updated = false;
-        let mut mlogs = Vec::new();
-        let mode = self.mdl_statement_locks;
+        let mut locked = Vec::new();
+        let mut views = Vec::new();
         for (db, table) in names {
             let db = if db.is_empty() { current_db } else { db };
-            let related = self.statement_handles.mdl_name_ids.borrow_mut().resolve(&catalog, db, table);
-            match related {
+            let name = self.statement_handles.mdl_name_ids.borrow_mut().resolve_name(&catalog, db, table);
+            match name.related {
                 Some(Some(table_id)) => {
-                    // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
-                    // internal-session skips (fd418040e3b).
-                    let bound = sink.related_table(table_id);
-                    if mode.skips_lock(
-                        || crate::is_ddl_system_table(&tidb_hack::go_to_lower_cow(db), &tidb_hack::go_to_lower_cow(table)),
-                        bound.is_some(),
-                        |read_only| sink.record_skipped(table_id, read_only),
-                    ) {
-                        continue;
-                    }
-                    if !self
-                        .mdl_statement_tables
-                        .write()
-                        .insert(table_id)
-                    {
-                        continue;
-                    }
-                    let (table_id, version) = match &latest_info_schema {
-                        Some(latest) if bound.is_none() => {
-                            let (id, version, changed) = update_schema_if_necessary(
-                                &mut catalog,
-                                latest.as_ref(),
-                                db,
-                                table,
-                                table_id,
-                                pessimistic_read_consistency,
-                            )?;
-                            updated |= changed;
-                            (id, version)
-                        }
-                        _ => (table_id, version),
-                    };
-                    // The first use wins.
-                    if bound.is_none() {
-                        sink.record_table(table_id, version);
-                    }
-                    if let Some(process) = &self.process {
-                        process.transaction_related_table(table_id);
-                    }
-                    if let (true, Some(latest)) = (implicit_mlogs, &latest_info_schema) {
-                        if let Some(mlog_name) = Self::implicit_mlog_of(&mut catalog, latest.as_ref(), db, table)? {
-                            mlogs.push((db.to_owned(), mlog_name));
+                    if let Some(changed) = locks.lock(&mut catalog, db, table, table_id, false)? {
+                        updated |= changed;
+                        if implicit_mlogs {
+                            locked.push((std::borrow::Cow::Borrowed(db), std::borrow::Cow::Borrowed(table.as_str())));
                         }
                     }
                 }
                 Some(None) => {}
                 None => sink.record_unresolved(),
             }
+            if name.is_view {
+                views.push((db, table));
+            }
+        }
+        if let (Some(statement), Some(_)) = (statement, latest) {
+            if !views.is_empty() && plans_its_tables(statement) {
+                updated |= locks.lock_view_tables(&mut catalog, &views)?;
+            }
+            if let Stmt::Dml(dml) = statement {
+                if catalog.has_foreign_keys() && tidb_executor::stmt_ctx_build::ResetContextOfStmt::foreign_key_checks(self) {
+                    let (changed, tables) = locks.lock_foreign_key_tables(&mut catalog, dml, current_db)?;
+                    updated |= changed;
+                    if implicit_mlogs {
+                        locked.extend(tables.into_iter().map(|(db, table)| (db.into(), table.into())));
+                    }
+                }
+            }
+        }
+        let mut mlogs = Vec::new();
+        if let Some(latest) = latest {
+            for (db, table) in &locked {
+                if let Some(mlog_name) = Self::implicit_mlog_of(&mut catalog, latest.as_ref(), db, table)? {
+                    mlogs.push((db.to_string(), mlog_name));
+                }
+            }
         }
         drop(catalog);
         if !mlogs.is_empty() {
-            self.record_mdl_named_tables(&mlogs, false)?;
+            self.record_mdl_named_tables(&mlogs, false, None)?;
         }
         Ok(updated)
     }
@@ -1716,6 +1908,10 @@ impl Session {
                 .map_err(tidb_executor::driver::planner_error_to_driver)?,
         };
         drop(region);
+        if prepared.is_none() {
+            scan.check_param_marker()
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         // Go's walk writes `StmtCtx` as it goes: `IgnoreCalcFoundRows` and
         // the noop warnings, after the reset above.
         self.record_preprocess_effects(&mut scan);
@@ -1950,8 +2146,8 @@ impl Session {
         let output = match (dml.as_ref(), plan) {
             (DmlStmt::Insert(insert), CompiledDmlPlan::Insert(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
-                    session.with_staged_catalog(|catalog| {
-                        tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, &ctx, plan)
+                    session.with_batch_dml_catalog(|catalog, batch| {
+                        tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, &ctx, plan, batch)
                     })
                 });
                 self.drain_eval_warnings(&ctx);
@@ -1979,8 +2175,8 @@ impl Session {
             }
             (DmlStmt::Delete(delete), CompiledDmlPlan::Delete(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
-                    session.with_staged_catalog(|catalog| {
-                        tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, &ctx, Some(&mut *plan))
+                    session.with_batch_dml_catalog(|catalog, batch| {
+                        tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, &ctx, Some(&mut *plan), batch)
                     })
                 });
                 self.drain_eval_warnings(&ctx);
@@ -2383,7 +2579,9 @@ impl Session {
                 SessionStmt::Prepare { name, source } => {
                     // Go `PrepareExec.Next` does not install its inner plan's visits
                     // in the outer PREPARE statement context.
+                    let own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
                     let result = self.prepare_statement(name, source);
+                    drop(own_fold_warnings);
                     self.observe_statement_tables(std::iter::empty());
                     result?;
                     return Ok(ControlFlow::Break(PendingExecution::Complete(StmtOutput::Affected(0))));
@@ -2575,9 +2773,9 @@ impl Session {
         // pessimistic retry re-opens.
         if select_plan.is_none()
             && non_prepared.is_none()
-            && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
             && matches!(&stmt, Stmt::Query(query) if matches!(query.as_ref(),
                 tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
+            && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
         {
             let (compiled, ctx) = self.compile_locking_query(stmt, warnings_start)?;
             return self
@@ -2692,7 +2890,7 @@ impl Session {
                         // The statement's cached plan (a statement without one
                         // compiled above, `compile_dml`).
                         let result = self.retrieving_memory_tables(&ctx, |session| {
-                            session.with_staged_catalog(|catalog| {
+                            session.with_batch_dml_catalog(|catalog, batch| {
                                 // Go executes the statement the protocol
                                 // BOUND (`pkg/server`'s `statement` /
                                 // `executableParams` carry the values):
@@ -2704,6 +2902,7 @@ impl Session {
                                     &current_db,
                                     &ctx,
                                     physical_plan.as_deref_mut(),
+                                    batch,
                                 )
                             })
                         });
@@ -2771,13 +2970,14 @@ impl Session {
                         // the SQL text still carries the markers the binary
                         // protocol already replaced. See the INSERT arm.
                         let output = self.retrieving_memory_tables(&ctx, |session| {
-                            session.with_staged_catalog(|catalog| {
+                            session.with_batch_dml_catalog(|catalog, batch| {
                                 tidb_executor::run_delete_stmt_with_physical(
                                     delete,
                                     catalog,
                                     &current_db,
                                     &ctx,
                                     physical_plan.as_deref_mut(),
+                                    batch,
                                 )
                                 .map(StmtOutput::Affected)
                             })
@@ -2976,6 +3176,12 @@ impl Session {
         self.stmt_provider_started
     }
 
+    /// The statement entered another transaction, whose provider has not had
+    /// its `OnStmtStart`.
+    pub(crate) fn reset_stmt_provider_started(&mut self) {
+        self.stmt_provider_started = false;
+    }
+
     /// Records that the statement's provider has had its `OnStmtStart`.
     pub(crate) fn set_stmt_provider_started(&mut self) {
         self.stmt_provider_started = true;
@@ -3042,6 +3248,22 @@ impl Session {
             .parse::<u64>()
             .map_err(|_| DriverError::unsupported("invalid external timestamp"))?;
         Ok((ts != 0).then_some(ts))
+    }
+
+    /// Go `PlanBuilder.buildSimple` of a BEGIN, which PREPARE runs: its
+    /// `AS OF` is evaluated, and a future timestamp is refused.
+    pub(crate) fn prepare_begin_as_of(&mut self, statement: &Stmt) -> Result<(), DriverError> {
+        let Stmt::Session(session) = statement else {
+            return Ok(());
+        };
+        let tidb_ast::SessionStmt::Begin(begin) = session.as_ref() else {
+            return Ok(());
+        };
+        let Some(expr) = &begin.as_of else {
+            return Ok(());
+        };
+        let ts = self.calculate_as_of_ts_expr(expr)?;
+        self.snapshot_info_schema_at(ts).map(drop)
     }
 
     /// Go `staleReadProcessor` as PREPARE's preprocess runs it over a

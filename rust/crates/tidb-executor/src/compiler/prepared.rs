@@ -371,32 +371,29 @@ pub trait PrepareExec: super::CompilerSession {
     /// `ScalarFunction.Eval` -> `SetValue`), which the parameter's type then
     /// follows (`InferParamTypeFromDatum`). A gbk client's `SET @v = '中'`
     /// therefore binds as gbk text.
-    fn using_param_value(&self, name: &str) -> Datum {
+    fn using_param_value(&self, name: &str) -> Result<Datum, DriverError> {
         let name = tidb_hack::go_to_lower(name);
         let value = self
             .user_vars()
             .get_user_var_val(&name)
             .unwrap_or(Datum::Null);
-        let Datum::String(string) = &value else {
-            return value;
-        };
-        let Some(field_type) = self.user_vars().get_user_var_type(&name) else {
-            return value;
-        };
-        use tidb_datatype::EvalType;
-        let string_read = !matches!(
-            field_type.eval_type(),
-            EvalType::Int | EvalType::Real | EvalType::Decimal | EvalType::Datetime
-        );
-        if !string_read || field_type.charset_name().is_empty() {
-            return value;
+        // Go `isGetVarBinaryLiteral`: a hex or bit literal stays one.
+        if matches!(value, Datum::Null | Datum::BinaryLiteral(_)) {
+            return Ok(value);
         }
-        match tidb_charset::Collation::from_name(field_type.collation_name()) {
-            Some(collation) if collation != string.collation() => {
+        let Some(field_type) = self.user_vars().get_user_var_type(&name) else {
+            return Ok(value);
+        };
+        let value = tidb_expr::user_var_value(&field_type, value, &tidb_exprctx::NoColumns)
+            .map_err(|error| DriverError::from(crate::ExecError::from(error)))?;
+        Ok(match (&value, tidb_charset::Collation::from_name(field_type.collation_name())) {
+            (Datum::String(string), Some(collation))
+                if !field_type.charset_name().is_empty() && collation != string.collation() =>
+            {
                 Datum::new_collation_string_datum(string.bytes(), collation)
             }
             _ => value,
-        }
+        })
     }
 
     /// The text of a prepared DDL statement named by a text-protocol
@@ -469,6 +466,13 @@ pub trait PrepareExec: super::CompilerSession {
             ));
         }
         let mut statement = statements.remove(0);
+        // Go `GeneratePlanCacheStmtWithAST`: DDL statements can not accept
+        // parameters.
+        if matches!(statement, Stmt::Ddl(_)) && crate::parsed_parameter_count(&statement) > 0 {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_PREPARE_DDL.gen_with_stack_by_args(&[]),
+            ));
+        }
         // Go `GeneratePlanCacheStmtWithAST`'s own switch, before any planning.
         if is_unpreparable(&statement) {
             return Err(DriverError::from(

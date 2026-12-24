@@ -187,13 +187,6 @@ pub fn check_rename(admission: RenameAdmission<'_>) -> Result<bool, MysqlError> 
     Ok(true)
 }
 
-/// Go's FK rename helper does no reference adjustment for an unchanged table
-/// name, including a schema-only move. Keep this independent of SQL FK checks.
-pub fn rename_changes_fk_reference(from_table: &str, to_table: &str) -> bool {
-    tidb_vardef::snapshot::current().enable_foreign_key().load(std::sync::atomic::Ordering::SeqCst)
-        && from_table.go_to_lower() != to_table.go_to_lower()
-}
-
 /// Go DDLExec.Next removes local names backwards, preserving the persistent
 /// order and dropping local names in reverse order after cluster success.
 pub fn split_drop_table_targets(

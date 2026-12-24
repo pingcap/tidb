@@ -215,23 +215,8 @@ pub fn construct_result_of_show_create_table(
             column.read().field_type.type_desc(STRICT_INTEGER_DISPLAY_WIDTH)
         );
         clause.push_str(&column_charset_clause(&column.read().field_type, table_charset));
-        let not_null = column.read().field_type.flags() & NOT_NULL_FLAG != 0;
-        if table.auto_increment_offset() == Some(offset) {
-            // Go writes the pair together for an auto column and prints no
-            // default for it.
-            clause.push_str(" NOT NULL AUTO_INCREMENT");
-            // Go does NOT stop here: its column loop falls through to the
-            // comment, which an auto-increment column can carry like any
-            // other. Everything between is inapplicable to one -- it has no
-            // DEFAULT, no generation expression, and no ON UPDATE.
-            push_column_comment(&mut clause, column);
-            clauses.push(clause);
-            continue;
-        }
-        // A generated column prints its expression where an ordinary column
-        // prints its DEFAULT, and never prints a DEFAULT of its own -- its
-        // value has one source. Captured from Go: `` `b` int(11) GENERATED
-        // ALWAYS AS (`a` + 1) VIRTUAL`` , with `NOT NULL` still trailing it.
+        // Captured from Go: `` `b` int(11) GENERATED ALWAYS AS (`a` + 1)
+        // VIRTUAL``, with `NOT NULL` and the comment still trailing it.
         if let Some(generated) = &column.generated {
             clause.push_str(&format!(
                 " GENERATED ALWAYS AS ({}) {}",
@@ -242,20 +227,25 @@ pub fn construct_result_of_show_create_table(
                     "VIRTUAL"
                 }
             ));
-            if not_null {
-                clause.push_str(" NOT NULL");
-            }
-            clauses.push(clause);
-            continue;
         }
+        let auto_increment = table.auto_increment_offset() == Some(offset);
+        // Go writes the pair together for an auto column, which has neither a
+        // DEFAULT nor an ON UPDATE.
+        let not_null = auto_increment || column.read().field_type.flags() & NOT_NULL_FLAG != 0;
         if not_null {
             clause.push_str(" NOT NULL");
         }
+        if auto_increment {
+            clause.push_str(" AUTO_INCREMENT");
+        }
         // Go prints nothing for a column carrying NoDefaultValueFlag; absent
-        // that flag, a nullable column with no stored default reports NULL.
-        if !column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE)
+        // that flag, a nullable column with no stored default reports NULL. A
+        // generated column's value has one source, its expression.
+        if !auto_increment
+            && column.generated.is_none()
+            && !column
+                .read().field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE)
         {
             match &column.default_value {
                 Some(tidb_table::column_default::ColumnDefault::Value(Datum::Null)) => {
@@ -305,9 +295,10 @@ pub fn construct_result_of_show_create_table(
                 None => {}
             }
         }
-        if column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW)
+        if !auto_increment
+            && column
+                .read().field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW)
         {
             clause.push_str(" ON UPDATE CURRENT_TIMESTAMP");
             let fsp = column.read().field_type.decimal();

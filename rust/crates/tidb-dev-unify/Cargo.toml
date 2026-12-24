@@ -62,7 +62,6 @@ base64ct = { version = "=1.8.3", default-features = false, features = ["alloc"] 
 bit-set = { version = "=0.8.0", default-features = false, features = ["std"] }
 bit-vec = { version = "=0.8.0", default-features = false, features = ["std"] }
 block-buffer = { version = "=0.12.1", default-features = false, features = ["zeroize"] }
-block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 borrow-or-share = { version = "=0.2.4", default-features = false, features = ["alloc"] }
 brotli = { version = "=8.0.4", default-features = false, features = ["alloc-stdlib", "std"] }
 brotli-decompressor = { version = "=5.0.3", default-features = false, features = ["alloc-stdlib", "std"] }
@@ -92,7 +91,6 @@ crypto-common = { version = "=0.2.2", default-features = false, features = ["get
 crypto-primes = { version = "=0.7.2", default-features = false }
 ctor = { version = "=1.0.15", features = ["priority", "proc_macro", "std"] }
 ctr = { version = "=0.10.1", default-features = false }
-ctrlc = { version = "=3.5.2", default-features = false, features = ["termination"] }
 ctutils = { version = "=0.4.8", default-features = false, features = ["subtle"] }
 data-encoding = { version = "=2.11.0", features = ["alloc", "std"] }
 debugid = { version = "=0.8.0", default-features = false }
@@ -101,7 +99,6 @@ der-parser = { version = "=10.0.0", features = ["bigint", "num-bigint", "std"] }
 deranged = { version = "=0.5.8", features = ["serde"] }
 des = { version = "=0.9.0", default-features = false }
 digest = { version = "=0.11.3", features = ["alloc", "block-api", "mac", "oid", "zeroize"] }
-dispatch2 = { version = "=0.3.1", features = ["alloc", "block2", "libc", "objc2", "std"] }
 dlv-list = { path = "../../third_party/patched/dlv-list", default-features = false, features = ["std"] }
 dyn-clone = { version = "=1.0.20", default-features = false }
 ecdsa = { version = "=0.17.1", default-features = false, features = ["algorithm", "der", "digest"] }
@@ -197,8 +194,6 @@ nom = { version = "=7.1.3", features = ["alloc", "std"] }
 num-bigint = { version = "=0.4.8", features = ["std"] }
 num-integer = { version = "=0.1.46", features = ["i128", "std"] }
 num-traits = { version = "=0.2.19", features = ["i128", "libm", "std"] }
-objc2 = { version = "=0.6.4", default-features = false, features = ["alloc", "std"] }
-objc2-encode = { version = "=4.1.0", default-features = false, features = ["alloc", "std"] }
 object-0_40_0 = { version = "=0.40.0", default-features = false, features = ["archive", "coff", "elf", "macho", "pe", "read_core", "unaligned", "xcoff"], package = "object" }
 oid-registry = { version = "=0.8.1", features = ["crypto", "kdf", "nist_algs", "pkcs1", "pkcs12", "pkcs7", "pkcs9", "registry", "x509", "x962"] }
 opendal = { version = "=0.60.0", features = ["auto-register-services", "auto-simulate", "executors-tokio", "http-transport-reqwest", "http-transport-reqwest-rustls", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "services-azblob", "services-gcs", "services-oss", "services-s3"] }

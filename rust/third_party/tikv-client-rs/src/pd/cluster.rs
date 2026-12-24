@@ -163,10 +163,6 @@ impl super::tso::ServiceDiscovery for TsoDiscoveryView {
         self.connection.channels.remove(url);
     }
 
-    async fn new_grpc_conn(&self, url: &str) -> Option<Result<Channel>> {
-        Some(self.connection.new_channel(url).await.map_err(Into::into))
-    }
-
     fn schedule_check_member_changed(&self) {
         let hooks = self.hooks.read().unwrap().clone();
         if let Some(hooks) = hooks {
@@ -1181,6 +1177,11 @@ impl Cluster {
             Some((url, _)) => Some(url),
             None => self.leader_url(),
         }
+    }
+
+    /// See [`Connection::resource_manager_error_handler`].
+    pub(crate) fn resource_manager_error_handler(&self, status: &tonic::Status) {
+        self.connection.resource_manager_error_handler(status);
     }
 
     /// pd-client's resource-manager token client and the leader URL it uses.

@@ -1289,12 +1289,20 @@ impl SwappableSnapshot {
 }
 
 impl ClusterSnapshot for SwappableSnapshot {
+    fn statement_snapshot(&self) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound()
+    }
+
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.with_bound(|snapshot| snapshot.set_snapshot_read_options(options));
     }
 
     fn clear_snapshot_runtime_stats(&self) {
         self.with_bound(|snapshot| snapshot.clear_snapshot_runtime_stats());
+    }
+
+    fn set_not_fill_cache(&self, not_fill_cache: bool) {
+        self.with_bound(|snapshot| snapshot.set_not_fill_cache(not_fill_cache));
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
@@ -2075,6 +2083,13 @@ impl TableStorage for ClusterTableStorage {
         let mut next = (*self.shared).clone();
         next.buffer = MutationBuffer::new();
         next.snapshot = Arc::new(slot) as Arc<dyn ClusterSnapshot>;
+        next.read_view_slot = None;
+        Some(Box::new(self.over(next)))
+    }
+
+    fn own_snapshot_view(&self) -> Option<Box<dyn TableStorage>> {
+        let mut next = (*self.shared).clone();
+        next.snapshot = self.shared.snapshot.statement_snapshot()?;
         next.read_view_slot = None;
         Some(Box::new(self.over(next)))
     }

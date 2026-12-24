@@ -5189,7 +5189,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         }
         let row = chunk.get_row(0);
         for condition in &self.residual_conditions {
-            if !truthy(&condition.eval(&self.ctx, row)?)? {
+            // NULL and zero are false, and a string takes its numeric prefix.
+            if tidb_expr::truthy_in(&condition.eval(&self.ctx, row)?, &self.ctx)? != Some(true) {
                 return Ok(false);
             }
         }
@@ -5719,11 +5720,6 @@ fn merge_join_rows_cmp(
         }
     }
     Ok(Ordering::Equal)
-}
-
-/// NULL and zero are false, and a string takes its numeric prefix.
-fn truthy(value: &Datum) -> Result<bool, ExecError> {
-    Ok(tidb_expr::truthy_of(value)? == Some(true))
 }
 
 /// The fold each Go joiner's `TryToMatchInners` applies to `EvalBool`'s

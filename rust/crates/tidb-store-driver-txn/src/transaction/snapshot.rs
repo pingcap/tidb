@@ -114,6 +114,12 @@ impl<S: PdClient> TikvSnapshot<S> {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// client-go `KVSnapshot.SetSnapshotTS` at the snapshot's own timestamp.
+    pub(crate) fn reset_reads(&self) {
+        use tikv_client::TimestampExt as _;
+        self.union.inner().get_snapshot().set_snapshot_timestamp(tikv_client::Timestamp::from_version(self.read_ts));
+    }
+
     /// The start timestamp of the transaction the snapshot belongs to.
     #[must_use]
     pub const fn start_ts(&self) -> u64 {
@@ -203,7 +209,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         // parks it on the reply.
         let value = self
             .read(|store| store.get_blocking(key.to_vec()))
-            .map_err(TikvTxn::<S>::client_read_error)?;
+            .map_err(TikvTxn::<S>::client_key_error)?;
         // The store checks the read against its txn safe point after it
         // returns (client-go `KVSnapshot.Get`'s `CheckVisibility`).
         Ok(SnapshotGetResult {
@@ -223,7 +229,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         // client-go's `BatchGet` on the statement's goroutine.
         Ok(self
             .read(|store| store.batch_get_with_options_blocking(keys.iter().cloned(), &[]))
-            .map_err(TikvTxn::<S>::client_read_error)?
+            .map_err(TikvTxn::<S>::client_key_error)?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))
             .collect())

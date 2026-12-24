@@ -210,7 +210,6 @@ tidb-stats-handle-autoanalyze-priorityqueue = { path = "../tidb-stats-handle-aut
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 async-trait.workspace = true
-ctrlc.workspace = true
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-resolve = { path = "../tidb-resolve" }

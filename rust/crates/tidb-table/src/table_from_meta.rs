@@ -655,7 +655,7 @@ fn table_from_meta_impl(
             // is always a settled value.
             Some(crate::column_default::ColumnDefault::Value(
                 crate::origin_default::literal_default(column, table.name.original())
-                    .map_err(|error| format!("its column {name} has a default {error}"))?,
+                    .unwrap_or_else(|_| crate::origin_default::stored_default(&column.get_default_value())),
             ))
         };
         let origin_default_value = column.get_origin_default_value();
@@ -663,9 +663,8 @@ fn table_from_meta_impl(
             None
         } else {
             Some(
-                crate::origin_default::origin_default(column, table.name.original()).map_err(
-                    |error| format!("its column {name} has an original default {error}"),
-                )?,
+                crate::origin_default::origin_default(column, table.name.original())
+                    .unwrap_or_else(|_| crate::origin_default::stored_default(&origin_default_value)),
             )
         };
         let generated = if column.is_generated() {
@@ -750,22 +749,13 @@ fn table_from_meta_impl(
         loaded
     };
     kv_table.set_name(table.name.original());
-    // Go `LoadCheckConstraint` -> `removeInvalidCheckConstraintsInfo`: a
-    // CHECK naming a column that is no longer public (DROP COLUMN leaves it
-    // in the stored metadata) is dropped lazily here.
+    // Go `LoadCheckConstraint` -> [`remove_invalid_check_constraints_info`],
+    // on a table this loader shares and must not change.
     let constraints = table
         .constraints
         .iter_deref()
         .map(|constraint| constraint.read().clone())
-        .filter(|constraint| {
-            constraint.constraint_cols.iter().all(|name| {
-                table.columns.iter_deref().any(|column| {
-                    let column = column.read();
-                    column.state == SchemaState::PUBLIC
-                        && column.name.lowercase() == name.lowercase()
-                })
-            })
-        })
+        .filter(|constraint| check_constraint_columns_exist(table, constraint))
         .collect::<Vec<_>>();
     if !constraints.is_empty() || table.max_constraint_id < 0 {
         kv_table
@@ -1233,6 +1223,35 @@ pub fn stored_clock_marker(column: &tidb_model::ColumnInfo) -> Option<Option<Str
         .to_owned();
     fsp.chars().all(|c| c.is_ascii_digit()).then_some(())?;
     Some(Some(fsp))
+}
+
+/// Whether every column `constraint` names is a public column of `table`.
+fn check_constraint_columns_exist(table: &TableInfo, constraint: &tidb_model::table::ConstraintInfo) -> bool {
+    constraint
+        .constraint_cols
+        .iter()
+        .all(|name| table.find_public_column_by_name(name.lowercase()).is_some())
+}
+
+/// Go `removeInvalidCheckConstraintsInfo`: drops the CHECK constraints that
+/// name a column that is not public. Go's `TableFromMeta` runs it on the
+/// `TableInfo` it is given, so a DDL step that checks a table's metadata
+/// before storing it stores it without them.
+pub fn remove_invalid_check_constraints_info(table: &mut TableInfo) {
+    if table
+        .constraints
+        .iter_deref()
+        .all(|constraint| check_constraint_columns_exist(table, &constraint.read()))
+    {
+        return;
+    }
+    let valid = table
+        .constraints
+        .iter_deref()
+        .filter(|constraint| check_constraint_columns_exist(table, &constraint.read()))
+        .map(Some)
+        .collect();
+    table.constraints = tidb_model::GoSharedPointerSlice::from_handles(valid);
 }
 
 #[cfg(test)]

@@ -378,7 +378,7 @@ pub(crate) fn benchmark(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'
     };
     let loop_count = match function.sig {
         SigFields::Benchmark { const_loop_count } if const_loop_count > 0 => const_loop_count,
-        _ => match crate::func::benchmark_loop_count(count.eval(ctx, row)?, count.static_type(), ctx)? {
+        _ => match crate::func::benchmark_loop_count(count.eval_arg(ctx, row)?, count.static_type(), ctx)? {
             Some(value) => value,
             None => return Ok(Datum::Null),
         },
@@ -388,7 +388,7 @@ pub(crate) fn benchmark(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'
     }
     crate::func::ensure_benchmark_eval_type(expression.static_type())?;
     for _ in 0..loop_count {
-        expression.eval(ctx, row)?;
+        expression.eval_arg(ctx, row)?;
     }
     Ok(Datum::Int(0))
 }
@@ -470,7 +470,7 @@ pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Co
     if !(0..=MAX_ADVISORY_LOCK_TIMEOUT_SECS).contains(&timeout) {
         ctx.append_go_warning(
             &crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE,
-            &format!("Truncated incorrect get_lock value: '{timeout}'"),
+            &tidb_datatype::types_errors::truncated_wrong_value_text("get_lock", &timeout),
         );
         timeout = MAX_ADVISORY_LOCK_TIMEOUT_SECS;
     }
@@ -524,15 +524,30 @@ pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>)
     let Some(var) = uservar_name_at(function, ctx, row)? else {
         return Ok(Datum::Null);
     };
-    let kind = match ret_type.eval_type() {
-        EvalType::Int if ret_type.is_unsigned() => "uint",
+    user_var_value(ret_type, ctx.get_uservar(&var).unwrap_or(Datum::Null), ctx)
+}
+
+/// What `@v` reads as: Go `BuildGetVarFunction` selects the signature by the
+/// variable's type, and all but the integer, real, decimal and datetime ones
+/// read its text.
+///
+/// # Errors
+///
+/// When the value has no form in that type.
+pub fn user_var_value(
+    var_type: &tidb_datatype::FieldType,
+    value: Datum,
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let kind = match var_type.eval_type() {
+        EvalType::Int if var_type.is_unsigned() => "uint",
         EvalType::Int => "int",
         EvalType::Real => "real",
         EvalType::Decimal => "decimal",
         EvalType::Datetime => "time",
         _ => "string",
     };
-    uservar_as_kind(kind, ctx.get_uservar(&var).unwrap_or(Datum::Null), ctx)
+    uservar_as_kind(kind, value, ctx)
 }
 
 /// Go `b.args[0].EvalString(ctx, row)` of `builtinGetVar*Sig` and
@@ -543,7 +558,7 @@ fn uservar_name_at(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -
     if let Some(name) = function.uservar_name() {
         return Ok(Some(name));
     }
-    let name = function.args[0].eval(ctx, row)?;
+    let name = function.args[0].eval_arg(ctx, row)?;
     if name.is_null() {
         return Ok(None);
     }
@@ -563,11 +578,33 @@ pub(crate) fn setvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>)
     let Some(var) = uservar_name_at(function, ctx, row)? else {
         return Ok(Datum::Null);
     };
-    let value = function.args[1].eval(ctx, row)?;
-    if !value.is_null() {
-        vars.set_user_var_val(&tidb_hack::go_to_lower(&var), value.clone());
+    let value = function.args[1].eval_arg(ctx, row)?;
+    if value.is_null() {
+        return Ok(value);
     }
-    Ok(value)
+    let var = tidb_hack::go_to_lower(&var);
+    // The string signature stores the string it returns; the others store the
+    // argument's datum as it is.
+    let result = match function.get_static_type().map(FieldType::eval_type) {
+        Some(EvalType::Int) => Datum::Int(value.get_int64()),
+        Some(EvalType::String) => {
+            let collation = match &value {
+                Datum::String(value) => value.collation(),
+                Datum::Enum(_, collation) | Datum::Set(_, collation) => *collation,
+                _ => tidb_charset::Collation::from_name(ctx.connection_charset_info().1)
+                    .unwrap_or(tidb_charset::Collation::DEFAULT),
+            };
+            let Some(text) = crate::arg_eval_type::eval_string(&value)? else {
+                return Ok(Datum::Null);
+            };
+            let text = Datum::new_collation_string_datum(text, collation);
+            vars.set_user_var_val(&var, text.clone());
+            return Ok(text);
+        }
+        _ => value.clone(),
+    };
+    vars.set_user_var_val(&var, value);
+    Ok(result)
 }
 
 /// Go `builtinWeightStringNullSig`.
@@ -585,7 +622,7 @@ pub(crate) fn weight_string(function: &ScalarFunction, ctx: &dyn Columns, row: R
         crate::builtin::WeightStringPadding::AsChar => Some((false, length)),
         crate::builtin::WeightStringPadding::AsBinary => Some((true, length)),
     };
-    let value = function.args[0].eval(ctx, row)?;
+    let value = function.args[0].eval_arg(ctx, row)?;
     let arg_collation = function.args[0]
         .static_type()
         .and_then(|tp| tidb_charset::Collation::from_name(tp.collation_name()))
@@ -596,24 +633,24 @@ pub(crate) fn weight_string(function: &ScalarFunction, ctx: &dyn Columns, row: R
 /// Go `builtinFindInSetSig`: a constant list is split once per statement.
 pub(crate) fn find_in_set(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
     let collation = function.derived_collation();
-    let needle = function.args[0].eval(ctx, row)?;
+    let needle = function.args[0].eval_arg(ctx, row)?;
     if function.args[1].const_level() >= ConstLevel::ONLY_IN_CONTEXT {
         let lookup = function
             .extra.get_or_init().find_in_set_cache
             .get_or_init_cache(ctx.context_id(), || {
-                let list = function.args[1].eval(ctx, Row::empty())?;
+                let list = function.args[1].eval_arg(ctx, Row::empty())?;
                 crate::builtin_ext::build_find_in_set_lookup(&list, collation)
             })?;
         return crate::builtin_ext::find_in_set_lookup(&needle, &lookup, collation);
     }
-    let list = function.args[1].eval(ctx, row)?;
+    let list = function.args[1].eval_arg(ctx, row)?;
     crate::builtin_ext::find_in_set_with_collation(&[needle, list], collation)
 }
 
 /// Go `builtinCastJSONAsArraySig`.
 pub(crate) fn cast_json_as_array(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
     let ret_type = cast_ret_type(function)?;
-    crate::cast::eval_json(function.args[0].eval(ctx, row)?, ret_type)
+    crate::cast::eval_json(function.args[0].eval_arg(ctx, row)?, ret_type)
 }
 
 /// Go `builtinCastVectorFloat32AsUnsupportedSig`: fails before reading its
@@ -654,8 +691,8 @@ fn cast_ret_type(function: &ScalarFunction) -> Result<&FieldType, EvalError> {
 }
 
 fn vector_arithmetic(function: &ScalarFunction, op: BinaryOp, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    let left = function.args[0].eval(ctx, row)?;
-    let right = function.args[1].eval(ctx, row)?;
+    let left = function.args[0].eval_arg(ctx, row)?;
+    let right = function.args[1].eval_arg(ctx, row)?;
     function.eval_binary_values(op, left, right, ctx)
 }
 

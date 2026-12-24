@@ -453,6 +453,18 @@ pub trait OpenClusterTransaction: Send {
     /// does without the option.
     fn set_schema_lease_checker(&mut self, _checker: Arc<dyn SchemaLeaseChecker>) {}
 
+    /// Go `kv.TxnSource`: who writes the transaction, for TiCDC. A tier
+    /// without a TiKV client has nobody to tell.
+    fn set_txn_source(&mut self, _source: u64) {}
+
+    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`. A tier
+    /// without a TiKV client prewrites nothing.
+    fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        _policy: tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+    }
+
     /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`: the
     /// commit fails on a commit ts the check refuses. A tier with no commit
     /// ts commits unchecked.
@@ -505,6 +517,10 @@ pub trait OpenClusterTransaction: Send {
     fn set_for_update_ts(&self, _timestamp: u64) -> Result<(), String> {
         Err("only a pessimistic transaction advances its for-update timestamp".to_owned())
     }
+
+    /// Go `txn.SetOption(kv.SnapshotTS, ts)` of a READ COMMITTED statement:
+    /// its reads ask the store again, at whatever timestamp.
+    fn reset_statement_reads(&self) {}
 
     /// Go `KVTxn.RetryFairLocking` (`OnStmtRetry` in fair-locking mode).
     fn retry_fair_locking(&self) -> Result<(), String> {
@@ -1296,6 +1312,17 @@ where
         SessionTransaction::set_schema_lease_checker(self, checker);
     }
 
+    fn set_txn_source(&mut self, source: u64) {
+        SessionTransaction::set_txn_source(self, source);
+    }
+
+    fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        SessionTransaction::set_prewrite_encounter_lock_policy(self, policy);
+    }
+
     fn set_commit_ts_upper_bound_check(
         &mut self,
         check: tidb_store_driver_txn::session_commit_protocol::CommitTsUpperBoundCheck,
@@ -1329,6 +1356,10 @@ where
 
     fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
         SessionTransaction::set_for_update_ts(self, timestamp).map_err(|error| error.to_string())
+    }
+
+    fn reset_statement_reads(&self) {
+        SessionTransaction::reset_statement_reads(self);
     }
 
     fn retry_fair_locking(&self) -> Result<(), String> {

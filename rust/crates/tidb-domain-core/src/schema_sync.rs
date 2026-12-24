@@ -53,6 +53,14 @@ impl MdlRelatedTableSink for ConnectionMdlSink {
         self.slot.table_use(table_id)
     }
 
+    fn reserve_table(&self, table_id: i64) -> Option<i64> {
+        self.slot.reserve_table_use(table_id)
+    }
+
+    fn forget_table(&self, table_id: i64) {
+        self.slot.forget_table_use(table_id);
+    }
+
     fn record_skipped(&self, table_id: i64, read_only: bool) {
         self.slot.record_skipped_mdl(table_id, read_only);
     }
@@ -80,6 +88,13 @@ pub trait MdlRelatedTableSink: Send + Sync {
     fn related_table(&self, _table_id: i64) -> Option<i64> {
         None
     }
+    /// [`Self::related_table`], storing 0 for a table not in the map yet:
+    /// it blocks every DDL until [`Self::record_table`] stores the version.
+    fn reserve_table(&self, table_id: i64) -> Option<i64> {
+        self.related_table(table_id)
+    }
+    /// Go `GetRelatedTableForMDL().Delete(tableID)`.
+    fn forget_table(&self, _table_id: i64) {}
     /// A referenced name resolved to no concrete storage table (for example an
     /// unknown name or a virtual object); the gate may conservatively retain
     /// the unresolved marker.

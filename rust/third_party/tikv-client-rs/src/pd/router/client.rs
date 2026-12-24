@@ -230,7 +230,7 @@ fn schedule_update_connection_callback(
 /// Go `requestFinisher(resp)`: with a response, each request takes its region
 /// (keys and previous keys through the response's ID maps, in order); without
 /// one, every request fails -- with the given error, or as a connection
-/// timeout when there is none.
+/// timeout when there is none. A request the maps leave out has no region.
 fn request_finisher(
     response: Option<pdpb::QueryRegionResponse>,
 ) -> impl FnMut(usize, Request, Option<&Error>) + Send {
@@ -247,11 +247,11 @@ fn request_finisher(
             return;
         };
         let id = if request.key.is_some() {
-            let id = response.key_id_map[key_idx];
+            let id = response.key_id_map.get(key_idx).copied().unwrap_or(0);
             key_idx += 1;
             id
         } else if request.prev_key.is_some() {
-            let id = response.prev_key_id_map[prev_key_idx];
+            let id = response.prev_key_id_map.get(prev_key_idx).copied().unwrap_or(0);
             prev_key_idx += 1;
             id
         } else {
@@ -741,10 +741,8 @@ impl Inner {
                 query.keys.push(key.clone());
             } else if let Some(prev_key) = &request.prev_key {
                 query.prev_keys.push(prev_key.clone());
-            } else if request.id != 0 {
-                query.ids.push(request.id);
             } else {
-                panic!("invalid region query request received");
+                query.ids.push(request.id);
             }
         }
         let request_count = requests.len();

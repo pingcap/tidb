@@ -1128,6 +1128,19 @@ impl Shardable for kvrpcpb::CommitRequest {
         false
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        false
+    }
+
+    // A primary batch whose region split since it was grouped: a secondary
+    // committed ahead of the primary could outlive a transaction whose
+    // primary is then refused.
+    fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
+        self.commit_role == kvrpcpb::CommitRole::Primary as i32
+            && !self.use_async_commit
+            && shard.iter().any(|key| *key == self.primary_key)
+    }
+
     fn apply_shard(&mut self, shard: Self::Shard) {
         if !self.primary_key.is_empty() {
             self.commit_role = if shard.iter().any(|key| key == &self.primary_key) {
@@ -1234,6 +1247,10 @@ impl Shardable for kvrpcpb::BatchRollbackRequest {
         false
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        false
+    }
+
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.keys = shard;
     }
@@ -1320,6 +1337,10 @@ impl Shardable for kvrpcpb::PessimisticRollbackRequest {
 
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
     fn absorbs_forked_backoff(&self) -> bool {
+        false
+    }
+
+    fn failure_cancels_others(&self) -> bool {
         false
     }
 
@@ -1483,6 +1504,14 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         false
     }
 
+    fn failure_cancels_others(&self) -> bool {
+        false
+    }
+
+    fn primary_goes_first(&self, (mutations, _): &Self::Shard) -> bool {
+        mutations.iter().any(|mutation| mutation.key == self.primary_lock)
+    }
+
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.mutations = shard.0;
         self.wake_up_mode = shard.1;
@@ -1576,8 +1605,9 @@ pub(super) fn collect_pessimistic_lock(
     >,
 ) -> Result<PessimisticLockOutput> {
     if input.iter().any(Result::is_err) {
+        // The fan-out puts the first shard that failed first.
         let (success, mut errors): (Vec<_>, Vec<_>) = input.into_iter().partition(Result::is_ok);
-        let first_err = errors.pop().unwrap();
+        let first_err = errors.swap_remove(0);
         let success_keys = success
             .into_iter()
             .map(Result::unwrap)

@@ -24,7 +24,7 @@ use tidb_dxf::{NodeResource, TaskBase, TASK_STATE_PAUSING, TASK_STATE_REVERTING,
 use tidb_dxf_storage::{StorageError, TaskExecInfo};
 use tidb_gocontext::{CancelFunc, Context};
 
-use crate::task_executor::{as_dyn, error_field, i64_field, plain, read, retry_err, run_with_log, str_field};
+use crate::task_executor::{as_dyn, error_field, i64_field, plain, read, retry_err, str_field};
 use crate::{get_task_executor_factory, Error, Param, SlotManager, TaskExecutor, TaskTable};
 
 /// Go `TaskCheckInterval`: how often the manager looks for tasks to run.
@@ -473,7 +473,7 @@ impl Manager {
             .name(format!("dxf-task-executor-{task_id}"));
         // Joined by the manager's goroutine: the handle is goroutine-aware.
         let handle = tidb_goruntime::proc::spawn_thread(thread, move || {
-                run_with_log(|| executor.run());
+                tidb_logutil::run_with_log(|| executor.run());
                 executor.close();
                 release_fn();
                 manager.del_task_executor(executor.as_ref());

@@ -26,7 +26,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::Session;
 
 impl Session {
-    fn domain_handle(&self) -> Option<Arc<tidb_domain_core::domain::Domain>> {
+    pub(crate) fn domain_handle(&self) -> Option<Arc<tidb_domain_core::domain::Domain>> {
         self.domain_services().and_then(|services| services.domain.upgrade())
     }
 }
@@ -90,6 +90,10 @@ impl tidb_executor::mview::MvSession for Session {
 
     fn append_warning(&mut self, level: tidb_context::WarningLevel, code: u16, message: String) {
         Session::append_warning(self, level, code, message);
+    }
+
+    fn statement_warnings(&self) -> &[tidb_context::SqlWarn] {
+        &self.warnings
     }
 
     fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {

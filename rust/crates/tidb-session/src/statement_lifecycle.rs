@@ -116,6 +116,22 @@ impl StatementLifecycle<'_> {
         if autocommit {
             self.session.current_tso().clear();
         }
+        self.attach_txn_footprint();
+        let read_ts = transactions::StatementReadTs::new(
+            self.session.current_tso().clone(),
+            self.session.transaction_observer(),
+            Some(self.session.phase_durations()),
+        );
+        self.session
+            .begin_external_executor_breakpoint_scope(notify_executor_breakpoint);
+        StatementScope {
+            read_ts,
+            autocommit,
+        }
+    }
+
+    /// The memory footprint tracker of the transaction about to be entered.
+    pub(crate) fn attach_txn_footprint(&mut self) {
         // Go `ActivateTxn` for a transaction outside `BEGIN`: the last
         // transaction's footprint tracker goes.
         if self.txn.explicit().is_none() {
@@ -130,17 +146,6 @@ impl StatementLifecycle<'_> {
             {
                 self.txn.buffer().set_memory_footprint_change_hook(hook);
             }
-        }
-        let read_ts = transactions::StatementReadTs::new(
-            self.session.current_tso().clone(),
-            self.session.transaction_observer(),
-            Some(self.session.phase_durations()),
-        );
-        self.session
-            .begin_external_executor_breakpoint_scope(notify_executor_breakpoint);
-        StatementScope {
-            read_ts,
-            autocommit,
         }
     }
 
@@ -184,7 +189,20 @@ impl StatementLifecycle<'_> {
         // Go's MDL considers a RUNNING statement a user of its schema
         // version; this hold is what keeps a Go DDL owner from publishing a
         // drop under a statement mid-flight. Dropped with the scope.
-        let _statement_pin = self.txn.hold_schema_pin(self.follower.schema_version());
+        self.txn.pin_statement_schema(self.follower.schema_version());
+        let outcome = self.run_bound_statement(shape, resource_group, notify_executor_breakpoint, is_dml, &mut run);
+        self.txn.unpin_statement_schema();
+        outcome
+    }
+
+    fn run_bound_statement<T>(
+        &mut self,
+        shape: StatementReadShape,
+        resource_group: &str,
+        notify_executor_breakpoint: bool,
+        is_dml: bool,
+        run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
+    ) -> Result<T, SqlQueryError> {
         let mut savepoint = self.txn.buffer().checkpoint();
         // An optimistic transaction's locking reads lock nothing during
         // execution; their keys reach the owner's lock step, which flags
@@ -216,7 +234,7 @@ impl StatementLifecycle<'_> {
                 notify_executor_breakpoint,
                 retried > 0,
                 is_dml,
-                &mut run,
+                run,
             ) {
                 Ok(value) => break Ok(value),
                 Err(error) => {
@@ -275,7 +293,7 @@ impl StatementLifecycle<'_> {
         self.publish_buffer_metrics();
         self.session.finish_statement_lock_details(outcome.is_ok());
         if outcome.is_err()
-            && (is_dml || shape == StatementReadShape::LockingRead)
+            && is_dml
             && self
                 .txn
                 .explicit()
@@ -283,7 +301,8 @@ impl StatementLifecycle<'_> {
             && self.session.in_transaction()
             && !self.session.pessimistic_constraint_check_in_place()
         {
-            // Go handlePessimisticDML: with deferred uniqueness we cannot
+            // Go handlePessimisticDML, which a locking read does not enter
+            // (`handlePessimisticSelectForUpdate`): with deferred uniqueness we cannot
             // identify which earlier statement caused the terminal failure.
             // End the SQL and native owners after releasing the statement stage.
             // Go `RollbackTxn`: the session half, then the store's.
@@ -509,7 +528,7 @@ impl StatementLifecycle<'_> {
 
     /// Go `OnStmtStart(node)`, or `OnStmtRetry` when `retry`, on the session
     /// transaction's provider, if one is entered.
-    fn on_provider_stmt_event(&mut self, retry: bool) -> Result<(), SqlQueryError> {
+    pub(crate) fn on_provider_stmt_event(&mut self, retry: bool) -> Result<(), SqlQueryError> {
         self.on_provider_stmt(retry, None)
     }
 
@@ -626,7 +645,7 @@ impl StatementLifecycle<'_> {
         self.on_provider_stmt_event(false)
     }
 
-    fn enter_implicit_provider(
+    pub(crate) fn enter_implicit_provider(
         &mut self,
         autocommit_write: bool,
         autocommit_pessimistic: bool,
@@ -1045,8 +1064,10 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     fn run_execution<T>(
         &mut self,
         run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
+        resource_group: &str,
+        read_ts: &Self::ReadTs,
     ) -> Result<T, SqlQueryError> {
-        run(self.session)
+        self.run_lending_txn(run, resource_group, read_ts)
     }
 
     fn end_execution_attempt(&mut self, read_ts: &Self::ReadTs, autocommit_write: bool) {

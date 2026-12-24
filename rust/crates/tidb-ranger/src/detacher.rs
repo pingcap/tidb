@@ -2983,6 +2983,7 @@ pub fn need_add_gc_column4_shard_index(
 /// argument column replaced by the value, then folded to its constant --
 /// Go's `expr.Eval(mutRow)`.
 fn eval_virtual_expr_at(
+    ctx: &dyn tidb_exprctx::Columns,
     virtual_expr: &Expression,
     value: &Datum,
 ) -> Result<Datum, super::points::PointBuilderError> {
@@ -3009,7 +3010,7 @@ fn eval_virtual_expr_at(
     let mut substituted = substitute(virtual_expr, value);
     tidb_expr::fold_constant_in_mode(
         &mut substituted,
-        &tidb_exprctx::NoColumns,
+        ctx,
         tidb_expr::ConstantFoldMode::Normal,
     );
     match substituted {
@@ -3021,12 +3022,13 @@ fn eval_virtual_expr_at(
 }
 
 fn eq_function(
+    ctx: &dyn tidb_exprctx::Columns,
     left: Expression,
     left_type: &tidb_datatype::FieldType,
     right: Expression,
 ) -> Result<Expression, super::points::PointBuilderError> {
     tidb_expr::new_function::new_function(
-        &tidb_exprctx::NoColumns,
+        ctx,
         "eq",
         left_type.clone(),
         vec![left, right],
@@ -3037,6 +3039,7 @@ fn eq_function(
 /// Go `AddGcColumn4EqCond`: evaluates `tidb_shard` over the pinned record
 /// and fills the prefix slot with `tidb_shard(a) = <value>`.
 pub fn add_gc_column4_eq_cond(
+    ctx: &dyn tidb_exprctx::Columns,
     cols: &[tidb_expr::column::Column],
     access_cond: &mut [Option<Expression>],
     column_values: &mut [Option<ValueInfo>],
@@ -3051,7 +3054,7 @@ pub fn add_gc_column4_eq_cond(
         .as_ref()
         .and_then(|info| info.value.clone())
         .unwrap_or(Datum::Null);
-    let evaluated = eval_virtual_expr_at(virtual_expr, &record)?;
+    let evaluated = eval_virtual_expr_at(ctx, virtual_expr, &record)?;
     let ret_type = cols[0]
         .ret_type
         .clone()
@@ -3061,6 +3064,7 @@ pub fn add_gc_column4_eq_cond(
         ret_type.clone().into_inner(),
     ));
     access_cond[0] = Some(eq_function(
+        ctx,
         Expression::Column(cols[0].clone()),
         &ret_type,
         constant,
@@ -3075,6 +3079,7 @@ pub fn add_gc_column4_eq_cond(
 /// Go `AddGcColumn4InCond`: one `(tidb_shard(a) = h AND a = v)` disjunct
 /// per IN member, OR-chained left-deep.
 pub fn add_gc_column4_in_cond(
+    ctx: &dyn tidb_exprctx::Columns,
     cols: &[tidb_expr::column::Column],
     access_cond: &[Option<Expression>],
 ) -> Result<Vec<Expression>, super::points::PointBuilderError> {
@@ -3103,28 +3108,32 @@ pub fn add_gc_column4_in_cond(
         .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
     let mut and_or: Option<Expression> = None;
     for member in &function.args[1..] {
-        let Expression::Constant(constant) = member else {
+        if !matches!(member, Expression::Constant(_)) {
             return Err(super::points::PointBuilderError::Unsupported(
                 "an IN member is not a constant".to_owned(),
             ));
         };
-        let shard_value = eval_virtual_expr_at(virtual_expr, &constant.value)?;
+        let value = tidb_expr::eval_expression_once(member, ctx)
+            .map_err(super::points::PointBuilderError::Eval)?;
+        let shard_value = eval_virtual_expr_at(ctx, virtual_expr, &value)?;
         let shard_constant = Expression::Constant(tidb_expr::constant::Constant::new(
             shard_value,
             shard_type.clone().into_inner(),
         ));
         let shard_eq = eq_function(
+            ctx,
             Expression::Column(cols[0].clone()),
             &shard_type,
             shard_constant,
         )?;
         let member_eq = eq_function(
+            ctx,
             Expression::Column(in_column.clone()),
             &column_type,
             member.clone(),
         )?;
         let and_expr = tidb_expr::new_function::new_function(
-            &tidb_exprctx::NoColumns,
+            ctx,
             "and",
             and_type.clone(),
             vec![shard_eq, member_eq],
@@ -3133,7 +3142,7 @@ pub fn add_gc_column4_in_cond(
         and_or = Some(match and_or {
             None => and_expr,
             Some(previous) => tidb_expr::new_function::new_function(
-                &tidb_exprctx::NoColumns,
+                ctx,
                 "or",
                 and_type.clone(),
                 vec![previous, and_expr],
@@ -3146,6 +3155,7 @@ pub fn add_gc_column4_in_cond(
 
 /// Go `AddGcColumnCond`.
 pub fn add_gc_column_cond(
+    ctx: &dyn tidb_exprctx::Columns,
     cols: &[tidb_expr::column::Column],
     access_cond: &mut [Option<Expression>],
     column_values: &mut [Option<ValueInfo>],
@@ -3153,10 +3163,10 @@ pub fn add_gc_column_cond(
     if let Some(Expression::ScalarFunction(function)) = &access_cond[1] {
         match function.func_name.lowercase() {
             "eq" => {
-                add_gc_column4_eq_cond(cols, access_cond, column_values)?;
+                add_gc_column4_eq_cond(ctx, cols, access_cond, column_values)?;
                 return Ok(None);
             }
-            "in" => return add_gc_column4_in_cond(cols, access_cond).map(Some),
+            "in" => return add_gc_column4_in_cond(ctx, cols, access_cond).map(Some),
             _ => {}
         }
     }
@@ -3168,6 +3178,7 @@ pub fn add_gc_column_cond(
 /// `tidb_shard(a) = 214 AND a = 1`, and an IN into the OR-of-ANDs form.
 /// Anything that does not match returns the conditions untouched.
 pub fn add_expr4_eq_and_in_condition(
+    ctx: &dyn tidb_exprctx::Columns,
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
     regard_null_as_point: bool,
@@ -3201,7 +3212,7 @@ pub fn add_expr4_eq_and_in_condition(
     }
     let flattened: Vec<Expression> = accesses.iter().flatten().cloned().collect();
     let mut new_conditions = remove_conditions(conditions, &flattened);
-    match add_gc_column_cond(cols, &mut accesses, &mut column_values)? {
+    match add_gc_column_cond(ctx, cols, &mut accesses, &mut column_values)? {
         Some(replaced) => new_conditions.extend(replaced),
         None => new_conditions.extend(accesses.into_iter().flatten()),
     }

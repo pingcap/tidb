@@ -182,8 +182,9 @@ impl KeyspaceRuntime {
         // Go `handle.GetCloudStorageURI` reads the cluster ID from the store.
         tidb_dxf_handle::set_cluster_id(authority.tikv_store().cluster_id());
         let import_store = Arc::new(crate::import_store::TikvImportStore::new(
-            authority.tikv_store().clone(),
+            authority.transaction_opener(),
             Arc::clone(&stack.factory),
+            Arc::new(config.clone()),
         ));
         if tidb_keyspace::is_multi_keyspace_mode() {
             let bound = tidb_dxf_importinto::bind_import_store(stack.factory.vardef(), import_store)

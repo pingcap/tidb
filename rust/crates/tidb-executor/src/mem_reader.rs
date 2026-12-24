@@ -124,6 +124,7 @@ use tidb_kv::{Handle as KvHandle, Key, KvIterator};
 
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
+use tidb_terror::MysqlError;
 
 /// A half-open `[start, end)` key interval, the crate's spelling of Go
 /// `kv.KeyRange` (see [`crate::handle_range::record_key_ranges`]).
@@ -642,10 +643,9 @@ impl MemTableDecoder {
     }
 
     /// Go `defVal`: the column's origin default, `EncodeValue`d.
-    fn def_val(&self, i: usize) -> Result<Vec<u8>, String> {
-        let datum = tidb_table::origin_default::origin_default(&self.columns[i].read(), &self.table_name)
-            .map_err(|error| format!("{error:?}"))?;
-        tidb_codec::encode_value_in_timezone(&self.zone, &[datum]).map_err(|error| format!("{error:?}"))
+    fn def_val(&self, i: usize) -> Result<Vec<u8>, MysqlError> {
+        let datum = tidb_table::origin_default::origin_default(&self.columns[i].read(), &self.table_name)?;
+        tidb_codec::encode_value_in_timezone(&self.zone, &[datum]).map_err(|error| MysqlError::unknown(error.to_string()))
     }
 
     /// An adapter over `decode_row_key`: the row key's handle as a table
@@ -716,7 +716,10 @@ impl MemTableDecoder {
                 &[],
                 Some(&def_val),
             )
-            .map_err(|error| decode(format!("{error:?}")))?;
+            .map_err(|error| match error {
+                tidb_rowcodec::RowPackageError::DefaultValue(error) => ExecError::Mysql(error).into(),
+                error => decode(format!("{error:?}")),
+            })?;
             return self.decode_columns(|i| &columns[i]);
         }
         let cut = tidb_tablecodec::cut_table_row_refs(value, &self.col_ids)

@@ -20,11 +20,11 @@
 //! on it — so it is observable behavior, not plumbing.
 
 /// Go `exitCodeOK` (`main.go:164`).
-pub const EXIT_CODE_OK: i32 = 0;
+pub const EXIT_CODE_OK: u8 = 0;
 
 /// Go `exitCodeInt` (`main.go:166`): `128 + SIGINT`, the Unix convention for
 /// death-by-signal, pinned to SIGINT's number.
-pub const EXIT_CODE_INT: i32 = 128 + SIGINT;
+pub const EXIT_CODE_INT: u8 = 130;
 
 /// `syscall.SIGINT`'s number, the one signal the contract distinguishes.
 pub const SIGINT: i32 = 2;
@@ -35,7 +35,7 @@ pub const SIGINT: i32 = 2;
 /// other signal, SIGTERM and SIGHUP and SIGQUIT included, answers OK, as
 /// does Go's nil signal (`None` here).
 #[must_use]
-pub const fn exit_code_for_signal(signal: Option<i32>) -> i32 {
+pub const fn exit_code_for_signal(signal: Option<i32>) -> u8 {
     match signal {
         Some(SIGINT) => EXIT_CODE_INT,
         Some(_) | None => EXIT_CODE_OK,
@@ -53,7 +53,7 @@ mod tests {
         const SIGTERM: i32 = 15;
         const SIGHUP: i32 = 1;
         const SIGQUIT: i32 = 3;
-        let cases: [(&str, Option<i32>, i32); 5] = [
+        let cases: [(&str, Option<i32>, u8); 5] = [
             ("SIGINT", Some(SIGINT), EXIT_CODE_INT),
             ("SIGTERM", Some(SIGTERM), EXIT_CODE_OK),
             ("SIGHUP", Some(SIGHUP), EXIT_CODE_OK),

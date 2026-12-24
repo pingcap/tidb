@@ -113,16 +113,18 @@ fn advisory_lock_functions_match_source_boundaries() {
         row([Datum::Int(0), Datum::Int(1), Datum::Null])
     );
 
+    // Go's `unFoldableFunctions` holds the advisory lock functions: planning a
+    // statement takes no lock.
     let error = session
-        .run("select get_lock('folded-before-error', 0), no_such_fn()")
+        .run("select get_lock('not-taken', 0), no_such_fn()")
         .unwrap_err()
         .to_mysql_error();
     assert_eq!(error.code, 1305);
     assert_eq!(
         session
-            .run("select is_used_lock('folded-before-error')")
+            .run("select is_used_lock('not-taken')")
             .unwrap(),
-        row([Datum::Int(42)])
+        row([Datum::Null])
     );
 }
 

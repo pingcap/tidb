@@ -58,9 +58,7 @@ impl Expr {
             Self::String(value) | Self::RawString(value) | Self::CharsetString { value, .. } => {
                 format_double_quoted_string(value, out);
             }
-            Self::CharsetBinary { .. } => {
-                panic!("Format is not implemented for charset binary literals")
-            }
+            Self::CharsetBinary { value, .. } => value.format_into(out),
             Self::Null => out.push_str("NULL"),
             Self::Value(value) => out.push_str(&value.restored),
             Self::Bool(true) => out.push_str("TRUE"),
@@ -441,17 +439,9 @@ impl Expr {
                 out.push_str(&escape_string_literal(value));
                 out.push('\'');
             }
-            Expr::CharsetBinary { charset, value } => {
-                let omit_charset = context.flags().has_string_without_charset()
-                    || (context.flags().has_string_without_default_charset()
-                        && charset.eq_ignore_ascii_case("utf8mb4"));
-                if !omit_charset {
-                    out.push('_');
-                    restore_charset_name(out, charset, context);
-                    out.push(' ');
-                }
-                value.restore_into_with_context(out, context);
-            }
+            // Go `ValueExpr.Restore` writes a binary literal without its
+            // introducer.
+            Expr::CharsetBinary { value, .. } => value.restore_into_with_context(out, context),
             Expr::Null => restore_keyword(out, "NULL", context),
             Expr::Value(value) => out.push_str(&value.restored),
             Expr::Bool(true) => restore_keyword(out, "TRUE", context),
@@ -747,14 +737,8 @@ impl Expr {
                     }, context);
                 }
                 if let Some(r) = remstr {
-                    // An explicit `NULL` remstr is OMITTED from restore —
-                    // a real, narrow quirk (checked by VALUE, not by
-                    // whether the source wrote anything at all) — see
-                    // this variant's own doc.
-                    if !matches!(r.as_ref(), Expr::Null) {
-                        r.restore_into_with_context(out, context);
-                        out.push(' ');
-                    }
+                    r.restore_into_with_context(out, context);
+                    out.push(' ');
                     restore_keyword(out, "FROM ", context);
                 }
                 expr.restore_into_with_context(out, context);

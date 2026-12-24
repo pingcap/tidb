@@ -232,35 +232,8 @@ impl Session {
     /// executor, which binds once and shares the resulting tree with planning.
     #[must_use]
     pub fn statement_read_shape_bound(&self, stmt: &Stmt) -> StatementReadShape {
-        // `EXECUTE p` answers with whatever `p` answers, so a prepared
-        // `SELECT ... FOR UPDATE` is a locking read: classifying the
-        // `EXECUTE` keyword alone as Unknown ran it without the locks its
-        // transaction owes (Go `ExecuteExec` runs the prepared plan, whose
-        // `SelectLock` takes them). Only the locking shape is taken from the
-        // template; every other shape needs bound parameters.
-        if let Stmt::Session(session) = stmt {
-            if let tidb_ast::SessionStmt::Execute { name, .. } = &**session {
-                return match self.prepared_statements.get(name) {
-                    Some(prepared)
-                        if self.statement_read_shape_bound(&prepared.statement)
-                            == StatementReadShape::LockingRead =>
-                    {
-                        StatementReadShape::LockingRead
-                    }
-                    _ => StatementReadShape::Unknown,
-                };
-            }
-        }
-        // Go `ExecStmt.isSelectForUpdate`: FOR SHARE takes the locking
-        // statement path when SharedLockPromotion enables real locks.
-        if self.vars.shared_lock_promotion()
-            && matches!(stmt, Stmt::Query(query)
-                if matches!(query.as_ref(), tidb_ast::QueryStmt::Select(select)
-                    if select.lock.as_ref().is_some_and(|lock| lock.kind == tidb_ast::LockKind::Share)))
-        {
-            return StatementReadShape::LockingRead;
-        }
-        tidb_executor::access_path::statement_read_shape(stmt)
+        // Go `ExecuteExec` runs the prepared plan as the statement's own.
+        tidb_executor::access_path::statement_read_shape(self.execute_target(stmt), self.vars.shared_lock_promotion())
     }
 
     /// Classifies a statement by parsing alone (no execution), so a caller can

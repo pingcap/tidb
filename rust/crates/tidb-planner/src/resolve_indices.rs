@@ -662,6 +662,14 @@ impl ResolveIndicesItself for PhysicalPlan {
                     op.base.base.schema().ok_or_else(|| {
                         PlanError::internal("IndexMergeReader has no output schema")
                     })?;
+                // Go's reader and table plan share one schema object, so the
+                // expressions are bound in both.
+                let bound = has_virtual_columns(input)
+                    .then(|| {
+                        let mut schema = input.clone();
+                        bind_virtual_columns(&mut schema.columns, input).map(|()| schema)
+                    })
+                    .transpose()?;
                 if let Some(plan) = &mut op.table_plan {
                     let schema = plan.schema().ok_or_else(|| {
                         PlanError::internal("IndexMergeReader table plan has no schema")
@@ -672,10 +680,9 @@ impl ResolveIndicesItself for PhysicalPlan {
                         plan.base_mut().base.set_schema(Some(schema));
                     }
                     plan.resolve_indices()?;
-                } else if has_virtual_columns(input) {
-                    let mut schema = input.clone();
-                    bind_virtual_columns(&mut schema.columns, input)?;
-                    op.base.base.set_schema(Some(schema));
+                }
+                if bound.is_some() {
+                    op.base.base.set_schema(bound);
                 }
                 for plan in &mut op.partial_plans_raw {
                     plan.resolve_indices()?;

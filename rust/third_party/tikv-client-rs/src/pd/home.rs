@@ -22,31 +22,6 @@ pub type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 static HOME: OnceLock<fn(Job)> = OnceLock::new();
 
-thread_local! {
-    /// The home of the PD goroutines this thread starts instead of [`HOME`]
-    /// ([`with_local_home`]).
-    static LOCAL_HOME: std::cell::RefCell<Option<tokio::runtime::Handle>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Runs `f` with the PD client goroutines it starts (a per-thread TSO
-/// stream's receive loop and connection) homed on `handle`, the thread's
-/// own runtime, instead of the shared home.
-pub(crate) fn with_local_home<R>(handle: &tokio::runtime::Handle, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<tokio::runtime::Handle>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            LOCAL_HOME.with(|local| *local.borrow_mut() = previous);
-        }
-    }
-    let _restore = Restore(LOCAL_HOME.with(|local| local.borrow_mut().replace(handle.clone())));
-    f()
-}
-
-fn local_home() -> Option<tokio::runtime::Handle> {
-    LOCAL_HOME.with(|local| local.borrow().clone())
-}
-
 /// Installs the executor that runs the PD client's goroutines; the first
 /// installation wins. Install it before connecting to PD.
 pub fn set_home(spawn: fn(Job)) {
@@ -81,79 +56,20 @@ where
     let job = async move {
         let _ = done.send(future.await);
     };
-    match (local_home(), HOME.get()) {
-        (Some(local), _) => spawn_local_home(&local, Box::pin(job)),
-        (None, Some(home)) => home(Box::pin(job)),
-        (None, None) => drop(crate::go::spawn(job)),
+    match HOME.get() {
+        Some(home) => home(Box::pin(job)),
+        None => drop(crate::go::spawn(job)),
     }
     Task(task)
 }
 
 /// The executor of the PD client's gRPC channels: their connection tasks
 /// are PD client goroutines too.
-/// A channel made under [`with_local_home`] keeps that home.
-#[derive(Clone, Debug)]
-pub(crate) struct Executor(Option<tokio::runtime::Handle>);
-
-impl Executor {
-    /// The executor for a channel made now on this thread.
-    pub(crate) fn current() -> Self {
-        Self(local_home())
-    }
-}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Executor;
 
 impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for Executor {
     fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        match (&self.0, HOME.get()) {
-            (Some(local), _) => spawn_local_home(local, future),
-            (None, Some(home)) => home(future),
-            (None, None) => drop(crate::go::spawn(future)),
-        }
-    }
-}
-
-/// A PD goroutine homed on this thread ([`with_local_home`]; its spawns
-/// happen on the home thread): a goroutine of the embedder there
-/// ([`crate::go::go_local`]), so the timestamp it answers readies the
-/// waiting caller on the same thread, as Go's dispatcher readies it on its P.
-/// A tokio task waking a goroutine waits until the thread has run its other
-/// tasks and turned its I/O driver. Without the embedder's goroutines, a
-/// task on the home runtime.
-fn spawn_local_home(local: &tokio::runtime::Handle, job: Job) {
-    if let Err(job) = crate::go::go_local(job) {
-        drop(local.spawn(job));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::*;
-
-    static LOCAL_SPAWNS: AtomicUsize = AtomicUsize::new(0);
-
-    /// On the embedder's goroutines, a PD goroutine homed on this thread (a
-    /// per-thread TSO stream's receive loop or connection) starts as a
-    /// goroutine there, so the timestamp it answers readies its caller on
-    /// the same thread. (Installs the process-wide spawner: nextest runs it
-    /// alone.)
-    #[tokio::test]
-    async fn a_locally_homed_pd_goroutine_is_a_local_goroutine() {
-        crate::go::set_spawner(crate::go::Spawner {
-            applies: || true,
-            spawn: |job| drop(tokio::spawn(job)),
-            spawn_local: |job| {
-                LOCAL_SPAWNS.fetch_add(1, Ordering::SeqCst);
-                drop(tokio::spawn(job));
-            },
-            gosched: || {},
-            sleep: |wait| Box::pin(crate::go::transport::sleep(wait)),
-        });
-        let handle = tokio::runtime::Handle::current();
-        let before = LOCAL_SPAWNS.load(Ordering::SeqCst);
-        let task = with_local_home(&handle, || spawn(async { 7 }));
-        assert_eq!(task.await.unwrap(), 7);
-        assert_eq!(LOCAL_SPAWNS.load(Ordering::SeqCst) - before, 1);
+        drop(spawn(future));
     }
 }

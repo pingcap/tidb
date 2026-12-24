@@ -16,6 +16,7 @@ chrono.workspace = true
 crc32fast.workspace = true
 smallvec.workspace = true
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-terror = { path = "../tidb-terror" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

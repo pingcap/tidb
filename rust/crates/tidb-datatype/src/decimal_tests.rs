@@ -585,25 +585,7 @@ fn decimal_to_my_decimal_matches_go_layout() {
     ] {
         let decimal = Decimal::from_signed_literal(text);
         let direct = decimal.to_my_decimal().expect("decimal fits MyDecimal");
-        // This is the exact text decomposition used by the former bridge:
-        // unlike `storage_string`, it preserves a zero-length integer part
-        // when the value-layer coefficient starts with the fractional word.
-        let split = decimal.coefficient_digits().len() - decimal.storage_scale() as usize;
-        let magnitude = if decimal.storage_scale() == 0 {
-            decimal.coefficient_digits().to_owned()
-        } else {
-            format!(
-                "{}.{}",
-                &decimal.coefficient_digits()[..split],
-                &decimal.coefficient_digits()[split..]
-            )
-        };
-        let literal = if decimal.is_negative() {
-            format!("-{magnitude}")
-        } else {
-            magnitude
-        };
-        let (parsed, error) = MyDecimal::from_string(literal.as_bytes());
+        let (parsed, error) = MyDecimal::from_string(text.as_bytes());
         assert_eq!(error, None, "{text}");
         assert_eq!(direct.to_raw_bytes(), parsed.to_raw_bytes(), "{text}");
     }
@@ -615,7 +597,9 @@ fn decimal_to_my_decimal_matches_go_layout() {
     let (mut parsed, error) = MyDecimal::from_string(decimal.storage_string().as_bytes());
     assert_eq!(error, None);
     parsed.set_result_frac(decimal.scale() as i8);
-    assert_eq!(direct.to_raw_bytes(), parsed.to_raw_bytes());
+    // Go `doDivMod` counts whole words of the quotient's integer part.
+    assert_eq!(direct.to_raw_bytes()[0], 9);
+    assert_eq!(direct.to_raw_bytes()[1..], parsed.to_raw_bytes()[1..]);
     assert_eq!(direct.result_frac(), 7);
     assert_eq!(direct.digits_frac(), 9);
 }

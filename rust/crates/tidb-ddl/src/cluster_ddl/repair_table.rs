@@ -216,7 +216,7 @@ pub fn repair_table_with_info<S: MetaSnapshot>(
     }
 
     new_table_info.state = SchemaState::PUBLIC;
-    check_table_info_valid(&new_table_info)?;
+    check_table_info_valid(&mut new_table_info)?;
     new_table_info.state = SchemaState::NONE;
 
     let mut job = session_job(job_context, ActionType::ACTION_REPAIR_TABLE);
@@ -297,7 +297,7 @@ pub(super) fn on_repair_table(
         info.state = SchemaState::PUBLIC;
         info.update_ts = start_ts;
         // Go `repairTableOrViewWithCheck`.
-        if let Err(error) = check_table_info_valid(&info) {
+        if let Err(error) = check_table_info_valid(&mut info) {
             drop(info);
             return Err(cancel_ddl_job(active, error));
         }

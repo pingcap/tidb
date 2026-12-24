@@ -743,3 +743,34 @@ fn test_orphan_data_daemon() {
     assert!(tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE.collect().iter().all(|family| family.get_metric().is_empty()));
     *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = original_uri;
 }
+
+/// Go's `startScheduler` cleans up in a deferred call: a scheduler that
+/// panics is closed and taken off the manager, and its runtime is released.
+#[test]
+fn a_scheduler_that_panics_is_cleaned_up() {
+    let tc = CrossKeyspaceStartCase::new(104, "panicking-scheduler");
+    tc.expect_get_task();
+    let runtime_handle = tc.expect_runtime_acquired_and_released();
+    let created: Arc<Mutex<Vec<Arc<MockScheduler>>>> = Arc::default();
+    {
+        let created = Arc::clone(&created);
+        register_scheduler_factory(
+            TASK_TYPE_EXAMPLE.clone(),
+            Arc::new(move |_, got_task, _| {
+                let scheduler = Arc::new(MockScheduler::new(got_task));
+                scheduler.ext.expect("Init", Ok::<(), Error>(()));
+                scheduler.ext.expect("ScheduleTask", ());
+                *scheduler.on_schedule_task.lock().unwrap() = Some(Box::new(|| panic!("scheduler bug")));
+                scheduler.ext.expect("Close", ());
+                created.lock().unwrap().push(Arc::clone(&scheduler));
+                scheduler
+            }),
+        );
+    }
+
+    tc.manager.start_scheduler(&tc.task.base, false, "");
+    wait_schedulers(&tc.manager);
+    assert!(!created.lock().unwrap()[0].ext.has_answer("Close"), "Close was not called");
+    assert!(tc.manager.get_schedulers().is_empty());
+    assert_eq!(runtime_handle.released.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -426,7 +426,7 @@ impl MdlStatementLocks {
     pub(crate) fn skips_lock(
         self,
         ddl_system_table: impl FnOnce() -> bool,
-        already_locked: bool,
+        already_locked: impl FnOnce() -> bool,
         record_skipped: impl FnOnce(bool),
     ) -> bool {
         match self {
@@ -440,7 +440,7 @@ impl MdlStatementLocks {
             }
             Self::Lock { internal: false, .. } => false,
             Self::InternalReadOnlySkip => {
-                if !already_locked && !ddl_system_table() {
+                if !already_locked() && !ddl_system_table() {
                     record_skipped(true);
                 }
                 true
@@ -705,9 +705,9 @@ pub struct Session {
     /// write under `EXPLAIN ANALYZE` -- which the result set's terminal OK
     /// packet carries. A write's own OK packet takes its count directly.
     statement_affected_rows: u64,
-    /// The client file a `LOAD DATA LOCAL` statement was answered with (Go's
-    /// `LoadDataReaderBuilder`), taken by the statement that runs next.
-    local_infile_data: Option<Vec<u8>>,
+    /// Go `ctx.Value(LoadDataReaderBuilderKey)`: what a `LOAD DATA LOCAL`
+    /// reads the client's file through.
+    load_data_reader_builder: Option<std::sync::Weak<dyn tidb_executor::load_data::LoadDataReaderBuilder>>,
     /// Go `ctx.Value(PlanReplayerDumpVarKey)`: a `PLAN REPLAYER DUMP` of a
     /// client file, waiting for the connection to read it.
     plan_replayer_dump_info: Option<tidb_executor::plan_replayer::PlanReplayerDumpInfo>,
@@ -939,6 +939,9 @@ pub struct Session {
     /// The statement's provider has had its `OnStmtStart` (Go calls it once,
     /// in `ExecuteStmt`, before `Compile`).
     stmt_provider_started: bool,
+    /// The running statement's transaction, lent by its lifecycle when the
+    /// statement may commit in batches (see [`batch_dml`]).
+    lent_txn: Option<Box<batch_dml::LentTxn>>,
     /// Go `SessionVars.LastCommitTS` as the transaction openers read it at
     /// activation (`ActivateTxn`'s start-ts check).
     last_commit_ts_cell: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1263,7 +1266,7 @@ impl Session {
             autocommit_pessimistic_statement: false,
             statement_message: String::new(),
             statement_affected_rows: 0,
-            local_infile_data: None,
+            load_data_reader_builder: None,
             plan_replayer_dump_info: None,
             plan_replayer_load_info: None,
             local_infile_accepted: false,
@@ -1344,6 +1347,7 @@ impl Session {
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
             stmt_provider_started: false,
+            lent_txn: None,
             last_commit_ts_cell: std::sync::Arc::default(),
             stmt_weak_consistency: false,
             row_id_shards: Arc::default(),
@@ -1518,6 +1522,7 @@ impl Drop for Session {
 mod account;
 mod account_password;
 use tidb_bindinfo::binding;
+mod batch_dml;
 mod binding_arm;
 mod broadcast_keyspace;
 mod compiler_session;
@@ -1890,6 +1895,11 @@ impl Session {
         &self,
         mode: MdlStatementLocks,
     ) -> Option<tidb_variable::MdlRelatedTableRecorder> {
+        // The transaction's tables follow the latest schema, and every table
+        // the statement was found to use is bound before planning. One only
+        // the planner reaches has not been refreshed: at 0 it holds back
+        // every DDL, and the next statement that names it refreshes it.
+        let refreshes = self.latest_info_schema_for_mdl().is_some();
         let sink = self.mdl_related_tables.clone()?;
         let locked = self.mdl_statement_tables.clone();
         let version = self.cluster_schema_version.clone();
@@ -1900,7 +1910,7 @@ impl Session {
         Some(std::sync::Arc::new(move |table_id: i64| {
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
-            if mode.skips_lock(|| is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
+            if mode.skips_lock(|| is_ddl_system_table_id(table_id), || sink.related_table(table_id).is_some(), |read_only| {
                 sink.record_skipped(table_id, read_only);
             }) {
                 return;
@@ -1908,11 +1918,21 @@ impl Session {
             if !locked.write().insert(table_id) {
                 return;
             }
-            sink.record_table(table_id, version.as_ref().map_or(0, |source| source()));
+            sink.record_table(table_id, version.as_ref().filter(|_| !refreshes).map_or(0, |source| source()));
             if let Some(process) = &process {
                 process.transaction_related_table(table_id);
             }
         }))
+    }
+
+    /// The latest schema Go `tryLockMDLAndUpdateSchemaIfNecessary` refreshes
+    /// a table from, past its early returns: no MDL, a `tidb_snapshot`
+    /// schema, a staleness transaction.
+    pub(crate) fn latest_info_schema_for_mdl(&self) -> Option<&std::sync::Arc<dyn LatestInfoSchema>> {
+        self.latest_info_schema
+            .as_ref()
+            .filter(|_| tidb_vardef::is_mdl_enabled(false))
+            .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn())
     }
 
     pub(crate) fn cluster_schema_version_now(&self) -> i64 {
@@ -2586,7 +2606,7 @@ impl Session {
             .system_value_at(INDEX.get())
             .expect("wait_timeout is a registered session variable")
             .parse::<u64>()
-            .expect("wait_timeout validation stores unsigned decimal seconds");
+            .unwrap_or(tidb_vardef::defaults::DEF_WAIT_TIMEOUT as u64);
         Duration::from_secs(seconds)
     }
 
@@ -3341,6 +3361,9 @@ impl Session {
             return Ok(());
         }
         self.mdl_tables_recorded_by_plan_cache = false;
+        // The new `StmtCtx` below starts with no warnings: any the stash
+        // still holds belong to an earlier statement, maybe another session's.
+        drop(tidb_context::fold_warnings::take_fold_warnings());
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
         // EXECUTE's included) and before `Compile`. Reuse in place when the
         // preceding statement's `StmtContext` has already dropped.
@@ -3400,6 +3423,32 @@ impl Session {
             self.context_of_stmt_reset = true;
             self.statement_boundary_open = true;
         }
+    }
+
+    /// Go `ExecuteStmt`'s `ExecBinaryParam` under the statement context of
+    /// `stmt`, the prepared statement being executed: the datums its binary
+    /// parameters bind, their warnings joining the statement's.
+    ///
+    /// # Errors
+    ///
+    /// A time value or a decimal the statement refuses.
+    pub(crate) fn exec_binary_param(
+        &mut self,
+        stmt: Option<&Stmt>,
+        values: &[tidb_param::PreparedValue],
+    ) -> Result<Vec<Datum>, DriverError> {
+        // Most parameters read no context, so it is built for the first that does.
+        let ctx = std::cell::OnceCell::new();
+        let params = crate::domain::pipeline_session::exec_binary_param(values, &|| {
+            ctx.get_or_init(|| match stmt {
+                Some(stmt) => tidb_planner::optimize::PlanCacheContext::prepared_miss_statement_context(self, stmt),
+                None => self.statement_context(false),
+            })
+        });
+        if let Some(ctx) = ctx.into_inner() {
+            self.drain_eval_warnings(&ctx);
+        }
+        Ok(params?)
     }
 
     /// The end of the statement [`Self::reset_context_of_prepared_stmt`]
@@ -3521,7 +3570,9 @@ impl Session {
         &self,
         in_stmt_buf_cleanup: Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<Arc<dyn Fn(u64) + Send + Sync>> {
-        if tidb_kv::txn_total_size_limit() != tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT {
+        if tidb_config::config_tree::config::get_global_config().performance.txn_total_size_limit
+            != tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT
+        {
             return None;
         }
         let footprint = Arc::clone(&self.mem_db_footprint);
@@ -4519,6 +4570,8 @@ pub(crate) struct StatementHandles {
     /// The table IDs the session's statements named for MDL, valid while
     /// the catalog image they were resolved in is unchanged.
     pub(crate) mdl_name_ids: std::cell::RefCell<MdlNameIds>,
+    /// The tables the bodies of recently read views name.
+    pub(crate) view_tables: std::cell::RefCell<ViewTables>,
     /// The resource group and goroutine priority the statement last
     /// published (`publish_statement_resource_group`): its second
     /// publication, after its hints, is skipped when neither changed.
@@ -4597,7 +4650,7 @@ pub(crate) struct StatementHandles {
     /// The metadata-lock recorder of the last statement that locks, with its
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
-        std::cell::RefCell<Option<(MdlStatementLocks, [usize; 5], tidb_variable::MdlRelatedTableRecorder)>>,
+        std::cell::RefCell<Option<(MdlStatementLocks, [usize; 6], tidb_variable::MdlRelatedTableRecorder)>>,
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
@@ -4614,7 +4667,52 @@ pub(crate) struct StatementHandles {
 #[derive(Default)]
 pub(crate) struct MdlNameIds {
     key: Option<(tidb_infoschema::CatalogImage, usize, usize)>,
-    entries: Vec<(Box<str>, Box<str>, Option<Option<i64>>)>,
+    entries: Vec<(Box<str>, Box<str>, MdlName)>,
+}
+
+/// What a table name a statement writes stands for.
+#[derive(Clone, Copy)]
+pub(crate) struct MdlName {
+    /// `SessionExtendedInfoSchema::related_table_id_for_mdl`; `Some(None)`
+    /// for a LOCAL temporary table too, which Go neither attaches nor locks.
+    pub(crate) related: Option<Option<i64>>,
+    pub(crate) is_view: bool,
+}
+
+/// [`StatementHandles::view_tables`]: a view body's text and the tables it
+/// names, as its parse under one parser configuration gave them.
+#[derive(Default)]
+pub(crate) struct ViewTables {
+    config: Option<tidb_parser::ParserConfig>,
+    entries: Vec<(Box<str>, Arc<[(String, String)]>)>,
+}
+
+impl ViewTables {
+    /// The `(database, table)` names in the view body `select_sql`. A body
+    /// that does not parse names none: the planner reports its error.
+    pub(crate) fn names(&mut self, select_sql: &str, config: tidb_parser::ParserConfig) -> Arc<[(String, String)]> {
+        if self.config != Some(config) || self.entries.len() >= 64 {
+            self.config = Some(config);
+            self.entries.clear();
+        }
+        if let Some((_, names)) = self.entries.iter().find(|(kept, _)| **kept == *select_sql) {
+            return Arc::clone(names);
+        }
+        let names: Arc<[(String, String)]> = tidb_parser::parse_with_config_and_connection(select_sql, config, "", "")
+            .map(|body| {
+                tidb_planner::preprocess::resolve_ctx_table_names(&body)
+                    .iter()
+                    // Go stores every table of a view with its database.
+                    .filter_map(|name| match &**name {
+                        [database, table] => Some((database.to_string(), table.to_string())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.entries.push((select_sql.into(), Arc::clone(&names)));
+        names
+    }
 }
 
 impl MdlNameIds {
@@ -4626,18 +4724,37 @@ impl MdlNameIds {
         database: &str,
         table: &str,
     ) -> Option<Option<i64>> {
+        self.resolve_name(catalog, database, table).related
+    }
+
+    /// [`Self::resolve`] and whether the name is a view's.
+    pub(crate) fn resolve_name(
+        &mut self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+        database: &str,
+        table: &str,
+    ) -> MdlName {
         if !self.key.as_ref().is_some_and(|key| catalog.has_name_lookup_key(key)) {
             self.key = Some(catalog.name_lookup_key());
             self.entries.clear();
         }
-        if let Some((_, _, id)) = self.entries.iter().find(|(db, name, _)| **db == *database && **name == *table) {
-            return *id;
+        if let Some((_, _, known)) = self.entries.iter().find(|(db, name, _)| **db == *database && **name == *table) {
+            return *known;
         }
-        let id = catalog.related_table_id_for_mdl(database, table);
+        let entry = catalog.get_in(database, table);
+        let resolved = match entry {
+            Some(tidb_infoschema::TableEntry::Kv(table)) if table.temp_table_type() == tidb_model::TempTableType::LOCAL => {
+                MdlName { related: Some(None), is_view: false }
+            }
+            _ => MdlName {
+                related: catalog.related_table_id_for_mdl(database, table),
+                is_view: matches!(entry, Some(tidb_infoschema::TableEntry::View(_))),
+            },
+        };
         if self.entries.len() < 16 {
-            self.entries.push((database.into(), table.into(), id));
+            self.entries.push((database.into(), table.into(), resolved));
         }
-        id
+        resolved
     }
 }
 
@@ -4672,6 +4789,7 @@ impl Default for StatementHandles {
         Self {
             recent_digests: Default::default(),
             mdl_name_ids: Default::default(),
+            view_tables: Default::default(),
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),

@@ -114,66 +114,100 @@ impl PointLock {
 }
 
 
-/// What a statement's AST tells the session about its read before planning:
-/// a locking read, or an autocommit write whose timestamped transaction can
-/// open while it plans. Go's plan-time answer (`AdviseOptimizeWithPlan`'s
-/// `MaxUint64` point get) is the optimistic provider's, after planning.
+/// What a statement's AST tells the session before planning: which of Go
+/// `ExecStmt.Exec`'s paths runs it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StatementReadShape {
-    /// A locking SELECT needs a current statement snapshot in a pessimistic
+    /// Go `isSelectForUpdate` (`handlePessimisticSelectForUpdate`): a
+    /// locking read needs a current statement snapshot in a pessimistic
     /// transaction, even when an older snapshot would find no rows to lock.
     LockingRead,
     /// Nothing is claimed.
     #[default]
     Unknown,
-    /// An autocommit UPDATE or DELETE whose first storage read can overlap
-    /// opening its ordinary timestamped snapshot with AST planning; the read
-    /// and any eventual prewrite use the same real `start_ts`.
-    AutocommitWrite,
+    /// An INSERT, UPDATE or DELETE (`handlePessimisticDML`): outside a
+    /// transaction it runs in the implicit one `decideTxnMode` makes
+    /// optimistic or pessimistic.
+    Write,
 }
 
-/// Whether a set operation's terms take a `FOR UPDATE` lock (Go
-/// `buildSelectLock` under a `PhysicalUnionAll`).
-fn set_opr_has_update_lock(set_opr: &tidb_ast::SetOprStmt) -> bool {
-    set_opr.terms.iter().any(|term| match &term.body {
-        tidb_ast::SetOprTermBody::Select(select) => select
-            .lock
-            .as_ref()
-            .is_some_and(|lock| lock.kind == tidb_ast::LockKind::Update),
-        tidb_ast::SetOprTermBody::Nested(nested) => set_opr_has_update_lock(nested),
-    })
+/// The locking clauses anywhere in a statement: its own, a set operation's
+/// terms', a CTE's or a subquery's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockClauses {
+    /// A `FOR UPDATE`.
+    pub for_update: bool,
+    /// A `FOR SHARE` / `LOCK IN SHARE MODE`.
+    pub for_share: bool,
 }
 
-/// The [`StatementReadShape`] of `stmt`.
+impl tidb_ast::VisitorRef for LockClauses {
+    fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+        if let Some(lock) = node.downcast_ref::<tidb_ast::SelectLock>() {
+            match lock.kind {
+                tidb_ast::LockKind::Update => self.for_update = true,
+                tidb_ast::LockKind::Share => self.for_share = true,
+            }
+        }
+        false
+    }
+
+    fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+        true
+    }
+}
+
+impl LockClauses {
+    /// The clauses `stmt` has.
+    #[must_use]
+    pub fn of(stmt: &tidb_ast::Stmt) -> Self {
+        let mut found = Self::default();
+        tidb_ast::Visitable::accept_ref(stmt, &mut found);
+        found
+    }
+
+    /// Whether the statement has any.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.for_update || self.for_share
+    }
+
+    /// The shape of a query with these clauses: Go
+    /// `ExecStmt.isSelectForUpdate` is `b.hasLock`, set by a `buildSelectLock`
+    /// anywhere in the tree. A `FOR SHARE` locks under
+    /// `tidb_enable_shared_lock_promotion`.
+    #[must_use]
+    pub const fn query_shape(self, shared_lock_promotion: bool) -> StatementReadShape {
+        if self.for_update || (self.for_share && shared_lock_promotion) {
+            StatementReadShape::LockingRead
+        } else {
+            StatementReadShape::Unknown
+        }
+    }
+}
+
+/// The [`StatementReadShape`] of `stmt`, an `EXPLAIN ANALYZE` answering with
+/// the statement it runs (Go `handleNoDelay` runs
+/// `getAnalyzeExecToExecutedNoDelay`'s executor as the statement's own).
 #[must_use]
-pub fn statement_read_shape(stmt: &tidb_ast::Stmt) -> StatementReadShape {
-    if matches!(
-        stmt,
+pub fn statement_read_shape(stmt: &tidb_ast::Stmt, shared_lock_promotion: bool) -> StatementReadShape {
+    match stmt {
         tidb_ast::Stmt::Dml(dml)
             if matches!(
                 dml.as_ref(),
-                tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
-            )
-    ) {
-        return StatementReadShape::AutocommitWrite;
-    }
-    let tidb_ast::Stmt::Query(query) = stmt else {
-        return StatementReadShape::Unknown;
-    };
-    // A `FOR UPDATE` term makes a set operation a locking read: Go
-    // `ExecStmt.isSelectForUpdate` is `b.hasLock`, set by any
-    // `buildSelectLock` in the tree.
-    let locking = match &**query {
-        tidb_ast::QueryStmt::Select(select) => select
-            .lock
-            .as_ref()
-            .is_some_and(|lock| lock.kind == tidb_ast::LockKind::Update),
-        tidb_ast::QueryStmt::SetOpr(set_opr) => set_opr_has_update_lock(set_opr),
-    };
-    if locking {
-        StatementReadShape::LockingRead
-    } else {
-        StatementReadShape::Unknown
+                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+            ) =>
+        {
+            StatementReadShape::Write
+        }
+        tidb_ast::Stmt::Query(_) => LockClauses::of(stmt).query_shape(shared_lock_promotion),
+        tidb_ast::Stmt::Admin(admin) => match admin.as_ref() {
+            tidb_ast::AdminStmt::Explain(explain) if explain.analyze => explain
+                .statement()
+                .map_or(StatementReadShape::Unknown, |inner| statement_read_shape(inner, shared_lock_promotion)),
+            _ => StatementReadShape::Unknown,
+        },
+        _ => StatementReadShape::Unknown,
     }
 }
 
@@ -181,27 +215,43 @@ pub fn statement_read_shape(stmt: &tidb_ast::Stmt) -> StatementReadShape {
 mod statement_read_shape_tests {
     use super::*;
 
-    /// DML gets its own ordinary-snapshot shape so the session can start the
-    /// PD-backed open before the write read path is built.
+    fn shape(sql: &str) -> StatementReadShape {
+        statement_read_shape(&tidb_parser::parse(sql).unwrap(), false)
+    }
+
     #[test]
-    fn update_and_delete_use_the_prefetchable_write_shape() {
+    fn writes_have_the_write_shape() {
         for sql in [
             "UPDATE t SET v = 1 WHERE k = 'x'",
             "DELETE FROM t WHERE k = 'x'",
+            "INSERT INTO t VALUES (1, 2)",
+            "REPLACE INTO t VALUES (1, 2)",
+            "EXPLAIN ANALYZE UPDATE t SET v = 1",
         ] {
-            let stmt = tidb_parser::parse(sql).unwrap();
-            assert_eq!(
-                statement_read_shape(&stmt),
-                StatementReadShape::AutocommitWrite,
-                "{sql} should overlap its normal snapshot open with planning"
-            );
+            assert_eq!(shape(sql), StatementReadShape::Write, "{sql}");
         }
-        let insert = tidb_parser::parse("INSERT INTO t VALUES (1, 2)").unwrap();
-        assert_eq!(
-            statement_read_shape(&insert),
-            StatementReadShape::Unknown,
-            "INSERT has no guaranteed first read to prefetch"
-        );
+        assert_eq!(shape("EXPLAIN UPDATE t SET v = 1"), StatementReadShape::Unknown);
+    }
+
+    /// Go `b.hasLock`: a locking clause anywhere in the query.
+    #[test]
+    fn a_lock_clause_anywhere_makes_a_locking_read() {
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t WHERE a IN (SELECT a FROM s FOR UPDATE)",
+            "SELECT (SELECT a FROM s LIMIT 1 FOR UPDATE)",
+            "SELECT * FROM (SELECT * FROM t FOR UPDATE) x",
+            "WITH c AS (SELECT * FROM t FOR UPDATE) SELECT * FROM c",
+            "(SELECT a FROM t FOR UPDATE) UNION (SELECT a FROM s)",
+            "EXPLAIN ANALYZE SELECT * FROM t FOR UPDATE",
+        ] {
+            assert_eq!(shape(sql), StatementReadShape::LockingRead, "{sql}");
+        }
+        for sql in ["SELECT * FROM t", "SELECT * FROM t FOR SHARE", "EXPLAIN SELECT * FROM t FOR UPDATE"] {
+            assert_eq!(shape(sql), StatementReadShape::Unknown, "{sql}");
+        }
+        let share = tidb_parser::parse("SELECT * FROM (SELECT * FROM t FOR SHARE) x").unwrap();
+        assert_eq!(statement_read_shape(&share, true), StatementReadShape::LockingRead);
     }
 }
 

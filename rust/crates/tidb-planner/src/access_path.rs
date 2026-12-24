@@ -256,7 +256,6 @@ pub(crate) fn generate_index_merge_path(
     context: &AccessPathDerivationContext<'_>,
     index_merge_enabled: bool,
     no_index_merge_hint: bool,
-    use_plan_cache: bool,
     index_merge_skip_range_scan_check: bool,
 ) -> Result<(Option<f64>, Option<String>), tidb_planner_core_base::PlanError> {
     let mut paths = source.possible_access_paths.clone().unwrap_or_else(|| {
@@ -285,11 +284,10 @@ pub(crate) fn generate_index_merge_path(
                 "IndexMerge is inapplicable or disabled. No available filter or available index.",
             );
         } else {
-            merges.extend(indexmerge_unfinished_path::generate_or_index_merge(source, context, use_plan_cache)?);
+            merges.extend(indexmerge_unfinished_path::generate_or_index_merge(source, context)?);
             merges.extend(index_merge::generate_and_index_merge_4_normal_index(
                 source,
                 context,
-                use_plan_cache,
             )?.map(Into::into));
             // Go `generateOtherIndexMerge`'s `needConsiderIndexMerge`: without
             // index-merge hints, the merges just built are kept only when every
@@ -347,7 +345,6 @@ pub(crate) fn generate_index_merge_path(
             source,
             context,
             &source.all_conds,
-            use_plan_cache,
         )? {
             merges.push(path);
         }
@@ -355,7 +352,6 @@ pub(crate) fn generate_index_merge_path(
             source,
             context,
             &source.all_conds,
-            use_plan_cache,
             regular_path_count + merges.len(),
         )?.map(tidb_planner_util::path::SharedAccessPath::from);
         if source.all_conds.len() > source.pushed_down_conds.len() {

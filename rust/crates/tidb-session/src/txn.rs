@@ -728,6 +728,28 @@ impl Session {
     fn as_of_value_to_ts_evaluated(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         // 2013-01-01 00:00:00 UTC in milliseconds, Go's `minTSO` bound.
         const MIN_PHYSICAL_MS: u64 = 1_356_998_400_000;
+        // Go rewrites the expression over no schema (`rewriteAstExprWithPlanCtx`).
+        let mut refused = None;
+        tidb_planner::plan_builder::aggregation::walk_exprs(expr, &mut |node| {
+            if refused.is_none() {
+                refused = match node {
+                    tidb_ast::Expr::Column(path) => {
+                        Some(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                            path.iter().map(tidb_ast::Name::as_str).collect::<Vec<_>>().join(".").into(),
+                            "expression".into(),
+                        ]))
+                    }
+                    node if tidb_planner::plan_builder::aggregation::is_aggregate_call(node) => {
+                        Some(tidb_plannererrors::ERR_INVALID_GROUP_FUNC_USE.gen_with_stack_by_args(&[]))
+                    }
+                    _ => None,
+                };
+            }
+            refused.is_some()
+        });
+        if let Some(error) = refused {
+            return Err(DriverError::from(error));
+        }
         let value = self.eval_value(expr)?;
         let as_of_error = |cause: &str| {
             DriverError::from(
@@ -781,7 +803,14 @@ impl Session {
             // Go `oracle.GoTimeToTS`.
             return Ok(tikv_client::oracle::compose_ts((seconds * 1000.0) as i64, 0));
         }
-        let Ok(tso) = text.parse::<u64>() else {
+        // Go `tsoFromDatum`.
+        let tso = match &value {
+            Datum::String(_) | Datum::Bytes(_) => text.parse::<u64>().ok(),
+            Datum::Int(tso) => u64::try_from(*tso).ok().filter(|tso| *tso > 0),
+            Datum::UInt(tso) => Some(*tso).filter(|tso| *tso > 0),
+            _ => None,
+        };
+        let Some(tso) = tso else {
             return Err(as_of_error(
                 "cannot parse AS OF TIMESTAMP expression as datetime or TSO",
             ));
@@ -1110,6 +1139,12 @@ impl Session {
             return Ok(read.catalog.schema_meta_version());
         }
         Ok(self.lock_catalog()?.schema_meta_version())
+    }
+
+    /// Go `vars.SnapshotTS = ts` and `vars.SnapshotInfoschema = schema`.
+    pub(crate) fn bind_snapshot(&mut self, ts: u64, schema: SessionExtendedInfoSchema) {
+        self.vars.restore_snapshot_ts(ts);
+        self.snapshot_schema = Some((ts, schema));
     }
 
     /// Go `SessionVars.SnapshotInfoschema`: whether a SET-time snapshot is retained.

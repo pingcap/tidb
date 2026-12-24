@@ -18,7 +18,6 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
 
 use crate::agg_func::{
@@ -43,12 +42,8 @@ pub struct BaseBitAggFunc {
 impl BaseBitAggFunc {
     /// Go `EvalInt`: the argument's bit pattern, `None` for NULL.
     fn eval_int(&self, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<u64>, ExecError> {
-        Ok(match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
-            Datum::Null => None,
-            Datum::Int(value) => Some(value as u64),
-            Datum::UInt(value) => Some(value),
-            _ => return Err(ExecError::internal("a bit function read a non-integer argument")),
-        })
+        let value = self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)?;
+        Ok(crate::agg_func::eval_int(&value, sctx)?.map(|value| value as u64))
     }
 
     fn append_final_result_2_chunk(&self, pr: &mut PartialResult, chk: &mut Chunk) {

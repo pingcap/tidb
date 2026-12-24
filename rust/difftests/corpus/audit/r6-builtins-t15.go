@@ -1,0 +1,29 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+ERR: 8123 In aggregated query without GROUP BY, expression #3 of SELECT list contains nonaggregated column 'bt'; this is incompatible with sql_mode=only_full_group_by
+RS:0|0
+RS:0|0|0|0|0
+RS:49
+RS:49
+RS:1|1
+RS:1|1|1|1|31
+OK
+RS:1|49|31
+OK
+RS:1|49|31
+RS:13|24|12
+OK
+RS:1|12|12;2|8|12
+OK
+RS:1|<nil>|0;2|0|0
+RS:0|0;0|0
+RS:6ccd:780c:baba:1026:9564:5b8c:6560:24db|1|1|255.128.128.128|1.2.3.4
+RS:6ccd:780c:baba:1026:9564:5b8c:6560:24db|1|1|1|fe80::1
+OK
+OK
+RS:::ffff:1.2.3.4|1
+OK
+RS:10|1;1|<nil>;2|0;9|6ccd:780c:baba:1026:9564:5b8c:6560:24db
+RS:1
+RS:::ffff:1.2.3.4|1

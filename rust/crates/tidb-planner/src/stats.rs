@@ -79,7 +79,6 @@ pub(crate) fn analyzed_filter_selectivity_in(
             range_fallback_handler: context.range_fallback_handler,
             // The derivation context carries a marker only when the
             // statement uses the plan cache.
-            use_plan_cache: context.plan_cache_marker.is_some(),
             plan_cache_marker: context.plan_cache_marker,
             record_used_item,
             ..tidb_planner_cardinality::selectivity::SelectivityContext::new(
@@ -314,7 +313,6 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     env.index_merge_enabled,
                     env.rule_context
                         .is_some_and(|context| context.no_index_merge_hint),
-                    env.use_plan_cache,
                     // Go fix control 52869, true when unset.
                     env.rule_context
                         .is_none_or(|context| context.index_merge_skip_range_scan_check),

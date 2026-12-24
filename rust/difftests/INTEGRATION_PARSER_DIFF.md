@@ -40,6 +40,10 @@ cargo run -p difftest --bin integration_parser_golden -- --check
 `framed-restore` mode; the ordinary `godump` line protocol must not be used for
 this ring.
 
+The answers for `TRIM(NULL FROM x)` (five here, three in `corpus/parser/trim`)
+are Go master's, which restores the `NULL`; this tree's older `pkg/parser`
+drops it. A regeneration must keep them until that Go code is merged.
+
 ## Wire format
 
 Requests are adjacent byte-counted frames:

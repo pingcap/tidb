@@ -231,6 +231,19 @@ impl Session {
         session_tables::table_by_name(&self.local_temporary_tables, schema, name)
     }
 
+    /// `catalog` with the session's local temporary tables, which hide the
+    /// permanent tables of their names; `None` while the session has none.
+    pub(crate) fn with_local_temporary_tables(
+        &self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    ) -> Option<tidb_infoschema::SessionExtendedInfoSchema> {
+        (!self.local_temporary_tables.is_empty()).then(|| {
+            let mut catalog = catalog.clone();
+            catalog.attach_local_temporary_table_info_schema(self.local_temporary_tables.clone());
+            catalog
+        })
+    }
+
     /// [`Self::local_temporary_table`] for `true`.
     pub(crate) fn is_local_temporary_table(&self, schema: &str, name: &str) -> bool {
         session_tables::position(&self.local_temporary_tables, schema, name).is_some()

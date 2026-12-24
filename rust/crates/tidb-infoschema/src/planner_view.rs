@@ -387,6 +387,8 @@ impl LazyPlannerSchema {
                 definer_user: view.definer_user.clone(),
                 definer_host: view.definer_host.clone(),
                 security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
+                db_info: Some(db.clone()),
+                table_info: Some(entry.info.clone()),
                 ..Default::default()
             }),
             TableEntry::Sequence(sequence) => {
@@ -895,6 +897,12 @@ impl SessionExtendedInfoSchema {
                                 definer_user: view.definer_user.clone(),
                                 definer_host: view.definer_host.clone(),
                                 security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
+                                db_info: Some(resolve_db_info.clone()),
+                                table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                                    id: view.id,
+                                    name: tidb_ast::CiString::new(view.name.clone()),
+                                    ..tidb_model::TableInfo::default()
+                                })),
                                 ..SourceView::default()
                             },
                         );

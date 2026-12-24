@@ -22,7 +22,7 @@ use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tidb_dxf::{
-    step_2_str, NodeResource, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED,
+    step_2_str, NodeResource, StepResource, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED,
     SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING, TASK_STATE_MODIFYING, TASK_STATE_RUNNING,
 };
 use tidb_dxf_execute::StepExecutor;
@@ -117,17 +117,6 @@ pub(crate) fn retry_err(err: tidb_dxf_handle::RetryError<StorageError>) -> Error
 
 pub(crate) fn as_dyn<'a>(err: &'a (dyn StdError + Send + Sync + 'static)) -> &'a (dyn StdError + 'static) {
     err
-}
-
-/// Go `util.WaitGroupWrapper.RunWithLog`'s body: a panic is logged, not
-/// propagated.
-pub(crate) fn run_with_log(f: impl FnOnce()) {
-    if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        tidb_logutil::bg_logger().error(
-            "panic in the recoverable goroutine",
-            &[str_field("r", tidb_goruntime::recovered::sprint(panic.as_ref()))],
-        );
-    }
 }
 
 /// Go's `defer cancel()`.
@@ -707,12 +696,12 @@ impl BaseTaskExecutor {
             // Go's `defer checkCancel(); wg.Wait()`: the helpers end with the run,
             // also when it panics.
             let _check_cancel = CancelOnDrop(&check_cancel);
-            scope.spawn(|| run_with_log(|| self.check_balance_subtask(&check_ctx, Some(&subtask_cancel))));
+            scope.spawn(|| tidb_logutil::run_with_log(|| self.check_balance_subtask(&check_ctx, Some(&subtask_cancel))));
             if self.has_realtime_summary(step_exec.as_ref()) {
                 step_exec.reset_summary();
-                scope.spawn(|| run_with_log(|| self.update_subtask_summary_loop(&check_ctx, &subtask_ctx, step_exec.as_ref())));
+                scope.spawn(|| tidb_logutil::run_with_log(|| self.update_subtask_summary_loop(&check_ctx, &subtask_ctx, step_exec.as_ref())));
             }
-            scope.spawn(|| run_with_log(|| self.detect_and_handle_param_modify_loop(&check_ctx)));
+            scope.spawn(|| tidb_logutil::run_with_log(|| self.detect_and_handle_param_modify_loop(&check_ctx)));
             step_exec.run_subtask(&subtask_ctx, &mut subtask).err().map(Error::from)
         });
         tidb_failpoint::inject_call_ref::<AfterRunSubtask>("github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterRunSubtask", |f| {
@@ -830,7 +819,7 @@ impl BaseTaskExecutor {
 
             // Go triggers a GC here, as garbage may not be recycled in time
             // after the memory usage is reduced; Rust frees eagerly.
-            self.required_slots_modify_applied(latest_task.base.required_slots);
+            self.required_slots_modify_applied(latest_task.base.required_slots, step_exec.as_ref(), new_resource);
         } else if latest_task.base.required_slots > old_task.base.required_slots {
             if !self.param.slot_mgr.exchange(&latest_task.base) {
                 logger.info(
@@ -855,12 +844,13 @@ impl BaseTaskExecutor {
                 return;
             }
 
-            self.required_slots_modify_applied(latest_task.base.required_slots);
+            self.required_slots_modify_applied(latest_task.base.required_slots, step_exec.as_ref(), new_resource);
         }
     }
 
     /// Go `requiredSlotsModifyApplied`.
-    fn required_slots_modify_applied(&self, new_slots: isize) {
+    fn required_slots_modify_applied(&self, new_slots: isize, step_exec: &dyn StepExecutor, new_resource: StepResource) {
+        tidb_dxf_execute::StepExecFrameworkInfo::set_resource(step_exec, Arc::new(new_resource));
         let mut clone = self.get_task().as_ref().clone();
         self.logger.info(
             "task required slots modification applied",

@@ -2468,6 +2468,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             outer_names: self.outer_names.clone(),
             // Go `inUpdateStmt || inDeleteStmt`.
             in_dml_stmt: self.in_update_or_delete_stmt,
+            building_cte: self.building_cte,
         }
     }
 
@@ -2669,7 +2670,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // hits an ambiguous column; the Option-only resolve contract instead
         // falls through to the 1054 miss, so swap it back when the resolver
         // recorded this very column as ambiguous.
-        let mut rewritten = match rewrite_expr_resolved(expr, &resolver) {
+        match rewrite_expr_resolved(expr, &resolver) {
             Ok(rewritten) => Ok(rewritten),
             Err(EvalError::UnknownColumnInClause(column, _))
                 if resolver.ambiguous_column.borrow().as_deref() == Some(column.as_str()) =>
@@ -2680,23 +2681,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 ))
             }
             Err(error) => Err(PlanError::from(error)),
-        }?;
-        // The resolver's structural pass intentionally preserves warning-
-        // producing casts while it has only a zone-only no-column context.
-        // Go's `NewFunction` still folds those closed casts with the live
-        // statement context, so warnings from constants such as `'abc' + 1`
-        // and `1 / 0` belong to this construction boundary, not execution.
-        // The boundary's warning reset clears the live list after planning,
-        // so the fold's diagnostics RE-HOME into the thread stash, which the
-        // record-set drains after execution.
-        let fold_bookmark = self.ctx.warning_count();
-        tidb_expr::fold_constant_in_mode(
-            &mut rewritten,
-            self.ctx,
-            tidb_expr::ConstantFoldMode::Normal,
-        );
-        tidb_expr::constant_fold::move_live_warnings_to_stash(self.ctx, fold_bookmark);
-        Ok(rewritten)
+        }
     }
 
     /// Go's `handleScalarSubquery` / `handleExistSubquery` tail
@@ -2980,6 +2965,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                     },
                 }
                 let (query, form) = match expr {
+                    _ if expr.in_subquery().is_some() => {
+                        let (left, subquery, not) = expr.in_subquery().expect("just matched");
+                        ((**subquery).clone(), Form::In { left: left.clone(), not })
+                    }
                     Expr::Subquery(query) => ((**query).clone(), Form::Scalar),
                     Expr::CompareSubquery {
                         op,
@@ -2992,17 +2981,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                             op: *op,
                             left: left.clone(),
                             all: *all,
-                        },
-                    ),
-                    Expr::InSubquery {
-                        expr,
-                        subquery,
-                        not,
-                    } => (
-                        (**subquery).clone(),
-                        Form::In {
-                            left: expr.clone(),
-                            not: *not,
                         },
                     ),
                     Expr::Exists { subquery, not } => {
@@ -3471,6 +3449,22 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
         conditions: &mut Vec<Expression>,
     ) -> Result<(LogicalPlan, bool), PlanError> {
+        if let Some((left, subquery, not)) = expression.in_subquery() {
+            let (outer, left) = self.rewrite_quantified_left(outer, left, markers)?;
+            let (inner, hint_flags) =
+                self.build_expression_subquery(&outer, subquery, SubQueryCtx::In)?;
+            let inner = self.mask_subquery_result(inner, &outer)?;
+            let plan = {
+                let mut rewriter = self.expression_rewriter();
+                rewriter.ctx_stack_append(left.clone(), FieldName::default());
+                rewriter.handle_in_subquery(outer, &left, inner, not, false, hint_flags, true)?
+            };
+            if matches!(plan, LogicalPlan::Join(_)) {
+                // The join reads a DISTINCT.
+                self.mark_cte_recursive_forbidden_operator();
+            }
+            return Ok((plan, true));
+        }
         match expression {
             Expr::CompareSubquery {
                 op,
@@ -3509,21 +3503,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                     })?;
                     conditions.push(condition);
                 }
-                Ok((plan, true))
-            }
-            Expr::InSubquery {
-                expr,
-                subquery,
-                not,
-            } => {
-                let (outer, left) = self.rewrite_quantified_left(outer, expr, markers)?;
-                let (inner, hint_flags) =
-                    self.build_expression_subquery(&outer, subquery, SubQueryCtx::In)?;
-                let inner = self.mask_subquery_result(inner, &outer)?;
-                let mut rewriter = self.expression_rewriter();
-                rewriter.ctx_stack_append(left.clone(), FieldName::default());
-                let plan = rewriter
-                    .handle_in_subquery(outer, &left, inner, *not, false, hint_flags, true)?;
                 Ok((plan, true))
             }
             Expr::Exists { subquery, not } => {
@@ -3683,17 +3662,57 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         
         tidb_ast::Visitable::accept_ref(from, &mut collector);
         for table in collector.0 {
-            let resolved = {
-                let context = self.resolve_ctx.read();
-                context.table_name(&table).and_then(|named| {
-                    let database = named.db_info.as_ref()?.read().name.lowercase().to_owned();
-                    let table = named.table_info.as_ref()?.read().name.lowercase().to_owned();
-                    Some((database, table))
-                })
-            };
-            if let Some((database, table)) = resolved {
-                self.append_lock_visit(&database, &table);
+            self.append_lock_visit_for(&table);
+        }
+    }
+
+    /// The locking read's visit on the table `table` resolved to, a view
+    /// included; that table's ID. A CTE resolves to none.
+    fn append_lock_visit_for(&mut self, table: &TableRef) -> Option<i64> {
+        let (db_info, table_info) = {
+            let context = self.resolve_ctx.read();
+            let named = context.table_name(table)?;
+            (named.db_info.clone()?, named.table_info.clone()?)
+        };
+        let database = db_info.read().name.lowercase().to_owned();
+        let (name, id) = {
+            let info = table_info.read();
+            (info.name.lowercase().to_owned(), info.id)
+        };
+        self.append_lock_visit(&database, &name);
+        Some(id)
+    }
+
+    /// Go `checkLockClauseTables`' lookup of one `OF` target among the tables
+    /// `refs` of the FROM clause (`lockSelectCtx`): an alias, then an
+    /// unaliased name, then an aliased table's own name. The last is whether
+    /// it matched that compatible way.
+    fn lock_target<'t>(&self, refs: &[&'t TableRef], target: &[tidb_ast::Name]) -> Option<(&'t TableRef, bool)> {
+        let matches = |name: Option<&tidb_ast::Name>, wanted: &str| name.is_some_and(|name| tidb_hack::go_to_lower(name) == wanted);
+        let refs = || refs.iter().copied();
+        match target {
+            [name] => {
+                let name = tidb_hack::go_to_lower(name);
+                refs()
+                    .rfind(|table| matches(table.alias.as_ref(), &name))
+                    .or_else(|| refs().find(|table| table.alias.is_none() && matches(table.name.last(), &name)))
+                    .map(|table| (table, false))
+                    .or_else(|| refs().find(|table| matches(table.name.last(), &name)).map(|table| (table, true)))
             }
+            [schema, name] => {
+                let (schema, name) = (tidb_hack::go_to_lower(schema), tidb_hack::go_to_lower(name));
+                let refs = || {
+                    refs().filter(|table| match table.name.as_slice() {
+                        [database, _] => tidb_hack::go_to_lower(database) == schema,
+                        _ => tidb_hack::go_to_lower(self.source.current_database()) == schema,
+                    })
+                };
+                refs()
+                    .rfind(|table| matches(table.alias.as_ref().or(table.name.last()), &name))
+                    .map(|table| (table, false))
+                    .or_else(|| refs().find(|table| matches(table.name.last(), &name)).map(|table| (table, true)))
+            }
+            _ => None,
         }
     }
 
@@ -3712,57 +3731,52 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some(right) = &from.right {
             update_targets::collect_tables(right, &mut refs);
         }
-        // Each reference with its table (none for a CTE), base name and alias.
-        let resolved: Vec<(Option<tidb_model::GoShared<tidb_model::TableInfo>>, &TableRef)> = refs
-            .into_iter()
-            .map(|table| (self.resolve_ctx.read().table_name(table).and_then(|named| named.table_info.clone()), table))
-            .collect();
+        // A reference's table, none for a CTE.
+        let info_of = |table: &TableRef| {
+            self.resolve_ctx.read().table_name(table).and_then(|named| named.table_info.clone())
+        };
         let check = |info: &Option<tidb_model::GoShared<tidb_model::TableInfo>>, name: &str| match info {
             Some(info) => crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), name, "SELECT"),
             None => Ok(()),
         };
         let check_all = || {
-            resolved
-                .iter()
-                .try_for_each(|(info, table)| check(info, table.name.last().map_or("", |part| part.as_str())))
+            refs.iter()
+                .try_for_each(|table| check(&info_of(table), table.name.last().map_or("", |part| part.as_str())))
         };
         let of = &select.lock.as_ref().expect("a locking SELECT").of;
         if of.is_empty() {
             return check_all();
         }
-        let base_matches = |table: &TableRef, name: &str| table.name.last().is_some_and(|base| tidb_hack::go_to_lower(base) == name);
         let mut targets = Vec::with_capacity(of.len());
         for target in of {
-            let (schema, name) = match target.as_slice() {
-                [name] => (None, tidb_hack::go_to_lower(name)),
-                [schema, name] => (Some(tidb_hack::go_to_lower(schema)), tidb_hack::go_to_lower(name)),
-                _ => return Ok(()),
-            };
-            let matched = match &schema {
-                Some(schema) => resolved.iter().find(|(_, table)| {
-                    let database = match table.name.as_slice() {
-                        [database, _] => tidb_hack::go_to_lower(database),
-                        _ => tidb_hack::go_to_lower(self.source.current_database()),
-                    };
-                    database == *schema
-                        && table.alias.as_deref().map_or_else(|| base_matches(table, &name), |alias| tidb_hack::go_to_lower(alias) == name)
-                }),
-                None => resolved
-                    .iter()
-                    .find(|(_, table)| table.alias.as_deref().is_some_and(|alias| tidb_hack::go_to_lower(alias) == name))
-                    .or_else(|| resolved.iter().find(|(_, table)| table.alias.is_none() && base_matches(table, &name)))
-                    .or_else(|| resolved.iter().find(|(_, table)| table.alias.is_some() && base_matches(table, &name))),
-            };
-            let Some((info, _)) = matched else {
+            let Some((table, _)) = self.lock_target(&refs, target) else {
                 return Ok(());
             };
-            targets.push((info, target.last().map_or("", |part| part.as_str())));
+            targets.push((info_of(table), target.last().map_or("", |part| part.as_str())));
         }
         targets.iter().try_for_each(|(info, name)| check(info, name))?;
         if targets.iter().all(|(info, _)| info.is_none()) {
             return check_all();
         }
         Ok(())
+    }
+
+    /// Go `resolveCtx.AddTableName`.
+    fn resolve_table_name(
+        &self,
+        table_ref: &TableRef,
+        db_info: &Option<tidb_model::GoShared<tidb_model::DBInfo>>,
+        table_info: &Option<tidb_model::GoShared<tidb_model::TableInfo>>,
+    ) {
+        if self.resolve_ctx.read().table_name(table_ref).is_none() {
+            self.resolve_ctx
+                .write()
+                .add_table_name(tidb_resolve::TableNameW {
+                    table_name: table_ref.clone(),
+                    db_info: db_info.clone(),
+                    table_info: table_info.clone(),
+                });
+        }
     }
 
     /// Go `buildDataSource`.
@@ -3828,6 +3842,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // Go `buildDataSource` appends the SELECT visit before it looks at
             // what kind of object the name is.
             self.append_select_visit(&db_name, &view.view_name);
+            // Go's preprocessor puts every table name in the resolve context.
+            self.resolve_table_name(table_ref, &view.db_info, &view.table_info);
             // Go `getPossibleAccessPaths` runs before the view branch, and a
             // view has no index: an SQL index hint naming one is an error.
             if let Some(index) = table_ref.hints.iter().flat_map(|hint| &hint.indexes).next() {
@@ -3918,15 +3934,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         self.append_select_visit(&db_name, &table.table_name());
 
-        if self.resolve_ctx.read().table_name(table_ref).is_none() {
-            self.resolve_ctx
-                .write()
-                .add_table_name(tidb_resolve::TableNameW {
-                    table_name: table_ref.clone(),
-                    db_info: table.db_info.clone(),
-                    table_info: table.table_info.clone(),
-                });
-        }
+        self.resolve_table_name(table_ref, &table.db_info, &table.table_info);
 
         // Go `buildDataSource` routes every virtual table through the same
         // `LogicalMemTable` path before ordinary access-path construction.
@@ -5538,7 +5546,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // "delay the only-full-group-by-check in create view statement to
         // later query."
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(&mut projection, fields, order_by_range)?;
+            projection_group_check::check(self.ctx, &mut projection, fields, order_by_range)?;
         }
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
@@ -5658,7 +5666,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .set_schema(Some(Schema::new(projection_columns)));
         projection.base.base.set_output_names(projection_names);
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(&mut projection, fields, None)?;
+            projection_group_check::check(self.ctx, &mut projection, fields, None)?;
         }
         Ok(LogicalPlan::Projection(Box::new(projection)))
     }
@@ -5869,45 +5877,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             Expr::Bool(value) => Some(usize::from(*value)),
             _ => None,
         }
-    }
-
-    /// Go `buildLimit(src, limit)` (`logical_plan_builder.go:2569`).
-    ///
-    /// # Errors
-    ///
-    /// A `LIMIT` whose operand is not a non-negative integer literal — Go's
-    /// `extractLimitCountOffset` raises `ErrWrongArguments` there, and a
-    /// parameter marker needs the execute-time binding this crate has no
-    /// access to.
-    /// Whether a `FOR UPDATE OF` target names a CTE reference in this
-    /// SELECT's FROM clause, by its alias or, unaliased, its name: Go's
-    /// `lockSelectCtx.collect` records each FROM `TableName`, and a derived
-    /// table is not one.
-    fn from_names_cte_reference(&self, from: Option<&tidb_ast::Join>, target: &[tidb_ast::Name]) -> bool {
-        fn table_refs<'a>(join: &'a tidb_ast::Join, out: &mut Vec<&'a tidb_ast::TableRef>) {
-            for node in std::iter::once(&join.left).chain(join.right.as_ref()) {
-                match node {
-                    tidb_ast::JoinNode::Table(table) => out.push(table),
-                    tidb_ast::JoinNode::Join(join) => table_refs(join, out),
-                    tidb_ast::JoinNode::Derived { .. } => {}
-                }
-            }
-        }
-        let ([target], Some(from)) = (target, from) else {
-            return false;
-        };
-        let mut refs = Vec::new();
-        table_refs(from, &mut refs);
-        refs.iter().any(|table| {
-            let [name] = table.name.as_slice() else {
-                return false;
-            };
-            let is_cte = self
-                .outer_ctes
-                .iter()
-                .any(|cte| lower_name_matches(&cte.name, name));
-            is_cte && lower_name_matches(table.alias.as_deref().unwrap_or(name), target)
-        })
     }
 
     /// Go's `if b.buildingCTE { b.outerCTEs[len(b.outerCTEs)-1]
@@ -6558,20 +6527,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 (LockKind::Update, LockWait::Default) => SelectLockType::ForUpdate,
                 (LockKind::Update, LockWait::NoWait) => SelectLockType::ForUpdateNoWait,
                 (LockKind::Update, LockWait::Wait(_)) => SelectLockType::ForUpdateWaitN,
-                // go `ast.SelectLockForUpdateSkipLocked`/`ForShareSkipLocked`
-                // reach the same Lock operator; the skip-on-conflict is the
-                // runtime locking behaviour, not a distinct plan node.
-                (LockKind::Update, LockWait::SkipLocked) => SelectLockType::ForUpdate,
+                // Go `IsSupportedSelectLockType` lists neither SKIP LOCKED
+                // type: the statement takes no lock.
+                (LockKind::Update, LockWait::SkipLocked) => SelectLockType::ForUpdateSkipLocked,
                 (LockKind::Share, LockWait::Default) => SelectLockType::ForShare,
                 (LockKind::Share, LockWait::NoWait) => SelectLockType::ForShareNoWait,
                 (LockKind::Share, LockWait::Wait(_)) => SelectLockType::ForShareWaitN,
-                (LockKind::Share, LockWait::SkipLocked) => SelectLockType::ForShare,
+                (LockKind::Share, LockWait::SkipLocked) => SelectLockType::ForShareSkipLocked,
             };
             let wait_sec = match lock.wait {
                 LockWait::Wait(seconds) => seconds,
                 _ => 0,
             };
-            let (schema, names) = snapshot_schema_and_names(&plan);
             plan = self.build_select_lock(
                 plan,
                 tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, wait_sec, tables: lock.of.iter().map(|path| path.to_strings()).collect() },
@@ -6582,80 +6549,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
             }
             if !lock.of.is_empty() {
-                let LogicalPlan::Lock(operator) = &mut plan else {
-                    unreachable!()
-                };
+                let mut refs = Vec::new();
+                for node in select.from.iter().flat_map(|from| std::iter::once(&from.left).chain(from.right.as_ref())) {
+                    update_targets::collect_tables(node, &mut refs);
+                }
+                // Go `StmtCtx.LockTableIDs`.
                 let mut table_ids = std::collections::BTreeSet::new();
                 let mut warned = std::collections::BTreeSet::new();
-                // Go `checkLockClauseTables` reads the FROM table's own name:
-                // a column's original table, or for the extra handle (whose
-                // field name carries none) its table's other columns'.
-                let base_table_of = |name: &FieldName| -> IdentifierMetadata {
-                    if !name.names.original_table.lower.is_empty() {
-                        return name.names.original_table.clone();
-                    }
-                    names
-                        .iter()
-                        .find(|other| {
-                            other.names.table.lower == name.names.table.lower
-                                && other.names.database.lower == name.names.database.lower
-                                && !other.names.original_table.lower.is_empty()
-                        })
-                        .map_or_else(|| name.names.original_table.clone(), |other| other.names.original_table.clone())
-                };
                 for target in &lock.of {
-                    // Go checkLockClauseTables: alias, unaliased name, then
-                    // compatible base-name lookup, in left-to-right FROM order.
-                    let matched = schema
-                        .columns
-                        .iter()
-                        .zip(names.iter())
-                        .enumerate()
-                        .filter_map(|(position, (column, name))| {
-                            let (database, target) = match target.as_slice() {
-                                [table] => (None, table),
-                                [database, table] => (Some(database), table),
-                                _ => return None,
-                            };
-                            if database.is_some_and(|database| {
-                                !lower_name_matches(&name.names.database.lower, database)
-                            }) {
-                                return None;
-                            }
-                            let base_table = base_table_of(name);
-                            let aliased = name.names.table.lower != base_table.lower;
-                            let direct = lower_name_matches(&name.names.table.lower, target);
-                            let rank = if direct && aliased {
-                                0
-                            } else if direct {
-                                1
-                            } else if lower_name_matches(&base_table.lower, target) {
-                                2
-                            } else {
-                                return None;
-                            };
-                            let table_id = operator.tbl_id2_handle.iter().find_map(
-                                |(id, handles)| {
-                                    handles
-                                        .iter()
-                                        .any(|handle| {
-                                            (0..handle.num_cols())
-                                                .any(|i| handle.get_col(i).unique_id == column.unique_id)
-                                        })
-                                        .then_some(*id)
-                                },
-                            )?;
-                            Some((rank, position, table_id, name, !direct && aliased))
-                        })
-                        .min_by_key(|(rank, position, ..)| (*rank, *position));
-                    let Some((_, _, table_id, name, compatibility)) = matched else {
-                        // Go's lock context collects every FROM table name,
-                        // a CTE reference's included; a CTE target binds
-                        // and locks nothing ("CTE has no *model.HintedTable,
-                        // we need to skip it").
-                        if self.from_names_cte_reference(select.from.as_ref(), target) {
-                            continue;
-                        }
+                    let Some((table, compatible)) = self.lock_target(&refs, target) else {
                         return Err(PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_TABLE
                                 .gen_with_stack_by_args(&[
@@ -6664,20 +6566,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                                 ]),
                         ));
                     };
-                    table_ids.insert(table_id);
-                    self.append_lock_visit(&name.names.database.lower, &base_table_of(name).lower);
-                    if compatibility
-                        && warned.insert((target.clone(), name.names.table.lower.clone()))
-                    {
-                        self.ctx.append_warning(1105, &format!(
-                            "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{}' in OF to make the lock target explicit.",
-                            name.names.table.original,
-                        ));
+                    if let (true, Some(alias)) = (compatible, &table.alias) {
+                        if warned.insert((target.clone(), tidb_hack::go_to_lower(alias))) {
+                            self.ctx.append_warning(1105, &format!(
+                                "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit.",
+                            ));
+                        }
                     }
+                    // "CTE has no *model.HintedTable, we need to skip it."
+                    table_ids.extend(self.append_lock_visit_for(table));
                 }
-                operator
-                    .tbl_id2_handle
-                    .retain(|id, _| table_ids.contains(id));
+                // "empty for lock all tables"
+                if !table_ids.is_empty() {
+                    let LogicalPlan::Lock(operator) = &mut plan else {
+                        unreachable!()
+                    };
+                    operator
+                        .tbl_id2_handle
+                        .retain(|id, _| table_ids.contains(id));
+                }
             }
         }
         // A derived SELECT does not expose its base-table handles to its

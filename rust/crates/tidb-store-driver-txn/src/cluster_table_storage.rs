@@ -638,6 +638,9 @@ where
     schema_lease_checker: Option<Arc<dyn SchemaLeaseChecker>>,
     /// Go `kv.CommitTSUpperBoundCheck` (`SetOptionsBeforeCommit`).
     commit_ts_upper_bound_check: Option<crate::session_commit_protocol::CommitTsUpperBoundCheck>,
+    prewrite_encounter_lock_policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
+    /// Go `kv.TxnSource`, 0 when nobody set it.
+    txn_source: u64,
 }
 
 /// What a session transaction shares with its statement handles, in one
@@ -950,6 +953,8 @@ impl<S: StoreClient> SessionTransaction<S> {
             pessimistic,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
+            prewrite_encounter_lock_policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy::default(),
+            txn_source: 0,
         }
     }
 
@@ -1011,6 +1016,17 @@ impl<S: StoreClient> SessionTransaction<S> {
                 .retry_fair_locking()
                 .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
             _ => Ok(()),
+        }
+    }
+
+    /// See [`TikvTxn::reset_statement_reads`].
+    pub fn reset_statement_reads(&self) {
+        let mut state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let SessionTransactionState::Pessimistic { transaction, .. } = &mut *state {
+            transaction.reset_statement_reads();
         }
     }
 
@@ -1208,6 +1224,19 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.schema_lease_checker = Some(checker);
     }
 
+    /// Go `txn.SetOption(kv.TxnSource, source)`, applied to the commit.
+    pub fn set_txn_source(&mut self, source: u64) {
+        self.txn_source = source;
+    }
+
+    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`.
+    pub fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        self.prewrite_encounter_lock_policy = policy;
+    }
+
     /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`.
     pub fn set_commit_ts_upper_bound_check(
         &mut self,
@@ -1297,8 +1326,12 @@ impl<S: StoreClient> SessionTransaction<S> {
                     }
                     transaction.set_schema_lease(lease);
                 }
+                transaction.set_prewrite_encounter_lock_policy(self.prewrite_encounter_lock_policy);
                 if let Some(check) = self.commit_ts_upper_bound_check.clone() {
                     transaction.set_commit_ts_upper_bound_check(check);
+                }
+                if self.txn_source != 0 {
+                    transaction.set_txn_source(self.txn_source);
                 }
                 transaction.set_idx_name_cache(buffer.table_info_cache());
                 // The extra writes go into the same MemBuffer, then Go `Commit`.
@@ -1575,6 +1608,20 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         settings.read_options.rc_check_ts |= check_ts;
     }
 
+    fn set_not_fill_cache(&self, not_fill_cache: bool) {
+        let mut state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *state {
+            SessionTransactionState::Optimistic(transaction)
+            | SessionTransactionState::Pessimistic { transaction, .. } => {
+                transaction.set_not_fill_cache(not_fill_cache);
+            }
+            SessionTransactionState::Finished => {}
+        }
+    }
+
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         let mut state = self
             .shared.state
@@ -1687,7 +1734,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let call = self.cancellation.clone();
         let mut committed = self.committed_reader(read_ts, &call)?;
         crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get_blocking(key.as_bytes().to_vec()))
-            .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))
+            .map_err(|error| classify(TikvTxn::<S>::client_key_error(error)))
     }
 
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
@@ -1696,7 +1743,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let call = self.cancellation.clone();
         let mut committed = self.committed_reader(read_ts, &call)?;
         Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options_blocking(keys.iter().cloned(), &[]))
-            .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
+            .map_err(|error| classify(TikvTxn::<S>::client_key_error(error)))?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))
             .collect())
@@ -1781,6 +1828,12 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
 /// Go's storage error at the seam: a TiDB error (its cause, as
 /// `errors.Cause`) keeps its SQL identity; any other is its text.
 fn classify(error: tidb_kv::Error) -> StorageError {
+    if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
+        let conflict = write_conflict_sql_error(crate::txn_error::new_write_conflict_args(conflict, *redaction));
+        return StorageError::Sql(tidb_terror::MysqlError::from_terror(
+            &tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack(conflict.message),
+        ));
+    }
     match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
         Some(terror) => StorageError::Sql(tidb_terror::MysqlError::from_terror(terror)),
         None => StorageError::Backend(error.to_string()),
@@ -1867,6 +1920,21 @@ mod tests {
         // undetermined commit keep their TiDB errors.
         let region = sql(tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable));
         assert_eq!(region.message, "Region is unavailable");
+        // client-go's `ErrResultUndetermined` replaces the failure behind it.
+        let retried = sql(tikv_client::Error::UndeterminedError(Box::new(tikv_client::Error::RetryableKey(
+            tikv_client::error::RetryableError { message: "txn lock not found".to_owned() },
+        ))));
+        assert_eq!(retried.message, "execution result undetermined");
+        let duplicate = || {
+            tikv_client::Error::KeyExists(tikv_client::error::KeyExistsError {
+                already_exist: tikv_client::proto::kvrpcpb::AlreadyExist { key: b"k".to_vec() },
+                value: Vec::new(),
+            })
+        };
+        assert!(crate::txn_error::key_exists_error(&duplicate()).is_some());
+        let unknown = tikv_client::Error::UndeterminedError(Box::new(duplicate()));
+        assert!(crate::txn_error::key_exists_error(&unknown).is_none());
+        assert_eq!(sql(unknown).message, "execution result undetermined");
         let undetermined = sql(tikv_client::Error::UndeterminedError(Box::new(
             tikv_client::Error::StringError("commit response lost".to_owned()),
         )));

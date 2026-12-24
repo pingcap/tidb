@@ -145,9 +145,11 @@ pub struct MViewTaskState {
     /// Suppress repeated overdue logs for the same last success read TSO.
     pub(crate) last_logged_warning_tso: u64,
     pub(crate) last_logged_overdue_tso: u64,
-    pub(crate) last_synced_alert_level: String,
     pub(crate) last_synced_alert_read_tso: u64,
     pub(crate) alert_state_initialized: bool,
+    pub(crate) persisted_alert_level: String,
+    /// Whether the persisted DATETIME snapshot matches `last_success_time`.
+    pub(crate) persisted_alert_snapshot_matches: bool,
 }
 
 /// Go `mviewTask`.
@@ -595,7 +597,7 @@ impl MVService {
         self.log_mv_refresh_alerts(&alert_tasks);
     }
 
-    fn refresh_all_mv_refresh_alert_tasks(&self) -> Result<(), MvsError> {
+    pub(crate) fn refresh_all_mv_refresh_alert_tasks(&self) -> Result<(), MvsError> {
         match self.mh.load_all_tidb_mv_refresh(&self.ctx, self.sys_session_pool.as_ref()) {
             Ok(new_pending) => {
                 self.build_mview_refresh_alert_tasks(new_pending);
@@ -696,7 +698,7 @@ impl MVService {
         bg_logger().error(message, &fields);
     }
 
-    fn collect_refresh_alert_states(&self, now: &GoTime) -> (Vec<RefreshAlertTask>, i64, i64) {
+    pub(crate) fn collect_refresh_alert_states(&self, now: &GoTime) -> (Vec<RefreshAlertTask>, i64, i64) {
         let exec_states = self.snapshot_mv_refresh_execution_states();
         let pending = self.mview_refresh_alert_mu.lock().unwrap();
         let mut alert_states = Vec::with_capacity(pending.len());
@@ -713,9 +715,14 @@ impl MVService {
                 MV_REFRESH_ALERT_LEVEL_WARNING => warning_count += 1,
                 _ => {}
             }
+            // Schedule DDL or another checker can change the persisted alert
+            // level or snapshot time. Resolved alerts need no snapshot match:
+            // clearing their level can retain a refresh-failure row with an
+            // older snapshot time.
             if task.alert_state_initialized
-                && task.last_synced_alert_level == alert_level
                 && task.last_synced_alert_read_tso == task.last_success_read_tso
+                && task.persisted_alert_level == alert_level
+                && (alert_level.is_empty() || task.persisted_alert_snapshot_matches)
             {
                 continue;
             }
@@ -749,9 +756,10 @@ impl MVService {
                 continue;
             };
             let mut task = task.state.lock().unwrap();
-            task.last_synced_alert_level = state.alert_level.clone();
             task.last_synced_alert_read_tso = state.last_success_read_tso;
             task.alert_state_initialized = true;
+            task.persisted_alert_level = state.alert_level.clone();
+            task.persisted_alert_snapshot_matches = !state.alert_level.is_empty();
         }
     }
 
@@ -812,7 +820,7 @@ impl MVService {
         (alert_tasks, warning_count, overdue_count)
     }
 
-    fn sync_refresh_alert_states(&self, updated_at: &GoTime, states: &[RefreshAlertTask]) -> bool {
+    pub(crate) fn sync_refresh_alert_states(&self, updated_at: &GoTime, states: &[RefreshAlertTask]) -> bool {
         if states.is_empty() {
             return true;
         }
@@ -1321,6 +1329,8 @@ impl MVService {
                     }
                     om_state.last_success_read_tso = nm_state.last_success_read_tso;
                     om_state.last_success_time = nm_state.last_success_time.clone();
+                    om_state.persisted_alert_level = nm_state.persisted_alert_level.clone();
+                    om_state.persisted_alert_snapshot_matches = nm_state.persisted_alert_snapshot_matches;
                     om_state.next_refresh = nm_state.next_refresh.clone();
                 }
                 om.order_ts.store(nm.order_ts(), Ordering::SeqCst);

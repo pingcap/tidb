@@ -132,8 +132,7 @@ fn parse_int(text: &str) -> Result<Threshold, String> {
 }
 
 fn parse_float(text: &str) -> Result<Threshold, String> {
-    let value = text
-        .parse::<f64>()
+    let value = crate::varsutil::parse_float(text)
         .map_err(|_| syntax_error("ParseFloat", text))?;
     let spelled_infinity = text
         .trim_start_matches(['+', '-'])

@@ -322,6 +322,7 @@ impl LogicalAggregation {
         let pusher = AggPredicatePusher {
             self_schema,
             exprs_original: &exprs_original,
+            grouped: !self.group_by_items.is_empty(),
             opts,
         };
 
@@ -752,13 +753,17 @@ struct AggPredicatePusher<'a> {
     self_schema: &'a Schema,
     /// Go `exprsOriginal`: the first argument of each aggregate function.
     exprs_original: &'a [Expression],
+    /// Go `len(la.GroupByItems) > 0`.
+    grouped: bool,
     opts: &'a SubstituteOptions<'a>,
 }
 
 impl AggPredicatePusher<'_> {
     /// Go `pushDownPredicates`: a constant is pushed AND retained (`having
     /// 1=0` must still empty the one-row result), a scalar function goes to
-    /// the by-group-by / by-first-row split, anything else stays above.
+    /// the by-group-by / by-first-row split, anything else stays above. So
+    /// does every function over an aggregation without GROUP BY, which
+    /// answers a row even for no input.
     fn push_down_predicates(
         &self,
         cond: &Expression,
@@ -767,7 +772,7 @@ impl AggPredicatePusher<'_> {
     ) -> (Vec<Expression>, Vec<Expression>) {
         match cond {
             Expression::Constant(_) => (vec![cond.clone()], vec![cond.clone()]),
-            Expression::ScalarFunction(_) => match kind {
+            Expression::ScalarFunction(_) if self.grouped => match kind {
                 AggPushKind::GroupBy => self.push_down_by_group_by(cond, columns),
                 AggPushKind::FirstRow => self.push_down_by_first_row(cond, columns),
             },

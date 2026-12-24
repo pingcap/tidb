@@ -1096,6 +1096,7 @@ impl RetryClient<Cluster> {
     fn create_token_dispatcher(&self) -> super::resource_manager_client::TokenDispatcher {
         let connect_cluster = Arc::downgrade(&self.cluster);
         let leader_cluster = Arc::downgrade(&self.cluster);
+        let error_cluster = Arc::downgrade(&self.cluster);
         let refresh = self.reconnect.clone();
         super::resource_manager_client::TokenDispatcher::new(
             Arc::new(move || {
@@ -1117,6 +1118,15 @@ impl RetryClient<Cluster> {
                 .boxed()
             }),
             Arc::new(move || refresh.members_changed.notify_one()),
+            Arc::new(move |status| {
+                let cluster = error_cluster.clone();
+                async move {
+                    if let Some(cluster) = cluster.upgrade() {
+                        cluster.read().await.0.resource_manager_error_handler(&status);
+                    }
+                }
+                .boxed()
+            }),
             self.cancellation.clone(),
         )
     }

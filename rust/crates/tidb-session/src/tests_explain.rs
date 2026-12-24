@@ -10725,6 +10725,18 @@ fn cascades_planner_implements_the_memo_like_go() {
     assert_eq!(plan(&mut session), expected("48", "63", "62"));
 }
 
+/// Two equal children share one memo group. Go checks that a group's parent is
+/// new with `intest.Assert`, so only in test builds; a server answers.
+#[test]
+fn cascades_planner_takes_equal_children() {
+    let mut session = Session::new();
+    session.run("SET @@tidb_enable_cascades_planner = 1").unwrap();
+    tidb_intest::set_in_test(false);
+    let rows = row_text(session.run("(SELECT 1) UNION ALL (SELECT 1)"));
+    tidb_intest::set_in_test(true);
+    assert_eq!(rows, [["1"], ["1"]]);
+}
+
 /// Go `cascades_test.go`'s `TestCascadesDrive` and
 /// `TestXFormedOperatorShouldDeriveTheirStatsOwn`: the cascades planner
 /// answers a dual query, and the semi-join an `EXISTS` decorrelates to

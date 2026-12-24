@@ -350,10 +350,13 @@ impl LoadKeyspaceController {
         }
     }
 
-    /// Go's `go func() { c.EndStandby(err); tidbExit(syscall.SIGTERM) }()`.
+    /// Go's `if c.endStandby(err) { tidbExit(syscall.SIGTERM) }`: only the
+    /// cancellation or timeout that ended the standby may terminate the
+    /// server; later retries must not.
     fn end_standby_and_exit(&self, error: &str) {
-        self.end_standby(Some(error.to_owned()));
-        tidb_exit(ExitSignal::Term);
+        if self.end_standby(Some(error.to_owned())) {
+            tidb_exit(ExitSignal::Term);
+        }
     }
 
     // Terminate the tidb server by sending a request. For example, in a
@@ -379,7 +382,7 @@ impl LoadKeyspaceController {
                 }
                 if options.skip_auto_id_owner && svr.is_auto_id_owner() {
                     bg_logger().info("auto id service is owner, skip exit", &[]);
-                    return Response::text(304, "auto id service is owner");
+                    return Response::status(304);
                 }
                 if !options.graceful {
                     svr.set_force_shutdown();
@@ -478,12 +481,13 @@ impl LoadKeyspaceController {
     }
 
     /// Go `EndStandby`: notifies the temp http server that the tidb server
-    /// is ready or failed to init.
-    pub fn end_standby(&self, error: Option<String>) {
+    /// is ready or failed to init. Reports whether this call completed the
+    /// activation (Go `endStandby`).
+    pub fn end_standby(&self, error: Option<String>) -> bool {
         {
             let mut done = self.server_start.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if done.is_some() {
-                return;
+                return false;
             }
             *done = Some(error);
             self.server_start.cond.notify_all();
@@ -493,6 +497,7 @@ impl LoadKeyspaceController {
         {
             shutdown();
         }
+        true
     }
 
     /// Go `OnServerShutdown`: called when the server is going to shut down.

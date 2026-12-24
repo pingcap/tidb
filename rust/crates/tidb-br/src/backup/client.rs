@@ -1380,6 +1380,46 @@ pub fn skip_unsupported_ddl_job(job: &Job) -> bool {
     .contains(&job.type_)
 }
 
+/// Go `WriteBackupDDLJobs`'s `appendJobsFn`: the finished jobs of `jobs`, newest
+/// first, whose schema version is in the backup's range, and whether the scan of
+/// the history can stop.
+pub(crate) fn jobs_between(
+    jobs: Vec<Job>,
+    last_schema_version: i64,
+    backup_schema_version: i64,
+) -> (Vec<Job>, bool) {
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if skip_unsupported_ddl_job(&job) {
+            continue;
+        }
+        // A job without a schema change cannot mark the scan's lower
+        // boundary.
+        let schema_version = job.binlog_info.as_ref().map_or(0, |b| b.read().schema_version);
+        if schema_version == 0 {
+            continue;
+        }
+        if schema_version <= last_schema_version {
+            return (out, true);
+        }
+        let done = job.state == tidb_model::JobState::DONE
+            || job.state == tidb_model::JobState::SYNCED;
+        if done && schema_version <= backup_schema_version {
+            if let Some(info) = &job.binlog_info {
+                let info = info.read();
+                if let Some(db) = &info.db_info {
+                    db.write().placement_policy_ref = None;
+                }
+                if let Some(t) = &info.table_info {
+                    t.write().clear_placement();
+                }
+            }
+            out.push(job);
+        }
+    }
+    (out, false)
+}
+
 /// Go `WriteBackupDDLJobs`: the finished DDL jobs between the two schema
 /// versions (queued jobs first, then history from the newest), by job ID,
 /// placement cleared, to the meta writer's DDL phase.
@@ -1404,36 +1444,7 @@ pub fn write_backup_ddl_jobs(
         .get_schema_version_with_non_empty_diff()
         .map_err(meta_err)?;
     let version = store.current_version()?;
-    let append_jobs = |jobs: Vec<Job>| -> (Vec<Job>, bool) {
-        let mut out = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            if skip_unsupported_ddl_job(&job) {
-                continue;
-            }
-            let schema_version = job.binlog_info.as_ref().map(|b| b.read().schema_version);
-            if schema_version.is_some_and(|v| v <= last_schema_version) {
-                return (out, true);
-            }
-            let done = job.state == tidb_model::JobState::DONE
-                || job.state == tidb_model::JobState::SYNCED;
-            if done
-                && schema_version
-                    .is_some_and(|v| v > last_schema_version && v <= backup_schema_version)
-            {
-                if let Some(info) = &job.binlog_info {
-                    let info = info.read();
-                    if let Some(db) = &info.db_info {
-                        db.write().placement_policy_ref = None;
-                    }
-                    if let Some(t) = &info.table_info {
-                        t.write().clear_placement();
-                    }
-                }
-                out.push(job);
-            }
-        }
-        (out, false)
-    };
+    let append_jobs = |jobs| jobs_between(jobs, last_schema_version, backup_schema_version);
     let newest_meta = crate::metareader::new_reader(store.as_ref(), version);
     let mut all_jobs = Vec::new();
     g.use_one_shot_session(!need_domain, &mut |se| {

@@ -1,0 +1,51 @@
+-- gorun 2d5f0e4a879e
+OK
+OK
+OK
+RS:1|XXXXXX|plain;2|XXXXXX|open
+RS:XXXXXX;XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+RS:XXXXXX!|XXXXXX;XXXXXX!|XXXXXX;XXXXXX!|XXXXXX;XXXXXX!|XXXXXX
+ERR: 1105 masking policy cannot be preserved through recursive CTE
+ERR: 1105 masking policy cannot be preserved through recursive CTE
+RS:XXXXXX;XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+ERR: 1105 masking policy cannot be preserved through UNION
+RS:XXXXXX;XXXXXX
+RS:XXXXXX|XXXXXX
+ERR: 1105 masking policy cannot be preserved through scalar subquery
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+ERR: 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 34 near "(y) order by 1"
+RS:XXXXXX;XXXXXX
+RS:XXXXXX;XXXXXX;XXXXXX;XXXXXX
+RS:XXXXXX|1;XXXXXX|1
+RS:XXXXXX
+ERR: 1105 masking policy cannot be preserved through aggregate
+RS:XXXXXX;XXXXXX
+RS:XXXXXX;XXXXXX
+OK
+RS:XXXXXX;XXXXXX
+OK
+RS:XXXXXX;XXXXXX
+RS:XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX;XXXXXX|XXXXXX
+RS:XXXXXX
+RS:XXXXXX
+OK
+RS:10|6;1|6;2|6
+RS:1|XXXXXX;2|XXXXXX;3|XXXXXX
+ERR: 1105 masking policy cannot be preserved through window function
+ERR: 1105 masking policy cannot be preserved through window function
+RS:XXXXXX;XXXXXX;XXXXXX
+RS:XXXXXX;XXXXXX;XXXXXX
+ERR: 1105 masking policy cannot be preserved through UNION
+ERR: 1105 masking policy cannot be preserved through scalar subquery
+RS:10
+RS:XXXXXX|XXXXXX|XXXXXX
+RS:1|XXXXXX|plain
+RS:1|XXXXXX|plain;2|XXXXXX|open
+RS:10|XXXXXX|<nil>;1|XXXXXX|plain;2|XXXXXX|open

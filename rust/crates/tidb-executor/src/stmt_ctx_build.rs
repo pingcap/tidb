@@ -290,7 +290,7 @@ fn tiflash_fine_grained_shuffle_session_live(
     let spill_ratio = vars
         .system_value_at(SPILL_RATIO.get())
         .ok()
-        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
         .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_QUERY_SPILL_RATIO);
     let version = vars
         .system_value_at(HASH_JOIN_VER.get())
@@ -406,7 +406,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             self.session_vars()
                 .system_value(name)
                 .ok()
-                .and_then(|value| value.parse::<f64>().ok())
+                .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
                 .unwrap_or(default)
         };
         let enabled = |name: &str, default: bool| {
@@ -455,7 +455,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .session_vars()
                     .system_value(tidb_vardef::tidb_vars::TIDB_DEFAULT_STR_MATCH_SELECTIVITY)
                     .ok()
-                    .and_then(|value| value.parse::<f64>().ok())
+                    .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
                     .unwrap_or(
                         tidb_vardef::defaults::DEF_TIDB_DEFAULT_STR_MATCH_SELECTIVITY as f64,
                     ),
@@ -887,8 +887,16 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0)
         };
+        // Go `ResetContextOfStmt` for CREATE TABLE and ALTER TABLE: a value
+        // that does not fit fails the statement under a strict SQL mode.
+        let truncate = if self.session_vars().sql_mode().has_strict_mode() {
+            tidb_exprctx::ErrorLevel::Error
+        } else {
+            tidb_exprctx::ErrorLevel::Warn
+        };
         let context = self
             .statement_context(false)
+            .with_truncate_level(truncate)
             .with_ddl_enable_row_level_checksum(self.session_vars().enable_row_level_checksum)
             .with_clustered_index_def_mode(self.clustered_index_mode())
             .with_shard_row_id_defaults(
@@ -1081,11 +1089,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `tidb_cdc_write_source`, which Go copies into each DDL job
     /// (`job.CDCWriteSource`): a DDL replicated by TiCDC skips BDR admission.
     fn ddl_cdc_write_source(&self) -> u64 {
-        self.session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0)
+        self.session_vars().cdc_write_source()
     }
 
     /// The statement context for a statement (`is_dml` for DML).
@@ -1108,6 +1112,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt: &tidb_ast::Stmt,
         is_dml: bool,
     ) -> crate::StmtContext {
+        if matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::RefreshMaterializedViewImplement(_))) {
+            return self.reset_refresh_implement_stmt_ctx();
+        }
         // Go `ResetContextOfStmt`: `EXPLAIN FOR CONNECTION` shows the last
         // statement's runtime stats, so it does not reuse their collection.
         let reuse_runtime_stats =
@@ -1722,6 +1729,17 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.statement_context_of(is_dml, ignore_err, !is_dml, true)
     }
 
+    /// Go `ResetContextOfStmt`'s arm of the internal
+    /// `RefreshMaterializedViewImplementStmt`: FAST and COMPLETE DELTA APPLY
+    /// evaluate a source query and write its results directly, so they take
+    /// INSERT ... SELECT semantics, pushdown flags included.
+    fn reset_refresh_implement_stmt_ctx(&self) -> crate::StmtContext {
+        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.extra.enable_strict_not_null_check);
+        self.statement_context_ignoring(true, false)
+            .with_statement_class(tidb_sessionctx::StatementClass::Insert)
+            .with_single_insert_bad_null_policy(false, enable_strict_not_null_check)
+    }
+
     /// Go `ResetContextOfStmt`'s `*ast.InsertStmt` arm: `IgnoreErr` is the
     /// `IGNORE` modifier that downgrades every value-level error to a
     /// warning, a single-row INSERT keeps its bad-null error under
@@ -1865,8 +1883,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let string_type_flags = snapshot
             .string_type_flags
             .with_skip_utf8mb4_check(!check_mb4);
-        let zone = snapshot.time_zone.clone();
-        let sql_mode = snapshot.sql_mode;
+        // Go's `ResetContextOfStmt` sets the statement's error levels, type
+        // flags and time zone before `SET_VAR` hints apply. A write converts
+        // under them; what reads the variable itself follows the hint.
+        let (sql_mode, zone) = match self.session_vars().before_set_var_hint().filter(|_| is_dml) {
+            Some((sql_mode, zone)) => (*sql_mode, zone.clone()),
+            None => (snapshot.sql_mode, snapshot.time_zone.clone()),
+        };
         let allow_in_subq_to_join_and_agg =
             if self.stmt_hints_ref().has_allow_in_subq_to_join_and_agg_hint {
                 self.stmt_hints_ref().allow_in_subq_to_join_and_agg
@@ -2021,7 +2044,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 session_txn_future: self.session_txn_future(),
             }),
             locked_tables: self.locked_tables(),
-            ddl_sql_mode: sql_mode.0,
+            ddl_sql_mode: snapshot.sql_mode.0,
         };
         let cache = self
             .session_vars()

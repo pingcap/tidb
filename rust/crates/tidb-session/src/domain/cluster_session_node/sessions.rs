@@ -303,7 +303,7 @@ impl DomainSessions for Domain {
                 loaded.schema_ts(),
                 loaded.skipped_tables().to_vec(),
             ),
-            commit_hooks: Box::new({
+            commit_hooks: Arc::new({
                 let shared = Arc::new(super::NodeCommitShared {
                     schema_validator: self.schema_validator.clone(),
                     schema_pins: Arc::clone(&self.schema_pins),
@@ -1464,6 +1464,10 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         .is_ok()
     }
 
+    fn statement_warnings(&self) -> Vec<tidb_context::SqlWarn> {
+        self.with_session(|session| Ok(session.session.warnings.clone())).unwrap_or_default()
+    }
+
     /// Go copies `SessionVars.Location()` into the statement context; this
     /// session's statements read the session's zone directly.
     fn set_statement_timezone_to_session_location(&self) {}
@@ -1533,6 +1537,14 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
             session
                 .commit_txn()
                 .map_err(|error| stats_session_error(error.message))
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn bind_snapshot(&self, ts: u64, schema: &tidb_infoschema::SessionExtendedInfoSchema) -> Result<(), String> {
+        self.with_session(|session| {
+            session.session.bind_snapshot(ts, schema.clone());
+            Ok(())
         })
         .map_err(|error| error.to_string())
     }

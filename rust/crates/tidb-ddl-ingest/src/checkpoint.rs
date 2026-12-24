@@ -16,6 +16,10 @@ pub trait CheckpointStorage: Send + Sync {
     fn load_checkpoint(&self) -> Result<Option<ReorgCheckpoint>>;
     /// Go `CheckpointStorage.SaveCheckpoint`.
     fn save_checkpoint(&self, checkpoint: &ReorgCheckpoint) -> Result<()>;
+    /// Go `CheckpointManager.allowLocalResume`, which each constructor sets
+    /// with its storage: whether a run may continue from the flushed key when
+    /// this node still has the local files.
+    fn allow_local_resume(&self) -> bool;
 }
 /// Go `pd.Client.GetTS`, composed by `oracle.ComposeTS`.
 pub trait TimestampOracle: Send + Sync {
@@ -140,7 +144,7 @@ impl CheckpointManager {
                     .ok()
                     .and_then(|mut entries| entries.next())
                     .is_some();
-                if not_empty && (cp.instance_addr.is_empty() || cp.instance_addr == instance_addr) {
+                if storage.allow_local_resume() && not_empty && (cp.instance_addr.is_empty() || cp.instance_addr == instance_addr) {
                     state.local_data_is_valid = true;
                     state.persisted.local_sync_key = cp.local_sync_key;
                     state.persisted.local_key_count = cp.local_key_count;
@@ -355,6 +359,9 @@ mod tests {
         fn load_checkpoint(&self) -> Result<Option<ReorgCheckpoint>> {
             Ok(self.0.lock().unwrap().clone())
         }
+        fn allow_local_resume(&self) -> bool {
+            true
+        }
         fn save_checkpoint(&self, cp: &ReorgCheckpoint) -> Result<()> {
             *self.0.lock().unwrap() = Some(cp.clone());
             Ok(())
@@ -479,6 +486,33 @@ mod tests {
         assert_eq!(m2.next_start_key(), b"29");
         assert_eq!(m2.get_import_ts(), 123456);
     }
+
+    /// Go `NewCheckpointManagerForDistTask`: a subtask restarts from the
+    /// imported key even when its directory still has files.
+    #[test]
+    fn a_distributed_subtask_does_not_resume_from_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("test-file"), "").unwrap();
+        let checkpoint = ReorgCheckpoint {
+            local_sync_key: b"29".to_vec(),
+            local_key_count: 100,
+            global_sync_key: b"19".to_vec(),
+            global_key_count: 200,
+            physical_id: 1,
+            instance_addr: "node".into(),
+            version: 1,
+            ts: 123456,
+        };
+        let storage = Arc::new(DistTaskCheckpointStorage {
+            subtask_id: 1,
+            get_func: Some(Arc::new(move |_| Ok(serde_json::to_string(&checkpoint)?))),
+            update_func: None,
+        });
+        let m = CheckpointManager::new(storage, 1, dir.path(), "node".into(), oracle()).unwrap();
+        assert!(m.is_key_processed(b"19"));
+        assert!(!m.is_key_processed(b"29"));
+        assert_eq!(m.next_start_key(), b"19");
+    }
 }
 
 /// Go `NormalCheckpointStorage`, persisted in `mysql.tidb_ddl_reorg`.
@@ -539,6 +573,10 @@ impl CheckpointStorage for NormalCheckpointStorage {
             })
             .map_err(|e| Error::Other(e.to_string()))
     }
+    /// Go `NewCheckpointManager`.
+    fn allow_local_resume(&self) -> bool {
+        true
+    }
 }
 /// Go `DistTaskCheckpointStorage`, persisted in DXF subtask checkpoints.
 pub struct DistTaskCheckpointStorage {
@@ -564,5 +602,10 @@ impl CheckpointStorage for DistTaskCheckpointStorage {
         self.update_func
             .as_ref()
             .map_or(Ok(()), |update| update(self.subtask_id, checkpoint))
+    }
+    /// Go `NewCheckpointManagerForDistTask`: a failed subtask may have
+    /// deleted some of its engines, so it restarts from the imported key.
+    fn allow_local_resume(&self) -> bool {
+        false
     }
 }

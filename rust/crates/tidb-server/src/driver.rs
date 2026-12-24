@@ -120,8 +120,11 @@ pub trait QuerySession {
     }
 
     /// Go `handleLoadData` / `handleLoadStats`: finishes the parked statement
-    /// over the file the client sent.
-    fn finish_local_infile(&mut self, _data: &[u8]) -> Result<(), SqlQueryError> {
+    /// over the client's file, which it asks for and reads through `file`.
+    fn finish_local_infile(
+        &mut self,
+        _file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
+    ) -> Result<(), SqlQueryError> {
         Err(SqlQueryError::unknown(
             "this session does not accept client-local files",
         ))

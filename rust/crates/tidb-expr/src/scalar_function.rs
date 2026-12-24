@@ -227,6 +227,15 @@ pub fn is_unfoldable_function(name: &str) -> bool {
                 | "lastval"
                 | "setval"
                 | "any_value"
+                | "embed_text"
+                // The advisory lock functions act on the session. Folding one
+                // would run it while the statement is planned, for instance
+                // when it is prepared.
+                | "get_lock"
+                | "release_lock"
+                | "release_all_locks"
+                | "is_free_lock"
+                | "is_used_lock"
         )
 }
 
@@ -425,7 +434,7 @@ fn arithmetic_symbol(op: tidb_ast::BinaryOp) -> Option<&'static str> {
 
 /// Go `Expression.StringWithCtx(ctx, errors.RedactLogDisable)`: the text a
 /// signature's error names its arguments with.
-pub(crate) fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
+pub fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
     crate::explain::physical_expression_text_with_columns(
         ctx,
         expression,
@@ -1399,21 +1408,21 @@ impl ScalarFunction {
         if self.args.len() != 3 {
             return Err(EvalError::Unsupported("LIKE arity"));
         }
-        let value = self.args[0].eval(ctx, row)?;
+        let value = self.args[0].eval_arg(ctx, row)?;
         if value.is_null() {
             return Ok(Datum::Null);
         }
         let text = value
             .sql_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE operand scalar domain"))?;
-        let pattern = self.args[1].eval(ctx, row)?;
+        let pattern = self.args[1].eval_arg(ctx, row)?;
         if pattern.is_null() {
             return Ok(Datum::Null);
         }
         let pattern = pattern
             .sql_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE pattern scalar domain"))?;
-        let raw_escape = self.args[2].eval(ctx, row)?;
+        let raw_escape = self.args[2].eval_arg(ctx, row)?;
         let int_escape =
             crate::cast::cast_arg_as_int(&raw_escape, self.args[2].static_type(), ctx)?;
         let Some(escape) = crate::arg_eval_type::eval_int(&int_escape)? else {
@@ -1464,92 +1473,6 @@ impl ScalarFunction {
             }
         };
         return Ok(Datum::Int(i64::from(matched)));
-    }
-
-    fn eval_date_arithmetic(
-        &self,
-        unit: &str,
-        subtract: bool,
-        ctx: &dyn Columns,
-        row: Row<'_>,
-    ) -> Result<Datum, EvalError> {
-        let result_fsp = crate::time_fn::calendar::date_add_result_fsp(
-            unit,
-            self.args[0].static_type(),
-            self.args[1].static_type(),
-        );
-        let mut date = self.args[0].eval(ctx, row)?;
-        if date.is_null() {
-            return Ok(Datum::Null);
-        }
-        let mut amount = self.args[1].eval(ctx, row)?;
-        if amount.is_null() {
-            return Ok(Datum::Null);
-        }
-        // Go `getIntervalFromReal`: a REAL amount is formatted with its
-        // argument type's scale before the unit parses it
-        // (`strconv.FormatFloat(v, 'f', decimal, 64)`), so `INTERVAL b
-        // MINUTE_SECOND` over a DOUBLE(6,3) 1.1 reads "1.100".
-        if let (Datum::Real(value) | Datum::Float32(value), true) =
-            (&amount, crate::time_fn::calendar::is_composite_unit(unit))
-        {
-            let decimal = self.args[1].static_type().map_or(
-                tidb_datatype::UNSPECIFIED_LENGTH,
-                tidb_datatype::FieldType::decimal,
-            );
-            let prec = i32::try_from(decimal).unwrap_or(-1);
-            amount = Datum::new_string_datum(tidb_goruntime::go_strconv::format_float(
-                *value, b'f', prec, 64,
-            ));
-        }
-        let result_type = self.get_static_type();
-        if result_type
-            .is_some_and(|field_type| field_type.code() == tidb_datatype::FieldTypeCode::Duration)
-        {
-            return crate::time_fn::add_sub::date_add_duration(
-                ctx,
-                unit,
-                &date,
-                &amount,
-                self.args[1].static_type(),
-                if subtract { -1 } else { 1 },
-                i64::from(result_fsp.unwrap_or(0)),
-            );
-        }
-        if result_type
-            .is_some_and(|field_type| field_type.code() == tidb_datatype::FieldTypeCode::Datetime)
-            && self.args[0].static_type().is_some_and(|field_type| {
-                field_type.code() == tidb_datatype::FieldTypeCode::Duration
-            })
-        {
-            date = crate::cast::cast_arg_as_datetime(&date, self.args[0].static_type(), ctx)?;
-        }
-        let result = crate::time_fn::calendar::date_add_with_result_fsp(
-            unit,
-            &date,
-            &amount,
-            if subtract { -1 } else { 1 },
-            result_fsp,
-            ctx,
-        )?;
-        let Some(result_type) = result_type else {
-            return Ok(result);
-        };
-        return match result_type.code() {
-            tidb_datatype::FieldTypeCode::Date => crate::cast::parse_computed_time(
-                &result,
-                ctx,
-                tidb_datatype::TimeType::Date,
-                Some(0),
-            ),
-            tidb_datatype::FieldTypeCode::Datetime => crate::cast::parse_computed_time(
-                &result,
-                ctx,
-                tidb_datatype::TimeType::DateTime,
-                Some(result_type.decimal()),
-            ),
-            _ => Ok(result),
-        };
     }
 
     /// The argument evaluation domain selected by Go's arithmetic builder.
@@ -1701,7 +1624,7 @@ impl ScalarFunction {
             return Err(EvalError::WrongParameterCount("regexp_like"));
         }
         let string_arg = |index: usize| -> Result<Option<String>, EvalError> {
-            let value = self.args[index].eval(ctx, row)?;
+            let value = self.args[index].eval_arg(ctx, row)?;
             let value =
                 crate::cast::cast_arg_as_string(&value, self.args[index].static_type(), ctx)?;
             if value.is_null() {
@@ -1718,16 +1641,13 @@ impl ScalarFunction {
                 // Go hands the raw bytes to `regexp.Compile`, which refuses
                 // invalid UTF-8 in a pattern; a match type outside `cimsu`
                 // (any invalid byte is) is `Invalid match type`.
-                String::from_utf8(bytes).map(Some).map_err(|error| {
-                    if index == 1 {
-                        crate::regexp::err_regexp(&format!(
-                            "error parsing regexp: invalid UTF-8: `{}`",
-                            String::from_utf8_lossy(error.as_bytes())
-                        ))
-                    } else {
-                        crate::regexp::err_regexp("Invalid match type")
-                    }
-                })
+                let text = if index == 1 {
+                    crate::regexp::pattern_text(&bytes)?
+                } else {
+                    std::str::from_utf8(&bytes)
+                        .map_err(|_| crate::regexp::err_regexp("Invalid match type"))?
+                };
+                Ok(Some(text.to_owned()))
             }
         };
         let Some(text) = string_arg(0)? else {
@@ -2123,11 +2043,8 @@ fn cast_numeric_argument_in_mode(
                 if ctx.truncate_level() == tidb_exprctx::context::ErrorLevel::Error {
                     return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()));
                 }
-                crate::expression_errors::handle_truncate(ctx, &format!(
-                    "Truncated incorrect DECIMAL value: '{}'",
-                    string_with_ctx(expression, ctx)
-                        .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(*real))
-                ))?;
+                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", string_with_ctx(expression, ctx)
+                        .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(*real))))?;
             }
             Some(tidb_datatype::DecimalError::Truncated) | None => {}
             Some(_) => return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())),
@@ -2186,7 +2103,7 @@ fn cast_string_as_decimal(
         {
             crate::expression_errors::handle_truncate(
                 ctx,
-                &format!("Truncated incorrect DECIMAL value: '{text}'"),
+                &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text),
             )?;
         } else {
             let error = match error {

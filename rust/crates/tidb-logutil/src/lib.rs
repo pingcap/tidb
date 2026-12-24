@@ -1830,3 +1830,14 @@ pub fn global_logger_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, (
         .lock()
         .unwrap_or_else(|error| error.into_inner())
 }
+
+/// Go `util.WaitGroupWrapper.RunWithLog`'s body: a panic is logged, not
+/// propagated.
+pub fn run_with_log(f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        bg_logger().error(
+            "panic in the recoverable goroutine",
+            &[Field::new("r", tidb_log::Value::Str(tidb_goruntime::recovered::sprint(panic.as_ref()).into()))],
+        );
+    }
+}

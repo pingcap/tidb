@@ -863,3 +863,31 @@ fn skip_unsupported_ddl_job_types() {
         assert!(!skipped(action), "{action}");
     }
 }
+
+/// A failed or cancelled job keeps schema version 0 or no history info: it is
+/// skipped, and does not end the scan of the history.
+#[test]
+fn jobs_without_a_schema_change_do_not_end_the_history_scan() {
+    let job = |id, version: Option<i64>, state| {
+        let mut job = tidb_model::Job::default();
+        job.id = id;
+        job.type_ = tidb_model::ActionType::ACTION_ADD_COLUMN;
+        job.state = state;
+        job.binlog_info = version.map(|schema_version| {
+            tidb_model::GoShared::new(tidb_model::HistoryInfo { schema_version, ..Default::default() })
+        });
+        job
+    };
+    use tidb_model::JobState as S;
+    let jobs = vec![
+        job(9, Some(30), S::SYNCED),
+        job(8, Some(0), S::CANCELLED),
+        job(7, None, S::CANCELLED),
+        job(6, Some(12), S::SYNCED),
+        job(5, Some(10), S::SYNCED),
+        job(4, Some(11), S::SYNCED),
+    ];
+    let (jobs, finished) = super::client::jobs_between(jobs, 10, 20);
+    assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [6]);
+    assert!(finished);
+}

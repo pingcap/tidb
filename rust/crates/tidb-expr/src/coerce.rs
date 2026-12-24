@@ -108,10 +108,8 @@ pub(crate) fn bool_int(value: bool) -> Datum {
 ///   `false`, `[]` and `null` are all *true*;
 /// * a float32 vector is true unless it is the zero vector.
 ///
-/// The conversion's truncation disposition (`str_to_float`'s event) is
-/// DEFERRED here: Go's `EvalBool` hands the event to the statement context,
-/// which raises warning 1292 for `WHERE '1abc'`. The truth VALUE is
-/// unaffected, and no caller of this function carries a statement context.
+/// A string's truncation is dropped here. A row's condition goes through
+/// [`truthy_in`], which warns or fails as the statement context decides.
 pub fn truthy_of(value: &Datum) -> Result<Option<bool>, EvalError> {
     if matches!(value, Datum::Null) {
         return Ok(None);
@@ -133,10 +131,11 @@ pub fn truthy_of(value: &Datum) -> Result<Option<bool>, EvalError> {
 ///
 /// # Errors
 ///
-/// As [`truthy_of`].
+/// As [`truthy_in`].
 pub fn vec_truthy_of(
     value: &Datum,
     field_type: Option<&tidb_datatype::FieldType>,
+    ctx: &dyn crate::Columns,
 ) -> Result<Option<bool>, EvalError> {
     let hybrid = field_type.filter(|ft| {
         matches!(
@@ -164,13 +163,12 @@ pub fn vec_truthy_of(
             ));
         }
     }
-    truthy_of(value)
+    truthy_in(value, ctx)
 }
 
 /// Go `Datum.ToBool(typeCtx)` under the statement context, which
-/// `expression.EvalBool` applies to a folded condition: a string's numeric
-/// prefix decides it, and its truncation is the context's to warn about or
-/// refuse.
+/// `expression.EvalBool` applies to a condition: a string's numeric prefix
+/// decides it, and its truncation is the context's to warn about or refuse.
 pub fn truthy_in(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<bool>, EvalError> {
     let bytes = match value {
         Datum::String(value) => Some(value.bytes()),
@@ -182,10 +180,7 @@ pub fn truthy_in(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<bool>
         // empty string is a truncated DOUBLE.
         let text = String::from_utf8_lossy(bytes);
         if tidb_datatype::str_to_float(&text, false).event.is_some() {
-            crate::expression_errors::handle_truncate(ctx, &format!(
-                "Truncated incorrect DOUBLE value: '{}'",
-                tidb_datatype::float_warning_input(&text)
-            ))?;
+            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&text)))?;
         }
     }
     truthy_of(value)

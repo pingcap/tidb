@@ -1161,8 +1161,9 @@ fn test_materialized_view_refresh_fast_min_max() {
         must_exec_all(&mut tk, &[
             "CREATE TABLE t_mv_fast_minmax_hint (id BIGINT NOT NULL, c01 VARCHAR(32) NOT NULL DEFAULT '', c02 VARCHAR(64) NOT NULL DEFAULT '', c03 INT NOT NULL DEFAULT 0, c04 INT NOT NULL DEFAULT 0, c05 INT NOT NULL DEFAULT 0, c06 VARCHAR(16) NOT NULL DEFAULT '', c07 DATE NOT NULL, c08 INT NOT NULL DEFAULT 0, c09 DATETIME NOT NULL, c10 DATETIME DEFAULT '2100-01-01 00:00:00', m01 DECIMAL(19,6) NOT NULL DEFAULT 0, m02 DECIMAL(19,6) NOT NULL DEFAULT 0, m03 DECIMAL(19,6) NOT NULL DEFAULT 0, PRIMARY KEY (id), KEY idx_c02_c09 (c02, c09), KEY idx_mv_minmax (c07, c02, c06, c05, c04, c03, c01, c08, m02, m03))",
             "CREATE MATERIALIZED VIEW LOG ON t_mv_fast_minmax_hint(c04, c03, c01, c02, m01, m02, m03, c08, c05, c06, c07)",
-            "CREATE MATERIALIZED VIEW mv_fast_minmax_hint (c01, c02, c03, c04, c05, c06, c07, cnt, sum_m01, sum_m02, sum_m03, max_m02, max_m03, min_m03) REFRESH FAST AS SELECT t.c01, t.c02, t.c03, t.c04, t.c05, t.c06, t.c07, COUNT(1), SUM(t.m01), SUM(t.m02), SUM(t.m03), MAX(t.m02), MAX(t.m03), MIN(t.m03) FROM t_mv_fast_minmax_hint AS t WHERE t.c08 = 2 AND t.c01 != 0 AND t.c01 != '' AND t.c02 != '' AND t.c06 != '0' AND t.c06 != '' AND t.c05 != 0 AND t.c03 != 0 AND t.c04 != 0 AND t.c01 = 'sample' GROUP BY t.c01, t.c02, t.c03, t.c04, t.c05, t.c06, t.c07",
-            "INSERT INTO t_mv_fast_minmax_hint VALUES (1, 'sample', 'k-1', 20, 10, 30, 'X', '2026-06-26', 2, '2026-06-26 10:00:00', '2026-06-26 10:05:00', 100.000000, 80.000000, -5.000000)",
+            "CREATE MATERIALIZED VIEW mv_fast_minmax_hint (c01, c02, c03, c04, c05, c06, c07, cnt, sum_m01, sum_m02, sum_m03, max_m02, max_m03, min_m03) REFRESH FAST AS SELECT t.c01, t.c02, t.c03, t.c04, t.c05, t.c06, t.c07, COUNT(1), SUM(t.m01), SUM(t.m02), SUM(t.m03), MAX(t.m02), MAX(t.m03), MIN(t.m03) FROM t_mv_fast_minmax_hint AS t WHERE t.c08 = 2 AND t.c01 != 0 AND t.c01 != '' AND t.c02 != '' AND t.c06 != '0' AND t.c06 != '' AND t.c05 != 0 AND t.c03 != 0 AND t.c04 != 0 AND t.c01 = '00' GROUP BY t.c01, t.c02, t.c03, t.c04, t.c05, t.c06, t.c07",
+            // '00' fails c01 != 0 without a string-to-number truncation in strict mode.
+            "INSERT INTO t_mv_fast_minmax_hint VALUES (1, '00', 'k-1', 20, 10, 30, 'X', '2026-06-26', 2, '2026-06-26 10:00:00', '2026-06-26 10:05:00', 100.000000, 80.000000, -5.000000)",
             "REFRESH MATERIALIZED VIEW mv_fast_minmax_hint FAST",
         ]);
         require_refresh_mv_statement_result(&mut tk, 0, 0, 0);
@@ -2573,7 +2574,7 @@ fn test_materialized_view_refresh_session_vars() {
 fn test_materialized_view_refresh_complete_uses_definition_session_semantics() {
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
-        "set @@session.sql_mode = 'NO_UNSIGNED_SUBTRACTION'",
+        "set @@session.sql_mode = 'STRICT_TRANS_TABLES,NO_UNSIGNED_SUBTRACTION'",
         "set @@session.time_zone = '+00:00'",
         "set @@session.div_precision_increment = 9",
         "create table t (a int not null, b int not null, ts timestamp not null)",
@@ -2639,5 +2640,138 @@ fn test_materialized_view_refresh_complete_uses_definition_session_semantics() {
         // OUT OF PLACE initializes its build session too.
         let sessions = if mode == "complete out of place" { 2 } else { 1 };
         assert_eq!(seen, std::iter::repeat_n(once, sessions).flatten().collect::<Vec<_>>(), "{mode}");
+    }
+}
+
+/// The watermark of `view` (Go's `watermark` query).
+fn view_watermark(tk: &mut Session, view: &str) -> String {
+    let id = table_id(tk, view);
+    last_success_read_tso_of(tk, id).to_string()
+}
+
+/// Go `testMaterializedViewRefreshSourceTruncation`.
+#[test]
+fn test_materialized_view_refresh_cast_values_source_truncation() {
+    let (_stack, _users, mut tk) = mview_test_kit();
+    const DEFINITION: &str = " (g,n) refresh fast as select g,count(*) from src where cast(v as signed)>0 group by g";
+    must_exec_all(&mut tk, &[
+        "create table src (g int not null, v varchar(8) not null)",
+        "create materialized view log on src (g,v)",
+        "insert into src values (1,'1')",
+        "set sql_mode='STRICT_TRANS_TABLES'",
+        &format!("create materialized view strict_mv{DEFINITION}"),
+    ]);
+    let ts = view_watermark(&mut tk, "strict_mv");
+    must_exec_all(&mut tk, &[
+        "set sql_mode=''",
+        &format!("create materialized view loose_fast{DEFINITION}"),
+        &format!("create materialized view loose_delta{DEFINITION}"),
+        "insert into src values (2,'2x')",
+    ]);
+    for (name, method) in [("loose_fast", "fast"), ("loose_delta", "complete delta apply")] {
+        // The refresh caller uses the opposite SQL mode from each definition.
+        must_exec_all(&mut tk, &["set sql_mode=''"]);
+        let refused = answer(&mut tk, &format!("refresh materialized view strict_mv {method}"));
+        assert!(refused.starts_with("ERR 1292 "), "{method}: {refused}");
+        assert_eq!(go_check(&mut tk, "select * from strict_mv"), ["1 1"]);
+        assert_eq!(view_watermark(&mut tk, "strict_mv"), ts);
+
+        must_exec_all(&mut tk, &["set sql_mode='STRICT_TRANS_TABLES'", &format!("refresh materialized view {name} {method}")]);
+        let warnings = rows_of(&mut tk, "show warnings");
+        assert_eq!(warnings.len(), 1, "{method}: {warnings:?}");
+        assert_eq!(warnings[0][1].as_deref(), Some("1292"));
+        assert_eq!(go_check(&mut tk, &format!("select * from {name} order by g")), ["1 1", "2 1"]);
+    }
+}
+
+/// Go `testMaterializedViewRefreshTargetConversion`.
+#[test]
+fn test_materialized_view_refresh_cast_values_target_conversion() {
+    let (_stack, _users, mut tk) = mview_test_kit();
+    const FIRST: &str = "60000000000000000000000000000000000";
+    const SECOND: &str = "80000000000000000000000000000000000";
+    const QUERY: &str = "select g,sum(d),sum(f),count(*) from src group by g";
+    let cases = [("fast_mv", "fast"), ("delta_mv", "complete delta apply")];
+    must_exec_all(&mut tk, &[
+        "create table src (g int not null, d decimal(65,30) not null, f double(8,2) not null)",
+        "create materialized view log on src (g,d,f)",
+        &format!("insert into src values (1,{FIRST},0.1)"),
+        "set sql_mode='STRICT_TRANS_TABLES'",
+    ]);
+    for (name, _) in cases {
+        must_exec_all(&mut tk, &[&format!("create materialized view {name}(g,sd,sf,n) refresh fast as {QUERY}")]);
+    }
+
+    // Both an existing group and a new group overflow DECIMAL. The
+    // definition's strict mode must still apply when the caller is non-strict.
+    must_exec_all(&mut tk, &[&format!("insert into src values (1,{SECOND},0),(2,{FIRST},0.1),(2,{SECOND},0)"), "set sql_mode=''"]);
+    // Expose the stored double without display rounding.
+    let projection = |table: &str| format!("select g,sd,sf+0e0,n from {table} order by g");
+    for (name, method) in cases {
+        let before = go_check(&mut tk, &projection(name));
+        let ts = view_watermark(&mut tk, name);
+        let refused = answer(&mut tk, &format!("refresh materialized view {name} {method}"));
+        assert!(refused.starts_with("ERR 1690 "), "{method}: {refused}");
+        assert_eq!(go_check(&mut tk, &projection(name)), before);
+        assert_eq!(view_watermark(&mut tk, name), ts);
+    }
+
+    // Remove the overflowing contributions and retry with DOUBLE sums that
+    // need rounding.
+    must_exec_all(&mut tk, &[
+        &format!("delete from src where d = {SECOND}"),
+        "insert into src values (1,0,0.2),(2,0,0.2)",
+        "create table expected (g int primary key, sd decimal(65,30), sf double(23,2), n bigint)",
+        &format!("insert into expected {QUERY}"),
+    ]);
+    let expected = go_check(&mut tk, &projection("expected"));
+    for (name, method) in cases {
+        let refresh = format!("refresh materialized view {name} {method}");
+        must_exec_all(&mut tk, &[&refresh]);
+        require_refresh_mv_statement_result(&mut tk, 1, 1, 0);
+        assert_eq!(go_check(&mut tk, &projection(name)), expected);
+        if method == "complete delta apply" {
+            // Recomputed values still differ before conversion, but the
+            // stored row is unchanged.
+            must_exec_all(&mut tk, &[&refresh]);
+            require_refresh_mv_statement_result(&mut tk, 0, 0, 0);
+        }
+    }
+}
+
+/// The view's WHERE keeps its precedence in the log's delta: `OR`, `XOR` and
+/// parenthesized operands, against the view's own query.
+#[test]
+fn a_fast_refresh_reads_the_view_where_as_written() {
+    let (_stack, _users, mut tk) = mview_test_kit();
+    let conditions = [
+        "a = 1 or b is null",
+        "b xor a",
+        "not a or b",
+        "(a + 1) * 2 = 4",
+        "(a = 1 or b = 1) and (a = 0 or b = 0)",
+        "a = 1 and not (b = 1 or a = 1)",
+    ];
+    must_exec_all(&mut tk, &[
+        "create table src(id int primary key, g int not null, a int, b int, index ig(g))",
+        "create materialized view log on src (id, g, a, b)",
+    ]);
+    let query = |condition: &str| format!("select g, count(*), max(a) from src where {condition} group by g");
+    for (i, condition) in conditions.iter().enumerate() {
+        must_exec_all(&mut tk, &[&format!("create materialized view v{i} (g, n, m) refresh fast as {}", query(condition))]);
+    }
+    for rows in [
+        "insert into src values (1,1,1,null),(2,1,null,0),(3,1,null,null),(4,1,0,null),(5,2,1,0),(6,2,0,1),(7,2,1,1),(8,3,1,2),(9,3,2,null)",
+        "delete from src where id in (4, 5)",
+    ] {
+        must_exec_all(&mut tk, &[rows]);
+        for (i, condition) in conditions.iter().enumerate() {
+            must_exec_all(&mut tk, &[&format!("refresh materialized view v{i} fast")]);
+            assert_eq!(
+                go_check(&mut tk, &format!("select * from v{i} order by g")),
+                go_check(&mut tk, &format!("{} order by g", query(condition))),
+                "{condition}"
+            );
+        }
     }
 }

@@ -132,7 +132,7 @@ use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
 use tidb_expr::expr_util::extract::set_expr_column_in_operand;
 #[cfg(test)]
 use tidb_expr::expr_util::normal_form::split_cnf_items;
-use tidb_expr::expr_util::predicates::{get_func_arg, get_row_len};
+use tidb_expr::expr_util::predicates::{get_func_arg, get_row_len, is_immutable_func};
 use tidb_expr::expr_util::substitute::SubstituteOptions;
 use tidb_expr::expression::Expression;
 use tidb_expr::find_field_name;
@@ -350,6 +350,8 @@ pub struct ExprRewriterPlanCtx {
     /// Go `PlanBuilder.inUpdateStmt || b.inDeleteStmt`, read only by
     /// [`should_remap_redundant_base_column`].
     pub in_dml_stmt: bool,
+    /// Go `PlanBuilder.buildingCTE`.
+    pub building_cte: bool,
 }
 
 /// What went wrong, in the shape Go assigns to `er.err`.
@@ -914,31 +916,26 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         plan
     }
 
-    /// Go `PlanBuilder.buildDistinct(child, length)`
-    /// (`logical_plan_builder.go:1966`): the `first_row` aggregation that
-    /// de-duplicates the inner side of an `IN`-to-join rewrite.
-    ///
-    /// Go's last loop is load-bearing and reproduced: `first_row`'s result type
-    /// is NOT always its argument's, so the output schema's types are reset
-    /// from the descriptors.
+    /// Go `PlanBuilder.buildDistinctForSchema`: `output` over `child`, one row
+    /// for each distinct value of `keys`.
     ///
     /// # Errors
     ///
-    /// The aggregate descriptor's error.
-    pub fn build_distinct(
+    /// The `firstrow()` type-inference error.
+    fn build_distinct_for_schema(
         &self,
         child: LogicalPlan,
-        length: usize,
+        output: Schema,
+        names: Vec<FieldName>,
+        keys: Vec<Column>,
     ) -> Result<LogicalPlan, RewriteError> {
-        let child_schema = child.schema().ok_or(RewriteError::MissingSchema)?.clone();
-        let child_names = child.output_names().to_vec();
-        let group_by_items = child_schema.columns[..length.min(child_schema.len())]
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
-        let mut agg_funcs = Vec::with_capacity(child_schema.len());
-        for col in &child_schema.columns {
+        use tidb_planner_core_rule::flags;
+        self.env
+            .opt_flags
+            .set(self.env.opt_flags.get() | flags::BUILD_KEY_INFO | flags::PUSH_DOWN_AGG);
+        let group_by_items = keys.into_iter().map(Expression::Column).collect();
+        let mut agg_funcs = Vec::with_capacity(output.len());
+        for col in &output.columns {
             agg_funcs.push(self.new_agg_func(
                 "firstrow",
                 vec![Expression::Column(col.clone())],
@@ -950,13 +947,13 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let mut agg = LogicalAggregation::new(base, agg_funcs, group_by_items);
         agg.prefer_agg_type = self.env.hints.prefer_agg_type;
         agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
-        let mut schema = child_schema;
+        let mut schema = output;
         for (i, col) in schema.columns.iter_mut().enumerate() {
             col.ret_type = Some(tidb_datatype::SharedFieldType::new(agg.agg_funcs[i].ret_type().clone()));
         }
         let mut plan = LogicalPlan::Aggregation(Box::new(agg));
         plan.set_children(vec![child]);
-        set_own_schema(&mut plan, schema, child_names);
+        set_own_schema(&mut plan, schema, names);
         Ok(plan)
     }
 
@@ -1737,14 +1734,12 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     /// There are two plans an `IN` subquery can become, and the choice is not
     /// cosmetic:
     ///
-    /// * `outer JOIN DISTINCT(inner) ON outer_col = inner_col` — an INNER join
-    ///   with the inner side de-duplicated, which the join reorderer can then
-    ///   move. Legal only for a plain `IN` (never `NOT IN`), with no value
-    ///   needed, no correlated column at this level, and compatible collations.
-    ///   The `DISTINCT` must be taken on the SAME expression the join compares
-    ///   on — Go materialises a coerced right-hand side into a projection
-    ///   first, because de-duplicating raw values would let two values that
-    ///   compare equal after an implicit cast multiply the outer rows.
+    /// * an INNER join, which the join reorderer can then move, with either
+    ///   the inner side or the join's result de-duplicated
+    ///   ([`InSubqueryDedup`]). Legal only for a plain `IN` (never `NOT IN`),
+    ///   with no value needed, no correlated column at this level, and
+    ///   conditions whose value does not change when evaluated again. Go's
+    ///   `AllowCartesianProduct` is always on here.
     /// * otherwise a semi apply, anti when `NOT IN`, left-outer-semi when a
     ///   value is needed, with the `InOperand` marking that keeps `=`
     ///   NULL-aware.
@@ -1785,20 +1780,6 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let mark_in_operand = not || (as_scalar && !treat_in_subquery_as_exists_for_filter);
         let on_conds = self.build_in_subquery_conditions(&lexpr, &np_schema.columns, mark_in_operand)?;
 
-        // The inner join rewrite adds a DISTINCT that groups by the inner key's
-        // collation. If that groups values differently from the join comparison,
-        // the rewrite can change the result. See TestCollateSubQuery.
-        let mut rhs_collation = np_schema.columns[0]
-            .ret_type
-            .as_deref()
-            .map_or_else(String::new, |ty| ty.collation_name().to_owned());
-        if l_len > 1 {
-            // Preserve the row-level check: the former RHS ROW used the connection collation.
-            rhs_collation = self.env.ctx.connection_charset_info().1.to_owned();
-        }
-        let lhs_collation = lexpr.static_type().map_or("", |ty| ty.collation_name());
-        let collations_compatible = tidb_datatype::compatible_collate(lhs_collation, &rhs_collation);
-
         let cor_cols = extract_cor_columns_by_schema_4_logical_plan(&mut np, &outer_schema);
         let mut no_decorrelate = is_no_decorrelate(
             self.plan_ctx.cur_clause,
@@ -1818,24 +1799,50 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             }
         }
 
-        let can_rewrite_to_join_agg = self.env.flags.allow_in_subq_to_join_and_agg
+        // The IN conditions can reference columns that hide volatile expressions
+        // in either input's top projection. Inlining such a projection after the
+        // rewrite can evaluate the same column more than once per row: both
+        // occurrences of k in `(k, k) IN (...)` must see the same RAND() value.
+        let inner_projection_is_immutable = projection_is_immutable(&np);
+        let inner_predicates_are_immutable = in_subquery_predicates_are_immutable(&np);
+        // Rewrite a positive IN used as a filter, where only TRUE retains the
+        // outer row. To return each matching outer row once, try in order:
+        //   1. InnerJoin(outer, Distinct(inner comparison keys))
+        //   2. Aggregate(InnerJoin(outer, inner), group by outer handle)
+        // The second plan evaluates the original comparisons before
+        // deduplication; grouping by handle keeps distinct outer rows with
+        // identical values. If neither is safe, fall back to a semi apply.
+        let mut dedup = None;
+        let mut outer = outer;
+        if self.env.flags.allow_in_subq_to_join_and_agg
             && !not
             && !as_scalar
             && cor_cols.is_empty()
-            && collations_compatible;
-        if can_rewrite_to_join_agg {
-            // Go: toggling the variable changes whether the InnerJoin+Agg
-            // path or the SemiApply path is taken.
+            && on_conds.iter().all(is_immutable_func)
+            && projection_is_immutable(&outer)
+            && inner_projection_is_immutable
+        {
+            // Go: the correlate alternative skips both rewrites so
+            // CorrelateSolver can turn the semi join into a correlated Apply.
             crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
-            // Go: "Signal that a correlate alternative round is worth
-            // attempting."
-            if let Some(signals) = self.env.alternative_logical_plan_signals() {
-                signals.prefer_correlate.store(true, std::sync::atomic::Ordering::Release);
+            if inner_predicates_are_immutable {
+                if let Some(signals) = self.env.alternative_logical_plan_signals() {
+                    signals.prefer_correlate.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            if !self.env.flags.enable_correlate_subquery {
+                dedup = in_subquery_distinct_keys(&lexpr, &on_conds, &np).map(InSubqueryDedup::InnerKeys);
+                if dedup.is_none() && !self.plan_ctx.building_cte && inner_predicates_are_immutable {
+                    // Deduplicating after the join lets reorder introduce a
+                    // Cartesian join between the outer table and a table from
+                    // the subquery.
+                    dedup = expose_in_subquery_outer_handle(&mut outer).map(InSubqueryDedup::OuterHandle);
+                }
             }
         }
 
-        let mut plan = if can_rewrite_to_join_agg && !self.env.flags.enable_correlate_subquery {
-            self.build_in_subquery_join_agg(outer, np, &lexpr, on_conds, l_len)?
+        let mut plan = if let Some(dedup) = dedup {
+            self.build_in_subquery_inner_join(outer, outer_schema, np, on_conds, dedup)?
         } else {
             let semi_rewrite = hint_flags & HINT_FLAG_SEMI_JOIN_REWRITE > 0;
             let mut plan = self.build_semi_apply(
@@ -1853,7 +1860,10 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
                 if self.env.flags.enable_correlate_subquery {
                     if let LogicalPlan::Apply(apply) = &mut plan {
-                        apply.join.prefer_correlate = true;
+                        // Another IN may have requested this round for the
+                        // whole statement.
+                        apply.join.prefer_correlate =
+                            inner_projection_is_immutable && inner_predicates_are_immutable;
                     }
                 }
             }
@@ -1894,82 +1904,49 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         Ok(on_conds)
     }
 
-    /// The `outer JOIN DISTINCT(inner)` half of [`Self::handle_in_subquery`].
-    fn build_in_subquery_join_agg(
+    /// The inner-join half of [`Self::handle_in_subquery`].
+    ///
+    /// # Errors
+    ///
+    /// A missing schema or a `firstrow()` type-inference error.
+    fn build_in_subquery_inner_join(
         &mut self,
         outer: LogicalPlan,
+        output_schema: Schema,
         np: LogicalPlan,
-        lexpr: &Expression,
         mut on_conds: Vec<Expression>,
-        l_len: usize,
+        dedup: InSubqueryDedup,
     ) -> Result<LogicalPlan, RewriteError> {
-        let np_schema = np.schema().ok_or(RewriteError::MissingSchema)?.clone();
-        // Go: "We need to try to eliminate the agg and the projection produced
-        // by this operation." A primary or unique key in the subquery's output
-        // makes the de-duplicating aggregation redundant, but the rule only
-        // runs when these flags are set.
         {
             use tidb_planner_core_rule::flags;
             self.env.opt_flags.set(
                 self.env.opt_flags.get()
-                    | flags::ELIMINATE_AGG
                     | flags::ELIMINATE_PROJECTION
                     | flags::JOIN_REORDER
-                    | flags::EMPTY_SELECTION_ELIMINATOR
-                    // Go `buildDistinct`, which `buildSubqueryJoin` calls.
-                    | flags::BUILD_KEY_INFO
-                    | flags::PUSH_DOWN_AGG,
+                    | flags::EMPTY_SELECTION_ELIMINATOR,
             );
         }
-        // Go: buildSubqueryJoin allocates Selection + Agg output Projection
-        // + Join wrapper around the inner join. This port folds them into
-        // build_distinct and the join construction below; the plan ids go's
-        // conflict-detector and join-order passes burn AFTER buildUpdate's
-        // own ctor are burned by the DML bridge instead (see
-        // planner_bridge::physical_dml_source_plan_with_allocators).
-        let mut distinct_child = np;
-        let mut distinct_len = np_schema.len();
-
-        // Go: when `=` injected a cast on the right, DISTINCT must run on the
-        // CAST value, not the raw one, or two raw values that become equal
-        // after the cast would multiply the outer rows.
-        if l_len == 1 {
-            if let Expression::ScalarFunction(eq_cond) = &on_conds[0] {
-                if eq_cond.func_name.lowercase() == "eq" && eq_cond.args.len() == 2 {
-                    let rhs = &eq_cond.args[1];
-                    if !matches!(rhs, Expression::Column(_)) && expr_from_schema(rhs, &np_schema) {
-                        let ret_type = rhs.static_type().cloned().unwrap_or_else(tiny);
-                        let proj_col = self.env.new_plan_column(ret_type);
-                        let base = self.env.base(LogicalProjection::TYPE);
-                        let mut proj = LogicalPlan::Projection(Box::new(LogicalProjection::new(
-                            base,
-                            vec![rhs.clone()],
-                        )));
-                        proj.set_children(vec![distinct_child]);
-                        set_own_schema(
-                            &mut proj,
-                            Schema::new(vec![proj_col.clone()]),
-                            vec![FieldName::default()],
-                        );
-                        distinct_child = proj;
-                        distinct_len = 1;
-                        on_conds[0] = self.construct_binary_op_function(
-                            lexpr,
-                            &Expression::Column(proj_col),
-                            "eq",
-                        )?;
-                    }
-                }
+        let (np, outer_handle) = match dedup {
+            InSubqueryDedup::InnerKeys(keys) => {
+                use tidb_planner_core_rule::flags;
+                self.env.opt_flags.set(self.env.opt_flags.get() | flags::ELIMINATE_AGG);
+                let child = self.project_in_subquery_keys(np, &keys, &mut on_conds)?;
+                let schema = child.schema().ok_or(RewriteError::MissingSchema)?.clone();
+                let names = child.output_names().to_vec();
+                let columns = schema.columns.clone();
+                (self.build_distinct_for_schema(child, schema, names, columns)?, None)
             }
-        }
-
-        let agg = self.build_distinct(distinct_child, distinct_len)?;
+            InSubqueryDedup::OuterHandle(handle) => (np, Some(handle)),
+        };
+        // An exposed handle is not part of this plan's output.
+        let mut output_names = outer.output_names().to_vec();
         let outer_schema = outer.schema().ok_or(RewriteError::MissingSchema)?.clone();
-        let agg_schema = agg.schema().ok_or(RewriteError::MissingSchema)?.clone();
-        let schema = merge_schema(Some(&outer_schema), Some(&agg_schema))
+        let inner_schema = np.schema().ok_or(RewriteError::MissingSchema)?.clone();
+        let schema = merge_schema(Some(&outer_schema), Some(&inner_schema))
             .ok_or(RewriteError::MissingSchema)?;
-        let mut names = outer.output_names().to_vec();
-        names.extend(agg.output_names().iter().cloned());
+        let mut names = output_names.clone();
+        names.resize(outer_schema.len(), FieldName::default());
+        names.extend(np.output_names().iter().cloned());
         names.resize(schema.len(), FieldName::default());
 
         let base = self.env.base(LogicalJoin::TYPE);
@@ -1980,7 +1957,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             join.attach_on_conds(
                 &on_conds,
                 &outer_schema,
-                &agg_schema,
+                &inner_schema,
                 &opts,
             );
         }
@@ -1998,19 +1975,71 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // the block's `TIDB_INLJ`/`INL_JOIN` hints.
         {
             let left_names = outer.output_names().to_vec();
-            let right_names = agg.output_names().to_vec();
+            let right_names = np.output_names().to_vec();
             crate::plan_builder::from::set_preferred_join_type_and_order(
                 &mut join,
                 &self.env.join_hints,
                 (&left_names, outer.query_block_offset()),
-                (&right_names, agg.query_block_offset()),
+                (&right_names, np.query_block_offset()),
                 self.env.ctx,
             );
         }
         let mut plan = LogicalPlan::Join(Box::new(join));
-        plan.set_children(vec![outer, agg]);
+        plan.set_children(vec![outer, np]);
         set_own_schema(&mut plan, schema, names);
-        Ok(plan)
+        match outer_handle {
+            Some(handle) => {
+                output_names.truncate(output_schema.len());
+                self.build_distinct_for_schema(plan, output_schema, output_names, handle)
+            }
+            None => Ok(plan),
+        }
+    }
+
+    /// Go `projectInSubqueryKeys`: projects implicit casts below DISTINCT and
+    /// updates the join conditions to use the columns DISTINCT groups by.
+    fn project_in_subquery_keys(
+        &mut self,
+        inner: LogicalPlan,
+        keys: &[Expression],
+        on_conds: &mut [Expression],
+    ) -> Result<LogicalPlan, RewriteError> {
+        if keys.iter().all(|key| matches!(key, Expression::Column(_))) {
+            return Ok(inner);
+        }
+        let offset = inner.base().base.query_block_offset();
+        let mut schema = inner.schema().ok_or(RewriteError::MissingSchema)?.clone();
+        for (i, key) in keys.iter().enumerate() {
+            if matches!(key, Expression::Column(_)) {
+                continue;
+            }
+            let ret_type = key.static_type().cloned().unwrap_or_else(tiny);
+            let is_string = ret_type.eval_type() == tidb_datatype::EvalType::String;
+            let mut col = Expression::Column(self.env.new_plan_column(ret_type));
+            tidb_expr::collation_derive::set_coercibility(
+                &mut col,
+                tidb_expr::collation_derive::coercibility_of(key),
+            );
+            if is_string {
+                tidb_expr::collation_derive::set_repertoire(
+                    &mut col,
+                    tidb_expr::collation_derive::repertoire_of(key),
+                );
+            }
+            if let Expression::ScalarFunction(eq) = &mut on_conds[i] {
+                eq.args[1] = col.clone();
+                eq.clean_hash_code();
+            }
+            if let Expression::Column(col) = col {
+                schema.columns[i] = col;
+            }
+        }
+        let names = vec![FieldName::default(); schema.len()];
+        let base = BaseLogicalPlan::new(self.env.plan_ids, LogicalProjection::TYPE, offset);
+        let mut proj = LogicalPlan::Projection(Box::new(LogicalProjection::new(base, keys.to_vec())));
+        proj.set_children(vec![inner]);
+        set_own_schema(&mut proj, schema, names);
+        Ok(proj)
     }
 
     /// Go `handleScalarSubquery(ctx, planCtx, v)`
@@ -2266,6 +2295,221 @@ fn mark_in_operand_expr(expr: Expression) -> Expression {
         }
         other => other,
     }
+}
+
+/// How the inner-join form of an IN subquery returns each outer row once.
+enum InSubqueryDedup {
+    /// Go `keys`: DISTINCT over the inner comparison keys, below the join.
+    InnerKeys(Vec<Expression>),
+    /// Go `outerHandle`: one row for each outer handle, above the join.
+    OuterHandle(Vec<Column>),
+}
+
+/// Go `handleInSubquery`'s `projectionIsImmutable`.
+fn projection_is_immutable(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(proj) => proj.exprs.iter().all(is_immutable_func),
+        _ => true,
+    }
+}
+
+/// Go `inSubqueryPredicatesAreImmutable`: the WHERE and ON predicates directly
+/// below the subquery's SELECT projection. Join reordering and a correlated
+/// Apply can change how often these predicates are evaluated.
+fn in_subquery_predicates_are_immutable(plan: &LogicalPlan) -> bool {
+    let mut plan = plan;
+    if let LogicalPlan::Projection(_) = plan {
+        plan = &plan.children()[0];
+    }
+    if let LogicalPlan::Selection(selection) = plan {
+        if !selection.conditions.iter().all(is_immutable_func) {
+            return false;
+        }
+        plan = &plan.children()[0];
+        if let LogicalPlan::Projection(proj) = plan {
+            // WHERE can directly reference a volatile derived column by name.
+            let schema = plan.schema_or_empty();
+            for column in selection.conditions.iter().flat_map(column_refs) {
+                let volatile = usize::try_from(schema.column_index(column))
+                    .is_ok_and(|index| !is_immutable_func(&proj.exprs[index]));
+                if volatile {
+                    return false;
+                }
+            }
+        }
+    }
+    let join = match plan {
+        LogicalPlan::Apply(apply) => &apply.join,
+        LogicalPlan::Join(join) => &**join,
+        _ => return true,
+    };
+    // At plan construction, equal conditions compare plain columns.
+    join.left_conditions
+        .iter()
+        .chain(&join.right_conditions)
+        .chain(&join.other_conditions)
+        .all(is_immutable_func)
+}
+
+/// Go `exposeInSubqueryOuterHandle`: the outer plan's integer handle, added to
+/// the projections above it that do not carry it.
+fn expose_in_subquery_outer_handle(plan: &mut LogicalPlan) -> Option<Vec<Column>> {
+    match plan {
+        LogicalPlan::DataSource(source) => {
+            let partitioned = source
+                .table_info
+                .as_ref()
+                .is_some_and(|table| table.read().get_partition_info().is_some());
+            if source.is_cluster_table || partitioned || source.sample_info.is_some() || source.handle_cols.is_empty() {
+                return None;
+            }
+            // All components must group exactly as the storage handle does. A
+            // partition-local handle would additionally need the partition ID.
+            let schema = source.base.base.schema()?;
+            source
+                .handle_cols
+                .iter()
+                .all(|column| {
+                    column.get_static_type().is_some_and(|tp| tp.code().is_integer_type())
+                        && schema.contains(column)
+                })
+                .then(|| source.handle_cols.clone())
+        }
+        LogicalPlan::Selection(selection) => {
+            if !selection.conditions.iter().all(is_immutable_func) {
+                return None;
+            }
+            expose_in_subquery_outer_handle(&mut plan.base_mut().children_mut()[0])
+        }
+        LogicalPlan::UnionScan(_) => expose_in_subquery_outer_handle(&mut plan.base_mut().children_mut()[0]),
+        LogicalPlan::Projection(proj) => {
+            if proj.proj4_expand || !proj.exprs.iter().all(is_immutable_func) {
+                return None;
+            }
+            let mut keys = expose_in_subquery_outer_handle(&mut proj.base.children_mut()[0])?;
+            let mut schema = proj.base.base.schema()?.clone();
+            let mut added = 0;
+            for key in &mut keys {
+                match proj.exprs.iter().position(|expr| key.equal_column(expr)) {
+                    Some(index) => *key = schema.columns[index].clone(),
+                    None => {
+                        schema.append(std::iter::once(key.clone()));
+                        proj.exprs.push(Expression::Column(key.clone()));
+                        added += 1;
+                    }
+                }
+            }
+            if added > 0 {
+                let mut names = plan.output_names().to_vec();
+                names.extend(std::iter::repeat_n(FieldName::default(), added));
+                set_own_schema(plan, schema, names);
+            }
+            Some(keys)
+        }
+        _ => None,
+    }
+}
+
+/// Go `isInnerColumnOrCastOf`.
+fn is_inner_column_or_cast_of(expr: &Expression, col: &Column) -> bool {
+    match expr {
+        Expression::Column(_) => col.equal_column(expr),
+        Expression::ScalarFunction(function) if function.func_name.lowercase() == "cast" => {
+            matches!(&function.args[0], Expression::Column(_)) && col.equal_column(&function.args[0])
+        }
+        _ => false,
+    }
+}
+
+/// Go `inSubqueryDistinctKeys`: the inner comparison keys, or `None` if
+/// DISTINCT cannot safely group them. Grouping must agree with equality after
+/// coercion, including the comparison collation: '1' and '01' are distinct
+/// strings but both match the number 1, so grouping the raw strings would
+/// duplicate the outer row.
+fn in_subquery_distinct_keys(
+    left: &Expression,
+    on_conds: &[Expression],
+    inner: &LogicalPlan,
+) -> Option<Vec<Expression>> {
+    use tidb_datatype::{EvalType, FieldTypeCode};
+    let inner_cols = &inner.schema()?.columns;
+    let mut keys = Vec::with_capacity(inner_cols.len());
+    for (i, col) in inner_cols.iter().enumerate() {
+        let lhs = if inner_cols.len() > 1 {
+            get_func_arg(left, i)?
+        } else {
+            left
+        };
+        // Check the operands' original collations before considering the
+        // coerced key.
+        if !tidb_datatype::compatible_collate(
+            lhs.static_type()?.collation_name(),
+            col.get_static_type()?.collation_name(),
+        ) {
+            return None;
+        }
+        let Expression::ScalarFunction(eq) = &on_conds[i] else {
+            return None;
+        };
+        if eq.func_name.lowercase() != "eq" {
+            return None;
+        }
+        let key = &eq.args[1];
+        if !is_inner_column_or_cast_of(key, col) {
+            return None;
+        }
+        let left_type = eq.args[0].static_type()?;
+        let key_type = key.static_type()?;
+        // ENUM/SET labels can compare differently from their stored ordinals.
+        // BIT and YEAR lookups also require the probe to fit the column's
+        // domain.
+        for tp in [left_type, key_type] {
+            match tp.code() {
+                FieldTypeCode::Enum | FieldTypeCode::Set => return None,
+                FieldTypeCode::Bit | FieldTypeCode::Year
+                    if left_type.code() != key_type.code() || left_type.flen() != key_type.flen() =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match key_type.eval_type() {
+            // Equal JSON numbers or vector elements with opposite signed zeros
+            // can have distinct group keys.
+            EvalType::Json | EvalType::VectorFloat32 => return None,
+            // Only deduplicate DECIMALs read directly from storage, where all
+            // values of the column have the same scale.
+            EvalType::Decimal => {
+                // A SELECT projection preserves the unique ID of a plain
+                // column reference.
+                let source = match inner {
+                    LogicalPlan::Projection(_) => &inner.children()[0],
+                    other => other,
+                };
+                let (LogicalPlan::DataSource(_), Expression::Column(key)) = (source, key) else {
+                    return None;
+                };
+                if key.virtual_expr.is_some() || !source.schema()?.contains(key) {
+                    return None;
+                }
+            }
+            EvalType::String => {
+                let comparison = eq.derived_collation().name();
+                // Some collators compare malformed strings equal despite
+                // different sort keys.
+                if !tidb_datatype::compatible_collate(key_type.collation_name(), comparison)
+                    || (tidb_datatype::new_collation_enabled()
+                        && !tidb_expr::expr_collation::is_bin_collation(comparison))
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        keys.push(key.clone());
+    }
+    Some(keys)
 }
 
 /// Go `expression.ExprFromSchema(expr, schema)`: every column `expr` reads is

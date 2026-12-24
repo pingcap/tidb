@@ -228,6 +228,29 @@ fn a_having_scalar_subquery_does_not_leak_its_value_as_a_result_column() {
     assert_eq!(displayed(rows(&mut tk, "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0")), [["1", "10"]]);
 }
 
+/// Go `executor/sample`'s `TestTableSampleOnlySamplesOwnPartitions`
+/// (16d765369e): a sample reads its own table's partitions, not those a
+/// sibling expression of the statement registered.
+#[test]
+fn table_sample_only_samples_own_partitions() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2170)).unwrap();
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS test",
+        "USE test",
+        "SET @@tidb_partition_prune_mode='dynamic'",
+        "CREATE TABLE ts_p (a INT) PARTITION BY HASH(a) PARTITIONS 1",
+        "CREATE TABLE ts_q (a INT) PARTITION BY HASH(a) PARTITIONS 1",
+        "CREATE TABLE ts_dst (a INT, b INT)",
+        "INSERT INTO ts_p VALUES (7)",
+        "INSERT INTO ts_dst VALUES ((SELECT count(*) FROM ts_p), (SELECT count(*) FROM ts_q TABLESAMPLE REGIONS()))",
+        "INSERT INTO ts_dst VALUES ((SELECT count(*) FROM ts_p), (SELECT count(*) FROM ts_p TABLESAMPLE REGIONS()))",
+    ] {
+        rows(&mut tk, sql);
+    }
+    assert_eq!(displayed(rows(&mut tk, "SELECT * FROM ts_dst ORDER BY a, b")), [["1", "0"], ["1", "1"]]);
+}
+
 /// Go `TableSampleExecutor` over REGIONS: the first row of each region
 /// (each partition is its own), filters after sampling, and 8128 for every
 /// other method.

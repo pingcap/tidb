@@ -45,6 +45,7 @@ mod admin_alter_ddl_job;
 mod affinity_tests;
 mod aggregates;
 mod analyzetest;
+mod batch_dml;
 mod chunk_allocator;
 mod column_defaults;
 mod column_type_flags;
@@ -64,6 +65,7 @@ mod dxf_integrationtests;
 mod dxf_scheduler;
 mod dxf_taskexecutor;
 mod executor_joins_inserts;
+mod expression_answers;
 mod explain_explore;
 mod forbidden_ddl_next_gen;
 mod fts_resolve_index;
@@ -100,10 +102,16 @@ mod point_get;
 mod pointget;
 mod predicate_pushdown;
 mod prepared_params;
+mod prepared_values;
+mod query_results;
 mod primary_keys;
 mod repair_table;
+mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
+mod select_answers;
+mod server_answers;
+mod stored_rows;
 mod ttl_scan_planner_contracts;
 mod select_clauses;
 mod select_into;
@@ -118,6 +126,7 @@ mod table_tables;
 mod tiflash_partition;
 mod transaction_tests;
 mod starter_bootstrap_file;
+mod statement_locks;
 mod upgrade;
 mod upgrade_multi_keyspace;
 
@@ -678,6 +687,67 @@ fn cluster_account_history_rejects_reuse_without_changing_credentials() {
         )),
         [["0"]]
     );
+}
+
+/// Under `tidb_rc_read_check_ts` a repeated read, by key or by scan, sees each
+/// commit a peer made since: the write conflict its kept timestamp meets is
+/// retried at a fresh one, whatever the transaction read before.
+#[test]
+fn rc_read_check_ts_repeated_reads_see_every_peer_commit() {
+    let (stack, _users) = cop_backed_stack();
+    let mut reader = stack.factory.open_session(session_context(129)).expect("reader");
+    let mut writer = stack.factory.open_session(session_context(130)).expect("writer");
+    for sql in [
+        "CREATE TABLE test.rcr (id INT PRIMARY KEY, v INT, k INT, UNIQUE KEY (k))",
+        "INSERT INTO test.rcr VALUES (1, 1, 1), (2, 1, 2)",
+        "SET tidb_rc_read_check_ts = ON",
+        "SET transaction_isolation = 'READ-COMMITTED'",
+    ] {
+        reader.node_conn().execute_write(sql).expect("setup");
+    }
+    // The connection's loop (Go `handleStmt` over `StmtActionRetryReady`).
+    fn read(reader: &mut Session, sql: &str) -> Vec<Vec<String>> {
+        for _ in 0..3 {
+            let answer = reader.node_conn().execute(sql).map_err(tidb_store_driver_error::sql_query_error::SqlQueryError::from).and_then(|mut result| {
+                let mut rows = Vec::new();
+                loop {
+                    let batch = crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)?;
+                    if batch.is_empty() {
+                        crate::domain::resultset_source::ResultSetSource::finish(result.source())?;
+                        return Ok(rows);
+                    }
+                    rows.extend(batch);
+                }
+            });
+            reader.set_retrying(false);
+            match answer {
+                Ok(rows) => return displayed(rows),
+                Err(error) => {
+                    let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+                    assert_eq!(error.code, 9007, "{sql}: {}", error.message);
+                    assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{sql}");
+                    reader.set_retrying(true);
+                }
+            }
+        }
+        panic!("{sql}: still conflicting");
+    }
+    for sql in [
+        "SELECT v FROM test.rcr WHERE id = 1",
+        "SELECT v FROM test.rcr WHERE id IN (1, 2)",
+        "SELECT v FROM test.rcr WHERE k = 1",
+        "SELECT v FROM test.rcr",
+    ] {
+        writer.node_conn().execute_write("UPDATE test.rcr SET v = 1").expect("reset");
+        reader.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+        assert_eq!(read(&mut reader, sql)[0], ["1"], "{sql}");
+        assert_eq!(read(&mut reader, sql)[0], ["1"], "{sql}");
+        for v in ["2", "3"] {
+            writer.node_conn().execute_write(&format!("UPDATE test.rcr SET v = {v}")).expect("peer commit");
+            assert_eq!(read(&mut reader, sql)[0], [v], "{sql}");
+        }
+        reader.node_conn().control_transaction("ROLLBACK").expect("rollback");
+    }
 }
 
 /// Go `PessimisticRCTxnContextProvider` under `tidb_rc_read_check_ts`: a
@@ -4644,6 +4714,27 @@ fn load_data_casts_and_refusals_answer_like_go() {
     run_load_data_cases(LOAD_DATA_CAST_CASES, 1933);
 }
 
+/// Go `tableVisCols2FieldMappings` keeps the column itself, so a hidden
+/// index column before it does not shift the file's fields.
+#[test]
+fn load_data_skips_a_hidden_index_column() {
+    run_load_data_cases(
+        &[
+            ("ex", "create table lh(a int, key((a+1)))", b"", "", ""),
+            ("ex", "alter table lh add column c int default 7", b"", "", ""),
+            (
+                "ld",
+                "load data local infile '/tmp/h.txt' into table lh",
+                b"1\t2\n3\t4\n",
+                "ok affected=2 msg=\"Records: 2  Deleted: 0  Skipped: 0  Warnings: 0\"",
+                "",
+            ),
+            ("q", "select a,c from lh order by a", b"", "[[1 2] [3 4]]", ""),
+        ],
+        1934,
+    );
+}
+
 /// Go `TestLoadDataLocalPessimisticRetryDesync` (2964713e267): a retryable
 /// single-statement deadlock does not re-run LOAD DATA LOCAL INFILE, whose
 /// client file stream is one-shot; the deadlock (1213) stands, no row
@@ -4671,7 +4762,7 @@ fn test_load_data_local_pessimistic_retry_desync() {
     let outcome = (|| {
         assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
         assert!(session.local_infile_request().is_some(), "the load asks for the client's file");
-        session.node_conn().finish_local_infile(b"1,one\n")
+        session.node_conn().finish_local_infile(std::sync::Arc::new((b"1,one\n").to_vec()))
     })();
     let error = outcome.expect_err("the deadlock stands");
     assert_eq!(error.code, 1213, "{}", error.message);
@@ -4699,7 +4790,7 @@ fn test_issue62673() {
         let outcome = (|| {
             assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
             assert!(session.local_infile_request().is_some(), "the load asks for the client's file");
-            session.node_conn().finish_local_infile(&data)
+            session.node_conn().finish_local_infile(std::sync::Arc::new(data.clone()))
         })();
         let error = outcome.expect_err("the commit work fails");
         assert_eq!((error.code, error.message.as_str()), (1105, message));
@@ -4765,7 +4856,7 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
                 let outcome = (|| {
                     assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
                     if session.local_infile_request().is_some() {
-                        session.node_conn().finish_local_infile(data)?;
+                        session.node_conn().finish_local_infile(std::sync::Arc::new((data).to_vec()))?;
                     }
                     Ok(tidb_executor::ddl_exec::WriteOutcome {
                         affected_rows: session.affected_rows(),
@@ -7291,7 +7382,7 @@ fn test_load_data_missing_defaults() {
         let stmt = session.parse_at_statement_boundary(&sql).unwrap();
         assert!(session.node_conn().execute_stmt(&sql, &stmt).unwrap().is_none(), "{sql}");
         assert!(session.local_infile_request().is_some(), "{sql} asks for the client's file");
-        session.node_conn().finish_local_infile(data).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        session.node_conn().finish_local_infile(std::sync::Arc::new((data).to_vec())).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     };
     for sql in [
         "CREATE DATABASE IF NOT EXISTS test",

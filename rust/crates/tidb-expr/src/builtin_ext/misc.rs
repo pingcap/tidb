@@ -405,7 +405,7 @@ pub(crate) fn uuid_v7() -> Result<Datum, EvalError> {
 /// because MySQL rejects surrounding spaces although `google/uuid.Parse`
 /// accepts the inner spelling.
 pub(crate) fn uuid_to_bin(value: &Datum, flag: Option<&Datum>) -> Result<Datum, EvalError> {
-    let Some(input) = eval_string_bytes(value)? else {
+    let Some(input) = crate::arg_eval_type::eval_string(value)? else {
         return Ok(Datum::Null);
     };
     // Go `builtinUUIDToBinSig.evalString`: surrounding spaces and an
@@ -457,7 +457,7 @@ pub(crate) fn bin_to_uuid(
         Some(flag) if !matches!(flag, Datum::Null) => crate::cast::to_i64_signed(flag),
         _ => 0,
     };
-    let Some(input) = eval_string_bytes(value)? else {
+    let Some(input) = crate::arg_eval_type::eval_string(value)? else {
         return Ok(Datum::Null);
     };
     if input.len() != 16 {
@@ -480,13 +480,6 @@ pub(crate) fn bin_to_uuid(
         format_uuid(&uuid)
     };
     Ok(Datum::new_string_datum(output))
-}
-
-/// The Go `EvalString` payload boundary used by UUID_TO_BIN/BIN_TO_UUID.
-/// String/bytes datums are returned byte-for-byte; scalar numeric values are
-/// stringified, while NULL propagates without evaluating the optional flag.
-fn eval_string_bytes(value: &Datum) -> Result<Option<Vec<u8>>, EvalError> {
-    crate::coerce::coerce_str_bytes(value)
 }
 
 fn eval_int_flag(flag: Option<&Datum>) -> i64 {
@@ -592,7 +585,7 @@ pub(crate) fn vitess_hash(value: &Datum, ctx: &dyn crate::Columns) -> Result<Dat
 /// are examined. Keep that last behavior: it is explicitly covered by
 /// TiDB's `TestIsUUID` and is why this is not a canonical-format validator.
 pub(crate) fn is_uuid(value: &Datum) -> Result<Datum, EvalError> {
-    let Some(value) = eval_string_bytes(value)? else {
+    let Some(value) = crate::arg_eval_type::eval_string(value)? else {
         return Ok(Datum::Null);
     };
     Ok(Datum::Int(i64::from(is_uuid_bytes(&value))))

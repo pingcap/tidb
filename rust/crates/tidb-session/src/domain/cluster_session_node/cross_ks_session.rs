@@ -88,7 +88,7 @@ pub(crate) fn create_cross_ks_session_over(
             loaded.schema_ts(),
             loaded.skipped_tables().to_vec(),
         ),
-        commit_hooks: Box::new({
+        commit_hooks: std::sync::Arc::new({
             let shared = Arc::new(super::NodeCommitShared {
                 schema_validator: Some(validator.clone()),
                 schema_pins: target.schema_pins.clone(),

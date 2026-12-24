@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 
 use prost::Message;
 use tidb_distsql::KvRequestBuilder;
-use tidb_copr::read_bytes_ema::ReadBytesEma;
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_distsql::RegionTaskRequest;
 use tidb_copr::region_task::RegionTaskPeer;
@@ -474,7 +473,7 @@ fn task_build_does_not_mutate_or_cancel_request_state() {
 }
 
 #[test]
-fn small_limit_disables_row_paging_without_byte_prediction() {
+fn small_limit_disables_row_paging() {
     let mut metadata = request(&["a", "c"], None).metadata().clone();
     metadata.paging.enabled = true;
     metadata.limit_size = 1;
@@ -484,8 +483,6 @@ fn small_limit_disables_row_paging_without_byte_prediction() {
     assert!(!tasks[0].paging);
     assert_eq!(tasks[0].paging_size, 0);
     assert_eq!(tasks[0].response_channel_capacity, 0);
-    let ema = ReadBytesEma::new(1_048_576);
-    assert_eq!(tasks[0].predicted_read_bytes(0, &ema), 0);
 }
 
 #[test]
@@ -502,11 +499,6 @@ fn byte_paging_budget_enlarges_channel_and_survives_row_paging_downgrade() {
     assert!(!tasks[0].paging);
     assert_eq!(tasks[0].paging_size, 0);
     assert_eq!(tasks[0].response_channel_capacity, 18);
-    let ema = ReadBytesEma::new(4 * 1024 * 1024);
-    assert_eq!(
-        tasks[0].predicted_read_bytes(metadata.paging.size_bytes, &ema),
-        4 * 1024 * 1024
-    );
 
     metadata.paging.enabled = true;
     metadata.limit_size = 1;
@@ -518,10 +510,6 @@ fn byte_paging_budget_enlarges_channel_and_survives_row_paging_downgrade() {
     assert_eq!(tasks[0].response_channel_capacity, 18);
     assert_eq!(
         request.metadata().paging.size_bytes,
-        4 * 1024 * 1024
-    );
-    assert_eq!(
-        tasks[0].predicted_read_bytes(request.metadata().paging.size_bytes, &ema),
         4 * 1024 * 1024
     );
 }

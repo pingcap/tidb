@@ -368,8 +368,9 @@ fn apply_diff_range<S: MetaSnapshot>(
             Err(reason) => return Ok(Err(reason)),
         };
         // Go `applyCreateTable` recreates the table's allocators for a
-        // rebase, a multi-schema change's sub-action included, and for a
-        // recovered table, whose diff names no old table to keep them from.
+        // rebase, a multi-schema change's sub-action included, for a
+        // recovered table, whose diff names no old table to keep them from,
+        // and for a repaired or exchanged one (`dropTableForUpdate`).
         if let Some(row_ids) = row_ids {
             for action in
                 std::iter::once(diff.action_type).chain(diff.sub_action_types.iter().copied())
@@ -379,8 +380,16 @@ fn apply_diff_range<S: MetaSnapshot>(
                     ActionType::ACTION_REBASE_AUTO_ID
                         | ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
                         | ActionType::ACTION_RECOVER_TABLE
+                        | ActionType::ACTION_REPAIR_TABLE
+                        | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
                 ) {
                     row_ids.rebuild_allocators(diff.table_id, action);
+                }
+            }
+            // An exchange raises both tables' stored counters.
+            if diff.action_type == ActionType::ACTION_EXCHANGE_TABLE_PARTITION {
+                for affected in diff.affected_options.iter_handles().flatten() {
+                    row_ids.rebuild_allocators(affected.read().table_id, diff.action_type);
                 }
             }
             // Go `applyRecoverSchema` creates every recovered table without

@@ -1089,6 +1089,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
             self.group_set = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0;
             self.partial_result_map = new_agg_partial_result_mapper();
             self.group_keys.clear();
+            self.cursor_4_group_key = 0;
             self.mem_tracker.replace_bytes_used(0)?;
             if let Some(data_in_disk) = self.data_in_disk.as_mut() {
                 data_in_disk.close();

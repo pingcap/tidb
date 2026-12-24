@@ -363,22 +363,12 @@ macro_rules! count_distinct {
     };
 }
 
-fn datum_int(datum: Datum) -> Result<Option<i64>, ExecError> {
-    Ok(match datum {
-        Datum::Null => None,
-        Datum::Int(value) => Some(value),
-        // Go's `EvalInt` returns an unsigned column's bit pattern.
-        Datum::UInt(value) => Some(value as i64),
-        _ => return Err(ExecError::internal("COUNT(DISTINCT) over an integer read a non-integer")),
-    })
-}
-
 count_distinct! {
     base: BaseCountDistinct4Int,
     partial_result: PartialResult4CountDistinctInt,
     size: DEF_PARTIAL_RESULT_4_COUNT_DISTINCT_INT_SIZE,
     new_set: int_set(),
-    key: |this, sctx, row| datum_int(this.0.eval(sctx, 0, row)?),
+    key: |this, sctx, row| crate::agg_func::eval_int(&this.0.eval(sctx, 0, row)?, sctx),
     extra: |key| { let _ = key; 0 },
     merge_extra: true,
     partial: CountPartialWithDistinct4Int,

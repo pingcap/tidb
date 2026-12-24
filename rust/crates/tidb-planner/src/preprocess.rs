@@ -221,6 +221,28 @@ pub struct PreprocessorReturn {
     /// `SQL_CALC_FOUND_ROWS` has no native count plan and
     /// `tidb_enable_noop_functions` accepted it as a noop.
     pub ignore_calc_found_rows: bool,
+    /// Whether the statement holds a parameter marker.
+    pub has_param_marker: bool,
+}
+
+impl PreprocessorReturn {
+    /// Go `preprocessor.Leave`'s `*driver.ParamMarkerExpr` case, for the walk
+    /// of a statement that is neither being prepared nor executed from one:
+    /// a parameter marker is a syntax error there.
+    ///
+    /// # Errors
+    ///
+    /// 1149 when the statement holds a parameter marker.
+    pub fn check_param_marker(&self) -> Result<(), PlanError> {
+        if self.has_param_marker {
+            return Err(PlanError::from(unexpected_param_marker()));
+        }
+        Ok(())
+    }
+}
+
+fn unexpected_param_marker() -> tidb_terror::TerrorError {
+    tidb_parser::parser_errors::ERR_SYNTAX.gen_with_stack("syntax error, unexpected '?'")
 }
 
 /// Go `Preprocess`: one walk of the statement that checks what the planner
@@ -562,6 +584,14 @@ fn check_commit_ts_write(columns: &[&str], assignments: &[tidb_ast::Assignment])
 
 impl tidb_ast::VisitorRef for Preprocessor<'_> {
     fn enter(&mut self, node: &dyn Any) -> bool {
+        if matches!(
+            node.downcast_ref::<tidb_ast::AdminStmt>(),
+            Some(tidb_ast::AdminStmt::CreateBinding(_) | tidb_ast::AdminStmt::DropBinding(_))
+        ) {
+            // Go `*ast.CreateBindingStmt` and `*ast.DropBindingStmt`: their
+            // statements are not walked, so they may hold parameter markers.
+            return true;
+        }
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
             match self.found_rows.check_select(self.ctx.noop_funcs_mode(), select) {
@@ -606,6 +636,7 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
             self.collect_table_name(&table_ref.name);
         } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
             match expr {
+                tidb_ast::Expr::ParamMarker { .. } => self.result.has_param_marker = true,
                 // Go `*ast.VariableExpr`.
                 tidb_ast::Expr::Assign { name, .. } => {
                     let name = go_to_lower(&name);
@@ -1253,9 +1284,7 @@ pub fn check_param_marker<N: Visitable + Clone>(node: &N) -> Result<(), tidb_ter
     let mut finder = Finder { found: false };
     tidb_ast::Visitable::accept_ref(node, &mut finder);
     if finder.found {
-        return Err(
-            tidb_parser::parser_errors::ERR_SYNTAX.gen_with_stack("syntax error, unexpected '?'")
-        );
+        return Err(unexpected_param_marker());
     }
     Ok(())
 }
@@ -1646,14 +1675,13 @@ pub fn check_ddl_grammar(stmt: &Stmt, strict: bool) -> Result<(), MysqlError> {
             }
             Ok(())
         }
-        // Go checks the first pair only (`checkRenameTableGrammar`).
-        DdlStmt::RenameTable(rename) => match rename.pairs.first() {
-            Some((from, to)) => {
+        DdlStmt::RenameTable(rename) => {
+            for (from, to) in &rename.pairs {
                 check_table_name(path_name(from))?;
-                check_table_name(path_name(to))
+                check_table_name(path_name(to))?;
             }
-            None => Ok(()),
-        },
+            Ok(())
+        }
         DdlStmt::CreateIndex(create) => {
             check_table_name(path_name(&create.table))?;
             if create.name.is_empty() {

@@ -64,6 +64,7 @@ pub(crate) fn partition_pruning(
     let builder = RealFunctionBuilder::new(context);
     tidb_planner_core_rule::rule_partition_processor::prune::partition_pruning(
         partition,
+        &table.read_meta(),
         &pi,
         conds,
         partition_names,

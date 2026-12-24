@@ -189,6 +189,35 @@ pub static ERR_JSON_VACUOUS_PATH: LazyLock<TerrorError> =
 pub static ERR_TIMESTAMP_IN_DST_TRANSITION: LazyLock<TerrorError> =
     LazyLock::new(|| std_err(Class::Executor, errcode::ErrTimeStampInDSTTransition));
 
+/// The text of `ErrTruncatedWrongVal.GenWithStackByArgs(kind, value)`:
+/// "Truncated incorrect `kind` value: '`value`'", through the catalog's
+/// template, which caps the value and masks it under `tidb_redact_log`.
+#[must_use]
+pub fn truncated_wrong_value_text(kind: impl std::fmt::Display, value: impl std::fmt::Display) -> String {
+    text_by_args(&ERR_TRUNCATED_WRONG_VAL, &kind, &value)
+}
+
+/// The text of `ErrWrongValue.GenWithStackByArgs(kind, value)`: "Incorrect
+/// `kind` value: '`value`'"; see [`truncated_wrong_value_text`].
+#[must_use]
+pub fn wrong_value_text(kind: impl std::fmt::Display, value: impl std::fmt::Display) -> String {
+    text_by_args(&ERR_WRONG_VALUE, &kind, &value)
+}
+
+/// The text of `ErrOverflow.GenWithStackByArgs(kind, value)`: "`kind` value
+/// is out of range in '`value`'"; see [`truncated_wrong_value_text`].
+#[must_use]
+pub fn overflow_text(kind: impl std::fmt::Display, value: impl std::fmt::Display) -> String {
+    text_by_args(&ERR_OVERFLOW, &kind, &value)
+}
+
+fn text_by_args(error: &TerrorError, kind: &dyn std::fmt::Display, value: &dyn std::fmt::Display) -> String {
+    error
+        .fast_gen_by_args(&[kind.to_string().into(), value.to_string().into()])
+        .message()
+        .to_owned()
+}
+
 #[cfg(test)]
 mod go_class_code_tests {
     use tidb_errno::errcode;

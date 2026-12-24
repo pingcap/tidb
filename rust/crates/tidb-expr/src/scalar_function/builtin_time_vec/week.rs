@@ -29,7 +29,7 @@ pub(super) fn supported(function: &ScalarFunction) -> bool {
 
 /// Go `handleInvalidTimeError(ctx, ErrWrongValue.GenWithStackByArgs(DateTimeStr, t))`.
 pub(super) fn invalid_date(ctx: &dyn Columns, time: Time) -> Result<(), EvalError> {
-    crate::expression_errors::handle_truncate(ctx, &format!("Incorrect datetime value: '{time}'"))
+    crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))
 }
 
 pub(super) fn eval(
