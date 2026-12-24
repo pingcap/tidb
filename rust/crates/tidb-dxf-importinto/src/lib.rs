@@ -61,6 +61,14 @@ pub(crate) fn verify_checksum_error(error: tidb_executor_importer::table_import:
 /// What Go's import reaches through the TiKV store (`kv.Storage` with its
 /// PD client and codec) and the instance's server info.
 pub trait ImportStore: Send + Sync {
+    /// This instance's import over `storage`, the store of a task's keyspace;
+    /// `None` when that is this store's own.
+    ///
+    /// # Errors
+    /// `storage` is no store this instance can import into.
+    fn for_storage(&self, _storage: &dyn tidb_kv::kv_storage::Storage) -> Result<Option<Arc<dyn ImportStore>>, String> {
+        Ok(None)
+    }
     /// Go `ingestctrl.NewBackend`'s import client over the store's PD.
     ///
     /// # Errors
@@ -128,6 +136,28 @@ pub fn import_store() -> Result<Arc<dyn ImportStore>, Error> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .ok_or_else(|| plain("IMPORT INTO needs a TiKV store, and this instance has none"))
+}
+
+/// [`import_store`] over `storage`, the store Go's task code is handed.
+///
+/// # Errors
+/// No store is set on this instance, or `storage` cannot be imported into.
+pub(crate) fn import_store_of(storage: Option<&dyn tidb_kv::kv_storage::Storage>) -> Result<Arc<dyn ImportStore>, Error> {
+    let own = import_store()?;
+    let Some(storage) = storage else { return Ok(own) };
+    Ok(own.for_storage(storage).map_err(plain)?.unwrap_or(own))
+}
+
+/// The store of the task's keyspace (Go `TaskRuntime.Store()`), which on a
+/// next-gen service node is not this instance's.
+///
+/// # Errors
+/// See [`import_store_of`].
+pub(crate) fn task_import_store(runtime: Option<&tidb_dxf_dxfutil::TaskRuntime>) -> Result<Arc<dyn ImportStore>, Error> {
+    // Asked first: without a TiKV store there is nothing to import into,
+    // whatever the runtime's store is.
+    import_store()?;
+    import_store_of(runtime.map(|runtime| runtime.store()).as_deref())
 }
 
 /// Go `executor.RunImportQuery(ctx, sctx, q, importSQL, memQuota, output)`:

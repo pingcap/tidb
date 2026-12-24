@@ -60,6 +60,7 @@ tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-table = { path = "../tidb-table" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-terror = { path = "../tidb-terror" }
+tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 base64 = { workspace = true }

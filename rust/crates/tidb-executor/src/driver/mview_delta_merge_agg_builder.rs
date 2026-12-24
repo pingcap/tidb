@@ -314,6 +314,7 @@ pub(crate) struct SessionTargetTable<'a> {
     ctx: &'a crate::StmtContext,
     mlog: Option<&'a std::cell::RefCell<tidb_table::tables::mview_log::MLogTable>>,
     zone: SessionTimeZone,
+    caster: super::mview_cast::MViewRowCaster<'a>,
 }
 
 impl<'a> SessionTargetTable<'a> {
@@ -325,7 +326,11 @@ impl<'a> SessionTargetTable<'a> {
         mlog: Option<&'a std::cell::RefCell<tidb_table::tables::mview_log::MLogTable>>,
     ) -> Self {
         let zone = tidb_exprctx::Columns::time_zone(ctx);
-        Self { catalog, database, name, ctx, mlog, zone }
+        let cols = match catalog.get_in(database, name) {
+            Some(TableEntry::Kv(kv)) => super::mview_cast::target_columns(kv),
+            _ => Vec::new(),
+        };
+        Self { catalog, database, name, ctx, mlog, zone, caster: super::mview_cast::MViewRowCaster::new(ctx, cols) }
     }
 
     fn kv(&mut self) -> Result<&mut tidb_table::tables::TableCommon, ExecError> {
@@ -336,8 +341,15 @@ impl<'a> SessionTargetTable<'a> {
     }
 }
 
-fn write_error(error: impl std::fmt::Debug) -> ExecError {
-    ExecError::internal(format!("{error:?}"))
+fn write_error(error: tidb_table::tables::KvTableError) -> ExecError {
+    exec_error(super::dml::kv_write_error(error))
+}
+
+fn exec_error(error: super::DriverError) -> ExecError {
+    match error {
+        super::DriverError::Exec(error) => error,
+        error => ExecError::Mysql(error.to_mysql_error()),
+    }
 }
 
 /// The table layer's handle of a `kv.Handle`.
@@ -351,20 +363,7 @@ fn table_handle(handle: &tidb_kv::Handle) -> Result<tidb_table::tables::TableHan
 
 impl TargetTable for SessionTargetTable<'_> {
     fn writable_cols(&self) -> Vec<TargetColumn> {
-        match self.catalog.get_in(self.database, self.name) {
-            Some(TableEntry::Kv(kv)) => kv
-                .writable_columns()
-                .map(|(_, column)| {
-                    let info = column.info.read();
-                    TargetColumn {
-                        name: info.name.original().to_owned(),
-                        offset: info.offset as usize,
-                        field_type: info.field_type.clone(),
-                    }
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
+        self.caster.cols.clone()
     }
 
     fn public_col_count(&self) -> usize {
@@ -372,6 +371,14 @@ impl TargetTable for SessionTargetTable<'_> {
             Some(TableEntry::Kv(kv)) => kv.read_meta().columns.len(),
             _ => 0,
         }
+    }
+
+    fn cast_insert(&self, row: &mut [Datum]) -> Result<(), ExecError> {
+        self.caster.cast_insert(row).map_err(exec_error)
+    }
+
+    fn cast_update(&self, old_row: &[Datum], new_row: &mut [Datum], touched: &mut [bool]) -> Result<bool, ExecError> {
+        self.caster.cast_update(old_row, new_row, touched).map_err(exec_error)
     }
 
     fn add_record(&mut self, row: &[Datum], reserve_auto_id_hint: usize) -> Result<(), ExecError> {

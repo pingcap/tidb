@@ -151,6 +151,9 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
             return Ok(None);
         };
         let pd = self.store.pd_client();
+        // client-go's codec client adds the keyspace prefix to each request;
+        // the lock resolver takes the keys as the store has them.
+        let store_locks = locks.clone().encode_keyspace(self.store.keyspace(), KeyMode::Txn);
         loop {
             // client-go sends `BatchResolveLock` to the location's region at
             // its epoch; a changed region answers a region error.
@@ -163,7 +166,7 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
                 match resolver
                     .cleanup_locks(
                         store,
-                        locks.clone(),
+                        store_locks.clone(),
                         pd.clone(),
                         self.store.keyspace(),
                         self.store.keyspace_name(),
@@ -442,6 +445,32 @@ mod tests {
         .await;
         result.unwrap();
         assert_eq!(stat.completed_regions, 2);
+        assert_eq!(remaining_locks(&resolver).await, 0);
+    }
+
+    /// client-go's codec client sends a keyspace's locks with their prefix:
+    /// each is resolved to its transaction's outcome where the store has it.
+    #[tokio::test]
+    async fn a_keyspaces_locks_are_resolved_under_their_own_keys() {
+        let keyspace = crate::request::Keyspace::Enable { keyspace_id: 5 };
+        let stored = |key: &[u8]| -> Vec<u8> {
+            Key::from(key.to_vec()).encode_keyspace(keyspace, KeyMode::Txn).into()
+        };
+        let (a, x) = (stored(b"a"), stored(b"x"));
+        let (store, start_ts) = store_with_locks(&[&stored(b"m")], &[&a, &x]).await;
+        let resolver = BaseRegionLockResolver::new("test", store.with_keyspace_for_test(keyspace));
+        assert_eq!(remaining_locks(&resolver).await, 2);
+        let (_, result) = resolve_locks_for_range(
+            Cancellation::default(),
+            &resolver,
+            start_ts,
+            Vec::new(),
+            Vec::new(),
+            &new_gc_resolve_lock_max_backoff,
+            100,
+        )
+        .await;
+        result.unwrap();
         assert_eq!(remaining_locks(&resolver).await, 0);
     }
 

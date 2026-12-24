@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{ConversionFlags, DateModes, Datum, SessionTimeZone};
-use tidb_exprctx::Columns;
+use tidb_exprctx::{BlockEncryptionMode, Columns};
 use tidb_exprctx::ErrorLevel;
 use tidb_kv::keys_read::KeysReadBudget;
 use tidb_variable::mem_quota::StatementMemory;
@@ -83,6 +83,8 @@ struct ImportSettings {
     div_precision_increment: u32,
     /// Go `default_week_format`.
     default_week_format: i64,
+    block_encryption_mode: BlockEncryptionMode,
+    max_allowed_packet: u64,
     /// Go `variable.UserVars`, the variables IMPORT INTO's SET reads.
     user_vars: Mutex<std::collections::HashMap<String, Datum>>,
 }
@@ -99,6 +101,10 @@ pub struct ImportSessionVars {
     pub div_precision_increment: u32,
     /// `default_week_format`.
     pub default_week_format: i64,
+    /// `block_encryption_mode`.
+    pub block_encryption_mode: BlockEncryptionMode,
+    /// `max_allowed_packet`.
+    pub max_allowed_packet: u64,
 }
 
 impl StaticMutateContext {
@@ -158,6 +164,8 @@ impl StaticMutateContext {
                 row_encoding: vars.row_encoding,
                 div_precision_increment: vars.div_precision_increment,
                 default_week_format: vars.default_week_format,
+                block_encryption_mode: vars.block_encryption_mode,
+                max_allowed_packet: vars.max_allowed_packet,
                 user_vars: Mutex::default(),
             })),
             ..Self::new()
@@ -384,6 +392,14 @@ impl Columns for StaticMutateContext {
 
     fn div_precision_increment(&self) -> u32 {
         self.import.as_ref().map_or(4, |import| import.div_precision_increment)
+    }
+
+    fn block_encryption_mode(&self) -> BlockEncryptionMode {
+        self.import.as_ref().map_or_else(BlockEncryptionMode::default, |import| import.block_encryption_mode)
+    }
+
+    fn max_allowed_packet(&self) -> u64 {
+        self.import.as_ref().map_or(64 << 20, |import| import.max_allowed_packet)
     }
 
     fn default_week_format(&self) -> i64 {

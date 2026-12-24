@@ -638,6 +638,8 @@ where
     schema_lease_checker: Option<Arc<dyn SchemaLeaseChecker>>,
     /// Go `kv.CommitTSUpperBoundCheck` (`SetOptionsBeforeCommit`).
     commit_ts_upper_bound_check: Option<crate::session_commit_protocol::CommitTsUpperBoundCheck>,
+    /// Go `kv.TxnSource`, 0 when nobody set it.
+    txn_source: u64,
 }
 
 /// What a session transaction shares with its statement handles, in one
@@ -950,6 +952,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             pessimistic,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
+            txn_source: 0,
         }
     }
 
@@ -1011,6 +1014,17 @@ impl<S: StoreClient> SessionTransaction<S> {
                 .retry_fair_locking()
                 .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
             _ => Ok(()),
+        }
+    }
+
+    /// See [`TikvTxn::reset_statement_reads`].
+    pub fn reset_statement_reads(&self) {
+        let mut state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let SessionTransactionState::Pessimistic { transaction, .. } = &mut *state {
+            transaction.reset_statement_reads();
         }
     }
 
@@ -1208,6 +1222,11 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.schema_lease_checker = Some(checker);
     }
 
+    /// Go `txn.SetOption(kv.TxnSource, source)`, applied to the commit.
+    pub fn set_txn_source(&mut self, source: u64) {
+        self.txn_source = source;
+    }
+
     /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`.
     pub fn set_commit_ts_upper_bound_check(
         &mut self,
@@ -1299,6 +1318,9 @@ impl<S: StoreClient> SessionTransaction<S> {
                 }
                 if let Some(check) = self.commit_ts_upper_bound_check.clone() {
                     transaction.set_commit_ts_upper_bound_check(check);
+                }
+                if self.txn_source != 0 {
+                    transaction.set_txn_source(self.txn_source);
                 }
                 transaction.set_idx_name_cache(buffer.table_info_cache());
                 // The extra writes go into the same MemBuffer, then Go `Commit`.
@@ -1687,7 +1709,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let call = self.cancellation.clone();
         let mut committed = self.committed_reader(read_ts, &call)?;
         crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get_blocking(key.as_bytes().to_vec()))
-            .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))
+            .map_err(|error| classify(TikvTxn::<S>::client_key_error(error)))
     }
 
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
@@ -1696,7 +1718,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let call = self.cancellation.clone();
         let mut committed = self.committed_reader(read_ts, &call)?;
         Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options_blocking(keys.iter().cloned(), &[]))
-            .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
+            .map_err(|error| classify(TikvTxn::<S>::client_key_error(error)))?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))
             .collect())
@@ -1781,6 +1803,12 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
 /// Go's storage error at the seam: a TiDB error (its cause, as
 /// `errors.Cause`) keeps its SQL identity; any other is its text.
 fn classify(error: tidb_kv::Error) -> StorageError {
+    if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
+        let conflict = write_conflict_sql_error(crate::txn_error::new_write_conflict_args(conflict, *redaction));
+        return StorageError::Sql(tidb_terror::MysqlError::from_terror(
+            &tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack(conflict.message),
+        ));
+    }
     match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
         Some(terror) => StorageError::Sql(tidb_terror::MysqlError::from_terror(terror)),
         None => StorageError::Backend(error.to_string()),

@@ -601,6 +601,17 @@ pub fn handle_skip_n_rows(
     Ok(())
 }
 
+/// The zone Parquet's UTC times are read in: the submitting session's. A plan
+/// of an old task has none and reads them in UTC.
+fn plan_location(plan: &Plan) -> Result<tidb_datatype::SessionTimeZone, String> {
+    if plan.location_id.is_empty() {
+        return Ok(tidb_datatype::SessionTimeZone::utc());
+    }
+    tidb_timeutil::parse_time_zone(&plan.location_id)
+        .map(tidb_dumpformat_parquetfile::session_zone)
+        .map_err(|error| format!("invalid location {}: {error}", plan.location_id))
+}
+
 /// Go `newLoadDataParser`: the format's parser over the chunk's file.
 pub fn new_load_data_parser(
     ctx: &tidb_gocontext::Context,
@@ -646,7 +657,7 @@ pub fn new_load_data_parser(
             data_store.clone(),
             &file_meta.path,
             file_meta.file_size,
-            tidb_dumpformat_parquetfile::FileMeta { loc: None },
+            tidb_dumpformat_parquetfile::FileMeta { loc: Some(plan_location(plan)?) },
         )
         .map(|p| Box::new(p) as Box<dyn tidb_lightning_mydump::Parser + Send>)
         .map_err(wrong_format),

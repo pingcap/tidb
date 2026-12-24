@@ -75,6 +75,10 @@ pub(crate) fn apply_get_resource_group_options(
 const MAX_RETRY_TIMES: usize = 6;
 
 /// Opens a resource-manager token client on the current leader.
+/// Go `resourceManagerErrorHandler`, told every gRPC error of a token stream.
+pub(crate) type ResourceManagerError =
+    Arc<dyn Fn(tonic::Status) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 pub(crate) type ConnectTokenClient = Arc<
     dyn Fn() -> BoxFuture<'static, Result<(ResourceManagerClient<Channel>, String)>> + Send + Sync,
 >;
@@ -118,6 +122,7 @@ impl TokenDispatcher {
         connect: ConnectTokenClient,
         current_leader: CurrentLeader,
         schedule_check_member_changed: Arc<dyn Fn() + Send + Sync>,
+        resource_manager_error: ResourceManagerError,
         cancellation: Cancellation,
     ) -> Self {
         let (token_request_ch, token_requests) = mpsc::channel(1);
@@ -127,6 +132,7 @@ impl TokenDispatcher {
             connect,
             current_leader,
             schedule_check_member_changed,
+            resource_manager_error,
             cancellation,
         )));
         TokenDispatcher { token_request_ch }
@@ -166,6 +172,7 @@ async fn handle_resource_token_dispatcher(
     connect: ConnectTokenClient,
     current_leader: CurrentLeader,
     schedule_check_member_changed: Arc<dyn Fn() + Send + Sync>,
+    resource_manager_error: ResourceManagerError,
     cancellation: Cancellation,
 ) {
     let mut connection = match try_resource_manager_connect(&connect, &cancellation).await {
@@ -211,6 +218,9 @@ async fn handle_resource_token_dispatcher(
         };
         if let Err(error) = process_token_requests(stream, first_request).await {
             schedule_check_member_changed();
+            if let Error::GrpcAPI(status) = &error {
+                resource_manager_error(status.clone()).await;
+            }
             connection = None;
             log::info!(error:% = error; "[resource_manager] token request error");
         }

@@ -684,6 +684,67 @@ fn cluster_account_history_rejects_reuse_without_changing_credentials() {
     );
 }
 
+/// Under `tidb_rc_read_check_ts` a repeated read, by key or by scan, sees each
+/// commit a peer made since: the write conflict its kept timestamp meets is
+/// retried at a fresh one, whatever the transaction read before.
+#[test]
+fn rc_read_check_ts_repeated_reads_see_every_peer_commit() {
+    let (stack, _users) = cop_backed_stack();
+    let mut reader = stack.factory.open_session(session_context(129)).expect("reader");
+    let mut writer = stack.factory.open_session(session_context(130)).expect("writer");
+    for sql in [
+        "CREATE TABLE test.rcr (id INT PRIMARY KEY, v INT, k INT, UNIQUE KEY (k))",
+        "INSERT INTO test.rcr VALUES (1, 1, 1), (2, 1, 2)",
+        "SET tidb_rc_read_check_ts = ON",
+        "SET transaction_isolation = 'READ-COMMITTED'",
+    ] {
+        reader.node_conn().execute_write(sql).expect("setup");
+    }
+    // The connection's loop (Go `handleStmt` over `StmtActionRetryReady`).
+    fn read(reader: &mut Session, sql: &str) -> Vec<Vec<String>> {
+        for _ in 0..3 {
+            let answer = reader.node_conn().execute(sql).map_err(tidb_store_driver_error::sql_query_error::SqlQueryError::from).and_then(|mut result| {
+                let mut rows = Vec::new();
+                loop {
+                    let batch = crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)?;
+                    if batch.is_empty() {
+                        crate::domain::resultset_source::ResultSetSource::finish(result.source())?;
+                        return Ok(rows);
+                    }
+                    rows.extend(batch);
+                }
+            });
+            reader.set_retrying(false);
+            match answer {
+                Ok(rows) => return displayed(rows),
+                Err(error) => {
+                    let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+                    assert_eq!(error.code, 9007, "{sql}: {}", error.message);
+                    assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{sql}");
+                    reader.set_retrying(true);
+                }
+            }
+        }
+        panic!("{sql}: still conflicting");
+    }
+    for sql in [
+        "SELECT v FROM test.rcr WHERE id = 1",
+        "SELECT v FROM test.rcr WHERE id IN (1, 2)",
+        "SELECT v FROM test.rcr WHERE k = 1",
+        "SELECT v FROM test.rcr",
+    ] {
+        writer.node_conn().execute_write("UPDATE test.rcr SET v = 1").expect("reset");
+        reader.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+        assert_eq!(read(&mut reader, sql)[0], ["1"], "{sql}");
+        assert_eq!(read(&mut reader, sql)[0], ["1"], "{sql}");
+        for v in ["2", "3"] {
+            writer.node_conn().execute_write(&format!("UPDATE test.rcr SET v = {v}")).expect("peer commit");
+            assert_eq!(read(&mut reader, sql)[0], [v], "{sql}");
+        }
+        reader.node_conn().control_transaction("ROLLBACK").expect("rollback");
+    }
+}
+
 /// Go `PessimisticRCTxnContextProvider` under `tidb_rc_read_check_ts`: a
 /// read-only statement of a pessimistic READ-COMMITTED transaction reads at
 /// the transaction's latest fetched timestamp with `RCCheckTS`, so a row a

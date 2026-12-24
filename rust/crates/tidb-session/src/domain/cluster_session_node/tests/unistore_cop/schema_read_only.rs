@@ -247,3 +247,45 @@ fn test_schema_read_only_rollback_retries() {
         rows(&mut tk, "set global tidb_ddl_error_count_limit = default");
     }
 }
+
+/// Go `TestSchemaReadOnlyIncompleteTransactionScan`: a node whose transactions
+/// cannot be read fails the job, on the first scan and while it polls.
+#[test]
+fn test_schema_read_only_incomplete_transaction_scan() {
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+    for polling in [false, true] {
+        let (stack, _users) = cop_backed_stack();
+        let mut txn = stack.factory.open_session(session_context(150)).expect("session opens");
+        let mut alter = stack.factory.open_session(session_context(151)).expect("session opens");
+        for sql in ["create database ro", "create table ro.t(a int)"] {
+            rows(&mut txn, sql);
+        }
+        rows(&mut alter, "set global tidb_ddl_error_count_limit = 1");
+        if polling {
+            for sql in ["begin optimistic", "insert into ro.t values (1)"] {
+                rows(&mut txn, sql);
+            }
+        }
+        let _scan = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", move |scan| {
+            if let Some(scan) = scan.downcast_mut::<tidb_ddl::cluster_ddl::alter_schema::ReadOnlyTxnScan>() {
+                if scan.sql.starts_with("SELECT ID ") == polling {
+                    scan.rows.clear();
+                    scan.warnings.push(tidb_context::SqlWarn::with_code(
+                        tidb_context::WarningLevel::Warning,
+                        tidb_mysql::errors::errcode::ErrUnknown,
+                        "remote TiDB transaction scan unavailable",
+                    ));
+                }
+            }
+        });
+        let (_, error) = query_error(&mut alter, "alter database ro read only = 1");
+        assert!(error.contains("remote TiDB transaction scan unavailable"), "polling={polling}: {error}");
+        assert_eq!(
+            displayed(rows(&mut alter, "show create database ro")),
+            [["ro", "CREATE DATABASE `ro` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"]]
+        );
+        if polling {
+            rows(&mut txn, "rollback");
+        }
+    }
+}

@@ -691,3 +691,48 @@ fn reads_and_writes_take_the_same_session_settings() {
         assert!(tidb_tblctx::MutateContext::enable_mutation_checker(&ctx), "is_dml={is_dml}");
     }
 }
+
+/// Go `TestErrLevelsForResetStmtContext`'s write cases: the internal
+/// statement of a materialized view refresh takes the levels of an INSERT,
+/// UPDATE or DELETE.
+#[test]
+fn a_materialized_view_refresh_takes_the_error_levels_of_a_write() {
+    use tidb_exprctx::{Columns, ErrorLevel::{Error, Ignore, Warn}};
+    let mut session = Session::new();
+    let Stmt::Admin(refresh) = session.parse("refresh materialized view mv fast").unwrap() else { panic!("an admin statement") };
+    let tidb_ast::AdminStmt::RefreshMaterializedView(refresh_stmt) = &*refresh else { panic!("a refresh") };
+    let refresh = Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::RefreshMaterializedViewImplement(Box::new(
+        tidb_ast::RefreshMaterializedViewImplementStmt {
+            refresh_stmt: (**refresh_stmt).clone(),
+            last_successful_refresh_read_tso: 0,
+            target_refresh_read_tso: 0,
+            mlog_retained_lower_tso: 0,
+            registered_mlog_ids: Vec::new(),
+        },
+    ))));
+    for (sql_mode, truncate, bad_null, divided_by_zero) in [
+        ("STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO", Error, Error, Error),
+        ("ERROR_FOR_DIVISION_BY_ZERO", Warn, Warn, Warn),
+        ("STRICT_ALL_TABLES", Error, Error, Ignore),
+    ] {
+        session.run(&format!("set sql_mode = '{sql_mode}'")).unwrap();
+        let mut contexts = vec![("refresh", session.statement_context_for_stmt(&refresh, false))];
+        for sql in ["insert into t select 1", "update t set a = 1", "delete from t"] {
+            let stmt = session.parse(sql).unwrap();
+            let Stmt::Dml(dml) = &stmt else { panic!("a write") };
+            contexts.push((sql, match &**dml {
+                tidb_ast::DmlStmt::Insert(insert) => session.reset_insert_stmt_ctx(insert, &stmt),
+                tidb_ast::DmlStmt::Update(update) => session.reset_update_stmt_ctx(update, &stmt),
+                tidb_ast::DmlStmt::Delete(delete) => session.reset_delete_stmt_ctx(delete, &stmt),
+                _ => panic!("a write"),
+            }));
+        }
+        for (name, ctx) in contexts {
+            assert_eq!(
+                (ctx.truncate_level(), ctx.bad_null_level(), ctx.division_by_zero_level()),
+                (truncate, bad_null, divided_by_zero),
+                "{name} under {sql_mode}"
+            );
+        }
+    }
+}

@@ -489,3 +489,44 @@ fn a_single_point_handle_range_with_a_filter_is_a_point_get() {
     assert!(!plan.iter().any(|line| line.contains("TableRangeScan")), "{plan:?}");
     assert_eq!(displayed(rows(&mut tk, sql)), [["1"]]);
 }
+
+/// Go `checkTblIndexForPointPlan`: a locking read, and any read at READ
+/// COMMITTED, leaves a unique index another session dropped meanwhile; its
+/// entries no longer follow the rows.
+#[test]
+fn a_locking_point_read_leaves_an_index_dropped_during_the_transaction() {
+    // Go's NextGen kernel refuses to switch the metadata lock off.
+    if !tidb_config_kerneltype::is_classic() {
+        return;
+    }
+    let (stack, _users) = cop_backed_stack();
+    let mut reader = session(&stack, 452);
+    let mut writer = session(&stack, 453);
+    rows(&mut writer, "set global tidb_enable_metadata_lock = 0");
+    for (isolation, read) in [
+        ("REPEATABLE-READ", "select * from t where b = 1 for update"),
+        ("READ-COMMITTED", "select * from t where b = 1"),
+    ] {
+        for sql in [
+            "drop table if exists t, x",
+            "create table x (a int primary key)",
+            "create table t (a int primary key, b int not null, c int, unique key ub (b))",
+            "insert into t values (1, 1, 1), (2, 2, 2)",
+        ] {
+            rows(&mut writer, sql);
+        }
+        rows(&mut reader, &format!("set transaction_isolation = '{isolation}'"));
+        rows(&mut reader, "begin");
+        rows(&mut reader, "select * from x");
+        for sql in [
+            "alter table t drop index ub",
+            "insert into t values (3, 1, 3)",
+            "update t set b = 5 where a = 1",
+        ] {
+            rows(&mut writer, sql);
+        }
+        assert_eq!(displayed(rows(&mut reader, read)), [["3", "1", "3"]], "{isolation}: {read}");
+        rows(&mut reader, "rollback");
+    }
+    rows(&mut writer, "set global tidb_enable_metadata_lock = 1");
+}

@@ -92,6 +92,10 @@ impl tidb_executor::mview::MvSession for Session {
         Session::append_warning(self, level, code, message);
     }
 
+    fn statement_warnings(&self) -> &[tidb_context::SqlWarn] {
+        &self.warnings
+    }
+
     fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
         Session::begin_query_cancellation(self)
     }

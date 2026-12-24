@@ -134,6 +134,12 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// Go's other type assertions on a store: the store itself, for a store
+    /// that answers one.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Go `Begin`: a writable transaction at a fresh timestamp.
     fn begin(&self) -> Result<Box<dyn Transaction>, crate::Error>;
 
@@ -147,6 +153,10 @@ pub trait Storage: Send + Sync {
 impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
         (**self).as_helper_storage()
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        (**self).as_any()
     }
 
     fn begin(&self) -> Result<Box<dyn Transaction>, crate::Error> {

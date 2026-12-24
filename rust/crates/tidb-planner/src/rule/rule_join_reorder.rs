@@ -1135,7 +1135,22 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
             return Ok((plan, column));
         }
         let original_id = plan.id();
-        tidb_planner_core_operator_logicalop::rewrite::get_proj(self.context, &mut plan)?;
+        // `append_expr` substitutes the projection's output columns with their
+        // definitions. An expression over a volatile or side-effecting output
+        // keeps the plan as a child of a new projection: `r + r` over
+        // `r = RAND()` would otherwise evaluate `RAND()` twice.
+        let reusable = match &plan {
+            LogicalPlan::Projection(projection) => projection.base.base.schema().is_some_and(|schema| {
+                extract_columns(&expression)
+                    .iter()
+                    .filter_map(|column| usize::try_from(schema.column_index(column)).ok())
+                    .all(|index| can_reuse_injected_join_expr(&projection.exprs[index]))
+            }),
+            _ => false,
+        };
+        if !reusable {
+            tidb_planner_core_operator_logicalop::rewrite::wrap_with_projection(self.context, &mut plan)?;
+        }
         let projection_id = plan.id();
         let LogicalPlan::Projection(projection) = &plan else {
             return Err(PlanError::internal(
@@ -1154,7 +1169,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
             &projection.exprs,
             &SubstituteOptions::new(self.context.builder),
         );
-        if !is_mutable_effects_expr(&substituted) && !check_non_deterministic(&substituted) {
+        if can_reuse_injected_join_expr(&substituted) {
             if let Some((index, _)) = projection
                 .exprs
                 .iter()
@@ -1522,6 +1537,11 @@ fn find_node_for_column_nodes(
                 .is_some_and(|schema| schema.contains(column))
         })
         .ok_or_else(|| PlanError::internal("unknown column in join reorder"))
+}
+
+/// Go `canReuseInjectedJoinExpr`.
+fn can_reuse_injected_join_expr(expression: &Expression) -> bool {
+    !is_mutable_effects_expr(expression) && !check_non_deterministic(expression)
 }
 
 #[cfg(test)]

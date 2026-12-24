@@ -29,6 +29,8 @@ const REFRESH_TASK_TTL_INTERVAL: Duration = Duration::from_secs(3 * 60);
 /// Go `taskInfo`: the task's registration in PD's etcd.
 struct TaskInfo {
     task_id: i64,
+    /// Go `store`, through the task's runtime.
+    runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
     last_register_time: Option<Instant>,
     /// Initialized lazily in `register`.
     task_register: Option<TaskRegister>,
@@ -67,7 +69,7 @@ impl TaskInfo {
             return;
         }
         if self.task_register.is_none() {
-            let etcd = crate::import_store().ok().and_then(|s| s.etcd());
+            let etcd = crate::task_import_store(self.runtime.as_ref()).ok().and_then(|s| s.etcd());
             let Some(etcd) = etcd else {
                 logger.warn("get etcd client failed", &[]);
                 return;
@@ -218,9 +220,14 @@ impl ImportScheduler {
         }
     }
 
+    /// Go `TaskRuntime.Store()`.
+    fn store(&self) -> Result<Arc<dyn crate::ImportStore>, Error> {
+        crate::task_import_store(self.base.param.task_runtime.as_ref())
+    }
+
     /// The mode switcher over the store's import client.
     fn tikv_mode_switcher(&self) -> Option<impl TikvModeSwitcher> {
-        let client = crate::import_store().ok().and_then(|s| s.import_client().ok());
+        let client = self.store().ok().and_then(|s| s.import_client().ok());
         if client.is_none() {
             self.base.get_logger().warn("get tikv mode switcher failed", &[]);
         }
@@ -266,6 +273,7 @@ impl ImportScheduler {
         let mut infos = lock(&self.task_infos);
         let info = infos.entry(task.base.id).or_insert_with(|| TaskInfo {
             task_id: task.base.id,
+            runtime: self.base.param.task_runtime.clone(),
             last_register_time: None,
             task_register: None,
         });
@@ -375,7 +383,7 @@ impl ImportScheduler {
     /// Go `checkImportTableEmpty` (`ddl.CheckImportIntoTableIsEmpty`).
     fn check_import_table_empty(&self, _ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
         let table = meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
-        let empty = crate::import_store()?.table_is_empty(table).map_err(plain)?;
+        let empty = self.store()?.table_is_empty(table).map_err(plain)?;
         if empty {
             return Ok(());
         }
@@ -564,6 +572,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
     ) -> Result<Vec<Vec<u8>>, Error> {
         let node_cnt = if tidb_config_kerneltype::is_next_gen() { task.base.max_node_count } else { node_cnt as isize };
         let mut meta = TaskMeta::from_json(&task.meta)?;
+        self.check_import_job_not_cancelled(ctx, &meta)?;
         if !tidb_config_kerneltype::is_next_gen() && task.base.step == STEP_INIT {
             self.check_import_table_empty(ctx, &meta)?;
         }
@@ -626,6 +635,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
             next_task_step: next_step,
             execute_nodes_cnt: node_cnt,
             thread_cnt: task.base.required_slots,
+            store: self.base.param.task_runtime.as_ref().map(|runtime| runtime.store()),
             ..Default::default()
         };
         let mut logical = LogicalPlan::default();
@@ -688,7 +698,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
             let is_auto_detecting_format = controller.plan.format == "auto";
             controller.init_data_files(ctx).map_err(crate::driver)?;
             controller.check_import_data_size().map_err(crate::driver)?;
-            let keyspace = crate::import_store()?.keyspace();
+            let keyspace = self.store()?.keyspace();
             controller.cal_resource_params(ctx, &keyspace).map_err(crate::driver)?;
             self.update_prepared_job_info(ctx, meta.job_id, &controller.plan)?;
             // Go keeps the old behavior here: the CSV-only options are not

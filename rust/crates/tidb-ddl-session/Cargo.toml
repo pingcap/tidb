@@ -19,6 +19,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 prometheus = { version = "0.14", default-features = false }
+tidb-context = { path = "../tidb-context" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-variable = { path = "../tidb-variable" }

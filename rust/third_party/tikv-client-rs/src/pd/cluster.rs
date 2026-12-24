@@ -1179,6 +1179,11 @@ impl Cluster {
         }
     }
 
+    /// See [`Connection::resource_manager_error_handler`].
+    pub(crate) fn resource_manager_error_handler(&self, status: &tonic::Status) {
+        self.connection.resource_manager_error_handler(status);
+    }
+
     /// pd-client's resource-manager token client and the leader URL it uses.
     pub(crate) fn resource_manager_token_client(
         &self,

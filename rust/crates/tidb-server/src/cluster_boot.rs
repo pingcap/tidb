@@ -150,8 +150,9 @@ pub(crate) fn run_cluster_session_node_with_spill(
     // Go `handle.GetCloudStorageURI` reads the cluster ID from the store.
     tidb_dxf_handle::set_cluster_id(authority.tikv_store().cluster_id());
     tidb_dxf_importinto::set_import_store(Some(Arc::new(crate::import_store::TikvImportStore::new(
-        authority.tikv_store().clone(),
+        authority.transaction_opener(),
         Arc::clone(&stack.factory),
+        Arc::new(config.clone()),
     ))));
     install_brie_node(&stack, &authority);
     // Go `main`: `if deploymode.IsStarter() { externalWorkloadManager :=

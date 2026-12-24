@@ -63,6 +63,8 @@ pub(super) struct MockCluster {
     pub(super) history: Mutex<Vec<(u64, BTreeMap<Vec<u8>, Vec<u8>>)>>,
     /// Resource groups observed at snapshot/transaction request boundaries.
     pub(super) resource_groups: Mutex<Vec<String>>,
+    /// The `txn_source` each transaction carried into its commit.
+    pub(super) txn_sources: Mutex<Vec<u64>>,
     pub(super) read_options: Mutex<Vec<tidb_kv::SnapshotReadOptions>>,
     /// The timestamp of the last commit that touched each key, which is
     /// what a prewrite at `start_ts` is checked against -- TiKV's own
@@ -625,6 +627,10 @@ impl OpenClusterTransaction for MockSessionTransaction {
 
     fn opened_at(&self) -> std::time::Instant {
         self.opened_at
+    }
+
+    fn set_txn_source(&mut self, source: u64) {
+        self.cluster.txn_sources.lock().unwrap().push(source);
     }
 
     fn statement_count(&self) -> u64 {

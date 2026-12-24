@@ -97,6 +97,29 @@ fn test_create_materialized_view_validation_coverage() {
     // "Aggregate function names are case-insensitive."
     must_exec_all(&mut tk, &["create materialized view mv_upper_aggregate (a, s, cnt) as select a, SUM(b), COUNT(1) from t_mv_validation group by a"]);
     assert_eq!(answer(&mut tk, "select a, s, cnt from mv_upper_aggregate order by a"), r#"RS:[["1","15","2"],["2","7","1"]]"#);
+    // Go "SUM requires strict SQL mode".
+    for mode in ["STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"] {
+        must_exec_all(&mut tk, &[
+            &format!("set sql_mode = '{mode}'"),
+            "create materialized view mv_strict_sum (a, s, cnt) as select a, sum(b), count(*) from t_mv_validation group by a",
+        ]);
+        assert_eq!(answer(&mut tk, "show warnings"), "RS:[]");
+        must_exec_all(&mut tk, &["drop materialized view mv_strict_sum"]);
+    }
+    must_exec_all(&mut tk, &[
+        "set sql_mode = ''",
+        "create materialized view mv_no_sum (a, cnt) as select a, count(*) from t_mv_validation group by a",
+    ]);
+    assert_eq!(answer(&mut tk, "show warnings"), "RS:[]");
+    exec_err_contains(
+        &mut tk,
+        "create materialized view mv_sum (a, s, cnt) as select a, sum(b), count(*) from t_mv_validation group by a",
+        "SUM requires strict SQL mode",
+    );
+    must_exec_all(&mut tk, &["set sql_mode = 'NO_UNSIGNED_SUBTRACTION'"]);
+    let create_mv = "create materialized view mv_multi_sum (a, sa, sb, cnt) as select a, SUM(a), sum(b), count(*) from t_mv_validation group by a";
+    exec_err_contains(&mut tk, create_mv, "SUM requires strict SQL mode");
+    must_exec_all(&mut tk, &["set sql_mode = 'STRICT_TRANS_TABLES'", create_mv, "set sql_mode = default"]);
     must_exec_all(&mut tk, &[
         "create materialized view mv_alias (a, cnt) as select x.a, count(1) from t_mv_validation x where x.b > 0 group by x.a",
     ]);

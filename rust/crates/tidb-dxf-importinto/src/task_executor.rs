@@ -114,7 +114,7 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
                 meta,
                 table_importer: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
-                query_runtime: self.base.param.task_runtime.clone(),
+                runtime: self.base.param.task_runtime.clone(),
             })),
             IMPORT_STEP_MERGE_SORT => Ok(Arc::new(MergeSortStepExecutor {
                 info: FrameworkInfoSlot::default(),
@@ -126,6 +126,7 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
                 info: FrameworkInfoSlot::default(),
                 task_id: task.base.id,
                 meta,
+                runtime: self.base.param.task_runtime.clone(),
                 table_importer: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
             })),
@@ -133,6 +134,7 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
                 info: FrameworkInfoSlot::default(),
                 task_id: task.base.id,
                 meta,
+                runtime: self.base.param.task_runtime.clone(),
                 table_importer: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
             })),
@@ -140,12 +142,14 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
                 info: FrameworkInfoSlot::default(),
                 task_id: task.base.id,
                 meta,
+                runtime: self.base.param.task_runtime.clone(),
                 table_importer: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
             })),
             IMPORT_STEP_POST_PROCESS => Ok(Arc::new(PostProcessStepExecutor {
                 info: FrameworkInfoSlot::default(),
                 meta,
+                runtime: self.base.param.task_runtime.clone(),
                 task_table: self.base.get_task_table().clone(),
             })),
             step => Err(plain(format!("unknown step {} for import task {}", step.0, task.base.id))),
@@ -164,9 +168,9 @@ struct ImportStepExecutor {
     meta: TaskMeta,
     table_importer: Mutex<Option<Arc<TableImporter>>>,
     summary: Arc<SubtaskSummary>,
-    /// Go `queryRuntime`: the task runtime whose system sessions run the
-    /// SELECT of a query import.
-    query_runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
+    /// The task's runtime: Go's `store`, and `queryRuntime`, whose system
+    /// sessions run the SELECT of a query import.
+    runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
 }
 
 /// Go `queryMemBudgetRatio`: the share of subtask memory for the SELECT of
@@ -473,7 +477,7 @@ impl ImportStepExecutor {
         q: &tidb_executor_importer::query_source::QuerySource,
         selected: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
     ) -> Result<(), Error> {
-        let runtime = self.query_runtime.as_ref().ok_or_else(|| plain("the import query step has no task runtime"))?;
+        let runtime = self.runtime.as_ref().ok_or_else(|| plain("the import query step has no task runtime"))?;
         let session = runtime.sys_session_pool().get().map_err(|e| plain(e.to_string()))?;
         let mem_quota = (self.get_resource().mem.capacity() as f64 * QUERY_MEM_BUDGET_RATIO) as i64;
         let column_cnt = self.importer()?.controller.get_field_count();
@@ -665,7 +669,7 @@ impl StepExecutor for ImportStepExecutor {
                 ))));
             }
         }
-        let ti = new_table_importer(ctx, self.task_id, &self.meta).map_err(step_err)?;
+        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref()).map_err(step_err)?;
         *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
         Ok(())
     }
@@ -803,6 +807,8 @@ struct WriteAndIngestStepExecutor {
     info: FrameworkInfoSlot,
     task_id: i64,
     meta: TaskMeta,
+    /// The task's runtime, whose store Go keeps as `store`.
+    runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
     table_importer: Mutex<Option<Arc<TableImporter>>>,
     summary: Arc<SubtaskSummary>,
 }
@@ -907,7 +913,7 @@ fn ingest_error(e: tidb_ingestor_ingestctrl::Error) -> Error {
 impl StepExecutor for WriteAndIngestStepExecutor {
     /// Go `Init`: the table importer and its local backend.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta).map_err(step_err)?;
+        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref()).map_err(step_err)?;
         *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
         Ok(())
     }
@@ -943,16 +949,21 @@ impl StepExecutor for WriteAndIngestStepExecutor {
 }
 
 /// Go `getTableImporter`.
-pub(crate) fn new_table_importer(ctx: &Context, task_id: i64, meta: &TaskMeta) -> Result<TableImporter, Error> {
+pub(crate) fn new_table_importer(
+    ctx: &Context,
+    task_id: i64,
+    meta: &TaskMeta,
+    runtime: Option<&tidb_dxf_dxfutil::TaskRuntime>,
+) -> Result<TableImporter, Error> {
     let mut controller = build_controller_for_plan(&meta.plan, &meta.stmt)?;
     controller.init_data_store(ctx).map_err(crate::driver)?;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/createTableImporterForTest").is_some() {
         // Go `NewTableImporterForTest` over the store's codec: a mock store
         // has no import store, and its codec has no keyspace.
-        let keyspace = crate::import_store().map(|store| store.keyspace()).unwrap_or_default();
+        let keyspace = crate::task_import_store(runtime).map(|store| store.keyspace()).unwrap_or_default();
         return TableImporter::new_for_test(controller, &task_id.to_string(), keyspace).map_err(plain);
     }
-    let store = crate::import_store()?;
+    let store = crate::task_import_store(runtime)?;
     let client = store.import_client().map_err(plain)?;
     TableImporter::new(controller, &task_id.to_string(), client, store.keyspace()).map_err(plain)
 }
@@ -961,6 +972,8 @@ pub(crate) fn new_table_importer(ctx: &Context, task_id: i64, meta: &TaskMeta) -
 struct PostProcessStepExecutor {
     info: FrameworkInfoSlot,
     meta: TaskMeta,
+    /// The task's runtime, whose store Go keeps as `store`.
+    runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
     task_table: Arc<dyn tidb_dxf_taskexecutor::TaskTable>,
 }
 
@@ -1026,7 +1039,7 @@ impl PostProcessStepExecutor {
     fn post_process(&self, ctx: &Context, meta: &PostProcessStepMeta) -> Result<(), Error> {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforePostProcess", &mut self.meta.job_id.clone());
         let plan = &self.meta.plan;
-        let store = crate::import_store()?;
+        let store = crate::task_import_store(self.runtime.as_ref())?;
         let max_ids = meta
             .max_ids
             .clone()

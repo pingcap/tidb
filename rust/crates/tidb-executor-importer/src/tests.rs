@@ -509,3 +509,53 @@ fn test_supported_suffix_for_server_disk() {
         }
     }
 }
+
+/// A hex or bit literal option is the string of its bytes, as in Go, where
+/// both are `TypeVarString` constants.
+#[test]
+fn a_hex_or_bit_option_is_the_string_of_its_bytes() {
+    let sql = "import into t from '/file.csv' with fields_terminated_by=0x7c, fields_enclosed_by=x'27', lines_terminated_by=0b1010";
+    let plan = Plan::new_import_plan(&import(sql), 8, "").unwrap();
+    assert_eq!(plan.fields_terminated_by, "|");
+    assert_eq!(plan.fields_enclosed_by, "'");
+    assert_eq!(plan.lines_terminated_by, "\n");
+}
+
+/// Go `newLoadDataParser` reads Parquet's UTC times in `Plan.Location`.
+#[test]
+fn parquet_times_are_read_in_the_plans_location() {
+    use base64::Engine as _;
+    use tidb_objstore::storeapi::Storage;
+    let ctx = tidb_gocontext::Context::background();
+    let mut zones_differ = false;
+    for line in include_str!("../../tidb-dumpformat-parquetfile/testdata/parquet_go.jsonl").lines() {
+        let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+        if rec["case"] != "timestamps" {
+            continue;
+        }
+        let data = base64::engine::general_purpose::STANDARD.decode(rec["file"].as_str().unwrap()).unwrap();
+        let store = std::sync::Arc::new(tidb_objstore::MemStorage::new());
+        store.write_file(&ctx, "f.parquet", &data).unwrap();
+        let store: std::sync::Arc<dyn Storage> = store;
+        let meta = tidb_lightning_mydump::SourceFileMeta {
+            path: "f.parquet".to_owned(),
+            file_size: data.len() as i64,
+            ..Default::default()
+        };
+        let first_row = |location: &str| {
+            let plan = Plan { format: "parquet".to_owned(), location_id: location.to_owned(), ..Plan::default() };
+            let mut parser = new_load_data_parser(&ctx, &plan, &Default::default(), &store, &meta).unwrap();
+            parser.read_row().unwrap();
+            let tidb_datatype::Datum::Time(time) = &parser.last_row().row[0] else { panic!("a timestamp column") };
+            time.to_string()
+        };
+        // The capture's first cell, "13:<time>/tp=7/fsp=6".
+        let want = |rec: &serde_json::Value| {
+            let cell = rec["rows"][0][0].as_str().unwrap();
+            cell["13:".len()..cell.find('/').unwrap()].to_owned()
+        };
+        assert_eq!(first_row(rec["loc"].as_str().unwrap()), want(&rec), "{}", rec["loc"]);
+        zones_differ |= first_row("UTC") != first_row("Asia/Shanghai");
+    }
+    assert!(zones_differ);
+}

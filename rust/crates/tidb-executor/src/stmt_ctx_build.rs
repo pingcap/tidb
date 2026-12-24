@@ -1082,11 +1082,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `tidb_cdc_write_source`, which Go copies into each DDL job
     /// (`job.CDCWriteSource`): a DDL replicated by TiCDC skips BDR admission.
     fn ddl_cdc_write_source(&self) -> u64 {
-        self.session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0)
+        self.session_vars().cdc_write_source()
     }
 
     /// The statement context for a statement (`is_dml` for DML).
@@ -1109,6 +1105,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt: &tidb_ast::Stmt,
         is_dml: bool,
     ) -> crate::StmtContext {
+        if matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::RefreshMaterializedViewImplement(_))) {
+            return self.reset_refresh_implement_stmt_ctx();
+        }
         // Go `ResetContextOfStmt`: `EXPLAIN FOR CONNECTION` shows the last
         // statement's runtime stats, so it does not reuse their collection.
         let reuse_runtime_stats =
@@ -1721,6 +1720,17 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         ignore_err: bool,
     ) -> crate::StmtContext {
         self.statement_context_of(is_dml, ignore_err, !is_dml, true)
+    }
+
+    /// Go `ResetContextOfStmt`'s arm of the internal
+    /// `RefreshMaterializedViewImplementStmt`: FAST and COMPLETE DELTA APPLY
+    /// evaluate a source query and write its results directly, so they take
+    /// INSERT ... SELECT semantics, pushdown flags included.
+    fn reset_refresh_implement_stmt_ctx(&self) -> crate::StmtContext {
+        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.extra.enable_strict_not_null_check);
+        self.statement_context_ignoring(true, false)
+            .with_statement_class(tidb_sessionctx::StatementClass::Insert)
+            .with_single_insert_bad_null_policy(false, enable_strict_not_null_check)
     }
 
     /// Go `ResetContextOfStmt`'s `*ast.InsertStmt` arm: `IgnoreErr` is the

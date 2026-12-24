@@ -119,17 +119,6 @@ pub(crate) fn as_dyn<'a>(err: &'a (dyn StdError + Send + Sync + 'static)) -> &'a
     err
 }
 
-/// Go `util.WaitGroupWrapper.RunWithLog`'s body: a panic is logged, not
-/// propagated.
-pub(crate) fn run_with_log(f: impl FnOnce()) {
-    if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        tidb_logutil::bg_logger().error(
-            "panic in the recoverable goroutine",
-            &[str_field("r", tidb_goruntime::recovered::sprint(panic.as_ref()))],
-        );
-    }
-}
-
 /// Go's `defer cancel()`.
 struct CancelOnDrop<'a>(&'a CancelFunc);
 
@@ -707,12 +696,12 @@ impl BaseTaskExecutor {
             // Go's `defer checkCancel(); wg.Wait()`: the helpers end with the run,
             // also when it panics.
             let _check_cancel = CancelOnDrop(&check_cancel);
-            scope.spawn(|| run_with_log(|| self.check_balance_subtask(&check_ctx, Some(&subtask_cancel))));
+            scope.spawn(|| tidb_logutil::run_with_log(|| self.check_balance_subtask(&check_ctx, Some(&subtask_cancel))));
             if self.has_realtime_summary(step_exec.as_ref()) {
                 step_exec.reset_summary();
-                scope.spawn(|| run_with_log(|| self.update_subtask_summary_loop(&check_ctx, &subtask_ctx, step_exec.as_ref())));
+                scope.spawn(|| tidb_logutil::run_with_log(|| self.update_subtask_summary_loop(&check_ctx, &subtask_ctx, step_exec.as_ref())));
             }
-            scope.spawn(|| run_with_log(|| self.detect_and_handle_param_modify_loop(&check_ctx)));
+            scope.spawn(|| tidb_logutil::run_with_log(|| self.detect_and_handle_param_modify_loop(&check_ctx)));
             step_exec.run_subtask(&subtask_ctx, &mut subtask).err().map(Error::from)
         });
         tidb_failpoint::inject_call_ref::<AfterRunSubtask>("github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterRunSubtask", |f| {

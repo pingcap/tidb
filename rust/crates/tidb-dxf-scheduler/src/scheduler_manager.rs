@@ -490,8 +490,11 @@ impl Manager {
             .name(format!("dxf-scheduler-task-{task_id}"));
         // Joined by the manager's goroutine: the handle is goroutine-aware.
         let handle = tidb_goruntime::proc::spawn_thread(thread, move || {
-                scheduler.schedule_task();
-                let _ = manager.finish_ch.0.try_send(());
+                // Go's deferred cleanup runs after a panic too.
+                tidb_logutil::run_with_log(|| {
+                    scheduler.schedule_task();
+                    let _ = manager.finish_ch.0.try_send(());
+                });
                 scheduler.close();
                 release_fn();
                 manager.del_scheduler(task_id);

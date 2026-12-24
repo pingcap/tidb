@@ -628,6 +628,13 @@ impl<S: PdClient> TikvTxn<S> {
     pub(crate) fn client_read_error(error: tikv_client::Error) -> tidb_kv::Error {
         Self::transaction_error(crate::TikvTransactionError::Client(error))
     }
+    /// The error of a snapshot Get or BatchGet: Go `extractKeyErr`, which
+    /// names the write conflict an `RCCheckTS` read meets.
+    pub(crate) fn client_key_error(error: tikv_client::Error) -> tidb_kv::Error {
+        crate::txn_error::extract_key_err(crate::driver::tikv_transaction::go_error(
+            crate::TikvTransactionError::Client(error),
+        ))
+    }
     /// Replace the statement's snapshot settings without changing transaction state.
     pub fn set_snapshot_read_options(&mut self, options: &tidb_kv::SnapshotReadOptions) {
         if self.snapshot_read_options.as_ref() == Some(options) {
@@ -751,6 +758,14 @@ impl<S: PdClient> TikvTxn<S> {
         self.ts_snapshot = Some(snapshot.clone());
         Ok(snapshot)
     }
+    /// Go `txn.SetOption(kv.SnapshotTS, ts)`, which a READ COMMITTED provider
+    /// calls for every statement: `KVSnapshot.SetSnapshotTS` drops the values
+    /// the snapshot has read even when the timestamp stays, so a statement
+    /// that keeps it (`RCCheckTS`) still asks the store for newer versions.
+    pub fn reset_statement_reads(&mut self) {
+        self.ts_snapshot = None;
+        self.snapshot.reset_reads();
+    }
     /// Reads through the native union store at the transaction start timestamp.
     pub fn snapshot_get(
         &self,
@@ -823,6 +838,11 @@ impl<S: PdClient> TikvTxn<S> {
             transaction,
             Arc::clone(self.store.runtime()),
         ))
+    }
+
+    /// Go `txn.SetOption(kv.TxnSource, source)` (`KVTxn.SetTxnSource`).
+    pub fn set_txn_source(&mut self, source: u64) {
+        self.kv_txn.inner_mut().set_transaction_source(source);
     }
 
     /// Go `txn.SetOption(kv.CommitTSUpperBoundCheck, check)`.

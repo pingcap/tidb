@@ -241,7 +241,7 @@ pub fn run_mview_complete_delta_apply(
     let physical = root_plan.select_plan.as_deref_mut().expect("the diff source");
 
     // Go `buildMViewCompleteDeltaApply`'s checks over the target.
-    let (public_len, writable_len, target_types) = match catalog.get_in(&plan.database, &plan.name) {
+    let (public_len, writable_len, target_types, caster) = match catalog.get_in(&plan.database, &plan.name) {
         Some(TableEntry::Kv(kv)) => {
             let meta = kv.meta();
             let meta = meta.read();
@@ -252,7 +252,7 @@ pub fn run_mview_complete_delta_apply(
                 )));
             }
             let types: Vec<_> = meta.columns.iter_deref().map(|column| column.read().field_type.clone()).collect();
-            (meta.columns.len(), kv.writable_columns().len(), types)
+            (meta.columns.len(), kv.writable_columns().len(), types, super::mview_cast::MViewRowCaster::new(ctx, super::mview_cast::target_columns(kv)))
         }
         _ => {
             return Err(plain(format!(
@@ -347,9 +347,10 @@ pub fn run_mview_complete_delta_apply(
                 match op {
                     DIFF_OP_INSERT => {
                         stats.insert_rows += 1;
-                        let new = image(&diff.recomputed_row_offsets);
+                        let mut new = image(&diff.recomputed_row_offsets);
+                        caster.cast_insert(&mut new)?;
                         // Go `AddRecord` without a reservation hint.
-                    let reserve_auto_id = 0;
+                        let reserve_auto_id = 0;
                         kv.with_statement_store(ctx, |table, store| {
                             table.insert_row_with_row_id_checked(store, &new, None, reserve_auto_id, ctx, true)
                         })
@@ -375,16 +376,18 @@ pub fn run_mview_complete_delta_apply(
                     DIFF_OP_UPDATE => {
                         let old = image(&diff.current_row_offsets);
                         let recomputed = image(&diff.recomputed_row_offsets);
-                        let touched: Vec<usize> =
-                            compare.iter().copied().filter(|&offset| values_differ(&old[offset], &recomputed[offset])).collect();
-                        if touched.is_empty() {
+                        let mut touched = vec![false; old.len()];
+                        let mut new = old.clone();
+                        for &offset in &compare {
+                            if values_differ(&old[offset], &recomputed[offset]) {
+                                touched[offset] = true;
+                                new[offset] = recomputed[offset].clone();
+                            }
+                        }
+                        if !caster.cast_update(&old, &mut new, &mut touched)? {
                             continue;
                         }
                         stats.update_rows += 1;
-                        let mut new = old.clone();
-                        for &offset in &touched {
-                            new[offset] = recomputed[offset].clone();
-                        }
                         let handle = handle(kv)?;
                         kv.with_statement_store(ctx, |table, store| {
                             table.update_row_with_old_context(store, &handle, Some(&old), &new, ctx)
@@ -393,7 +396,7 @@ pub fn run_mview_complete_delta_apply(
                         if let Some(mlog) = &mlog {
                             let store = crate::statement_store(ctx);
                             mlog.borrow_mut()
-                                .update_record(&*store, &old, &new, &|offset| touched.contains(&offset), true, ctx)
+                                .update_record(&*store, &old, &new, &|offset| touched[offset], true, ctx)
                                 .map_err(super::dml::kv_write_error)?;
                         }
                     }

@@ -8,21 +8,91 @@ use tikv_client::PdClient as _;
 
 use tidb_domain_core::domain::Domain;
 use tidb_lightning_backend_kv::AllocatorType;
+use tidb_domain_core::node_config::NodeConfig;
 use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_pd_client::EtcdClient;
+use tidb_store_driver_txn::transaction::TikvStorage;
+use tidb_table::table_from_meta::TableAutoIds;
 
-/// [`tidb_dxf_importinto::ImportStore`] over the node's TiKV store.
+/// [`tidb_dxf_importinto::ImportStore`] over a TiKV store: this node's, or
+/// that of a task's keyspace on a next-gen service node.
 pub(crate) struct TikvImportStore {
-    store: TikvStore,
+    storage: TikvStorage,
+    /// This instance.
     domain: Arc<Domain>,
+    config: Arc<NodeConfig>,
+    /// The store is not this node's: its etcd namespace and allocators are
+    /// its keyspace's, not the domain's.
+    other_keyspace: bool,
 }
 
 impl TikvImportStore {
-    pub(crate) fn new(store: TikvStore, domain: Arc<Domain>) -> Self {
-        Self { store, domain }
+    pub(crate) fn new(storage: TikvStorage, domain: Arc<Domain>, config: Arc<NodeConfig>) -> Self {
+        Self { storage, domain, config, other_keyspace: false }
+    }
+
+    fn store(&self) -> &TikvStore {
+        self.storage.store()
+    }
+
+    /// Go `store.NewEtcdCli(store)`: a client under the store's keyspace
+    /// namespace.
+    fn etcd_client(&self) -> Result<Arc<EtcdClient>, String> {
+        if !self.other_keyspace {
+            return self.domain.etcd_client().ok_or_else(|| "this instance has no etcd client".to_owned());
+        }
+        let mut client = EtcdClient::connect_with_security(
+            self.config.pd_endpoints.clone(),
+            std::time::Duration::from_secs(5),
+            Arc::new(self.config.cluster_security.clone()),
+        )
+        .map_err(|e| e.to_string())?;
+        client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(self.store()));
+        Ok(Arc::new(client))
+    }
+
+    /// Go `autoIDRequirement`: the store's allocators, and the AutoID service
+    /// its etcd names.
+    fn auto_ids(&self) -> Result<Arc<dyn TableAutoIds>, String> {
+        if !self.other_keyspace {
+            return Ok(Arc::clone(&self.domain.auto_ids));
+        }
+        let service = tidb_autoid::auto_id_client::AutoIdClient::for_keyspace(
+            Arc::new(tidb_autoid::auto_id_client::EtcdAutoIdLeader(self.etcd_client()?)),
+            self.config.cluster_security.clone(),
+            self.store().store().keyspace().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Arc::new(
+            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
+                self.storage.clone(),
+                crate::cluster_stack::TRANSACTION_RPC_TIMEOUT,
+            )
+            .with_service(Arc::new(service)),
+        ))
     }
 }
 
 impl tidb_dxf_importinto::ImportStore for TikvImportStore {
+    fn for_storage(
+        &self,
+        storage: &dyn tidb_kv::kv_storage::Storage,
+    ) -> Result<Option<Arc<dyn tidb_dxf_importinto::ImportStore>>, String> {
+        let storage = storage
+            .as_any()
+            .and_then(|storage| storage.downcast_ref::<TikvStorage>())
+            .ok_or_else(|| "IMPORT INTO needs a TiKV store".to_owned())?;
+        if storage.store().get_keyspace() == self.store().get_keyspace() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            storage: storage.clone(),
+            domain: Arc::clone(&self.domain),
+            config: Arc::clone(&self.config),
+            other_keyspace: true,
+        })))
+    }
+
     fn import_client(&self) -> Result<Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>, String> {
         let security = tidb_config::config_tree::config::get_global_config().security.clone();
         let security = tidb_pd_client::ClusterSecurity::new(
@@ -31,13 +101,13 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
             security.cluster_ssl_key,
             security.cluster_verify_cn,
         );
-        Ok(Arc::new(tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(self.store.clone(), security)))
+        Ok(Arc::new(tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(self.store().clone(), security)))
     }
 
     /// Go `codecV2.GetKeyspace`: `'x'` and the 3-byte keyspace ID; empty
     /// under API V1.
     fn keyspace(&self) -> Vec<u8> {
-        match self.store.store().keyspace() {
+        match self.store().store().keyspace() {
             tikv_client::request::Keyspace::Enable { keyspace_id: id } => {
                 vec![b'x', (id >> 16) as u8, (id >> 8) as u8, id as u8]
             }
@@ -52,7 +122,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         tp: AllocatorType,
         base: i64,
     ) -> Result<(), String> {
-        let auto_ids = &self.domain.auto_ids;
+        let auto_ids = self.auto_ids()?;
         let allocator = match tp {
             AllocatorType::RowId => auto_ids.row_allocator_for(db_id, table),
             AllocatorType::AutoIncrement => auto_ids.allocator_for(db_id, table),
@@ -63,8 +133,8 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn etcd(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
-        self.domain
-            .etcd_client()
+        self.etcd_client()
+            .ok()
             .map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>)
     }
 
@@ -74,7 +144,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn cluster_id(&self) -> Option<u64> {
-        Some(self.store.cluster_id())
+        Some(self.store().cluster_id())
     }
 
     fn table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
@@ -93,8 +163,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         if let Some(partition) = &table.partition {
             ids = partition.read().definitions.snapshot().iter().map(|d| d.id).collect();
         }
-        let storage = self.domain.transactions.kv_storage();
-        let mut snapshot = storage.begin_read_only().map_err(|e| e.to_string())?;
+        let mut snapshot = tidb_kv::kv_storage::Storage::begin_read_only(&self.storage).map_err(|e| e.to_string())?;
         let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(60)).0;
         for id in ids {
             let start = tidb_tablecodec::table_key::gen_table_record_prefix(id);
@@ -110,8 +179,8 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     /// the `coprocessor` config of the first non-TiFlash, non-tombstone
     /// store with a status address that answers `GET /config`.
     fn region_split_size_keys(&self) -> Result<(i64, i64), String> {
-        let pd = self.store.store().pd_client();
-        let stores = self.store.block_on(async move { pd.get_all_stores().await }).map_err(|e| e.to_string())?;
+        let pd = self.store().store().pd_client();
+        let stores = self.store().block_on(async move { pd.get_all_stores().await }).map_err(|e| e.to_string())?;
         let security = &tidb_config::config_tree::config::get_global_config().security;
         let tls = !security.cluster_ssl_ca.is_empty();
         for store in stores {
@@ -137,12 +206,12 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
-        Some(self.domain.transactions.kv_storage())
+        Some(Arc::new(self.storage.clone()))
     }
 
     fn max_node_count_by_stores(&self) -> usize {
-        let pd = self.store.store().pd_client();
-        match self.store.block_on(async move { pd.get_all_stores().await }) {
+        let pd = self.store().store().pd_client();
+        match self.store().block_on(async move { pd.get_all_stores().await }) {
             Ok(stores) => (stores.len() / 3).max(3),
             Err(error) => {
                 tidb_logutil::bg_logger().warn(

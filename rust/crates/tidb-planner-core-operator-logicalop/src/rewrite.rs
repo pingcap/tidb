@@ -168,6 +168,14 @@ pub fn get_proj(
     if matches!(child, LogicalPlan::Projection(_)) {
         return Ok(());
     }
+    wrap_with_projection(ctx, child)
+}
+
+/// The pass-through projection of [`get_proj`], over whatever `child` is.
+pub fn wrap_with_projection(
+    ctx: &RuleContext<'_>,
+    child: &mut LogicalPlan,
+) -> Result<(), PlanError> {
     let schema = child
         .schema_shared()
         .cloned()

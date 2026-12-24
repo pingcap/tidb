@@ -7,6 +7,7 @@ use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{Datum, SessionTimeZone};
+use tidb_exprctx::BlockEncryptionMode;
 use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};
 use tidb_lightning_backend_encode::SessionOptions;
 use tidb_lightning_verification::KvPair;
@@ -115,8 +116,8 @@ pub struct Session {
 /// Go `NewSession`'s system-variable handling: a variable Go cannot set
 /// at session scope (unknown, read-only, global-only, malformed) is skipped,
 /// as Go logs and skips it. Of what the contexts then load, the encoder
-/// reads the location, the row format, `div_precision_increment` and
-/// `default_week_format`; the row checksum follows the global
+/// reads the location, the row format, `div_precision_increment`,
+/// `default_week_format`, `block_encryption_mode` and `max_allowed_packet`; the row checksum follows the global
 /// `tidb_enable_row_level_checksum` (`NewSessionVars`) and needs row format
 /// v2 (`IsRowLevelChecksumEnabled`).
 fn session_vars(options: &SessionOptions) -> ImportSessionVars {
@@ -125,6 +126,8 @@ fn session_vars(options: &SessionOptions) -> ImportSessionVars {
     let mut row_format_v2 = false;
     let mut div_precision_increment = 4;
     let mut default_week_format = 0;
+    let mut block_encryption_mode = BlockEncryptionMode::default();
+    let mut max_allowed_packet = 64 << 20;
     for (name, value) in &options.sys_vars {
         match name.as_str() {
             "time_zone" => {
@@ -150,6 +153,17 @@ fn session_vars(options: &SessionOptions) -> ImportSessionVars {
                     default_week_format = i64::try_from(v.min(7)).unwrap_or(7);
                 }
             }
+            "block_encryption_mode" => {
+                if let Some(mode) = BlockEncryptionMode::parse(value) {
+                    block_encryption_mode = mode;
+                }
+            }
+            // TypeUnsigned 1024..=1 GiB, clamped, in whole KiB.
+            "max_allowed_packet" => {
+                if let Ok(v) = value.trim().parse::<u64>() {
+                    max_allowed_packet = v.clamp(1024, 1 << 30) / 1024 * 1024;
+                }
+            }
             _ => {}
         }
     }
@@ -162,6 +176,8 @@ fn session_vars(options: &SessionOptions) -> ImportSessionVars {
         },
         div_precision_increment,
         default_week_format,
+        block_encryption_mode,
+        max_allowed_packet,
     }
 }
 
@@ -206,5 +222,30 @@ impl Session {
     /// Go `Session.UnsetUserVar`.
     pub fn unset_user_var(&self, name: &str) {
         self.ctx.unset_user_var(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_exprctx::Columns;
+
+    /// Go's session loads `ImportantSysVars` into the contexts the encoder
+    /// evaluates generated columns and SET expressions with.
+    #[test]
+    fn an_encoder_session_takes_the_submitting_sessions_expression_variables() {
+        let context = |vars: &[(&str, &str)]| {
+            let options = SessionOptions {
+                sys_vars: vars.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect(),
+                ..SessionOptions::default()
+            };
+            StaticMutateContext::for_import_into(0, &session_vars(&options), 0)
+        };
+        let default = context(&[]);
+        assert_eq!(default.block_encryption_mode(), BlockEncryptionMode::default());
+        assert_eq!(default.max_allowed_packet(), 64 << 20);
+        let set = context(&[("block_encryption_mode", "aes-256-cbc"), ("max_allowed_packet", "2050")]);
+        assert_eq!(Some(set.block_encryption_mode()), BlockEncryptionMode::parse("aes-256-cbc"));
+        assert_eq!(set.max_allowed_packet(), 2048);
     }
 }

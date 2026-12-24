@@ -700,12 +700,14 @@ fn build_fast_point_physical_plan(
     }
 
     let mut table_dual = false;
+    let mut latest_indexes = LatestPublicIndexes::of_statement(ctx, table.table_id(), dml_source || select.lock.is_some());
     let Some(point) = try_point_get(
         &PointPlanStmt::of_select(select),
         table,
         columns,
         &scope.zone,
         Some(ctx),
+        &mut latest_indexes,
         &mut table_dual,
     )?
     else {
@@ -718,6 +720,7 @@ fn build_fast_point_physical_plan(
                 database,
                 visible,
                 table_ref,
+                &mut latest_indexes,
             )
         {
             // Go `tryPointGetPlan`'s `isTableDual` arm: the predicate can
@@ -838,6 +841,7 @@ fn overflow_plans_table_dual(
     database: &str,
     visible: &str,
     table_ref: &tidb_ast::TableRef,
+    latest_indexes: &mut LatestPublicIndexes<'_>,
 ) -> bool {
     let index_available = |index_name: Option<&str>| {
         crate::access_path::index_is_available_by_hints(
@@ -866,7 +870,44 @@ fn overflow_plans_table_dual(
     (!table.common_handle_offsets().is_empty() && index_available(None))
         || table
             .point_get_indexes()
-            .any(|index| index.read().unique && index_available(Some(index.read().name.original())))
+            .any(|index| {
+                index.read().unique
+                    && index_available(Some(index.read().name.original()))
+                    && latest_indexes.admits(index.read().id)
+            })
+}
+
+/// The indexes `checkTblIndexForPointPlan` may use: a locking read, and any
+/// read at READ COMMITTED, sees rows the transaction's own schema may not
+/// describe, so its index must still be public in the latest schema.
+pub struct LatestPublicIndexes<'a> {
+    /// The statement to ask for the latest schema, while the check applies
+    /// and no index was asked about yet.
+    unread: Option<&'a tidb_sessionctx::StmtContext>,
+    table_id: i64,
+    /// `None`: every index of the statement's schema may be used.
+    latest: Option<std::collections::BTreeMap<i64, tidb_model::GoShared<tidb_model::IndexInfo>>>,
+}
+
+impl<'a> LatestPublicIndexes<'a> {
+    /// Go's `check`: a for-update read or READ COMMITTED, on a connection.
+    fn of_statement(ctx: &'a tidb_sessionctx::StmtContext, table_id: i64, for_update_read: bool) -> Self {
+        let check = (for_update_read || !ctx.index_lookup_push_down_session().repeatable_read)
+            && tidb_exprctx::Columns::connection_id(ctx).is_some_and(|id| id > 0);
+        Self { unread: check.then_some(ctx), table_id, latest: None }
+    }
+
+    fn admits(&mut self, index_id: i64) -> bool {
+        if let Some(ctx) = self.unread.take() {
+            let schema = crate::stmt_ctx::PlannerStmtCtx::latest_index_schema(ctx);
+            // Go gives the point plan up when it has no domain to ask.
+            self.latest = tidb_planner_util_domainmisc::get_latest_index_info(schema.as_deref(), self.table_id, 0)
+                .map_or_else(|_| Some(Default::default()), |(indexes, _)| indexes);
+        }
+        self.latest
+            .as_ref()
+            .is_none_or(|latest| latest.get(&index_id).is_some_and(|index| index.read().is_public()))
+    }
 }
 
 fn fast_dml_point_output(table: &TableCommon) -> FastPointOutput {
@@ -1805,6 +1846,7 @@ pub fn try_point_get(
     columns: &[(String, FieldType)],
     zone: &tidb_datatype::SessionTimeZone,
     statement: Option<&dyn tidb_exprctx::Columns>,
+    latest_indexes: &mut LatestPublicIndexes<'_>,
     table_dual: &mut bool,
 ) -> Result<Option<PointGetPin>, DriverError> {
     // Go `tryPointGetPlan` refuses HAVING and ORDER BY only: a GROUP BY over
@@ -2063,7 +2105,7 @@ pub fn try_point_get(
             markers.push(pair.marker);
             types.push(field_type.clone());
         }
-        if values.len() != index.column_offsets.len() {
+        if values.len() != index.column_offsets.len() || !latest_indexes.admits(index.read().id) {
             continue;
         }
         return Ok(Some(PointGetPin {

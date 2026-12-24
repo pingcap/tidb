@@ -168,6 +168,16 @@ fn exec_ddl() {
         &stmts[stmts.len() - 2..],
         ["use `d`;", "alter table t add index i(a)"]
     );
+
+    // So does a database job, whose statement may omit the name.
+    for (type_, query) in [
+        (ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE, "alter database character set latin1"),
+        (ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, "alter database read only 1"),
+    ] {
+        db.exec_ddl(&ctx, &job(type_, "a", query, HistoryInfo::default())).unwrap();
+        let stmts = c.state().stmts.clone();
+        assert_eq!(&stmts[stmts.len() - 2..], ["use `a`;", query]);
+    }
 }
 
 /// Go `TestCreateDoesNotMutateInputMetadata`: the create clears placement

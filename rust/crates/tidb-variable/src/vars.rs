@@ -908,6 +908,8 @@ pub struct SessionVars {
     pub(crate) retry_limit: i64,
     /// Go `SessionVars.BatchInsert`, maintained by `tidb_batch_insert`'s `SetSession`.
     pub(crate) batch_insert: bool,
+    /// Go `SessionVars.CDCWriteSource`, maintained by `tidb_cdc_write_source`'s `SetSession`.
+    pub(crate) cdc_write_source: u64,
     /// Go `SessionVars.lowResolutionTSO`, maintained by `tidb_low_resolution_tso`'s `SetSession`.
     pub(crate) low_resolution_tso: bool,
     /// Go `SessionVars.ReadConsistency == ReadConsistencyWeak`, maintained by `tidb_read_consistency`'s `SetSession`.
@@ -1282,6 +1284,7 @@ impl Default for SessionVars {
             txn_mode: crate::vars_typed::registry_txn_mode(),
             retry_limit: crate::vars_typed::registry_retry_limit(),
             batch_insert: crate::vars_typed::registry_batch_insert(),
+            cdc_write_source: 0,
             low_resolution_tso: crate::vars_typed::registry_low_resolution_tso(),
             read_consistency_weak: crate::vars_typed::registry_read_consistency_weak(),
             plan_cache_strategy_hint_only: crate::vars_typed::registry_plan_cache_strategy_hint_only(),
@@ -1965,6 +1968,13 @@ impl SessionVars {
     #[must_use]
     pub const fn batch_insert(&self) -> bool {
         self.batch_insert
+    }
+
+    /// Go `SessionVars.CDCWriteSource`, set by `tidb_cdc_write_source`:
+    /// the TiCDC instance this session writes for, 0 for none.
+    #[must_use]
+    pub const fn cdc_write_source(&self) -> u64 {
+        self.cdc_write_source
     }
 
     /// Go `SessionVars.EnableLazyCursorFetch`, set by

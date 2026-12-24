@@ -269,17 +269,19 @@ pub(super) fn reorg_transaction_at<S, T>(
 where
     S: StoreClient,
 {
-    run_in_new_txn(opener, source, start_ts, true, work)
+    run_in_new_txn(opener, source, start_ts, 0, true, work)
 }
 
 /// Go `kv.RunInNewTxn(ctx, store, retryable, f)`: a commit write conflict
 /// retries the whole transaction only when `retryable`; otherwise it is
 /// the caller's (`ClusterDdlError::ConcurrentSchemaChange`, Go
-/// `kv.IsTxnRetryableError`).
+/// `kv.IsTxnRetryableError`). `txn_source` is the transaction's
+/// `kv.TxnSource`.
 fn run_in_new_txn<S, T>(
     opener: &Arc<TikvStorage<S>>,
     source: &tidb_kv::RequestSource,
     start_ts: Option<u64>,
+    txn_source: u64,
     retryable: bool,
     mut work: impl FnMut(
         &mut SnapshotMetaSnapshot,
@@ -301,10 +303,11 @@ where
         // session's, bounds a backfill transaction's entries.
         let options_entry_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
         options.entry_size_limit = options_entry_limit;
-        let transaction = match start_ts {
+        let mut transaction = match start_ts {
             Some(start_ts) => SessionTransaction::begin_at(Arc::clone(opener), start_ts, options)?,
             None => SessionTransaction::begin(Arc::clone(opener), options)?,
         };
+        transaction.set_txn_source(txn_source);
         let start_ts = transaction.start_ts();
         // The batch writes into the transaction's MemDB, which took Go
         // `updateTxnEntrySizeLimitIfNeeded`'s limit from the options above.
@@ -1150,7 +1153,14 @@ where
         panic!("panic test");
     }
     let source = crate::job_ctx::backfill_request_source(reorg.job_id);
-    let step = run_in_new_txn(opener, &source, None, merge_index.is_none(), |_, snapshot, buffer, _| {
+    // Go `updateColumnWorker.BackfillData`: TiCDC does not want a column
+    // change's rewritten rows.
+    let mut txn_source = 0;
+    if reorg.column.is_some() {
+        tidb_kv::set_lossy_ddl_reorg_source(&mut txn_source, tidb_kv::LOSSY_DDL_COLUMN_REORG_SOURCE)
+            .expect("the column reorg source is in range");
+    }
+    let step = run_in_new_txn(opener, &source, None, txn_source, merge_index.is_none(), |_, snapshot, buffer, _| {
         if !reorg_runnable(step_cancelled, check_owner)? {
             return Ok((BatchStep::Interrupted, Vec::new()));
         }

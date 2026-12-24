@@ -72,7 +72,7 @@ enum OptionValue {
     Int(i64),
     /// An integer-typed `TRUE` / `FALSE` (`IsBooleanFlag`).
     Bool,
-    /// Any other constant type (decimal, double, bit).
+    /// Any other constant type (decimal, double).
     Other,
 }
 
@@ -94,13 +94,22 @@ fn unsupported_option(name: &str, reason: &str) -> DriverError {
     )
 }
 
+fn bytes_text(bytes: &[u8]) -> OptionValue {
+    // The plan is stored as JSON, which has no bytes outside UTF-8.
+    OptionValue::Text(String::from_utf8_lossy(bytes).into_owned())
+}
+
 fn classify(value: &Expr) -> OptionValue {
     match value {
         Expr::Null => OptionValue::Null,
         Expr::Bool(_) => OptionValue::Bool,
         Expr::String(text) => OptionValue::Text(text.clone()),
         Expr::CharsetString { value, .. } => OptionValue::Text(value.clone()),
-        Expr::Hex(digits) => OptionValue::Text(digits.to_string()),
+        // A hex or bit literal is the string of its bytes, `TypeVarString` too.
+        Expr::Hex(digits) => tidb_datatype::parse_hex_str(&format!("0x{digits}"))
+            .map_or(OptionValue::Other, |literal| bytes_text(literal.as_bytes())),
+        Expr::Bit(value) => bytes_text(value.as_bytes()),
+        Expr::CharsetBinary { value, .. } => classify(value),
         Expr::Int(text) => text.parse::<i64>().map_or(OptionValue::Other, OptionValue::Int),
         Expr::Unary(UnaryOp::Plus, inner) => match classify(inner) {
             OptionValue::Int(value) => OptionValue::Int(value),

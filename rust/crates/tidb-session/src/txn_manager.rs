@@ -1068,8 +1068,11 @@ impl TxnManager {
             // flushed its mutations into the stores, so it takes no option;
             // the invariants its designed use keeps are checked instead.
             Self::check_pipelined_before_commit(session, renew.is_some())?;
-        } else if let Some(renew) = &renew {
-            transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
+        } else {
+            transaction.set_txn_source(Self::txn_source(session)?);
+            if let Some(renew) = &renew {
+                transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
+            }
         }
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
@@ -1100,6 +1103,16 @@ impl TxnManager {
         outcome
     }
 
+    /// Go `SetOptionsBeforeCommit`'s `kv.TxnSource`: a session TiCDC writes
+    /// through marks its transactions, which TiCDC then does not replicate
+    /// back.
+    fn txn_source(session: &Session) -> Result<u64, SqlQueryError> {
+        let mut source = 0;
+        tidb_kv::set_cdc_write_source(&mut source, session.vars().cdc_write_source())
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+        Ok(source)
+    }
+
     /// Go `SetOptionsBeforeCommit`'s checks of a pipelined transaction.
     #[inline(never)] // seldom run: kept out of its hot caller
     fn check_pipelined_before_commit(session: &Session, commit_ts_checker: bool) -> Result<(), SqlQueryError> {
@@ -1111,13 +1124,7 @@ impl TxnManager {
         if !session.txn_temporary_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
             return Err(SqlQueryError::unknown("pipelined dml with temporary tables is not allowed"));
         }
-        let cdc_write_source = session
-            .vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        if cdc_write_source != 0 {
+        if session.vars().cdc_write_source() != 0 {
             return Err(SqlQueryError::unknown("pipelined dml with CDC source is not allowed"));
         }
         if commit_ts_checker {
@@ -1146,7 +1153,8 @@ impl TxnManager {
     }
 
     /// Takes the written cached tables' write leases and stages the local
-    /// temporary tables' rows into the session data.
+    /// temporary tables' rows into the session data. The last value is the
+    /// transaction's `kv.TxnSource`.
     #[allow(clippy::type_complexity)]
     fn prepare_commit(
         &self,
@@ -1155,14 +1163,16 @@ impl TxnManager {
         (
             Option<CachedTableRenewLease>,
             Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
+            u64,
         ),
         SqlQueryError,
     > {
+        let txn_source = Self::txn_source(session)?;
         let renew = session.start_cached_table_renew_lease()?;
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
             .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
-        Ok((renew, temporary))
+        Ok((renew, temporary, txn_source))
     }
 
     fn commit_once(
@@ -1185,8 +1195,8 @@ impl TxnManager {
         }
         // What can refuse the commit before it starts runs while the manager
         // still owns the transaction, so a refusal rolls it back whole.
-        let (renew, temporary) = match self.explicit() {
-            None => (None, None),
+        let (renew, temporary, txn_source) = match self.explicit() {
+            None => (None, None, 0),
             Some(_) => match self.prepare_commit(session) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -1213,6 +1223,7 @@ impl TxnManager {
         if let Some(checker) = hooks.schema_lease_checker(&skipped_mdl_table_ids) {
             transaction.set_schema_lease_checker(checker);
         }
+        transaction.set_txn_source(txn_source);
         let write_details = self.buffer_write_details();
         // Go `session.Commit`'s `recordOnTransactionExecution`
         // (`session.go:897`): the transaction's wall-clock duration since

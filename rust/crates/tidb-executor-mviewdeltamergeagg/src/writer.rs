@@ -40,6 +40,17 @@ pub trait TargetTable {
     fn writable_cols(&self) -> Vec<TargetColumn>;
     /// Go `len(Cols())`: the public columns.
     fn public_col_count(&self) -> usize;
+    /// Go `MViewRowCaster.CastInsert`: `row` in the table's column types.
+    ///
+    /// # Errors
+    /// A value does not fit its column in a strict SQL mode.
+    fn cast_insert(&self, row: &mut [Datum]) -> Result<(), ExecError>;
+    /// Go `MViewRowCaster.CastUpdate`: the touched columns of `new_row` in
+    /// the table's column types, and whether the stored row changes.
+    ///
+    /// # Errors
+    /// A value does not fit its column in a strict SQL mode.
+    fn cast_update(&self, old_row: &[Datum], new_row: &mut [Datum], touched: &mut [bool]) -> Result<bool, ExecError>;
     /// Go `AddRecord(tableCtx, txn, row, [table.WithReserveAutoIDHint(hint)],
     /// table.DupKeyCheckLazy)`; `reserve_auto_id_hint == 0` passes no hint.
     ///
@@ -189,6 +200,7 @@ impl ResultWriter for TableResultWriter<'_> {
                 RowOpType::Insert => {
                     stats.insert_rows += 1;
                     self.build_insert_row(result, op.row_idx);
+                    self.table.cast_insert(&mut self.new_row)?;
                     let size_hint = if insert_ordinal % insert_size_hint_step == 0 {
                         insert_size_hint_step.min(insert_remain)
                     } else {
@@ -208,8 +220,12 @@ impl ResultWriter for TableResultWriter<'_> {
                         stats.noop_rows += 1;
                         continue;
                     }
-                    stats.update_rows += 1;
                     self.build_update_rows(result, op.row_idx);
+                    if !self.table.cast_update(&self.old_row, &mut self.new_row, &mut self.touched)? {
+                        stats.noop_rows += 1;
+                        continue;
+                    }
+                    stats.update_rows += 1;
                     let handle = self
                         .handle_cols
                         .build_handle(&zone, result.input.get_row(op.row_idx))
@@ -242,6 +258,12 @@ impl TableResultWriter<'_> {
             }
             fn public_col_count(&self) -> usize {
                 0
+            }
+            fn cast_insert(&self, _: &mut [Datum]) -> Result<(), ExecError> {
+                Ok(())
+            }
+            fn cast_update(&self, _: &[Datum], _: &mut [Datum], _: &mut [bool]) -> Result<bool, ExecError> {
+                Ok(true)
             }
             fn add_record(&mut self, _: &[Datum], _: usize) -> Result<(), ExecError> {
                 Ok(())

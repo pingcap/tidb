@@ -771,6 +771,14 @@ impl crate::writer::TargetTable for MockTargetTable {
         self.0.len()
     }
 
+    fn cast_insert(&self, _: &mut [tidb_datatype::Datum]) -> Result<(), ExecError> {
+        Ok(())
+    }
+
+    fn cast_update(&self, _: &[tidb_datatype::Datum], _: &mut [tidb_datatype::Datum], _: &mut [bool]) -> Result<bool, ExecError> {
+        Ok(true)
+    }
+
     fn add_record(&mut self, _: &[tidb_datatype::Datum], _: usize) -> Result<(), ExecError> {
         Ok(())
     }

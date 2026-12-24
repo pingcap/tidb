@@ -31,6 +31,8 @@ pub(crate) struct CollectConflictsStepExecutor {
     pub(crate) info: FrameworkInfoSlot,
     pub(crate) task_id: i64,
     pub(crate) meta: TaskMeta,
+    /// The task's runtime, whose store Go keeps as `store`.
+    pub(crate) runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
     pub(crate) table_importer: Mutex<Option<Arc<TableImporter>>>,
     pub(crate) summary: Arc<SubtaskSummary>,
 }
@@ -114,7 +116,7 @@ impl CollectConflictsStepExecutor {
         let result = (|| {
             let target_idx = get_kv_group_index_info(ti, kv_group)?;
             let encoders = create_encoders(concurrency, ti)?;
-            let store = kv_store()?;
+            let store = kv_store(self.runtime.as_ref())?;
             let progress = conflict_collector(&self.summary);
             let (ctx, cancel) = Context::with_cancel(ctx);
             let (pair_rx, reader) = tidb_ingestor_globalsort::read_kv_files_async(&ctx, Arc::clone(obj_store), ci.files.clone());
@@ -310,7 +312,7 @@ pub(crate) fn dispatch_mv_index_kv_pairs(
 impl StepExecutor for CollectConflictsStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta).map_err(step_err)?;
+        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref()).map_err(step_err)?;
         *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
         Ok(())
     }

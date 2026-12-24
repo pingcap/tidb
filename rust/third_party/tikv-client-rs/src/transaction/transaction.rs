@@ -3173,97 +3173,89 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let read_lock_context = remote_read_lock_context.clone();
                 let lock_resolver_context = remote_lock_resolver_context.clone();
                 let request_source = remote_request_source.clone();
-                std::thread::spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
+                crate::go::block_on(async move {
+                    let snapshot_version = timestamp.version();
+                    let physical_keys = logical_keys
+                        .iter()
+                        .cloned()
+                        .map(|key| {
+                            Key::from(key).encode_keyspace(remote_keyspace, KeyMode::Txn)
+                        })
+                        .collect::<Vec<_>>();
+                    let stale_read = replica_read_config.stale_read;
+                    let mut request = new_buffer_batch_get_request(
+                        physical_keys.into_iter(),
+                        timestamp.clone(),
+                    );
+                    let resource_group_tag = apply_snapshot_resource_group_tag(
+                        &mut request,
+                        resource_group_tag.as_ref(),
+                        transaction_resource_group_tagger.as_ref(),
+                        resource_group_tagger.as_ref(),
+                        SnapshotRequestType::BufferBatchGet,
+                    );
+                    let plan = plan_with_keyspace_name(
+                        rpc,
+                        remote_keyspace,
+                        keyspace_name.as_deref(),
+                        rpc_interceptor,
+                        resource_group_name.as_deref(),
+                        resource_control,
+                        ru_details,
+                        replica_read_config,
+                        request,
+                    )
+                    .snapshot_replica_read_adjuster(replica_read_adjuster)
+                    .request_source(request_source)
+                    .priority(remote_priority)
+                    .not_fill_cache(remote_not_fill_cache)
+                    .isolation_level(remote_isolation_level)
+                    .task_id(remote_task_id)
+                    .resource_group_tag(resource_group_tag)
+                    .snapshot_read_timeout(
+                        remote_snapshot_read_timeout,
+                        SNAPSHOT_READ_TIMEOUT_MEDIUM,
+                    )
+                    .validate_read_timestamp(
+                        read_timestamp_validator,
+                        timestamp.version(),
+                        stale_read,
+                        read_replica_scope,
+                    )
+                    .resolve_lock_for_read(
+                        timestamp,
+                        retry_options.lock_backoff,
+                        remote_keyspace,
+                        read_lock_context,
+                        lock_resolver_context,
+                        snapshot_runtime_stats.clone(),
+                        snapshot_variables.clone(),
+                    )
+                    .retry_multi_region_with_snapshot_stats(
+                        retry_options.region_backoff,
+                        snapshot_runtime_stats,
+                        snapshot_variables,
+                    )
+                    .observe_snapshot_regions(remote_internal)
+                    .async_batch_get_metrics(remote_enable_async_batch_get)
+                    .merge(Collect)
+                    .plan();
+                    let pairs = plan
+                        .execute()
+                        .await
                         .map_err(|_| crate::error::StaticError::Unknown)?;
-                    runtime.block_on(async move {
-                        let snapshot_version = timestamp.version();
-                        let physical_keys = logical_keys
-                            .iter()
-                            .cloned()
-                            .map(|key| {
-                                Key::from(key).encode_keyspace(remote_keyspace, KeyMode::Txn)
-                            })
-                            .collect::<Vec<_>>();
-                        let stale_read = replica_read_config.stale_read;
-                        let mut request = new_buffer_batch_get_request(
-                            physical_keys.into_iter(),
-                            timestamp.clone(),
-                        );
-                        let resource_group_tag = apply_snapshot_resource_group_tag(
-                            &mut request,
-                            resource_group_tag.as_ref(),
-                            transaction_resource_group_tagger.as_ref(),
-                            resource_group_tagger.as_ref(),
-                            SnapshotRequestType::BufferBatchGet,
-                        );
-                        let plan = plan_with_keyspace_name(
-                            rpc,
-                            remote_keyspace,
-                            keyspace_name.as_deref(),
-                            rpc_interceptor,
-                            resource_group_name.as_deref(),
-                            resource_control,
-                            ru_details,
-                            replica_read_config,
-                            request,
-                        )
-                        .snapshot_replica_read_adjuster(replica_read_adjuster)
-                        .request_source(request_source)
-                        .priority(remote_priority)
-                        .not_fill_cache(remote_not_fill_cache)
-                        .isolation_level(remote_isolation_level)
-                        .task_id(remote_task_id)
-                        .resource_group_tag(resource_group_tag)
-                        .snapshot_read_timeout(
-                            remote_snapshot_read_timeout,
-                            SNAPSHOT_READ_TIMEOUT_MEDIUM,
-                        )
-                        .validate_read_timestamp(
-                            read_timestamp_validator,
-                            timestamp.version(),
-                            stale_read,
-                            read_replica_scope,
-                        )
-                        .resolve_lock_for_read(
-                            timestamp,
-                            retry_options.lock_backoff,
-                            remote_keyspace,
-                            read_lock_context,
-                            lock_resolver_context,
-                            snapshot_runtime_stats.clone(),
-                            snapshot_variables.clone(),
-                        )
-                        .retry_multi_region_with_snapshot_stats(
-                            retry_options.region_backoff,
-                            snapshot_runtime_stats,
-                            snapshot_variables,
-                        )
-                        .observe_snapshot_regions(remote_internal)
-                        .async_batch_get_metrics(remote_enable_async_batch_get)
-                        .merge(Collect)
-                        .plan();
-                        let pairs = plan
-                            .execute()
-                            .await
+                    if let Some(validator) = snapshot_visibility_validator {
+                        validator
+                            .check_visibility(snapshot_version)
                             .map_err(|_| crate::error::StaticError::Unknown)?;
-                        if let Some(validator) = snapshot_visibility_validator {
-                            validator
-                                .check_visibility(snapshot_version)
-                                .map_err(|_| crate::error::StaticError::Unknown)?;
-                        }
-                        Ok(pairs
-                            .into_iter()
-                            .map(|pair| pair.encode_keyspace(remote_keyspace, KeyMode::Txn))
-                            .map(|pair| pair.truncate_keyspace(remote_keyspace))
-                            .map(|pair| (<&[u8]>::from(&pair.0).to_vec(), pair.1))
-                            .collect())
-                    })
+                    }
+                    Ok(pairs
+                        .into_iter()
+                        .map(|pair| pair.encode_keyspace(remote_keyspace, KeyMode::Txn))
+                        .map(|pair| pair.truncate_keyspace(remote_keyspace))
+                        .map(|pair| (<&[u8]>::from(&pair.0).to_vec(), pair.1))
+                        .collect())
                 })
-                .join()
-                .map_err(|_| crate::error::StaticError::Unknown)?
             });
         self.buffer
             .mem_buffer()
@@ -9097,7 +9089,7 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.settings.pipelined.enable {
             self.options.async_commit = false;
             self.options.try_one_pc = false;
-            return crate::go::block_on(crate::async_util::box_built(|| self.execute_pipelined_commit()));
+            return self.execute_pipelined_commit_blocking();
         }
         if self.should_use_txn_file() {
             self.options.async_commit = false;
@@ -9315,7 +9307,9 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(Some(commit_ts))
     }
 
-    async fn execute_pipelined_commit(&mut self) -> Result<Option<Timestamp>> {
+    /// client-go `commitFlushedMutations`.
+    #[inline(never)]
+    fn execute_pipelined_commit_blocking(&mut self) -> Result<Option<Timestamp>> {
         if self.mutations.iter().any(|mutation| {
             matches!(
                 kvrpcpb::Op::try_from(mutation.op),
@@ -9329,8 +9323,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let pending = self.mutations.to_vec();
         if !pending.is_empty() {
             let generation = self.pipelined_state.generation.saturating_add(1);
-            self.flush_pipelined_generation(pending, generation, None)
-                .await?;
+            crate::go::block_on(self.flush_pipelined_generation(pending, generation, None))?;
         }
         if self.pipelined_state.range_start.is_none() || self.pipelined_state.range_end.is_none() {
             return Err(Error::StringError(
@@ -9338,56 +9331,31 @@ impl<PdC: PdClient> Committer<PdC> {
             ));
         }
 
-        let commit_timestamp = self.prepare_txn_file_commit_timestamp().await?;
-        if crate::util::eval_failpoint_async("pipelinedCommitFail", |_| ()).await.ok().flatten().is_some() {
+        let commit_timestamp = crate::go::block_on(self.prepare_txn_file_commit_timestamp())?;
+        if crate::util::eval_failpoint_blocking("pipelinedCommitFail", |_| ()).ok().flatten().is_some() {
             return Err(Error::StringError("pipelined DML commit failed".to_owned()));
         }
-        let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
-        let mut request = new_commit_request(
-            std::iter::once(primary_key.clone()),
-            self.start_version.clone(),
-            commit_timestamp.clone(),
-        );
-        request.primary_key = primary_key.into();
-        request.commit_role = kvrpcpb::CommitRole::Primary as i32;
-        self.attach_resource_group_name(&mut request);
-        self.settings
-            .apply_request(&mut request, MAX_WRITE_EXECUTION_TIME);
         let source_retry_owner =
             self.source_retry_owner(COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
-        let plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            self.rpc_interceptor.clone(),
-            self.resource_group_name.as_deref(),
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        )
-        .priority(self.options.priority);
-        if let Some(owner) = source_retry_owner {
-            plan.retry_multi_region_with_source_retry_owner(
-                self.options.retry_options.region_backoff.clone(),
-                owner,
-            )
-            .extract_error()
-            .plan()
-            .execute()
-            .await?;
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .extract_error()
-                    .plan()
-                    .execute(),
-            )
-            .await?;
-        }
+        let commit_bo = match &source_retry_owner {
+            Some(owner) => owner
+                .try_lock()
+                .expect("a new commit Backoffer is idle")
+                .client_span_slot(),
+            None => crate::trace::BoSpanSlot::from_current(),
+        };
+        // client-go commits the primary through `commitMutations`, as an
+        // ordinary 2PC does.
+        let mut discard_values: Option<fn()> = None;
+        let commit_timestamp = self
+            .commit_mutations_blocking(commit_timestamp, &mut discard_values, source_retry_owner, &commit_bo)
+            .map_err(|error| match self.undetermined {
+                true => Error::UndeterminedError(Box::new(error)),
+                false => error,
+            })?;
         self.committed = true;
 
-        if crate::util::eval_failpoint_async("pipelinedSkipResolveLock", |_| ()).await.ok().flatten().is_some() {
+        if crate::util::eval_failpoint_blocking("pipelinedSkipResolveLock", |_| ()).ok().flatten().is_some() {
             return Ok(Some(commit_timestamp));
         }
         let secondary = self.clone().detached();
@@ -11701,6 +11669,11 @@ impl<PdC: PdClient> Committer<PdC> {
     /// primary key -- the region's keys in key order, cut once their sizes
     /// reach `TxnCommitBatchSize`.
     async fn primary_commit_batch(&self, primary_key: &Key) -> Result<Vec<Key>> {
+        // A pipelined commit names the primary alone; the flushed locks are
+        // resolved by range (client-go `commitFlushedMutations`).
+        if self.settings.pipelined.enable {
+            return Ok(vec![primary_key.clone()]);
+        }
         let region = self.rpc.region_for_key(primary_key).await?;
         let mut keys: Vec<&Key> = self
             .mutations
@@ -13706,7 +13679,7 @@ mod tests {
             if pipelined {
                 committer.pipelined_state.range_start = Some(vec![1]);
                 committer.pipelined_state.range_end = Some(vec![20]);
-                committer.execute_pipelined_commit().await.unwrap();
+                crate::go::run_sync(|| committer.execute_pipelined_commit_blocking()).unwrap();
             } else {
                 committer.mutations = vec![
                     source_test_mutation(vec![1], kvrpcpb::Op::Put),
@@ -22745,7 +22718,7 @@ mod tests {
         assert_eq!(completed.min_commit_ts, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn source_managed_pipelined_flush_enriches_key_exists_value() {
         let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |request: &dyn Any| {
@@ -24705,6 +24678,75 @@ mod tests {
         definitive.commit_primary_with_retry().await.unwrap_err();
         assert!(calls.load(Ordering::SeqCst) >= 2);
         assert!(!definitive.undetermined);
+    }
+
+    /// client-go `commitFlushedMutations` commits the primary through
+    /// `commitMutations`: a lost answer leaves the result undetermined and the
+    /// flushed locks alone, and `CommitTsExpired` takes a new commit ts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipelined_commit_handles_its_primary_as_an_ordinary_one() {
+        let commit = |answer: fn(u64) -> crate::Result<kvrpcpb::CommitResponse>| {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&requests);
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |request: &dyn Any| {
+                    if let Some(request) = request.downcast_ref::<kvrpcpb::CommitRequest>() {
+                        seen.lock().unwrap().push("commit");
+                        let nth = seen.lock().unwrap().len() as u64;
+                        return answer(nth).map(|response| Box::new(response) as Box<dyn Any>);
+                    }
+                    if request.is::<kvrpcpb::ResolveLockRequest>() {
+                        seen.lock().unwrap().push("resolve");
+                        return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+                    }
+                    seen.lock().unwrap().push("broadcast");
+                    Ok(Box::<kvrpcpb::BroadcastTxnStatusResponse>::default() as Box<dyn Any>)
+                },
+            )));
+            rpc.set_timestamp(Timestamp::from_version(10));
+            let mut settings = CommitSettings::default();
+            settings.pipelined.enable = true;
+            let mut committer = source_test_committer(
+                rpc,
+                Some(Key::from(vec![1])),
+                vec![],
+                TransactionOptions::new_optimistic().retry_options(RetryOptions::new(
+                    Backoff::no_jitter_backoff(0, 0, 1),
+                    Backoff::no_backoff(),
+                )),
+                settings,
+            );
+            committer.pipelined_state.range_start = Some(vec![1]);
+            committer.pipelined_state.range_end = Some(vec![20]);
+            (committer, requests)
+        };
+
+        let (lost, requests) =
+            commit(|_| Err(Error::GrpcAPI(tonic::Status::unavailable("primary response lost"))));
+        let error = lost.commit().await.unwrap_err();
+        assert!(matches!(error, Error::UndeterminedError(_)), "{error:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests.iter().all(|request| *request == "commit"), "{requests:?}");
+
+        let (expired, requests) = commit(|nth| {
+            Ok(kvrpcpb::CommitResponse {
+                error: (nth == 1).then(|| {
+                    Box::new(kvrpcpb::KeyError {
+                        commit_ts_expired: Some(kvrpcpb::CommitTsExpired {
+                            key: vec![1],
+                            attempted_commit_ts: 10,
+                            min_commit_ts: 11,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                }),
+                ..Default::default()
+            })
+        });
+        expired.commit().await.unwrap();
+        assert_eq!(requests.lock().unwrap()[..2], ["commit", "commit"]);
     }
 
     fn source_txn_file_retry_backoff(max_sleep_ms: u64) -> super::TxnFileRetryBackoff {

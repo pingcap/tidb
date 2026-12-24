@@ -627,9 +627,8 @@ impl CsvParser {
 
     /// Go `blockParser.readBlock`: appends the next block (`io.ReadFull`)
     /// to the unparsed bytes; the block read at position 0 loses its BOM.
-    fn read_block(&mut self) {
-        // A read error ends the input here; Go returns it from `readBlock`.
-        let (block, _) = self.reader.read_block().unwrap_or_default();
+    fn read_block(&mut self) -> Result<(), CsvError> {
+        let (block, _) = self.reader.read_block()?;
         // Go `bom.Clean`.
         let prefix = if self.pos == 0 && block.starts_with(&[0xEF, 0xBB, 0xBF]) {
             self.pos += 3;
@@ -640,13 +639,14 @@ impl CsvParser {
         if self.rest().is_empty() {
             self.set_buf(block);
             self.start = prefix;
-            return;
+            return Ok(());
         }
         let block = &block[prefix..];
         let mut next = Vec::with_capacity(self.rest().len() + block.len());
         next.extend_from_slice(self.rest());
         next.extend_from_slice(block);
         self.set_buf(next);
+        Ok(())
     }
 
     fn begin_row_len_check(&mut self) {
@@ -661,7 +661,7 @@ impl CsvParser {
     /// Go `readByte`.
     fn read_byte(&mut self) -> Result<u8, CsvError> {
         if self.rest().is_empty() {
-            self.read_block();
+            self.read_block()?;
         }
         let Some(&byte) = self.rest().first() else {
             return Err(CsvError::Eof);
@@ -677,54 +677,54 @@ impl CsvParser {
     }
 
     /// Go `tryPeekExact`: (matched, eof).
-    fn try_peek_exact(&mut self, content: impl Fn(&Self) -> &[u8]) -> (bool, bool) {
+    fn try_peek_exact(&mut self, content: impl Fn(&Self) -> &[u8]) -> Result<(bool, bool), CsvError> {
         let count = content(self).len();
         if count == 0 {
-            return (true, false);
+            return Ok((true, false));
         }
         if self.rest().len() < count {
-            self.read_block();
+            self.read_block()?;
         }
         let bytes = self.rest();
-        (bytes.starts_with(content(self)), bytes.is_empty())
+        Ok((bytes.starts_with(content(self)), bytes.is_empty()))
     }
 
     /// Go `tryReadExact`.
-    fn try_read_exact(&mut self, content: impl Fn(&Self) -> &[u8]) -> bool {
-        let (matched, _) = self.try_peek_exact(&content);
+    fn try_read_exact(&mut self, content: impl Fn(&Self) -> &[u8]) -> Result<bool, CsvError> {
+        let (matched, _) = self.try_peek_exact(&content)?;
         if matched {
             self.skip_bytes(content(self).len());
         }
-        matched
+        Ok(matched)
     }
 
-    fn try_read_new_line(&mut self, b: u8) -> bool {
+    fn try_read_new_line(&mut self, b: u8) -> Result<bool, CsvError> {
         if self.new_line.is_empty() {
-            return b == b'\r' || b == b'\n';
+            return Ok(b == b'\r' || b == b'\n');
         }
         if b != self.new_line[0] {
-            return false;
+            return Ok(false);
         }
         self.try_read_exact(|p| &p.new_line[1..])
     }
 
-    fn try_read_open_delimiter(&mut self, b: u8) -> bool {
+    fn try_read_open_delimiter(&mut self, b: u8) -> Result<bool, CsvError> {
         if self.quote.is_empty() || self.quote[0] != b {
-            return false;
+            return Ok(false);
         }
         self.try_read_exact(|p| &p.quote[1..])
     }
 
-    fn try_read_close_delimiter(&mut self, b: u8) -> bool {
+    fn try_read_close_delimiter(&mut self, b: u8) -> Result<bool, CsvError> {
         if self.quote[0] != b {
-            return false;
+            return Ok(false);
         }
         self.try_read_exact(|p| &p.quote[1..])
     }
 
-    fn try_read_comma(&mut self, b: u8) -> bool {
+    fn try_read_comma(&mut self, b: u8) -> Result<bool, CsvError> {
         if self.comma[0] != b {
-            return false;
+            return Ok(false);
         }
         self.try_read_exact(|p| &p.comma[1..])
     }
@@ -746,7 +746,7 @@ impl CsvParser {
 
     /// Go `readQuotedToken`.
     fn read_quoted_token(&mut self, b: u8) -> Result<CsvToken, CsvError> {
-        if self.try_read_close_delimiter(b) {
+        if self.try_read_close_delimiter(b)? {
             return Ok(CSV_TOKEN_DELIMITER);
         }
         if let Some(escaped) = self.try_read_escaped(b)? {
@@ -757,13 +757,13 @@ impl CsvParser {
 
     /// Go `readUnquoteToken`.
     fn read_unquote_token(&mut self, b: u8) -> Result<CsvToken, CsvError> {
-        if self.try_read_new_line(b) {
+        if self.try_read_new_line(b)? {
             return Ok(CSV_TOKEN_NEW_LINE);
         }
-        if self.try_read_comma(b) {
+        if self.try_read_comma(b)? {
             return Ok(CSV_TOKEN_COMMA);
         }
-        if self.try_read_open_delimiter(b) {
+        if self.try_read_open_delimiter(b)? {
             return Ok(CSV_TOKEN_DELIMITER);
         }
         if let Some(escaped) = self.try_read_escaped(b)? {
@@ -797,11 +797,13 @@ impl CsvParser {
                 return (0, Some(CsvError::RowTooLarge));
             }
             self.set_buf(Vec::new());
-            self.read_block();
-            if self.rest().is_empty() {
-                self.pos += (output.len() - begin) as i64;
-                return (0, Some(CsvError::Eof));
-            }
+            let error = match self.read_block() {
+                Ok(()) if !self.rest().is_empty() => continue,
+                Ok(()) => CsvError::Eof,
+                Err(error) => error,
+            };
+            self.pos += (output.len() - begin) as i64;
+            return (0, Some(error));
         }
     }
 
@@ -934,16 +936,16 @@ impl CsvParser {
             let token = self.read_quoted_token(terminator)?;
             if token == CSV_TOKEN_DELIMITER {
                 // `""` inside a quoted field is one quote.
-                if self.try_read_exact(|p| &p.quote) {
+                if self.try_read_exact(|p| &p.quote)? {
                     record.extend_from_slice(&self.quote);
                 } else if self.unescaped_quote {
                     // An unescaped quote ends the field only before a
                     // separator or a line end.
-                    let (is_comma, _) = self.try_peek_exact(|p| &p.comma);
+                    let (is_comma, _) = self.try_peek_exact(|p| &p.comma)?;
                     if is_comma {
                         return Ok(());
                     }
-                    let (is_new_line, eof) = self.try_peek_exact(|p| &p.new_line);
+                    let (is_new_line, eof) = self.try_peek_exact(|p| &p.new_line)?;
                     if eof || is_new_line {
                         return Ok(());
                     }
@@ -1071,11 +1073,15 @@ impl CsvParser {
             }
             self.skip_bytes(1);
             found.push(first_byte);
-            if self.try_read_new_line(first_byte) {
-                if !self.new_line.is_empty() {
-                    found.extend_from_slice(&self.new_line[1..]);
+            match self.try_read_new_line(first_byte) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if !self.new_line.is_empty() {
+                        found.extend_from_slice(&self.new_line[1..]);
+                    }
+                    return (found, None);
                 }
-                return (found, None);
+                Err(error) => return (found, Some(error)),
             }
         }
     }
@@ -1096,6 +1102,46 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A source that fails after its first bytes, as an object store does.
+    struct FailingSource(std::io::Cursor<Vec<u8>>);
+
+    impl std::io::Read for FailingSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(std::io::Error::other("connection reset")),
+                n => Ok(n),
+            }
+        }
+    }
+
+    impl std::io::Seek for FailingSource {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    /// Go `blockParser.readBlock` returns the reader's error: a file that
+    /// cannot be read to its end is not a shorter file.
+    #[test]
+    fn a_read_error_does_not_end_the_file() {
+        for (data, rows) in [("1,2\n3,4\n", 2), ("1,2\n3,", 1), ("1,2\n3,\"a", 1), ("1,2\n3", 1)] {
+            for block in [1, 4, 64] {
+                let source = FailingSource(std::io::Cursor::new(data.as_bytes().to_vec()));
+                let mut parser =
+                    CsvParser::new(&load_data_config(",", "\""), Box::new(source), block, false, None).unwrap();
+                let mut read = 0;
+                let error = loop {
+                    match Parser::read_row(&mut parser) {
+                        Ok(()) => read += 1,
+                        Err(error) => break error.to_string(),
+                    }
+                };
+                assert!(error.contains("connection reset"), "{data:?} in blocks of {block}: {error}");
+                assert!(read <= rows, "{data:?} in blocks of {block}: {read} rows");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

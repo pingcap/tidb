@@ -57,6 +57,7 @@ mod dml;
 pub use dml::{insert_target_layout_builds, update_table_meta_builds};
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
+pub(crate) mod mview_cast;
 pub mod mview_delta_apply;
 pub mod mview_delta_merge;
 pub(crate) mod mview_delta_merge_agg_builder;

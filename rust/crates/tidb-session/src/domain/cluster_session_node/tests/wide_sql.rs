@@ -331,3 +331,25 @@ fn a_derived_aggregate_answers_its_output_over_cluster_storage() {
         ]
     );
 }
+
+/// Go `setTxnSource` (`doCommitWithRetry`): `tidb_cdc_write_source` marks
+/// what a transaction writes, so TiCDC does not send it back.
+#[test]
+fn a_commit_carries_the_sessions_cdc_write_source() {
+    let (mut session, node) = open_session();
+    let last = |node: &super::mock_cluster::MockCluster| node.txn_sources.lock().unwrap().last().copied();
+    let mut run = |sql: &str| session.node_conn().execute_write(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    run("INSERT INTO t (id) VALUES (101)");
+    assert_eq!(last(&node.cluster), Some(0));
+    run("SET tidb_cdc_write_source = 3");
+    run("INSERT INTO t (id) VALUES (102)");
+    assert_eq!(last(&node.cluster), Some(3));
+    run("SET tidb_cdc_write_source = 0");
+    run("INSERT INTO t (id) VALUES (103)");
+    assert_eq!(last(&node.cluster), Some(0));
+    run("SET tidb_cdc_write_source = 2");
+    session.node_conn().control_transaction("BEGIN").expect("begin");
+    session.node_conn().execute_write("INSERT INTO t (id) VALUES (104)").expect("insert");
+    session.node_conn().control_transaction("COMMIT").expect("commit");
+    assert_eq!(last(&node.cluster), Some(2));
+}

@@ -536,7 +536,7 @@ fn generate_write_ingest_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec
     let store = sort_store(&ctx.ctx, &p.plan)?;
     let kv_metas = get_sorted_kv_metas_for_ingest(ctx, p, store.as_ref())?;
     // Go `planCtx.Store.CurrentVersion`.
-    let import_store = crate::import_store()?;
+    let import_store = crate::import_store_of(ctx.store.as_deref())?;
     let ts = import_store.import_client().map_err(plain)?.get_ts().map_err(|e| plain(e.to_string()))?;
     let mut summary = StepSummary::default();
     let mut specs = Vec::new();

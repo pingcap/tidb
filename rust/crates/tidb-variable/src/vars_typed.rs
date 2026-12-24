@@ -1491,6 +1491,12 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `tidb_cdc_write_source`'s `SetSession`: `uint64(TidbOptInt(val, 0))`.
+    pub(crate) fn set_session_tidb_cdc_write_source(&mut self, value: &str) -> Result<(), VarError> {
+        self.cdc_write_source = value.parse().unwrap_or(0);
+        Ok(())
+    }
+
     /// Go `tidb_low_resolution_tso`'s `SetSession`: `TiDBOptOn(val)`.
     pub(crate) fn set_session_tidb_low_resolution_tso(&mut self, value: &str) -> Result<(), VarError> {
         self.low_resolution_tso = tidb_vardef::option_values::tidb_opt_on(value);

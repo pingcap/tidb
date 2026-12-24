@@ -66,6 +66,9 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     fn affected_rows(&self) -> u64;
     /// Appends one warning to the statement.
     fn append_warning(&mut self, level: tidb_context::WarningLevel, code: u16, message: String);
+
+    /// Go `SessionVars.StmtCtx.GetWarnings`.
+    fn statement_warnings(&self) -> &[tidb_context::SqlWarn];
     /// The statement's cancellation handle.
     fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation;
     /// Go `planner.Optimize`'s build of `stmt`.

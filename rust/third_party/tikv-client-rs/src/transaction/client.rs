@@ -421,6 +421,12 @@ impl<PdC: PdClient> Client<PdC> {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_keyspace_for_test(mut self, keyspace: Keyspace) -> Self {
+        self.keyspace = keyspace;
+        self
+    }
+
     /// Returns whether client-side transaction latches were enabled when this
     /// client was constructed.
     pub fn is_latch_enabled(&self) -> bool {

@@ -1884,10 +1884,11 @@ where
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
                 opener:opener.clone(),timeout,etcd:notifier.clone(),
-                backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move || {
+                task_region_store:None,
+                backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move |region_store| {
                     let scheduler=scheduler.upgrade().expect("DDL owns backfill task factories");
                     Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool,&scheduler.schema_ver)
-                        .with_start_mode(scheduler.start_mode).with_region_store(scheduler.region_store.get().cloned())
+                        .with_start_mode(scheduler.start_mode).with_region_store(region_store.or_else(||scheduler.region_store.get().cloned()))
                         .with_auto_ids(scheduler.auto_ids.get().cloned())) as Arc<dyn IndexBackfiller>
                 }}),
             }

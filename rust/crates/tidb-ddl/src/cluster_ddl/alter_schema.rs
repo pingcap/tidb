@@ -462,11 +462,42 @@ pub fn modify_schema_read_only_state<S: MetaSnapshot>(
     submit_built_job(snapshot, Some(built), start_ts, upgrading)
 }
 
+/// Go `executeReadOnlyTxnQuery` requires a complete cluster transaction scan:
+/// a node that cannot answer is a warning rather than an error of a cluster
+/// information table.
+fn execute_read_only_txn_query(
+    session: &tidb_ddl_session::DdlSession,
+    sql: &str,
+    label: &str,
+) -> Result<Vec<Vec<tidb_datatype::Datum>>, DdlPlanError> {
+    let rows = tidb_ddl_build::session_pool::execute(session, sql, label, &[]).map_err(DdlPlanError::from_mysql_error)?;
+    let mut scan = ReadOnlyTxnScan { sql: sql.to_owned(), rows, warnings: session.session().statement_warnings() };
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", &mut scan);
+    match scan.warnings.first() {
+        Some(warning) => Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(format!(
+            "incomplete transaction scan for database read-only transition: {}",
+            warning.err
+        )))),
+        None => Ok(scan.rows),
+    }
+}
+
+/// What the `afterReadOnlyTxnQuery` failpoint sees of a transaction scan.
+pub struct ReadOnlyTxnScan {
+    /// The statement.
+    pub sql: String,
+    /// Its rows.
+    pub rows: Vec<Vec<tidb_datatype::Datum>>,
+    /// Its warnings.
+    pub warnings: Vec<tidb_context::SqlWarn>,
+}
+
 /// Go `getUncommittedTxnIDs`: the transactions other than the DDL's own,
 /// started before now, that touched a table of the database.
 fn get_uncommitted_txn_ids(
     txn: &mut JobTxn<'_>,
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    session: &tidb_ddl_session::DdlSession,
     target_db_id: i64,
     trx_table_name: &str,
     ddl_start_ts: u64,
@@ -478,7 +509,7 @@ fn get_uncommitted_txn_ids(
         "SELECT RELATED_TABLE_IDS, ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID != {ddl_start_ts} AND ID < {curr_ts}"
     );
     let started = std::time::Instant::now();
-    let rows = pool.exec_restricted_sql(&sql).map_err(DdlPlanError::from_mysql_error)?;
+    let rows = execute_read_only_txn_query(session, &sql, "get uncommitted txn id")?;
     let query_dur = started.elapsed();
     let meta = txn.meta();
     let mut ids = std::collections::BTreeSet::new();
@@ -637,7 +668,8 @@ pub(super) fn on_modify_schema_read_only(
         }
         SchemaState::PENDING_READ_ONLY => {
             let pool = sessions.sess_pool.as_ref();
-            let mut uncommitted = get_uncommitted_txn_ids(txn, pool, info.id, trx_table_name, ddl_start_ts);
+            let session = pool.open_sql_session().map_err(DdlPlanError::from_mysql_error)?;
+            let mut uncommitted = get_uncommitted_txn_ids(txn, pool, &session, info.id, trx_table_name, ddl_start_ts);
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStatePendingReadOnly", |_| {
                 uncommitted = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
                     "mock error at StatePendingReadOnly".to_owned(),
@@ -650,11 +682,11 @@ pub(super) fn on_modify_schema_read_only(
                 // The cluster table enumerates all connections even with an
                 // ID predicate, so confirm the whole pending set in one scan.
                 let ids = uncommitted.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-                let rows = pool
-                    .exec_restricted_sql(&format!(
-                        "SELECT ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID IN ({ids})"
-                    ))
-                    .map_err(DdlPlanError::from_mysql_error)?;
+                let rows = execute_read_only_txn_query(
+                    &session,
+                    &format!("SELECT ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID IN ({ids})"),
+                    "check if txns committed",
+                )?;
                 let active_ids: std::collections::BTreeSet<i64> = rows
                     .iter()
                     .filter_map(|row| row.first().map(tidb_datatype::Datum::get_int64))

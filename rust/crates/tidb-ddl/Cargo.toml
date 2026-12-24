@@ -26,6 +26,7 @@ tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
 tidb-lightning-common = { path = "../tidb-lightning-common" }
 tidb-dxf = { path = "../tidb-dxf" }
+tidb-dxf-dxfutil = { path = "../tidb-dxf-dxfutil" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor" }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }
