@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extension"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -69,12 +70,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
-<<<<<<< HEAD
-=======
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
-	"github.com/pingcap/tidb/pkg/util/metricsutil"
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
@@ -86,6 +83,8 @@ import (
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestMatchIdentityWithVariantsStarter(t *testing.T) {
@@ -452,7 +451,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	requireCounter(1, 0)
 
 	for range 2 {
-		require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+		require.NoError(t, cc.dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 		require.Equal(t, "rg_test", cc.currentResourceGroupName())
 		requireCounter(1, 0)
 	}
@@ -471,7 +470,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	require.NoError(t, changeUser("u_rg", "test"))
 	tk.MustExec("update mysql.user set user_attributes = json_remove(user_attributes, '$.resource_group') where user = 'u_rg'")
 	tk.MustExec("drop resource group rg_test")
-	require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+	require.NoError(t, cc.dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.Equal(t, resourcegroup.DefaultResourceGroupName, cc.currentResourceGroupName())
 	requireCounter(0, 1)
 
@@ -567,6 +566,7 @@ func TestResetConnectionKeepsMemoryPool(t *testing.T) {
 	t.Cleanup(memory.CleanupGlobalMemArbitratorForTest)
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+	require.True(t, memory.SetGlobalMemArbitratorWorkMode(memory.ArbitratorModeStandardName))
 	tk.MustExec("CREATE USER 'reset_pool'@'localhost'")
 	conn := newResetTestConn(t, store, "reset_pool")
 	arb := memory.GlobalMemArbitrator()
