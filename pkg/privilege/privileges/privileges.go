@@ -166,6 +166,16 @@ func (p *UserPrivileges) RequestDynamicVerification(activeRoles []*auth.RoleIden
 
 // RequestVerification implements the Manager interface.
 func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
+	return p.requestVerification(activeRoles, db, table, column, priv, true)
+}
+
+// RequestExactColumnVerification checks whether the user has sufficient privileges on (db, table, column)
+// without treating column == "*" as a wildcard matching any column.
+func (p *UserPrivileges) RequestExactColumnVerification(activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
+	return p.requestVerification(activeRoles, db, table, column, priv, false)
+}
+
+func (p *UserPrivileges) requestVerification(activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType, allowWildcardColumn bool) bool {
 	if SkipWithGrant {
 		return true
 	}
@@ -221,10 +231,30 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	}
 
 	mysqlPriv := p.Handle.Get()
-	if !mysqlPriv.RequestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
+	if !mysqlPriv.requestVerification(activeRoles, p.user, p.host, db, table, column, priv, allowWildcardColumn) {
 		return false
 	}
 	return p.authPluginRequestVerification == nil || p.authPluginRequestVerification(p.user, p.host, activeRoles, db, table, column, priv)
+}
+
+// HasAuthPluginVerification reports whether an extension auth plugin privilege hook is active.
+func (p *UserPrivileges) HasAuthPluginVerification() bool {
+	if SkipWithGrant || (p.user == "" && p.host == "") {
+		return false
+	}
+	return p.authPluginRequestVerification != nil
+}
+
+// HasColumnPrivForTable reports whether the user or any active role has any column-level privilege on (db, table).
+func (p *UserPrivileges) HasColumnPrivForTable(activeRoles []*auth.RoleIdentity, db, table string) bool {
+	if SkipWithGrant || (p.user == "" && p.host == "") {
+		return false
+	}
+	if p.authPluginRequestVerification != nil {
+		return true
+	}
+	mysqlPriv := p.Handle.Get()
+	return mysqlPriv.HasColumnPrivForTable(activeRoles, p.user, p.host, db, table)
 }
 
 // RequestVerificationWithUser implements the Manager interface.

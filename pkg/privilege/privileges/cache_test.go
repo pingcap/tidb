@@ -593,3 +593,53 @@ func TestDBIsVisible(t *testing.T) {
 	require.True(t, isVisible)
 	tk.MustExec("delete from mysql.user")
 }
+
+func TestRequestExactColumnVerificationWildcardColumn(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE USER 'u_col_a'@'localhost'`)
+	tk.MustExec(`CREATE USER 'u_col_star'@'localhost'`)
+	tk.MustExec(`CREATE USER 'u_col_mix'@'localhost'`)
+	tk.MustExec(`CREATE USER 'u_col_star_first'@'localhost'`)
+	tk.MustExec(`CREATE TABLE test.t_star (a INT, ` + "`*`" + ` INT)`)
+	tk.MustExec(`GRANT SELECT (a) ON test.t_star TO 'u_col_a'@'localhost'`)
+	tk.MustExec(`GRANT SELECT (` + "`*`" + `) ON test.t_star TO 'u_col_star'@'localhost'`)
+	tk.MustExec(`GRANT SELECT (a), INSERT (` + "`*`" + `) ON test.t_star TO 'u_col_mix'@'localhost'`)
+	tk.MustExec(`GRANT INSERT (` + "`*`" + `) ON test.t_star TO 'u_col_star_first'@'localhost'`)
+	tk.MustExec(`GRANT SELECT (a) ON test.t_star TO 'u_col_star_first'@'localhost'`)
+
+	p := privileges.NewMySQLPrivilege()
+	require.NoError(t, p.LoadAll(tk.Session().GetSQLExecutor()))
+
+	// RequestVerification preserves "*" sentinel semantics for COUNT(*).
+	require.True(t, p.RequestVerification(nil, "u_col_a", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+	// Exact column verification treats "*" as a literal column name.
+	require.True(t, p.RequestExactColumnVerification(nil, "u_col_a", "localhost", "test", "t_star", "a", mysql.SelectPriv))
+	require.False(t, p.RequestExactColumnVerification(nil, "u_col_a", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+
+	// Explicit grant on literal `*` column matches exact verification.
+	require.True(t, p.RequestExactColumnVerification(nil, "u_col_star", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+	require.False(t, p.RequestExactColumnVerification(nil, "u_col_star", "localhost", "test", "t_star", "a", mysql.SelectPriv))
+
+	// SELECT(a) must not bleed into literal `*` when `*` only has INSERT.
+	require.True(t, p.RequestExactColumnVerification(nil, "u_col_mix", "localhost", "test", "t_star", "a", mysql.SelectPriv))
+	require.False(t, p.RequestExactColumnVerification(nil, "u_col_mix", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+	require.True(t, p.RequestExactColumnVerification(nil, "u_col_mix", "localhost", "test", "t_star", "*", mysql.InsertPriv))
+	require.True(t, p.RequestVerification(nil, "u_col_mix", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+
+	// When literal `*` (INSERT only) precedes `a` (SELECT), COUNT(*) must still succeed
+	// while exact column verification still denies SELECT on literal `*`.
+	require.Len(t, p.ColumnsPrivMap["u_col_star_first"], 2)
+	require.Equal(t, "*", p.ColumnsPrivMap["u_col_star_first"][0].ColumnName)
+	require.Equal(t, "a", p.ColumnsPrivMap["u_col_star_first"][1].ColumnName)
+	require.True(t, p.RequestVerification(nil, "u_col_star_first", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+	require.False(t, p.RequestExactColumnVerification(nil, "u_col_star_first", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+	require.True(t, p.RequestExactColumnVerification(nil, "u_col_star_first", "localhost", "test", "t_star", "*", mysql.InsertPriv))
+
+	// Exercise the btree fallback path (ColumnsPrivMap == nil) as well.
+	p.ColumnsPrivMap = nil
+	require.True(t, p.RequestVerification(nil, "u_col_star_first", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+	require.False(t, p.RequestExactColumnVerification(nil, "u_col_star_first", "localhost", "test", "t_star", "*", mysql.SelectPriv))
+	require.True(t, p.RequestExactColumnVerification(nil, "u_col_star_first", "localhost", "test", "t_star", "*", mysql.InsertPriv))
+}

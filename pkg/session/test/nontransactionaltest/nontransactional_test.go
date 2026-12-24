@@ -637,3 +637,36 @@ func TestNonTransactionalDMLWithMaskedShardColumn(t *testing.T) {
 		check(masked, dml)
 	}
 }
+
+func TestNonTransactionalDMLWithLiteralStarMaskedShardColumn(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	root := testkit.NewTestKit(t, store)
+	root.MustExec("use test")
+	root.MustExec("drop table if exists t_star")
+	root.MustExec("create table t_star(id int primary key, `*` varchar(20), a int, key(`*`))")
+	root.MustExec("insert into t_star values (1, 'aa', 0), (2, 'bb', 0)")
+	root.MustExec("create masking policy p_star on t_star(`*`) as mask_full(`*`) enable")
+
+	// User has INSERT(`*`) + SELECT(a) + UPDATE + DELETE, but NOT SELECT(`*`).
+	// The shard column check must use exact-column verification so the user gets
+	// access denied instead of learning about the masking policy on literal `*`.
+	root.MustExec("create user nt_star_no_sel, nt_star_sel")
+	root.MustExec("grant insert(`*`), select(a), update, delete on test.t_star to nt_star_no_sel")
+	root.MustExec("grant select(`*`), update, delete on test.t_star to nt_star_sel")
+
+	noSel := testkit.NewTestKit(t, store)
+	require.NoError(t, noSel.Session().Auth(&auth.UserIdentity{Username: "nt_star_no_sel", Hostname: "%"}, nil, nil, nil))
+	selectErr := "[planner:1142]SELECT command denied to user 'nt_star_no_sel'@'%' for table 't_star'"
+	require.EqualError(t, noSel.ExecToErr("batch on `*` limit 1 delete from test.t_star"), selectErr)
+	require.EqualError(t, noSel.ExecToErr("batch on `*` limit 1 dry run delete from test.t_star"), selectErr)
+	noSel.MustQuery("batch on `*` limit 1 dry run query delete from test.t_star").Check(testkit.Rows(
+		"SELECT `*` FROM `test`.`t_star` WHERE TRUE ORDER BY IF(ISNULL(`*`),0,1),`*`"))
+
+	// Explicit SELECT(`*`) passes the exact-column check and hits the masking policy error.
+	withSel := testkit.NewTestKit(t, store)
+	require.NoError(t, withSel.Session().Auth(&auth.UserIdentity{Username: "nt_star_sel", Hostname: "%"}, nil, nil, nil))
+	const maskedErr = "shard column * is masked for the current user"
+	for _, form := range []string{"", "dry run ", "dry run query "} {
+		withSel.MustContainErrMsg("batch on `*` limit 1 "+form+"delete from test.t_star", maskedErr)
+	}
+}

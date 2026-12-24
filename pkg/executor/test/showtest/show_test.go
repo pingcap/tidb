@@ -26,12 +26,14 @@ import (
 	_ "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -1148,4 +1150,180 @@ func TestShowLimitReturnRow(t *testing.T) {
 	result = tk.MustQuery("show index from t1 where key_name='idx_b'")
 	rows = result.Rows()
 	require.Equal(t, rows[0][2], "idx_b")
+}
+
+func TestShowAndInfoSchemaLiteralStarColumnPrivileges(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("use test")
+	rootTk.MustExec("DROP TABLE IF EXISTS t_star_col")
+	rootTk.MustExec("CREATE TABLE t_star_col (a INT, `*` INT)")
+	rootTk.MustExec("INSERT INTO t_star_col VALUES (1, 2)")
+	rootTk.MustExec("CREATE USER 'u_star_a'@'localhost'")
+	rootTk.MustExec("CREATE USER 'u_star_only'@'localhost'")
+	rootTk.MustExec("CREATE USER 'u_star_mix'@'localhost'")
+	rootTk.MustExec("GRANT SELECT (a) ON test.t_star_col TO 'u_star_a'@'localhost'")
+	rootTk.MustExec("GRANT SELECT (`*`) ON test.t_star_col TO 'u_star_only'@'localhost'")
+	rootTk.MustExec("GRANT SELECT (a), INSERT (`*`) ON test.t_star_col TO 'u_star_mix'@'localhost'")
+
+	// User with only GRANT SELECT (a) must not see literal `*` column in SHOW FULL COLUMNS
+	// or INFORMATION_SCHEMA.COLUMNS, while RequestVerification("*", SelectPriv) sentinel
+	// semantics remain intact.
+	tkA := testkit.NewTestKit(t, store)
+	require.NoError(t, tkA.Session().Auth(&auth.UserIdentity{Username: "u_star_a", Hostname: "localhost"}, nil, nil, nil))
+	tkA.MustExec("use test")
+	tkA.MustQuery("SHOW FULL COLUMNS FROM test.t_star_col").Check(testkit.Rows(
+		"a int(11) <nil> YES  <nil>  select ",
+	))
+	tkA.MustQuery("SELECT COLUMN_NAME, PRIVILEGES FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test' AND TABLE_NAME='t_star_col' ORDER BY ORDINAL_POSITION").Check(testkit.Rows(
+		"a select",
+	))
+	pmA := privilege.GetPrivilegeManager(tkA.Session())
+	require.True(t, pmA.RequestVerification(nil, "test", "t_star_col", "*", mysql.SelectPriv))
+	require.True(t, pmA.RequestVerification(nil, "test", "t_star_col", "a", mysql.SelectPriv))
+	require.False(t, pmA.RequestVerification(nil, "test", "t_star_col", "", mysql.SelectPriv))
+
+	// User with explicit GRANT SELECT (`*`) must see literal `*` column with select in both metadata paths.
+	tkStar := testkit.NewTestKit(t, store)
+	require.NoError(t, tkStar.Session().Auth(&auth.UserIdentity{Username: "u_star_only", Hostname: "localhost"}, nil, nil, nil))
+	tkStar.MustExec("use test")
+	tkStar.MustQuery("SHOW FULL COLUMNS FROM test.t_star_col").Check(testkit.Rows(
+		"* int(11) <nil> YES  <nil>  select ",
+	))
+	tkStar.MustQuery("SELECT COLUMN_NAME, PRIVILEGES FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test' AND TABLE_NAME='t_star_col' ORDER BY ORDINAL_POSITION").Check(testkit.Rows(
+		"* select",
+	))
+	pmStar := privilege.GetPrivilegeManager(tkStar.Session())
+	require.True(t, pmStar.RequestVerification(nil, "test", "t_star_col", "*", mysql.SelectPriv))
+
+	// User with GRANT SELECT (a), INSERT (`*`) must see only insert on `*`, not select,insert.
+	tkMix := testkit.NewTestKit(t, store)
+	require.NoError(t, tkMix.Session().Auth(&auth.UserIdentity{Username: "u_star_mix", Hostname: "localhost"}, nil, nil, nil))
+	tkMix.MustExec("use test")
+	tkMix.MustQuery("SHOW FULL COLUMNS FROM test.t_star_col").Check(testkit.Rows(
+		"a int(11) <nil> YES  <nil>  select ",
+		"* int(11) <nil> YES  <nil>  insert ",
+	))
+	tkMix.MustQuery("SELECT COLUMN_NAME, PRIVILEGES FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test' AND TABLE_NAME='t_star_col' ORDER BY ORDINAL_POSITION").Check(testkit.Rows(
+		"a select",
+		"* insert",
+	))
+}
+
+func TestShowAndInfoSchemaColumnsAuthPluginHook(t *testing.T) {
+	defer extension.Reset()
+	extension.Reset()
+
+	pluginName := "test_col_meta_auth_plugin"
+	authPlugin := &extension.AuthPlugin{
+		Name:                     pluginName,
+		RequiredClientSidePlugin: mysql.AuthNativePassword,
+		AuthenticateUser: func(_ extension.AuthenticateRequest) error {
+			return nil
+		},
+		ValidateAuthString: func(_ string) bool {
+			return true
+		},
+		GenerateAuthString: func(pwd string) (string, bool) {
+			return pwd, true
+		},
+		VerifyPrivilege: func(req extension.VerifyStaticPrivRequest) bool {
+			if !strings.EqualFold(req.DB, "test") || !strings.EqualFold(req.Table, "t_plugin_col") {
+				return true
+			}
+			// Allow table-scope checks (req.Column == "") to verify column metadata
+			// does not reuse table-scope approval when column-scope denies access.
+			if req.Column == "" {
+				return true
+			}
+			switch req.User {
+			case "u_plug_full":
+				if strings.EqualFold(req.Column, "b") {
+					return req.StaticPriv != mysql.SelectPriv
+				}
+				if strings.EqualFold(req.Column, "c") {
+					return false
+				}
+				return true
+			case "u_plug_partial":
+				return strings.EqualFold(req.Column, "a")
+			case "u_plug_none":
+				return false
+			default:
+				return true
+			}
+		},
+	}
+
+	require.NoError(t, extension.Register(
+		"test_col_meta_auth_ext",
+		extension.WithCustomAuthPlugins([]*extension.AuthPlugin{authPlugin}),
+	))
+	ext, err := extension.GetExtensions()
+	require.NoError(t, err)
+	require.NoError(t, extension.Setup())
+
+	store := testkit.CreateMockStore(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.Session().SetExtensions(ext.NewSessionExtensions())
+	rootTk.MustExec("use test")
+	rootTk.MustExec("DROP TABLE IF EXISTS t_plugin_col")
+	rootTk.MustExec("CREATE TABLE t_plugin_col (a INT, b INT, c INT)")
+	rootTk.MustExec("INSERT INTO t_plugin_col VALUES (1, 2, 3)")
+
+	rootTk.MustExec("CREATE USER 'u_plug_full'@'localhost' IDENTIFIED WITH 'test_col_meta_auth_plugin' AS 'pw'")
+	rootTk.MustExec("GRANT SELECT, INSERT, UPDATE, REFERENCES ON test.t_plugin_col TO 'u_plug_full'@'localhost'")
+
+	rootTk.MustExec("CREATE USER 'u_plug_partial'@'localhost' IDENTIFIED WITH 'test_col_meta_auth_plugin' AS 'pw'")
+	rootTk.MustExec("GRANT SELECT ON test.t_plugin_col TO 'u_plug_partial'@'localhost'")
+
+	rootTk.MustExec("CREATE USER 'u_plug_none'@'localhost' IDENTIFIED WITH 'test_col_meta_auth_plugin' AS 'pw'")
+	rootTk.MustExec("GRANT SELECT ON test.t_plugin_col TO 'u_plug_none'@'localhost'")
+
+	// Full table mask (all 4 column privs): column b has SELECT denied, column c has all privs denied.
+	tkFull := testkit.NewTestKit(t, store)
+	tkFull.Session().SetExtensions(ext.NewSessionExtensions())
+	require.NoError(t, tkFull.Session().Auth(&auth.UserIdentity{Username: "u_plug_full", Hostname: "localhost"}, []byte("pw"), nil, nil))
+	tkFull.MustExec("use test")
+	pmFull := privilege.GetPrivilegeManager(tkFull.Session())
+	require.True(t, pmFull.RequestVerification(nil, "test", "t_plugin_col", "", mysql.SelectPriv))
+	require.True(t, pmFull.RequestVerification(nil, "test", "t_plugin_col", "a", mysql.SelectPriv))
+	require.False(t, pmFull.RequestVerification(nil, "test", "t_plugin_col", "b", mysql.SelectPriv))
+	require.True(t, pmFull.RequestVerification(nil, "test", "t_plugin_col", "b", mysql.InsertPriv))
+	require.False(t, pmFull.RequestVerification(nil, "test", "t_plugin_col", "c", mysql.SelectPriv))
+	tkFull.MustQuery("SHOW FULL COLUMNS FROM test.t_plugin_col").Check(testkit.Rows(
+		"a int(11) <nil> YES  <nil>  select,insert,update,references ",
+		"b int(11) <nil> YES  <nil>  insert,update,references ",
+	))
+	tkFull.MustQuery("SELECT COLUMN_NAME, PRIVILEGES FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test' AND TABLE_NAME='t_plugin_col' ORDER BY ORDINAL_POSITION").Check(testkit.Rows(
+		"a select,insert,update,references",
+		"b insert,update,references",
+	))
+
+	// Partial table mask (SELECT only): plugin allows a and denies b and c.
+	tkPartial := testkit.NewTestKit(t, store)
+	tkPartial.Session().SetExtensions(ext.NewSessionExtensions())
+	require.NoError(t, tkPartial.Session().Auth(&auth.UserIdentity{Username: "u_plug_partial", Hostname: "localhost"}, []byte("pw"), nil, nil))
+	tkPartial.MustExec("use test")
+	pmPartial := privilege.GetPrivilegeManager(tkPartial.Session())
+	require.True(t, pmPartial.RequestVerification(nil, "test", "t_plugin_col", "", mysql.SelectPriv))
+	require.True(t, pmPartial.RequestVerification(nil, "test", "t_plugin_col", "a", mysql.SelectPriv))
+	require.False(t, pmPartial.RequestVerification(nil, "test", "t_plugin_col", "b", mysql.SelectPriv))
+	tkPartial.MustQuery("SHOW FULL COLUMNS FROM test.t_plugin_col").Check(testkit.Rows(
+		"a int(11) <nil> YES  <nil>  select ",
+	))
+	tkPartial.MustQuery("SELECT COLUMN_NAME, PRIVILEGES FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test' AND TABLE_NAME='t_plugin_col' ORDER BY ORDINAL_POSITION").Check(testkit.Rows(
+		"a select",
+	))
+
+	// Table-scope allowed by plugin, but all columns denied by plugin.
+	tkNone := testkit.NewTestKit(t, store)
+	tkNone.Session().SetExtensions(ext.NewSessionExtensions())
+	require.NoError(t, tkNone.Session().Auth(&auth.UserIdentity{Username: "u_plug_none", Hostname: "localhost"}, []byte("pw"), nil, nil))
+	tkNone.MustExec("use test")
+	pmNone := privilege.GetPrivilegeManager(tkNone.Session())
+	require.True(t, pmNone.RequestVerification(nil, "test", "t_plugin_col", "", mysql.SelectPriv))
+	require.False(t, pmNone.RequestVerification(nil, "test", "t_plugin_col", "a", mysql.SelectPriv))
+	require.Error(t, tkNone.QueryToErr("SHOW FULL COLUMNS FROM test.t_plugin_col"))
+	tkNone.MustQuery("SELECT COLUMN_NAME, PRIVILEGES FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test' AND TABLE_NAME='t_plugin_col' ORDER BY ORDINAL_POSITION").Check(testkit.Rows())
 }

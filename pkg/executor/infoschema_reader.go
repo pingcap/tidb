@@ -1152,21 +1152,18 @@ func (e *hugeMemTableRetriever) setDataForColumnsWithOneTable(
 	table *model.TableInfo,
 	checker privilege.Manager,
 ) bool {
-	hasPrivs := false
-	var priv mysql.PrivilegeType
+	var (
+		tablePrivs      mysql.PrivilegeType
+		needColumnCheck bool
+	)
 	if checker != nil {
-		for _, p := range mysql.AllColumnPrivs {
-			if checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", p) {
-				hasPrivs = true
-				priv |= p
-			}
-		}
-		if !hasPrivs {
+		tablePrivs, needColumnCheck = getTableColumnMetadataPrivs(checker, sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L)
+		if tablePrivs == 0 && !needColumnCheck {
 			return false
 		}
 	}
 
-	e.dataForColumnsInTable(ctx, sctx, schema, table, priv)
+	e.dataForColumnsInTable(ctx, sctx, schema, table, checker, tablePrivs, needColumnCheck)
 	return len(e.rows) >= e.batch
 }
 
@@ -1201,9 +1198,16 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 	sctx sessionctx.Context,
 	schema ast.CIStr,
 	tbl *model.TableInfo,
-	priv mysql.PrivilegeType,
+	checker privilege.Manager,
+	tablePrivs mysql.PrivilegeType,
+	needColumnCheck bool,
 ) {
-	if tbl.IsView() {
+	viewLoaded := false
+	loadViewSchema := func() bool {
+		if viewLoaded || !tbl.IsView() {
+			return true
+		}
+		viewLoaded = true
 		e.viewMu.Lock()
 		_, ok := e.viewSchemaMap[tbl.ID]
 		if !ok {
@@ -1219,12 +1223,18 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			}); err != nil {
 				sctx.GetSessionVars().StmtCtx.AppendWarning(err)
 				e.viewMu.Unlock()
-				return
+				return false
 			}
 			e.viewSchemaMap[tbl.ID] = viewLogicalPlan.Schema()
 			e.viewOutputNamesMap[tbl.ID] = viewLogicalPlan.OutputNames()
 		}
 		e.viewMu.Unlock()
+		return true
+	}
+	if checker == nil || tablePrivs != 0 {
+		if !loadViewSchema() {
+			return
+		}
 	}
 
 	cols, ordinalPos := e.extractor.ListColumns(tbl)
@@ -1232,6 +1242,16 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		// Skip non-public columns
 		if col.State != model.StatePublic {
 			continue
+		}
+		colPrivs := tablePrivs
+		if checker != nil {
+			colPrivs = getColumnMetadataPrivs(checker, sctx.GetSessionVars().ActiveRoles, schema.L, tbl.Name.L, col.Name.L, tablePrivs, needColumnCheck)
+			if colPrivs == 0 {
+				continue
+			}
+			if !loadViewSchema() {
+				return
+			}
 		}
 
 		ft := &(col.FieldType)
@@ -1344,7 +1364,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			columnType,           // COLUMN_TYPE
 			columnDesc.Key,       // COLUMN_KEY
 			columnDesc.Extra,     // EXTRA
-			strings.ToLower(privileges.PrivToString(priv, mysql.AllColumnPrivs, mysql.Priv2Str)), // PRIVILEGES
+			strings.ToLower(privileges.PrivToString(colPrivs, mysql.AllColumnPrivs, mysql.Priv2Str)), // PRIVILEGES
 			columnDesc.Comment,      // COLUMN_COMMENT
 			col.GeneratedExprString, // GENERATION_EXPRESSION
 			srsID,                   // SRS_ID
