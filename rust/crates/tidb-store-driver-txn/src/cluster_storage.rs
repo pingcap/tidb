@@ -1217,16 +1217,6 @@ impl SwappableSnapshot {
         }
     }
 
-    /// Binds the statement's snapshot into the read view too, so its source
-    /// keeps reading it after [`Self::bind`] moves the slot on.
-    pub fn share_read_view(&self) {
-        let bound = self.bound.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if let (Some(read_view), Some(snapshot)) = (&self.read_view, bound) {
-            drop(read_view.bind_shared(snapshot));
-            self.read_view_bound.store(true, Ordering::Release);
-        }
-    }
-
     /// Binds this statement's snapshot, returning whatever the slot held.
     ///
     /// A returned `Some` means the previous statement never unbound; the
@@ -1299,6 +1289,10 @@ impl SwappableSnapshot {
 }
 
 impl ClusterSnapshot for SwappableSnapshot {
+    fn statement_snapshot(&self) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound()
+    }
+
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.with_bound(|snapshot| snapshot.set_snapshot_read_options(options));
     }
@@ -2089,6 +2083,13 @@ impl TableStorage for ClusterTableStorage {
         let mut next = (*self.shared).clone();
         next.buffer = MutationBuffer::new();
         next.snapshot = Arc::new(slot) as Arc<dyn ClusterSnapshot>;
+        next.read_view_slot = None;
+        Some(Box::new(self.over(next)))
+    }
+
+    fn own_snapshot_view(&self) -> Option<Box<dyn TableStorage>> {
+        let mut next = (*self.shared).clone();
+        next.snapshot = self.shared.snapshot.statement_snapshot()?;
         next.read_view_slot = None;
         Some(Box::new(self.over(next)))
     }

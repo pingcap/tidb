@@ -24,4 +24,9 @@ go_answers! { "batch_dml_go.txt":
     /// Prepared statements, `autocommit = 0`, UPDATE, which never batches,
     /// and temporary tables.
     batch_dml_statements,
+    /// A batched DELETE's foreign-key cascades read the transaction they run
+    /// in.
+    batch_delete_cascade,
+    /// Sources that go on reading after their statement's first commits.
+    batch_source_reads,
 }

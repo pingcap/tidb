@@ -140,9 +140,21 @@ pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
     rows.join(";").replace('\n', "\\n")
 }
 
+/// `text` with the digits after each `ts: ` replaced by `N`.
+fn mask_timestamps(text: &str) -> String {
+    let mut parts = text.split("ts: ");
+    let mut masked = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        masked.push_str("ts: N");
+        masked.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+    }
+    masked
+}
+
 /// Replays the section `## name` of `recorded`, statements each followed by
 /// Go's `=> RS rows` or `=> ERR code message`; one without an answer line
-/// succeeds.
+/// succeeds. A `=> NEXTGEN ` line gives the answer of Go's NextGen build where
+/// it is another one. Timestamps in an error's text are not compared.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 910);
@@ -150,8 +162,14 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     assert!(lines.peek().is_some(), "no section {name}");
     let mut differences = Vec::new();
     while let Some(sql) = lines.next_if(|line| !line.starts_with("## ")) {
-        let expected = lines.next_if(|line| line.starts_with("=> "));
-        let got = answer(&mut tk, sql);
+        let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
+        if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
+            if tidb_config_kerneltype::is_next_gen() {
+                expected = Some(next_gen.replacen("NEXTGEN ", "", 1));
+            }
+        }
+        let expected = expected.as_deref();
+        let got = mask_timestamps(&answer(&mut tk, sql));
         let same = match expected {
             Some(expected) if expected.starts_with("=> RS ") => {
                 // The recorder sorts the rows.

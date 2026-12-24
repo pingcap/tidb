@@ -109,9 +109,6 @@ impl StatementLifecycle<'_> {
         if self.txn.explicit().is_some() || self.session.batch_dml_vars().is_none() {
             return run(self.session);
         }
-        // The source reads this snapshot to its end, whatever transaction
-        // the statement has moved on to.
-        self.slot.share_read_view();
         let lent = self.txn.take_for_statement();
         self.session.lent_txn = Some(Box::new(LentTxn {
             txn: lent,

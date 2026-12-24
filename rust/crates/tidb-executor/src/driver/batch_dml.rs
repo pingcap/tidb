@@ -75,16 +75,22 @@ impl<'a> BatchDml<'a> {
     }
 
     /// Go `InsertValues.doBatchInsert`.
-    pub(crate) fn do_batch_insert(&mut self, database: &str) -> Result<(), DriverError> {
-        self.do_batch(database, "BatchInsert", "github.com/pingcap/tidb/pkg/executor/afterBatchInsertNewTxn")
+    pub(crate) fn do_batch_insert(&mut self, ctx: &crate::StmtContext, database: &str) -> Result<(), DriverError> {
+        self.do_batch(ctx, database, "BatchInsert", "github.com/pingcap/tidb/pkg/executor/afterBatchInsertNewTxn")
     }
 
     /// Go `DeleteExec.doBatchDelete`.
-    pub(crate) fn do_batch_delete(&mut self, database: &str) -> Result<(), DriverError> {
-        self.do_batch(database, "BatchDelete", "github.com/pingcap/tidb/pkg/executor/afterBatchDeleteNewTxn")
+    pub(crate) fn do_batch_delete(&mut self, ctx: &crate::StmtContext, database: &str) -> Result<(), DriverError> {
+        self.do_batch(ctx, database, "BatchDelete", "github.com/pingcap/tidb/pkg/executor/afterBatchDeleteNewTxn")
     }
 
-    fn do_batch(&mut self, database: &str, kind: &str, after_new_txn: &str) -> Result<(), DriverError> {
+    fn do_batch(
+        &mut self,
+        ctx: &crate::StmtContext,
+        database: &str,
+        kind: &str,
+        after_new_txn: &str,
+    ) -> Result<(), DriverError> {
         self.txn.new_txn_in_stmt().map_err(|error| {
             // "We should return a special error for batch insert."
             DriverError::from(tidb_exeerrors::ERR_BATCH_INSERT_FAIL.gen_with_stack(format!(
@@ -92,6 +98,7 @@ impl<'a> BatchDml<'a> {
                 error.to_mysql_error().error_string()
             )))
         })?;
+        ctx.enter_optimistic_txn();
         tidb_failpoint::inject_call(after_new_txn, &mut ());
         // Go `activateSchemaReadOnlyWrite`.
         self.txn.check_latest_schema_read_only(database)
@@ -102,5 +109,5 @@ impl<'a> BatchDml<'a> {
 /// statement started from, which its later transactions do not move (Go's
 /// child executors captured it when they were built).
 pub(crate) fn source_context(batch: Option<&BatchDml<'_>>, ctx: &crate::StmtContext) -> Option<crate::StmtContext> {
-    batch.and_then(|_| ctx.statement_read_view())
+    batch.and_then(|_| ctx.own_snapshot_view())
 }

@@ -43,6 +43,12 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// statistics stop collecting; its other options stay.
     fn clear_snapshot_runtime_stats(&self) {}
 
+    /// The snapshot the running statement reads, of a handle whose snapshot
+    /// changes with the statement.
+    fn statement_snapshot(&self) -> Option<std::sync::Arc<dyn ClusterSnapshot>> {
+        None
+    }
+
     /// Go `snapshot.SetOption(kv.RequestSourceInternal / RequestSourceType,
     /// ...)`, as `meta.NewReader` labels a metadata snapshot.
     fn set_request_source(&self, _source: &crate::RequestSource) {}

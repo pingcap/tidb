@@ -996,6 +996,9 @@ struct StmtCells {
     /// `getTableScanPenalty` surcharges EVERY risky full table scan, hinted
     /// or not. An atomic because parallel stats/agg workers share the ctx.
     index_force: std::sync::atomic::AtomicBool,
+    /// The statement replaced its transaction by an optimistic one (Go
+    /// `sessiontxn.NewTxnInStmt`), whatever mode it started in.
+    entered_optimistic_txn: AtomicBool,
     /// Go `builtinRandSig`'s per-call `*mathutil.MysqlRng`: one generator per
     /// constant `RAND(N)` occurrence, created fresh for each STATEMENT (Go
     /// builds a new `builtinFunc` per plan) and advanced once per row by the
@@ -1095,6 +1098,7 @@ impl StmtCells {
             cop_batch_warnings: Default::default(),
             cop_eval_depth: AtomicU32::new(0),
             index_force: Default::default(),
+            entered_optimistic_txn: Default::default(),
             rand_seeded: Default::default(),
             given_insert_id: Default::default(),
             reserved_row_id_alloc: Default::default(),
@@ -1137,6 +1141,7 @@ impl StmtCells {
         self.cop_batch_warnings.clear();
         reset_in(&mut self.cop_eval_depth, |d| *d.get_mut() = 0);
         self.index_force.store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.entered_optimistic_txn.get_mut() = false;
         reset_in(&mut self.rand_seeded, |m| {
             m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7426,10 +7431,15 @@ impl StmtContext {
         self.prepared_execution
     }
 
-    /// Whether this statement plans against a pessimistic transaction.
+    /// Go `TxnCtx.IsPessimistic` of the statement's current transaction.
     #[must_use]
     pub fn pessimistic_transaction(&self) -> bool {
-        self.pessimistic_transaction
+        self.pessimistic_transaction && !self.cells.entered_optimistic_txn.load(Ordering::Relaxed)
+    }
+
+    /// Records Go `sessiontxn.NewTxnInStmt`, whose transaction is optimistic.
+    pub fn enter_optimistic_txn(&self) {
+        self.cells.entered_optimistic_txn.store(true, Ordering::Relaxed);
     }
 
     /// Records that the statement cascades foreign keys (Go
@@ -7475,7 +7485,7 @@ impl StmtContext {
     /// Whether an actual lazy absence check should be deferred to prewrite.
     #[must_use]
     pub fn pessimistic_check_in_prewrite(&self) -> bool {
-        self.pessimistic_transaction && self.pessimistic_check_in_prewrite
+        self.pessimistic_transaction() && self.pessimistic_check_in_prewrite
     }
 
     /// Whether `ALTER TABLE ... MODIFY COLUMN` may drop AUTO_INCREMENT.
@@ -8486,6 +8496,16 @@ impl StmtContext {
         let mut ctx = self.clone();
         let data = &mut ctx.0;
         data.for_update_store = data.txn_store.replace(Arc::from(view));
+        Some(ctx)
+    }
+
+    /// This statement with its readers on the snapshot it has now, whatever
+    /// transaction it goes on in ([`tidb_kv::storage::TableStorage::own_snapshot_view`]).
+    #[must_use]
+    pub fn own_snapshot_view(&self) -> Option<Self> {
+        let view = self.txn_store.as_ref()?.own_snapshot_view()?;
+        let mut ctx = self.clone();
+        ctx.0.txn_store = Some(Arc::from(view));
         Some(ctx)
     }
 

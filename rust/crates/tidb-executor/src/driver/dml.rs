@@ -2144,7 +2144,7 @@ fn run_insert_rows(
         records += row_count as u64;
         row_base += new_rows.len();
         if let (Some(batch), true) = (batch.as_deref_mut(), rows_to_batch_end == Some(row_count)) {
-            batch.do_batch_insert(&database)?;
+            batch.do_batch_insert(ctx, &database)?;
         }
         if source.is_none() && (load_restrictive.is_some() || row_base == insert.rows.len()) {
             break;
@@ -3772,7 +3772,7 @@ fn run_delete_with_physical(
         |catalog, row, _| {
             if let (Some(batch), Some(size)) = (batch.as_deref_mut(), batch_size) {
                 if row_count >= size {
-                    batch.do_batch_delete(&database)?;
+                    batch.do_batch_delete(ctx, &database)?;
                     row_count = 0;
                 }
             }

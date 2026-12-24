@@ -72,6 +72,7 @@ select * from c order by id
 => RS 1|1;2|2;3|3;4|4;5|5;6|9
 insert into c values(1,1),(2,2),(3,3),(4,4),(5,5)
 => ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '1' for key 'c.PRIMARY'
+=> NEXTGEN ERR 8119 BatchInsert failed with error: [tikv:8141]assertion failed: key: 7480000000000000115f698000000000000001038000000000000001038000000000000001, assertion: NotExist, start_ts: N, existing start ts: N, existing commit ts: N
 select * from c order by id
 => RS 1|1;2|2;3|3;4|4;5|5;6|9
 delete from p where id<5
@@ -126,6 +127,7 @@ set @c=22,@a=23,@b=24
 execute i using @a,@b,@c
 execute i using @a,@b,@c
 => ERR 8119 BatchInsert failed with error: [kv:1062]Duplicate entry '23' for key 't.PRIMARY'
+=> NEXTGEN ERR 8119 BatchInsert failed with error: [tikv:8141]assertion failed: key: 7480000000000000095f728000000000000017, assertion: NotExist, start_ts: N, existing start ts: N, existing commit ts: N
 select * from t order by id
 => RS 1|2;5|6;20|1;21|2;22|3;23|1;24|2
 prepare d from 'delete from t where id>=?'
@@ -165,3 +167,72 @@ delete from tt where id<6
 select * from tt order by id
 => RS 6
 set global tidb_enable_batch_dml=off
+## batch_delete_cascade
+set global tidb_enable_batch_dml=1
+set tidb_batch_delete=1
+set tidb_dml_batch_size=2
+create table p(id int primary key)
+create table c(pid int primary key, foreign key(pid) references p(id) on delete cascade)
+insert into p values (1),(2),(3),(4),(5),(6)
+insert into c select id from p
+delete from p where id<=3
+select * from p
+=> RS 4;5;6
+select * from c
+=> RS 4;5;6
+delete from p
+select count(*) from p
+=> RS 0
+select count(*) from c
+=> RS 0
+create table gp(id int primary key)
+create table pp(id int primary key, g int, foreign key(g) references gp(id) on delete cascade)
+create table cc(pid int primary key, foreign key(pid) references pp(id) on delete cascade)
+insert into gp values (1)
+insert into pp values (1,1),(2,1),(3,1),(4,1),(5,1)
+insert into cc select id from pp
+delete from gp
+select count(*) from pp
+=> RS 0
+select count(*) from cc
+=> RS 0
+create table n(id int primary key, pid int, foreign key(pid) references q(id) on delete set null)
+=> ERR 1824 Failed to open the referenced table 'q'
+create table q(id int primary key)
+create table n(id int primary key, pid int, foreign key(pid) references q(id) on delete set null)
+insert into q values (1),(2),(3),(4),(5)
+insert into n select id,id from q
+delete from q where id<5
+select * from n order by id
+=> RS 1|NULL;2|NULL;3|NULL;4|NULL;5|5
+## batch_source_reads
+set global tidb_enable_batch_dml=1
+set tidb_batch_insert=1
+set tidb_batch_delete=1
+set tidb_dml_batch_size=2
+create table s(id int primary key, b int, c int, key(b))
+insert into s values (1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5),(6,6,6),(7,7,7)
+create table d(id int primary key, x int)
+insert into d select id, (select /*+ no_decorrelate() */ c from s s2 where s2.id = s.id) from s
+select * from d order by id
+=> RS 1|1;2|2;3|3;4|4;5|5;6|6;7|7
+insert into d select /*+ inl_join(s2) */ s.id+10, s2.c from s join s s2 on s.b = s2.id
+select count(*) from d
+=> RS 14
+insert into d select id+20, c from s where id in (1,2,3,4,5,6,7)
+select count(*) from d
+=> RS 21
+insert into d select /*+ use_index(s, b) */ id+30, c from s where b > 0
+select count(*) from d
+=> RS 28
+insert into d select id+40, x from d
+select count(*), sum(id) from d
+=> RS 56|2184
+create table e(k varchar(10) primary key, v int, unique key(v))
+insert into e select concat('k', id), id from s
+insert into d select v+100, (select /*+ no_decorrelate() */ v from e e2 where e2.v = e.v) from e
+select count(*) from d
+=> RS 63
+delete from d where id > (select min(b) from s)
+select * from d
+=> RS 1|1
