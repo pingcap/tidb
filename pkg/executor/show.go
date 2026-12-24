@@ -3000,6 +3000,8 @@ func (e *ShowExec) fetchShowDistributionJobs(ctx context.Context) error {
 		jobs = append(jobs, job)
 	}
 	keyspaceID, inKeyspace := distributionKeyspaceID(e.Ctx().GetStore())
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
 	fillJob := func(job map[string]any) error {
 		alias := job["alias"].(string)
 		if inKeyspace {
@@ -3008,6 +3010,11 @@ func (e *ShowExec) fetchShowDistributionJobs(ctx context.Context) error {
 			if alias, visible = trimDistributionAliasKeyspace(alias, keyspaceID); !visible {
 				return nil
 			}
+		}
+		// Use mysql.AllPrivMask to stay consistent with SHOW AFFINITY visibility checks.
+		if names := strings.Split(alias, "."); checker != nil && len(names) == 3 &&
+			!checker.RequestVerification(activeRoles, names[0], names[1], "", mysql.AllPrivMask) {
+			return nil
 		}
 		return fillDistributionJobToChunk(ctx, job, alias, e.result)
 	}

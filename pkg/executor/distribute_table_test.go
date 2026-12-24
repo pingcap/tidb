@@ -134,6 +134,14 @@ func TestShowDistributionJobs(t *testing.T) {
 	tk.MustQuery("show distribution jobs where `job_id`=1").Check(tk.MustQuery("show distribution jobs").Rows())
 	tk.MustQuery("show distribution jobs where `job_id`=1").Check(tk.MustQuery("show distribution job 1").Rows())
 	tk.MustQuery("show distribution jobs where `job_id`=0").Check(tk.MustQuery("show distribution job 0").Rows())
+
+	user := newDistributionUser(t, store, tk)
+	tk.MustExec("create table test.test(a int)")
+	user.MustQuery("show distribution jobs").Check(testkit.Rows())
+	user.MustQuery("show distribution job 1").Check(testkit.Rows())
+	tk.MustExec("grant select on test.test to 'dist_user'@'localhost'")
+	user.MustQuery("show distribution jobs").Check(tk.MustQuery("show distribution jobs").Rows())
+	user.MustQuery("show distribution job 1").Check(tk.MustQuery("show distribution job 1").Rows())
 }
 
 func TestDistributeTable(t *testing.T) {
