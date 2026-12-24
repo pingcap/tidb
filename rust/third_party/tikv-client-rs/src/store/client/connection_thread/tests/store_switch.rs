@@ -64,11 +64,15 @@ fn alternating_stores_reuse_their_streams() {
     let (mut first, a, opens_a) = shared.block_on(store(1));
     let (mut second, b, opens_b) = shared.block_on(store(2));
 
-    tests::with_reactor(|runtime| {
-        runtime.block_on(on_runtime(shared.handle(), async {
+    with_reactor(|runtime| {
+        runtime.block_on(async {
+            // A cold request now falls back to the shared pool during a dial.
+            // Count streams only after both worker pools are ready.
+            homed_here(&a).await;
+            homed_here(&b).await;
             for _ in 0..8 {
-                get(&a, 1).await;
-                get(&b, 2).await;
+                on_runtime(shared.handle(), get(&a, 1)).await;
+                on_runtime(shared.handle(), get(&b, 2)).await;
             }
             assert_eq!(opens_a.load(Ordering::Relaxed), 1);
             assert_eq!(opens_b.load(Ordering::Relaxed), 1);
@@ -84,22 +88,22 @@ fn alternating_stores_reuse_their_streams() {
             assert!(!a.is_idle());
             assert!(homed_client(&first, home).is_none());
             let request = kvrpcpb::GetRequest::default();
-            let HomedDispatch::Dial(pending) = resolve_connection_read(&a, &request, None, None, "") else {
-                panic!("a retired pool is dialed again");
-            };
-            get(&b, 2).await;
+            let pending = DialTurn::take((Arc::as_ptr(&first) as usize, home)).unwrap();
+            assert!(homed_pool(&a, &request).is_none());
+            on_runtime(shared.handle(), get(&b, 2)).await;
             drop(pending);
-            get(&a, 1).await;
+            homed_here(&a).await;
+            on_runtime(shared.handle(), get(&a, 1)).await;
             let replacement = homed_client(&first, home).unwrap();
             assert!(!Arc::ptr_eq(&pool, &replacement));
 
             // Invalidating a store reaches all its homes, but not its neighbor.
             a.close();
             assert!(a.dispatch(&request).await.is_err());
-            get(&b, 2).await;
+            on_runtime(shared.handle(), get(&b, 2)).await;
             assert!(Arc::ptr_eq(&other, &homed_client(&second, home).unwrap()));
             assert_eq!(opens_b.load(Ordering::Relaxed), 1);
-        }));
+        });
     });
     b.close();
     shared.block_on(first.stop()).unwrap();
