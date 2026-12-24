@@ -155,6 +155,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				jobCtx.deferStorageClassTransitionStaging = false
 				if err = w.flushPendingStorageClassTransitions(jobCtx); err != nil {
 					restoreProcessedSubJobs()
+					jobCtx.mustRollbackTxnOnError = true
 					return 0, err
 				}
 			}
@@ -162,20 +163,15 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				return ver, nil
 			}
 			if err != nil || proxyJob.Error != nil {
-				for j := i - 1; j >= 0; j-- {
-					// TODO if some sub-job is finished, this will empty them
-					// also some sub-job cannot be rollback completely, maybe keep them?
-					job.MultiSchemaInfo.SubJobs[j] = &subJobs[j]
-				}
+				restoreProcessedSubJobs()
+				// Use the failed sub-job state to decide rollback, then persist
+				// the restored sub-jobs together with the parent error.
 				handleRevertibleException(job, sub, proxyJob.Error)
-				// The TableInfo and sub-jobs should be restored
-				// because some schema changes update the transaction aggressively.
-				// TODO this error handling cannot handle below case:
-				// suppose the job is for "alter table t auto_increment = 100, add column c int".
-				// if we fail on "add column c int", the allocator is rebased to 100
-				// which cannot be rollback, but it's table-info.AutoIncID is rollback by below call.
-				// TODO we should also change schema diff of 'ver' if len(actionTypes) > 1.
-				return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+				jobCtx.mustRollbackTxnOnError = true
+				if err == nil {
+					err = proxyJob.Error
+				}
+				return 0, err
 			}
 			actionTypes = append(actionTypes, sub.Type)
 		}
@@ -192,7 +188,9 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				SchemaID:       job.SchemaID,
 				SubActionTypes: actionTypes,
 			}); err != nil {
-				return ver, err
+				restoreProcessedSubJobs()
+				jobCtx.mustRollbackTxnOnError = true
+				return 0, err
 			}
 		}
 		if err = w.flushPendingStorageClassTransitions(jobCtx); err != nil {
@@ -200,6 +198,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			// Restore the in-memory sub-jobs so the outer worker can roll the
 			// transaction back and retry the whole batch.
 			restoreProcessedSubJobs()
+			jobCtx.mustRollbackTxnOnError = true
 			return 0, err
 		}
 		// All the sub-jobs are non-revertible.

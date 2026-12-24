@@ -234,18 +234,16 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		var (
 			miniTables         []*notifier.MiniTableInfoForSchemaEvent
 			allDroppedTableIDs []int64
-			affinityErr        error
+			hasAffinityTables  bool
 		)
-		affinityGroupIDs := make(map[string]struct{})
 		allDroppedTableIDs = make([]int64, 0)
-		codec := jobCtx.store.GetCodec()
 		err = metaMut.IterTables(job.SchemaID, func(tblInfo *model.TableInfo) error {
 			if err := jobCtx.stepCtx.Err(); err != nil {
 				return err
 			}
 			miniTables = append(miniTables, notifier.NewMiniTableInfoForSchemaEvent(tblInfo))
-			if tblInfo.Affinity != nil && affinityErr == nil {
-				affinityErr = collectTableAffinityGroupIDs(codec, tblInfo, affinityGroupIDs)
+			if tblInfo.Affinity != nil {
+				hasAffinityTables = true
 			}
 			allDroppedTableIDs = appendPhysicalTableIDs(allDroppedTableIDs, tblInfo)
 			return nil
@@ -254,15 +252,8 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			return ver, errors.Trace(err)
 		}
 
-		// Best-effort cleanup - log errors but continue with DROP DATABASE
-		if affinityErr == nil {
-			affinityErr = batchDeleteTableAffinityGroups(jobCtx, affinityGroupIDs)
-		}
-		if affinityErr != nil {
-			logutil.DDLLogger().Warn("failed to delete affinity groups for batch tables, but operation will continue",
-				zap.Error(affinityErr),
-				zap.Int64("databaseID", dbInfo.ID))
-		}
+		// Keep affinity groups until delete-range GC so flashback/recover can retain
+		// the dropped database's affinity groups. doGCAffinityGroups removes them later.
 
 		// Clean up masking policies for all tables in the dropped database.
 		if err := w.dropMaskingPoliciesByDBName(jobCtx, job.SchemaName); err != nil {
@@ -297,6 +288,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		// Finish this job.
 		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
+			HasAffinityTables:  &hasAffinityTables,
 		})
 		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, dbInfo)
 	default:

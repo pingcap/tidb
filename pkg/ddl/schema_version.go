@@ -284,9 +284,8 @@ func SetSchemaDiffForRecoverSchema(diff *model.SchemaDiff, job *model.Job) error
 // SetSchemaDiffForFlashbackCluster set SchemaDiff for ActionFlashbackCluster.
 func SetSchemaDiffForFlashbackCluster(diff *model.SchemaDiff, job *model.Job) {
 	diff.TableID = -1
-	if job.SchemaState == model.StatePublic {
-		diff.RegenerateSchemaMap = true
-	}
+	// The final flashback step writes its diff before moving to StatePublic.
+	diff.RegenerateSchemaMap = job.SchemaState == model.StateWriteReorganization
 }
 
 // SetSchemaDiffForMultiInfos set SchemaDiff for multiInfos.
@@ -315,6 +314,11 @@ func SetSchemaDiffForMultiInfos(diff *model.SchemaDiff, multiInfos ...schemaIDAn
 
 // updateSchemaVersion increments the schema version by 1 and sets SchemaDiff.
 func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schemaIDAndTableInfo) (int64, error) {
+	var err error
+	failpoint.InjectCall("beforeUpdateSchemaVersion", job, &err)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
 	schemaVersion, err := jobCtx.setSchemaVersion(jobCtx, job)
 	if err != nil {
 		return 0, errors.Trace(err)
