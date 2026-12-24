@@ -181,7 +181,8 @@ func TestInitOptionsPositiveCase(t *testing.T) {
 	} else {
 		require.ErrorContains(t, err, "GCS cloud storage", sql3)
 	}
-	// override with empty string, force use local sort
+	// An empty option forces local sort even if the global default is unsupported.
+	variable.CloudStorageURI.Store("gs://bucket/path")
 	sql4 := sql + ", " + cloudStorageURIOption + "=''"
 	stmt, err = p.ParseOneStmt(sql4, "", "")
 	require.NoError(t, err, sql4)
@@ -191,7 +192,6 @@ func TestInitOptionsPositiveCase(t *testing.T) {
 	require.Equal(t, "", plan.CloudStorageURI, sql4)
 
 	// The global default follows the same rule.
-	variable.CloudStorageURI.Store("gs://bucket/path")
 	stmt, err = p.ParseOneStmt(sql, "", "")
 	require.NoError(t, err, sql)
 	plan = &Plan{Format: DataFormatCSV}

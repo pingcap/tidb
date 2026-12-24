@@ -9,6 +9,17 @@ commit;
 # TestImportIntoOptionsNegativeCase
 drop table if exists t;
 create table t (id int);
+-- error 1235
+import into t from 'gs://bucket/data.csv';
+-- error 1235
+import into t from 'GcS://bucket/data.csv';
+-- error 1235
+load data infile 'GS://bucket/data.csv' into table t;
+-- error 1235
+load data infile 'gcs://bucket/data.csv' into table t;
+# A LOCAL filename is opaque. Stop at column validation before requesting the client file.
+-- error 1054
+load data local infile 'gs:report.csv' into table t (unknown_col);
 -- error 8163
 import into t from '/file.csv' with xx=1;
 -- error 8164
@@ -137,6 +148,8 @@ import into t from '/file.csv' with cloud_storage_uri=':';
 import into t from '/file.csv' with cloud_storage_uri='sdsd';
 -- error 8164
 import into t from '/file.csv' with cloud_storage_uri='http://sdsd';
+-- error 1105
+import into t from '/file.csv' with cloud_storage_uri='GcS://bucket/sort?credentials-file=missing.json';
 -- error 8166
 import into t from '/file.csv' format 'parquet' with character_set='utf8';
 -- error 8166

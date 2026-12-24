@@ -4716,7 +4716,7 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 }
 
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
-	if !intest.InTest && storage.IsGCSURI(ld.Path) {
+	if !intest.InTest && ld.FileLocRef == ast.FileLocServerOrRemote && storage.IsGCSURI(ld.Path) {
 		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("LOAD DATA from GCS")
 	}
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())

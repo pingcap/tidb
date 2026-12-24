@@ -757,27 +757,24 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 	if _, ok := specifiedOptions[disableTiKVImportModeOption]; ok {
 		p.DisableTiKVImportMode = true
 	}
-	if opt, ok := specifiedOptions[cloudStorageURIOption]; ok {
-		v, err := optAsString(opt)
+	cloudStorageOpt := specifiedOptions[cloudStorageURIOption]
+	if cloudStorageOpt != nil {
+		v, err := optAsString(cloudStorageOpt)
 		if err != nil {
-			return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
+			return err
 		}
-		// set cloud storage uri to empty string to force uses local sort when
-		// the global variable is set.
-		if v != "" {
-			b, err := storage.ParseBackend(v, nil)
-			if err != nil {
-				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
-			}
-			// only support s3 and gcs now.
-			if b.GetS3() == nil && b.GetGcs() == nil {
-				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
-			}
-		}
+		// An explicit empty URI overrides the global default and forces local sort.
 		p.CloudStorageURI = v
 	}
+	// ParseBackend can read a GCS credentials file, so reject GCS before parsing.
 	if !intest.InTest && storage.IsGCSURI(p.CloudStorageURI) {
 		return errors.New("IMPORT INTO does not support GCS cloud storage")
+	}
+	if cloudStorageOpt != nil && p.CloudStorageURI != "" {
+		b, err := storage.ParseBackend(p.CloudStorageURI, nil)
+		if err != nil || (b.GetS3() == nil && b.GetGcs() == nil) {
+			return exeerrors.ErrInvalidOptionVal.FastGenByArgs(cloudStorageOpt.Name)
+		}
 	}
 	if opt, ok := specifiedOptions[maxEngineSizeOption]; ok {
 		v, err := optAsString(opt)
