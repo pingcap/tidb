@@ -329,6 +329,7 @@ func (op *PhysicalIndexJoin) CloneForPlanCache(newCtx base.PlanContext) (base.Pl
 	cloned.HelperSortCols = utilfuncp.CloneColumnsForPlanCache(op.HelperSortCols, nil)
 	cloned.HelperSortDesc = make([]bool, len(op.HelperSortDesc))
 	copy(cloned.HelperSortDesc, op.HelperSortDesc)
+	cloned.KeyProbes = cloneJoinKeyProbesForPlanCache(op.KeyProbes)
 	return cloned, true
 }
 

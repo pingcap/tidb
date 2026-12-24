@@ -84,6 +84,8 @@ const (
 	TpMViewCompleteDeltaApplyRuntimeStats
 	// TpPKRangeProbeRuntimeStats is the type for a table reader's PK range probes.
 	TpPKRangeProbeRuntimeStats
+	// TpJoinKeyProbeRuntimeStats is the type for an index join's join key probes.
+	TpJoinKeyProbeRuntimeStats
 )
 
 // RuntimeStats is used to express the executor runtime information.

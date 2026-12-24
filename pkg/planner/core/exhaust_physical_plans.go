@@ -1038,6 +1038,7 @@ func constructDS2TableScanTask(
 		TblColHists:                              ds.TblColHists,
 		ForcedLateMaterializationFilterColumnIDs: slices.Clone(ds.TiFlashLMFilterColumnIDs),
 	}.Init(ds.SCtx(), ds.QueryBlockOffset())
+	ts.SetPKFilterHints(ds)
 	ts.SetIsPartition(ds.PartitionDefIdx != nil)
 	ts.SetSchema(ds.Schema().Clone())
 	if rowCount <= 0 {
@@ -1267,6 +1268,7 @@ func constructDS2IndexScanTask(
 		}.Init(ds.SCtx(), ds.QueryBlockOffset())
 		ts.SetSchema(is.DataSourceSchema.Clone())
 		ts.SetIsPartition(ds.PartitionDefIdx != nil)
+		ts.SetPKFilterHints(ds)
 		if ds.TableInfo.IsCommonHandle {
 			commonHandle := ds.HandleCols.(*util.CommonHandleCols)
 			for _, col := range commonHandle.GetColumns() {

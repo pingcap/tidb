@@ -57,6 +57,11 @@ const (
 	// TiDBOptDeriveTopN is used to enable/disable the optimizer rule of deriving topN.
 	TiDBOptDeriveTopN = "tidb_opt_derive_topn"
 
+	// TiDBOptGeneratePKFilter enables PK range probes: when a scan starts, the executor reads the first and the last
+	// entry that another index holds for the equality conditions of the query, and skips the rows outside them.
+	// The plan and its cost are not affected. The pk_filter hint enables the probes for one table.
+	TiDBOptGeneratePKFilter = "tidb_opt_generate_pk_filter"
+
 	// TiDBOptCartesianBCJ is used to disable/enable broadcast cartesian join in MPP mode
 	TiDBOptCartesianBCJ = "tidb_opt_broadcast_cartesian_join"
 
@@ -1604,6 +1609,7 @@ const (
 	DefSkipASCIICheck                   = false
 	DefOptAggPushDown                   = false
 	DefOptDeriveTopN                    = false
+	DefOptGeneratePKFilter              = false
 	DefOptCartesianBCJ                  = 1
 	DefOptMPPOuterJoinFixedBuildSide    = false
 	DefOptWriteRowID                    = false

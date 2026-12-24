@@ -95,6 +95,10 @@ type PhysicalIndexJoin struct {
 	// estimated size of the outer side.
 	HelperExpectedCnt float64
 	HelperOuterRows   float64
+
+	// KeyProbes, when set, make the executor skip the lookup of the outer rows
+	// whose join key is outside the probed bounds. See JoinKeyProbe.
+	KeyProbes []*JoinKeyProbe
 }
 
 // Init initializes PhysicalIndexJoin.
@@ -201,6 +205,9 @@ func (p *PhysicalIndexJoin) ExplainInfoInternal(normalized bool, isIndexMergeJoi
 			buffer.WriteString(", fallback:")
 			buffer.WriteString(p.FallbackPlan.ExplainID().String())
 		}
+	}
+	if !normalized && !isIndexMergeJoin {
+		buffer.WriteString(explainJoinKeyProbes(p.KeyProbes))
 	}
 	buffer.WriteString(", inner:")
 	if normalized {

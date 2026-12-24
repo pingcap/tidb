@@ -160,6 +160,8 @@ func genPlanCloneForPlanCache(x any) ([]byte, error) {
 			c.write("if !ok {return nil, false}")
 			c.write("cloned.%v = %v", f.Name, f.Name)
 			c.write("}")
+		case "[]*physicalop.JoinKeyProbe":
+			c.write("cloned.%v = cloneJoinKeyProbesForPlanCache(op.%v)", f.Name, f.Name)
 		case "[]*physicalop.PKRangeProbe":
 			c.write("cloned.%v = clonePKRangeProbesForPlanCache(op.%v)", f.Name, f.Name)
 		case "*physicalop.ColWithCmpFuncManager", "physicalop.InsertGeneratedColumns":

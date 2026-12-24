@@ -345,6 +345,10 @@ var defaultSysVars = []*SysVar{
 		s.AllowProjectionPushDown = TiDBOptOn(val)
 		return nil
 	}},
+	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBOptGeneratePKFilter, Value: BoolToOnOff(vardef.DefOptGeneratePKFilter), Type: vardef.TypeBool, SetSession: func(s *SessionVars, val string) error {
+		s.AllowGeneratePKFilter = TiDBOptOn(val)
+		return nil
+	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBOptDeriveTopN, Value: BoolToOnOff(vardef.DefOptDeriveTopN), Type: vardef.TypeBool, SetSession: func(s *SessionVars, val string) error {
 		s.AllowDeriveTopN = TiDBOptOn(val)
 		return nil

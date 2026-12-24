@@ -145,7 +145,7 @@ func TestPKRangeProbeSessionVar(t *testing.T) {
 		fillPKRangeProbeTable(tk, "t_big", 5000)
 		tk.MustExec("analyze table t_small, t_big")
 
-		tk.MustExec("set tidb_enable_adaptive_plan = ON")
+		tk.MustExec("set tidb_opt_generate_pk_filter = ON")
 		// Too few rows to scan for the probes to pay off.
 		require.NotContains(t, explainString(tk, "select /*+ use_index(t_small, primary) */ a from t_small where b = 4"), "pk_range_probe")
 		require.Contains(t, explainString(tk, "select /*+ pk_filter(t_small), use_index(t_small, primary) */ a from t_small where b = 4"), "pk_range_probe")
@@ -159,7 +159,7 @@ func TestPKRangeProbeSessionVar(t *testing.T) {
 		// A plan that doesn't scan the table isn't touched.
 		require.NotContains(t, explainString(tk, "select a from t_big where b = 123"), "pk_range_probe")
 
-		tk.MustExec("set tidb_enable_adaptive_plan = OFF")
+		tk.MustExec("set tidb_opt_generate_pk_filter = OFF")
 		require.NotContains(t, explainString(tk, query), "pk_range_probe")
 	})
 }
@@ -318,11 +318,91 @@ func TestPKRangeProbeIndexLookUp(t *testing.T) {
 		_, info = lookupInfo(query)
 		require.Contains(t, info, "pk_range_probe:{result:empty")
 
-		// With the variable, the probes work next to the helper scan.
+		// The probes work next to the helper scan of tidb_enable_adaptive_plan.
+		tk.MustExec("set tidb_opt_generate_pk_filter = ON")
 		tk.MustExec("set tidb_enable_adaptive_plan = ON")
 		tk.MustQuery(query).Check(testkit.Rows())
 		tk.MustQuery("select /*+ pk_filter(cells), use_index(cells, idx_created) */" + where).Check(testkit.Rows("109", "108", "107"))
 		tk.MustQuery("select" + where).Check(testkit.Rows("109", "108", "107"))
 		tk.MustExec("set tidb_enable_adaptive_plan = OFF")
+		tk.MustExec("set tidb_opt_generate_pk_filter = OFF")
+	})
+}
+
+// An index join looks up only the outer rows whose join key is within the
+// values an index of the inner table holds for the inner conditions.
+func TestJoinKeyProbe(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, _, _ string) {
+		tk.MustExec("use test")
+		createPKRangeProbeCells(tk)
+		tk.MustExec("drop table if exists hdr")
+		tk.MustExec(`create table hdr(tenant int, sheet int, id int, created int, hidden int,
+			primary key(tenant, sheet, id) clustered, key idx_created(tenant, sheet, hidden, created, id))`)
+		tk.MustExec(`insert into hdr with recursive s(a) as (select 1 union all select a+1 from s where a < 200)
+			select 1, 1, a, 1000 - a, 0 from s`)
+		joinInfo := func(sql string) string {
+			for _, row := range tk.MustQuery("explain analyze " + sql).Rows() {
+				if strings.Contains(row[0].(string), "IndexJoin") || strings.Contains(row[0].(string), "IndexHashJoin") {
+					return row[5].(string)
+				}
+			}
+			return ""
+		}
+		body := ` h.id from hdr h join cells c on c.tenant = h.tenant and c.sheet = h.sheet and c.row_id = h.id
+			where h.tenant = 1 and h.sheet = 1 and h.hidden = 0 and c.col_id = 2 and c.val = '%s' order by h.created, h.id limit 3`
+		for _, joinHint := range []string{"inl_join(c)", "inl_hash_join(c)"} {
+			hints := "leading(h) use_index(h, idx_created) " + joinHint
+			probed := "select /*+ " + hints + " pk_filter(c) */" + fmt.Sprintf(body, "hot")
+			plain := "select /*+ " + hints + " */" + fmt.Sprintf(body, "hot")
+			plan := explainString(tk, probed)
+			require.Contains(t, plan, "join_key_probe(idx_val)", joinHint)
+			// The probe doesn't change the plan.
+			require.Equal(t, explainString(tk, plain), strings.ReplaceAll(plan, ", join_key_probe(idx_val)", ""))
+			// The walk is in created order, which starts at id 200.
+			tk.MustQuery(probed).Check(testkit.Rows("109", "108", "107"))
+			tk.MustQuery(plain).Check(testkit.Rows("109", "108", "107"))
+			info := joinInfo(probed)
+			require.Contains(t, info, "join_key_probe:{result:narrowed", joinHint)
+			require.NotContains(t, info, "skipped:0}", joinHint)
+			require.NotContains(t, joinInfo(plain), "join_key_probe", joinHint)
+
+			// No inner row matches: no outer row is looked up.
+			none := "select /*+ " + hints + " pk_filter(c) */" + fmt.Sprintf(body, "none")
+			tk.MustQuery(none).Check(testkit.Rows())
+			require.Contains(t, joinInfo(none), "join_key_probe:{result:empty", joinHint)
+		}
+
+		// An outer row outside the bounds is a row without a match for every join type.
+		for _, q := range []string{
+			`select /*+ leading(h) inl_join(c) %s */ count(*), count(c.row_id) from hdr h left join cells c
+				on c.tenant = h.tenant and c.sheet = h.sheet and c.row_id = h.id and c.col_id = 2 and c.val = 'hot' where h.tenant = 1 and h.sheet = 1`,
+			`select /*+ inl_join(c@sq) %s */ count(*) from hdr h where h.tenant = 1 and h.sheet = 1 and not exists
+				(select /*+ qb_name(sq) */ 1 from cells c where c.tenant = h.tenant and c.sheet = h.sheet and c.row_id = h.id and c.col_id = 2 and c.val = 'hot')`,
+			`select /*+ inl_join(c@sq) %s */ count(*) from hdr h where h.tenant = 1 and h.sheet = 1 and exists
+				(select /*+ qb_name(sq) */ 1 from cells c where c.tenant = h.tenant and c.sheet = h.sheet and c.row_id = h.id and c.col_id = 2 and c.val = 'hot')`,
+		} {
+			want := tk.MustQuery(fmt.Sprintf(q, "")).Rows()
+			tk.MustExec("set tidb_opt_generate_pk_filter = ON")
+			tk.MustQuery(fmt.Sprintf(q, "pk_filter(c)")).Check(want)
+			tk.MustQuery(fmt.Sprintf(q, "pk_filter(c@sq)")).Check(want)
+			tk.MustExec("set tidb_opt_generate_pk_filter = OFF")
+		}
+
+		// A cached plan probes again with the values of each execution.
+		tk.MustExec(`prepare stmt from 'select /*+ leading(h) use_index(h, idx_created) inl_join(c) pk_filter(c) */ h.id from hdr h join cells c
+			on c.tenant = h.tenant and c.sheet = h.sheet and c.row_id = h.id
+			where h.tenant = 1 and h.sheet = ? and h.hidden = 0 and c.col_id = 2 and c.val = ? order by h.created, h.id limit 3'`)
+		tk.MustExec("set @s = 1, @v = 'hot'")
+		tk.MustQuery("execute stmt using @s, @v").Check(testkit.Rows("109", "108", "107"))
+		tk.MustExec("set @v = 'none'")
+		tk.MustQuery("execute stmt using @s, @v").Check(testkit.Rows())
+		tk.MustExec("set @v = 'cold'")
+		tk.MustQuery("execute stmt using @s, @v").Check(testkit.Rows("200", "199", "198"))
+		tk.MustExec("set @v = 'hot'")
+		tk.MustQuery("execute stmt using @s, @v").Check(testkit.Rows("109", "108", "107"))
+
+		// A join key that isn't the column after the fixed ones isn't probed.
+		require.NotContains(t, explainString(tk, `select /*+ leading(h) inl_join(c) pk_filter(c) */ h.id from hdr h join cells c
+			on c.tenant = h.tenant and c.sheet = h.sheet and c.row_id = h.id where h.tenant = 1 and h.sheet = 1 and c.val = 'hot'`), "join_key_probe")
 	})
 }

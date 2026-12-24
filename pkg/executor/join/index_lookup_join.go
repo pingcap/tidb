@@ -97,6 +97,8 @@ type IndexLookUpJoin struct {
 	// shared with the outer IndexLookUp. LimitExec controls its lifecycle.
 	AdaptiveLimitController *exec.AdaptiveLimitController
 
+	// OuterKeyBounds (PROTOTYPE) tell which outer rows need no lookup, see OuterKeyBound.
+	OuterKeyBounds []*OuterKeyBound
 	// HelperExec (PROTOTYPE) produces the whole inner side on its own. It runs in the
 	// background while the inner workers look the inner side up per outer batch; when it
 	// finishes, helper is set and the inner workers answer from it instead.
@@ -1105,6 +1107,9 @@ func (ow *outerWorker) buildTask(ctx context.Context) (*lookUpJoinTask, error) {
 				return task, err
 			}
 		}
+	}
+	if err := ow.applyOuterKeyBounds(task); err != nil {
+		return task, err
 	}
 	task.encodedLookUpKeys = make([]*chunk.Chunk, task.outerResult.NumChunks())
 	for i := range task.encodedLookUpKeys {

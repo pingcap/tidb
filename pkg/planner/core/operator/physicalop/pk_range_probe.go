@@ -90,6 +90,41 @@ func clonePKRangeProbesForPlanCache(probes []*PKRangeProbe) []*PKRangeProbe {
 	return cloned
 }
 
+// JoinKeyProbe lets an index join bound the outer rows it looks up. Every
+// inner row the join can match satisfies EqConds, which fix the leading
+// columns of Index, a secondary index of the inner table. The next column of
+// Index is the inner join key number JoinKeyIdx, so the first and the last
+// entry Index holds under the key EqConds select carry the smallest and the
+// largest value of that join key. An outer row whose key is outside them has
+// no match, and the executor doesn't look it up.
+type JoinKeyProbe struct {
+	PKRangeProbe
+	Table      *model.TableInfo
+	JoinKeyIdx int
+}
+
+func cloneJoinKeyProbesForPlanCache(probes []*JoinKeyProbe) []*JoinKeyProbe {
+	if probes == nil {
+		return nil
+	}
+	cloned := make([]*JoinKeyProbe, 0, len(probes))
+	for _, p := range probes {
+		cloned = append(cloned, &JoinKeyProbe{PKRangeProbe: *p.cloneForPlanCache(), Table: p.Table, JoinKeyIdx: p.JoinKeyIdx})
+	}
+	return cloned
+}
+
+func explainJoinKeyProbes(probes []*JoinKeyProbe) string {
+	if len(probes) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(probes))
+	for _, p := range probes {
+		names = append(names, p.Index.Name.O)
+	}
+	return ", join_key_probe(" + strings.Join(names, ", ") + ")"
+}
+
 // explainPKRangeProbes returns the EXPLAIN text for the probes of a scan.
 func explainPKRangeProbes(probes []*PKRangeProbe) string {
 	if len(probes) == 0 {
