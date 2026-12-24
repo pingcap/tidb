@@ -159,6 +159,7 @@ import (
 )
 
 func init() {
+	ddl.InferMaterializedViewSchema = plannercore.InferMaterializedViewSchema
 	executor.CreateSession = func(ctx sessionctx.Context) (sessionctx.Context, error) {
 		return CreateSession(ctx.GetStore())
 	}
@@ -4774,10 +4775,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 			return importinto.NewImportExecutor(ctx, task, param)
 		},
 	)
-	// The next-gen kernel does not run auto-analyze statements as DXF tasks yet.
-	if kerneltype.IsClassic() {
-		dxfautoanalyze.Register()
-	}
+	dxfautoanalyze.Register()
 
 	concurrency := config.GetGlobalConfig().Performance.StatsLoadConcurrency
 	if concurrency == 0 {

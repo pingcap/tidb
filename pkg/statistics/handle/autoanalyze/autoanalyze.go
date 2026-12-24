@@ -23,8 +23,10 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -56,6 +58,12 @@ func newAnalyzeJobRecorder(pool statsutil.SessionPool) *analyzeJobRecorder {
 	return &analyzeJobRecorder{pool: pool}
 }
 
+// NewAnalyzeJobRecorder creates a statstypes.AnalyzeJobRecorder that records the jobs in the
+// sessions of pool. It needs no stats cache.
+func NewAnalyzeJobRecorder(pool statsutil.SessionPool) statstypes.AnalyzeJobRecorder {
+	return newAnalyzeJobRecorder(pool)
+}
+
 // Analyzer analyzes the outdated tables in the background, and manages the analyze jobs.
 type Analyzer struct {
 	*analyzeJobRecorder
@@ -67,7 +75,7 @@ type Analyzer struct {
 
 // NewAnalyzer creates an Analyzer that analyzes the outdated tables in the sessions
 // of pool. It finds them from the stats in statsCache and tableStats. A non-nil dispatcher
-// runs the statements when exec.EnableDistTaskAutoAnalyze is true.
+// runs the statements when tidb_enable_dist_task_auto_analyze is ON.
 func NewAnalyzer(
 	ctx context.Context,
 	pool statsutil.SessionPool,
@@ -262,6 +270,21 @@ func CleanupCorruptedAnalyzeJobsOnDeadInstances(
 		instance := net.JoinHostPort(info.IP, strconv.Itoa(int(info.Port)))
 		instances[instance] = struct{}{}
 	}
+	if kerneltype.IsNextGen() {
+		// A job can also run on a DXF service node, which is not a server of this keyspace. Its node
+		// ID is also IP:Port. On a list error the function returns: it marks no live job as failed.
+		taskMgr, err := storage.GetDXFSvcTaskMgr()
+		if err != nil {
+			return errors.Trace(err)
+		}
+		nodes, err := taskMgr.GetAllNodes(statsutil.StatsCtx)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		for _, node := range nodes {
+			instances[node.ID] = struct{}{}
+		}
+	}
 
 	jobIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
@@ -291,6 +314,15 @@ func CleanupCorruptedAnalyzeJobsOnDeadInstances(
 	}
 
 	return nil
+}
+
+// FailUnfinishedAnalyzeJobs fails the pending and running jobs of the table that have procID as
+// their process. Call it only after the ANALYZE statement of these jobs has stopped.
+func FailUnfinishedAnalyzeJobs(sctx sessionctx.Context, schema, table string, procID uint64) error {
+	const sql = "UPDATE mysql.analyze_jobs SET state = 'failed', fail_reason = %?, process_id = NULL " +
+		"WHERE table_schema = %? AND table_name = %? AND state IN ('pending', 'running') AND process_id = %?"
+	_, _, err := statsutil.ExecRows(sctx, sql, "The auto analyze task stopped before the job ended", schema, table, procID)
+	return errors.Trace(err)
 }
 
 // HandleAutoAnalyze analyzes the outdated tables. (The change percent of the table exceeds the threshold)
@@ -476,41 +508,34 @@ func finishAnalyzeJob(sctx sessionctx.Context, job *statistics.AnalyzeJob, analy
 	}
 
 	job.EndTime = time.Now()
-	var sql string
-	var args []any
+	state := statistics.AnalyzeFinished
+	// A nil fail_reason writes NULL. A cleanup can mark the job failed while its save still runs,
+	// so a save that succeeded clears the fail_reason of that cleanup.
+	var failReason any
+	if analyzeErr != nil {
+		state = statistics.AnalyzeFailed
+		reason := analyzeErr.Error()
+		const textMaxLength = 65535
+		if len(reason) > textMaxLength {
+			reason = reason[:textMaxLength]
+		}
+		failReason = reason
+	}
 
 	// process_id is used to see which process is running the analyze job and kill the analyze job. After the analyze job
 	// is finished(or failed), process_id is useless and we set it to NULL to avoid `kill tidb process_id` wrongly.
-	if analyzeErr != nil {
-		failReason := analyzeErr.Error()
-		const textMaxLength = 65535
-		if len(failReason) > textMaxLength {
-			failReason = failReason[:textMaxLength]
-		}
-
-		if analyzeType == statistics.TableAnalysisJob {
-			sql = "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?"
-			args = []any{job.Progress.GetDeltaCount(), job.EndTime.UTC().Format(types.TimeFormat), statistics.AnalyzeFailed, failReason, *job.ID}
-		} else {
-			sql = "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?"
-			args = []any{job.EndTime.UTC().Format(types.TimeFormat), statistics.AnalyzeFailed, failReason, *job.ID}
-		}
+	var sql string
+	var args []any
+	if analyzeType == statistics.TableAnalysisJob {
+		sql = "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?"
+		args = []any{job.Progress.GetDeltaCount(), job.EndTime.UTC().Format(types.TimeFormat), state, failReason, *job.ID}
 	} else {
-		if analyzeType == statistics.TableAnalysisJob {
-			sql = "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, process_id = NULL WHERE id = %?"
-			args = []any{job.Progress.GetDeltaCount(), job.EndTime.UTC().Format(types.TimeFormat), statistics.AnalyzeFinished, *job.ID}
-		} else {
-			sql = "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, process_id = NULL WHERE id = %?"
-			args = []any{job.EndTime.UTC().Format(types.TimeFormat), statistics.AnalyzeFinished, *job.ID}
-		}
+		sql = "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?"
+		args = []any{job.EndTime.UTC().Format(types.TimeFormat), state, failReason, *job.ID}
 	}
 
 	_, _, err := statsutil.ExecRows(sctx, sql, args...)
 	if err != nil {
-		state := statistics.AnalyzeFinished
-		if analyzeErr != nil {
-			state = statistics.AnalyzeFailed
-		}
 		logutil.BgLogger().Warn("failed to update analyze job", zap.String("update", fmt.Sprintf("%s->%s", statistics.AnalyzeRunning, state)), zap.Error(err))
 	}
 

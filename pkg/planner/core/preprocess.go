@@ -91,6 +91,11 @@ func useProvidedInfoSchemaAsIs(p *preprocessor) {
 	p.useInfoSchemaAsIs = true
 }
 
+func forMViewSchemaInference(proc *preprocessor) {
+	useProvidedInfoSchemaAsIs(proc)
+	proc.flag |= inMViewSchemaInference
+}
+
 // TryAddExtraLimit trys to add an extra limit for SELECT or UNION statement when sql_select_limit is set.
 func TryAddExtraLimit(ctx sessionctx.Context, node ast.StmtNode) ast.StmtNode {
 	if ctx.GetSessionVars().SelectLimit == math.MaxUint64 || ctx.GetSessionVars().InRestrictedSQL {
@@ -189,6 +194,7 @@ const (
 	inImportInto
 	// inAnalyze is set when visiting an analyze statement.
 	inAnalyze
+	inMViewSchemaInference
 )
 
 // PreprocessorReturn is used to retain information obtained in the preprocessor.
@@ -2275,7 +2281,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		return
 	}
 
-	if p.stmtTp == TypeSelect {
+	if p.stmtTp == TypeSelect && p.flag&inMViewSchemaInference == 0 {
 		if p.err = p.staleReadProcessor.OnSelectTable(tn); p.err != nil {
 			return
 		}
