@@ -1024,6 +1024,9 @@ func TestAnalyzeTable(t *testing.T) {
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "anobody", Hostname: "localhost", AuthUsername: "anobody", AuthHostname: "%"}, nil, nil, nil))
 	tk.MustExec("analyze table t1")
 	tk.MustExec("drop stats t1")
+	// The user has no privileges on the second table.
+	err = tk.ExecToErr("drop stats t1, mysql.user")
+	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 'user'")
 }
 
 func TestSystemSchema(t *testing.T) {
