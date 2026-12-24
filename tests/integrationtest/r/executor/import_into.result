@@ -6,6 +6,16 @@ Error 1105 (HY000): cannot run IMPORT INTO in explicit transaction
 commit;
 drop table if exists t;
 create table t (id int);
+import into t from 'gs://bucket/data.csv';
+Error 1235 (42000): This version of TiDB doesn't yet support 'IMPORT INTO from GCS'
+import into t from 'GcS://bucket/data.csv';
+Error 1235 (42000): This version of TiDB doesn't yet support 'IMPORT INTO from GCS'
+load data infile 'GS://bucket/data.csv' into table t;
+Error 1235 (42000): This version of TiDB doesn't yet support 'LOAD DATA from GCS'
+load data infile 'gcs://bucket/data.csv' into table t;
+Error 1235 (42000): This version of TiDB doesn't yet support 'LOAD DATA from GCS'
+load data local infile 'gs:report.csv' into table t (unknown_col);
+Error 1054 (42S22): Unknown column 'unknown_col' in 'field list'
 import into t from '/file.csv' with xx=1;
 Error 8163 (HY000): Unknown option xx
 import into t from '/file.csv' with detached=1;
@@ -134,6 +144,8 @@ import into t from '/file.csv' with cloud_storage_uri='sdsd';
 Error 8164 (HY000): Invalid option value for cloud_storage_uri
 import into t from '/file.csv' with cloud_storage_uri='http://sdsd';
 Error 8164 (HY000): Invalid option value for cloud_storage_uri
+import into t from '/file.csv' with cloud_storage_uri='GcS://bucket/sort?credentials-file=missing.json';
+Error 1105 (HY000): IMPORT INTO does not support GCS cloud storage
 import into t from '/file.csv' format 'parquet' with character_set='utf8';
 Error 8166 (HY000): Unsupported option character_set for non-CSV format
 import into t from '/file.csv' format 'sql' with character_set='utf8';

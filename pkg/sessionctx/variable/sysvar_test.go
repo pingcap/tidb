@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/util/gctuner"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/stretchr/testify/require"
@@ -1486,6 +1487,28 @@ func TestSetTiDBCloudStorageURI(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	for _, uri := range []string{
+		"gs://bucket/path?credentials=secret-marker",
+		"gcs://bucket/path?credentials=secret-marker",
+		"GS://bucket/path?credentials=secret-marker",
+		"GcS://bucket/path?credentials=secret-marker",
+	} {
+		// Check the existing-value fast path as well as a new assignment.
+		CloudStorageURI.Store(uri)
+		err := mock.SetGlobalSysVar(ctx, TiDBCloudStorageURI, uri)
+		if intest.InTest {
+			require.NoError(t, err)
+			CloudStorageURI.Store("")
+			continue
+		}
+		require.ErrorContains(t, err, "GCS cloud storage")
+		require.NotContains(t, err.Error(), "secret-marker")
+		CloudStorageURI.Store("")
+
+		err = mock.SetGlobalSysVar(ctx, TiDBCloudStorageURI, uri)
+		require.ErrorContains(t, err, "GCS cloud storage")
+		require.Empty(t, CloudStorageURI.Load())
+	}
 	// Set to noop
 	noopURI := "noop://blackhole?access-key=hello&secret-access-key=world"
 	err := mock.SetGlobalSysVar(ctx, TiDBCloudStorageURI, noopURI)

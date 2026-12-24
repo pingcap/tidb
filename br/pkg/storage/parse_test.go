@@ -232,6 +232,20 @@ func TestFormatBackendURL(t *testing.T) {
 }
 
 func TestParseRawURL(t *testing.T) {
+	for _, tc := range []struct {
+		uri   string
+		isGCS bool
+	}{
+		{"gs://bucket/file", true},
+		{"gcs://bucket/file", true},
+		{"GS://bucket/file", true},
+		{"GcS://bucket/file", true},
+		{"s3://bucket/file", false},
+		{"/tmp/file", false},
+	} {
+		require.Equal(t, tc.isGCS, IsGCSURI(tc.uri), tc.uri)
+	}
+
 	cases := []struct {
 		url             string
 		schema          string
