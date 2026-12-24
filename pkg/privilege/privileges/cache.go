@@ -1428,12 +1428,16 @@ func (record *tablesPrivRecord) match(user, host, db, table string) bool {
 }
 
 func (record *columnsPrivRecord) match(user, host, db, table, col string) bool {
+	return record.matchColumn(user, host, db, table, col, true)
+}
+
+func (record *columnsPrivRecord) matchColumn(user, host, db, table, col string, allowWildcard bool) bool {
 	// `SELECT COUNT(*) ...` requires a column-level SELECT privilege of any column,
-	// so we add a special case "*" here
+	// so we add a special case "*" here when allowWildcard is true.
 	return record.baseRecord.match(user, host) &&
 		strings.EqualFold(record.DB, db) &&
 		strings.EqualFold(record.TableName, table) &&
-		(strings.EqualFold(record.ColumnName, col) || col == "*" && (record.ColumnPriv&mysql.SelectPriv > 0))
+		(strings.EqualFold(record.ColumnName, col) || allowWildcard && col == "*" && (record.ColumnPriv&mysql.SelectPriv > 0))
 }
 
 // patternMatch matches "%" the same way as ".*" in regular expression, for example,
@@ -1600,11 +1604,15 @@ func (p *MySQLPrivilege) HasColumnPrivForTable(activeRoles []*auth.RoleIdentity,
 
 // MatchColumns is exported only for test
 func (p *MySQLPrivilege) MatchColumns(user, host, db, table, column string) *columnsPrivRecord {
+	return p.matchColumns(user, host, db, table, column, true)
+}
+
+func (p *MySQLPrivilege) matchColumns(user, host, db, table, column string, allowWildcard bool) *columnsPrivRecord {
 	if p.ColumnsPrivMap != nil {
 		if records, exists := p.ColumnsPrivMap[user]; exists {
 			for i := range records {
 				record := &records[i]
-				if record.match(user, host, db, table, column) {
+				if record.matchColumn(user, host, db, table, column, allowWildcard) {
 					return record
 				}
 			}
@@ -1617,7 +1625,7 @@ func (p *MySQLPrivilege) MatchColumns(user, host, db, table, column string) *col
 	if exists {
 		for i := range item.data {
 			record := &item.data[i]
-			if record.match(user, host, db, table, column) {
+			if record.matchColumn(user, host, db, table, column, allowWildcard) {
 				return record
 			}
 		}
@@ -1678,6 +1686,16 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 // RequestVerification checks whether the user have sufficient privileges to do the operation.
 // `column == "*"` means it matches ANY column in the table.
 func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+	return p.requestVerification(activeRoles, user, host, db, table, column, priv, true)
+}
+
+// RequestExactColumnVerification checks whether the user has sufficient privileges to do the operation
+// without treating `column == "*"` as a wildcard matching any column.
+func (p *MySQLPrivilege) RequestExactColumnVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+	return p.requestVerification(activeRoles, user, host, db, table, column, priv, false)
+}
+
+func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType, allowWildcardColumn bool) bool {
 	if priv == mysql.UsagePriv {
 		return true
 	}
@@ -1721,7 +1739,7 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 
 	if column != "" {
 		for _, r := range roleList {
-			columnRecord := p.MatchColumns(r.Username, r.Hostname, db, table, column)
+			columnRecord := p.matchColumns(r.Username, r.Hostname, db, table, column, allowWildcardColumn)
 			if columnRecord != nil {
 				columnPriv |= columnRecord.ColumnPriv
 			}

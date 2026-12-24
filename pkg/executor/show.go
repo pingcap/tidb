@@ -758,11 +758,39 @@ type columnPrivTableChecker interface {
 	HasColumnPrivForTable(activeRoles []*auth.RoleIdentity, db, table string) bool
 }
 
+type exactColumnPrivChecker interface {
+	RequestExactColumnVerification(activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool
+}
+
+type authPluginPrivChecker interface {
+	HasAuthPluginVerification() bool
+}
+
+func hasAuthPluginVerification(checker privilege.Manager) bool {
+	pluginChecker, ok := checker.(authPluginPrivChecker)
+	return ok && pluginChecker.HasAuthPluginVerification()
+}
+
+func requestExactColumnVerification(
+	checker privilege.Manager,
+	activeRoles []*auth.RoleIdentity,
+	db, table, col string,
+	priv mysql.PrivilegeType,
+) bool {
+	if exactChecker, ok := checker.(exactColumnPrivChecker); ok {
+		return exactChecker.RequestExactColumnVerification(activeRoles, db, table, col, priv)
+	}
+	return checker.RequestVerification(activeRoles, db, table, col, priv)
+}
+
 func getTableColumnMetadataPrivs(
 	checker privilege.Manager,
 	activeRoles []*auth.RoleIdentity,
 	db, table string,
 ) (tablePrivs mysql.PrivilegeType, needColumnCheck bool) {
+	if hasAuthPluginVerification(checker) {
+		return 0, true
+	}
 	for _, p := range mysql.AllColumnPrivs {
 		if checker.RequestVerification(activeRoles, db, table, "", p) {
 			tablePrivs |= p
@@ -784,12 +812,16 @@ func getColumnMetadataPrivs(
 	tablePrivs mysql.PrivilegeType,
 	needColumnCheck bool,
 ) mysql.PrivilegeType {
+	if hasAuthPluginVerification(checker) {
+		tablePrivs = 0
+		needColumnCheck = true
+	}
 	colPrivs := tablePrivs
 	if !needColumnCheck {
 		return colPrivs
 	}
 	for _, p := range mysql.AllColumnPrivs {
-		if colPrivs&p == 0 && checker.RequestVerification(activeRoles, db, table, col, p) {
+		if colPrivs&p == 0 && requestExactColumnVerification(checker, activeRoles, db, table, col, p) {
 			colPrivs |= p
 		}
 	}
