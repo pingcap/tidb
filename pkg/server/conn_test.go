@@ -54,12 +54,24 @@ import (
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/metricsutil"
+>>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	promtestutils "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/testutils"
+<<<<<<< HEAD
+=======
+	"github.com/tikv/client-go/v2/tikvrpc"
+	tikvutil "github.com/tikv/client-go/v2/util"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+>>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
 )
 
 type Issue33699CheckType struct {
@@ -644,6 +656,83 @@ func testDispatch(t *testing.T, inputs []dispatchInput, capability uint32) {
 			_ = cc.flush(context.TODO())
 		}
 		outBuffer.Reset()
+	}
+}
+
+func TestConnectionEventLogFields(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	se, err := session.CreateSession4Test(store)
+	require.NoError(t, err)
+	// Enable the log after bootstrap, which loads the global variable's default value.
+	originalEnableConnectionEventLog := vardef.EnableConnectionEventLog.Swap(true)
+	t.Cleanup(func() {
+		vardef.EnableConnectionEventLog.Store(originalEnableConnectionEventLog)
+	})
+	se.GetSessionVars().User = &auth.UserIdentity{Username: "root", Hostname: "localhost"}
+	tc := &TiDBContext{
+		Session: se,
+		stmts:   make(map[int]*TiDBStatement),
+	}
+	conn, peerConn := net.Pipe()
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+		require.NoError(t, peerConn.Close())
+	})
+
+	for _, tt := range []struct {
+		name         string
+		isUnixSocket bool
+		tlsState     *tls.ConnectionState
+		connType     string
+		tlsVersion   string
+		cipherSuite  string
+	}{
+		{name: "tcp", connType: variable.ConnTypeSocket},
+		{name: "unix socket", isUnixSocket: true, connType: variable.ConnTypeUnixSocket},
+		{
+			// In Starter mode the gateway forwards its TLS state over a Unix socket.
+			name:         "unix socket with forwarded tls",
+			isUnixSocket: true,
+			tlsState:     &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_256_GCM_SHA384},
+			connType:     variable.ConnTypeUnixSocket,
+			tlsVersion:   "TLSv1.3",
+			cipherSuite:  "TLS_AES_256_GCM_SHA384",
+		},
+		{
+			name:        "tls 1.3",
+			tlsState:    &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256},
+			connType:    variable.ConnTypeTLS,
+			tlsVersion:  "TLSv1.3",
+			cipherSuite: "TLS_AES_128_GCM_SHA256",
+		},
+		{
+			name:        "tls 1.2",
+			tlsState:    &tls.ConnectionState{Version: tls.VersionTLS12, CipherSuite: tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+			connType:    variable.ConnTypeTLS,
+			tlsVersion:  "TLSv1.2",
+			cipherSuite: "ECDHE-RSA-AES256-GCM-SHA384",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &clientConn{
+				connectionID: 1,
+				bufReadConn:  serverutil.NewBufferedReadConn(conn),
+				isUnixSocket: tt.isUnixSocket,
+				tlsConnState: tt.tlsState,
+			}
+			cc.SetCtx(tc)
+			core, recorded := observer.New(zap.InfoLevel)
+			cc.logConnectionEvent(logutil.WithLogger(context.Background(), zap.New(core)), "login_success")
+
+			entries := recorded.FilterMessage("connection event").All()
+			require.Len(t, entries, 1)
+			fields := entries[0].ContextMap()
+			require.Equal(t, "login_success", fields["event"])
+			require.Equal(t, "root@localhost", fields["user"])
+			require.Equal(t, tt.connType, fields["connectionType"])
+			require.Equal(t, tt.tlsVersion, fields["tlsVersion"])
+			require.Equal(t, tt.cipherSuite, fields["cipherSuite"])
+		})
 	}
 }
 
