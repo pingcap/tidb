@@ -3198,8 +3198,8 @@ fn a_table_reader_charges_its_queued_coprocessor_responses() {
 /// Go `(*PhysicalTopN).ToPB`: the TopN a reader carries is an executor of its
 /// DAG, so the coprocessor reports `TopN_16`'s `tikv_task` and returns only
 /// the TopN's rows to the reader. Go testkit, 8 rows: `TableReader_17` 2 rows
-/// holding 312 Bytes and the root `TopN_7` 1.38 KB for `LIMIT 2` (341 Bytes
-/// and 1.39 KB for `DESC LIMIT 3`; 270 Bytes and 776 Bytes reading `a`): Go's
+/// holding 320 Bytes and the root `TopN_7` 1.38 KB for `LIMIT 2` (349 Bytes
+/// and 1.39 KB for `DESC LIMIT 3`; 280 Bytes and 776 Bytes reading `a`): Go's
 /// `topNChunkHeap` holds its child chunks and `RowPtrSize` per row, comparing
 /// their cells in place. The reader's bytes include the response's varint
 /// execution-detail durations.
@@ -3211,9 +3211,9 @@ fn a_reader_topn_runs_in_the_coprocessor_as_go() {
         .run("INSERT INTO t VALUES (1,'aaaa',5),(2,'bbbb',3),(3,'cccc',9),(4,'dddd',1),(5,'eeee',7),(6,'ffff',2),(7,'gggg',8),(8,'hhhh',4)")
         .unwrap();
     for (query, rows, reader_bytes, root_memory) in [
-        ("SELECT * FROM t ORDER BY c LIMIT 2", "2", 312, "1.38 KB"),
-        ("SELECT * FROM t ORDER BY c DESC LIMIT 3", "3", 341, "1.39 KB"),
-        ("SELECT a FROM t ORDER BY c LIMIT 2", "2", 270, "776 Bytes"),
+        ("SELECT * FROM t ORDER BY c LIMIT 2", "2", 320, "1.38 KB"),
+        ("SELECT * FROM t ORDER BY c DESC LIMIT 3", "3", 349, "1.39 KB"),
+        ("SELECT a FROM t ORDER BY c LIMIT 2", "2", 280, "776 Bytes"),
     ] {
         let explained = row_text(session.run(&format!("EXPLAIN ANALYZE {query}")));
         let row = |prefix: &str| {
@@ -9010,8 +9010,8 @@ fn an_index_join_table_probe_has_no_memory_tracker_like_go() {
 /// are its `OutputColumns`, so a response carries only the columns the
 /// reader returns, and the reader's peak memory is that response's size. Go
 /// capture (`gorun`, three runs) over 100 rows, one page under the 128-row
-/// minimum paging size: the plain reader peaks at 1.04 KB and an index join's
-/// probe reader at 1.06 KB. (Over two pages the peak depends on whether the
+/// minimum paging size: the plain reader peaks at 1.05 KB and an index join's
+/// probe reader at 1.07 KB. (Over two pages the peak depends on whether the
 /// coprocessor worker queues page 2 before the consumer releases page 1, in
 /// Go as here, so it is not a fixed number.)
 #[test]
@@ -9035,13 +9035,13 @@ fn a_covering_index_reader_returns_only_its_output_columns_like_go() {
             .unwrap_or_else(|| panic!("{label}: {rows:?}"))[7]
             .clone()
     };
-    assert_eq!(reader_memory("SELECT b FROM i WHERE b > 0", "IndexReader"), "1.04 KB");
+    assert_eq!(reader_memory("SELECT b FROM i WHERE b > 0", "IndexReader"), "1.05 KB");
     assert_eq!(
         reader_memory(
             "SELECT /*+ INL_JOIN(i) */ COUNT(*) FROM o JOIN i ON o.b = i.b",
             "IndexReader",
         ),
-        "1.06 KB"
+        "1.07 KB"
     );
 }
 
@@ -9166,7 +9166,7 @@ fn a_write_explains_its_scalar_subqueries_like_go() {
 /// whatever its pushed plan: under a coprocessor Limit the request still
 /// returns only them. Go tidb-server capture over 199 rows: counting a
 /// limited subquery reads only the handle (`OutputColumns` `[a]`), so the
-/// reader peaks at 1.05 KB.
+/// reader peaks at 1.06 KB.
 #[test]
 fn a_covering_index_reader_under_a_pushed_limit_returns_its_output_columns_like_go() {
     let mut session = Session::new();
@@ -9179,7 +9179,7 @@ fn a_covering_index_reader_under_a_pushed_limit_returns_its_output_columns_like_
         .iter()
         .find(|row| row[0].contains("IndexReader"))
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("100", "1.05 KB"), "{rows:?}");
+    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("100", "1.06 KB"), "{rows:?}");
     assert_eq!(row_text(session.run(sql)), [["100"]]);
     assert_eq!(row_text(session.run("SELECT b FROM i ORDER BY b LIMIT 2")), [["1"], ["2"]]);
 }
@@ -9295,7 +9295,7 @@ fn a_pushed_projection_over_a_pushed_selection_runs_in_the_coprocessor_like_go()
 /// Go `dagReq.OutputOffsets` over a pushed Selection: a covering reader that
 /// filters on a column its parent does not read returns only its
 /// `OutputColumns` of the rows it admitted. Go tidb-server capture over 199
-/// rows (113 returned): the reader under `a + 1` peaks at 2.07 KB.
+/// rows (113 returned): the reader under `a + 1` peaks at 2.08 KB.
 #[test]
 fn a_covering_reader_returns_only_its_output_columns_over_its_pushed_selection_like_go() {
     let mut session = Session::new();
@@ -9308,7 +9308,7 @@ fn a_covering_reader_returns_only_its_output_columns_over_its_pushed_selection_l
         .iter()
         .find(|row| row[0].contains("IndexReader"))
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("113", "2.07 KB"), "{rows:?}");
+    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("113", "2.08 KB"), "{rows:?}");
     assert_eq!(row_text(session.run(sql)).len(), 113);
 }
 

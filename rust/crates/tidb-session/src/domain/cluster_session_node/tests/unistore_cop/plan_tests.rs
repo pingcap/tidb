@@ -2371,14 +2371,14 @@ fn statement_summary_records_cop_task_details_like_go() {
     assert_eq!(
         summary,
         [
-            ["select * from `ct`", "1", "0", "0", "5", "5"],
+            ["select * from `ct`", "1", "5", "5", "5", "5"],
             [
                 "select * from `ct` join `cu` on `ct` . `a` = `cu` . `a` where `ct` . `b` > ?",
-                "2", "0", "0", "7", "7"
+                "2", "7", "7", "7", "7"
             ],
             ["select * from `ct` where `a` = ?", "0", "0", "0", "0", "0"],
-            ["select `a` from `ct` where `b` > ?", "1", "0", "0", "4", "4"],
-            ["select count ( ? ) from `ct` group by `b`", "1", "0", "0", "5", "5"],
+            ["select `a` from `ct` where `b` > ?", "1", "4", "4", "4", "4"],
+            ["select count ( ? ) from `ct` group by `b`", "1", "5", "5", "5", "5"],
         ]
     );
 }

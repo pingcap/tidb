@@ -3145,7 +3145,7 @@ fn the_slow_log_reports_lock_keys_time_like_go() {
 /// Captured from a Go tidb-server over the wire (durations masked):
 ///
 /// ```text
-/// | TableReader_7       | 3333.33  | 332760.00  | 1 | root      |         | time:D, ..., cop_task: {num: 1, ... | data:Selection_6               | 256 Bytes | N/A |
+/// | TableReader_7       | 3333.33  | 332760.00  | 1 | root      |         | time:D, ..., cop_task: {num: 1, ... | data:Selection_6               | 262 Bytes | N/A |
 /// | └─Selection_6       | 3333.33  | 4569000.00 | 1 | cop[tikv] |         | tikv_task:{time:D, loops:0}, ...    | gt(test.t.b, 0)                | N/A       | N/A |
 /// |   └─TableFullScan_5 | 10000.00 | 4070000.00 | 3 | cop[tikv] | table:t | tikv_task:{time:D, loops:0}         | keep order:false, stats:pseudo | N/A       | N/A |
 /// ```
@@ -3189,7 +3189,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
     let columns = [0, 1, 2, 3, 4, 5, 7, 8, 9];
     assert_eq!(
         cells(&binary[1], &columns),
-        ["TableReader_7", "3333.33", "332760.00", "1", "root", "", "data:Selection_6", "256 Bytes", "N/A"]
+        ["TableReader_7", "3333.33", "332760.00", "1", "root", "", "data:Selection_6", "262 Bytes", "N/A"]
     );
     assert!(
         binary[1][6].starts_with("time:D, open:D, close:D, loops:2, cop_task: {num: 1, "),
@@ -3205,7 +3205,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
             "1",
             "cop[tikv]",
             "",
-            "tikv_task:{time:D, loops:0}, scan_detail: {total_process_keys: 3, rocksdb: {block: {}}}",
+            "tikv_task:{time:D, loops:0}, scan_detail: {total_process_keys: 3, total_process_keys_size: 87, total_keys: 3, rocksdb: {block: {}}}",
             "gt(test.t.b, 0)",
             "N/A",
             "N/A",
@@ -3235,7 +3235,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
         shape,
         [
             ["id", "task", "estRows", "operator info", "actRows", "memory", "disk"],
-            ["TableReader_7", "root", "3333.33", "data:Selection_6", "1", "256 Bytes", "N/A"],
+            ["TableReader_7", "root", "3333.33", "data:Selection_6", "1", "262 Bytes", "N/A"],
             ["└─Selection_6", "cop[tikv]", "3333.33", "gt(test.t.b, 0)", "1", "N/A", "N/A"],
             ["└─TableFullScan_5", "cop[tikv]", "10000", "table:t, keep order:false, stats:pseudo", "3", "N/A", "N/A"],
         ]

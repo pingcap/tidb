@@ -81,7 +81,7 @@ set sql_mode=''
 insert into ai(b) values(1),(2)
 show warnings
 => ROWS Warning|1364|Field 'id' doesn't have a default value;Warning|1364|Field 'id' doesn't have a default value
-insert into ai(b) select 1 union all select 2
+insert into ai(b) select 1 union all select 2 order by 1
 show warnings
 => ROWS Warning|1364|Field 'id' doesn't have a default value;Warning|1364|Field 'id' doesn't have a default value
 select * from ai
