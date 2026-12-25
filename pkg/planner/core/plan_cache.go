@@ -177,7 +177,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		err := Preprocess(ctx, sctx, nodeW, InPrepare, WithPreprocessorReturn(ret), func(p *preprocessor) {
 			// Multi-delete targets keep PREPARE's binding after USE, including
 			// the read-only check performed during schema-change preprocessing.
-			p.readOnlyDefaultDB = stmt.StmtDB
+			p.readOnlyDefaultDB = &stmt.StmtDB
 		})
 		if err != nil {
 			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) || plannererrors.ErrNotSupportedYet.Equal(err) {
@@ -214,7 +214,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		readOnlyChecker := &schemaReadOnlyChecker{preprocessor: &preprocessor{
 			sctx:               sctx,
 			resolveCtx:         readOnlyResolveCtx,
-			readOnlyDefaultDB:  stmt.StmtDB,
+			readOnlyDefaultDB:  &stmt.StmtDB,
 			PreprocessorReturn: &PreprocessorReturn{InfoSchema: is},
 		}}
 		ast.Walk(stmtAst.Stmt, readOnlyChecker)
@@ -486,6 +486,21 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 // preparedMultiDeleteDBKey carries the statement's default database through planning.
 type preparedMultiDeleteDBKey struct{}
 
+// WithPreparedMultiDeleteDB binds unqualified multi-table DELETE targets to the PREPARE database.
+func WithPreparedMultiDeleteDB(ctx context.Context, db string) context.Context {
+	return context.WithValue(ctx, preparedMultiDeleteDBKey{}, db)
+}
+
+// PreparedMultiDeleteDBFromContext returns the PREPARE database and whether it was bound.
+// An empty database is a valid binding when PREPARE ran without a default database.
+func PreparedMultiDeleteDBFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	db, ok := ctx.Value(preparedMultiDeleteDBKey{}).(string)
+	return db, ok
+}
+
 // generateNewPlan call the optimizer to generate a new plan for current statement
 // and try to add it to cache
 func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared bool, is infoschema.InfoSchema,
@@ -497,17 +512,21 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	core_metrics.GetPlanCacheMissCounter(isNonPrepared).Inc()
 	nodeW := resolve.NewNodeWWithCtx(stmtAst.Stmt, stmt.ResolveCtx)
 	stmtNode := stmtAst.Stmt
-	// TODO: Preserve the prepared database through TRACE's delayed child execution.
-	// Follow up in https://github.com/pingcap/tidb/issues/74366 (master first, then release-8.5).
 	if explainStmt, ok := stmtNode.(*ast.ExplainStmt); ok {
 		stmtNode = explainStmt.Stmt
 	}
 	if deleteStmt, ok := stmtNode.(*ast.DeleteStmt); ok && deleteStmt.Tables != nil {
-		ctx = context.WithValue(ctx, preparedMultiDeleteDBKey{}, stmt.StmtDB)
+		ctx = WithPreparedMultiDeleteDB(ctx, stmt.StmtDB)
 	}
 	p, names, err := OptimizeAstNodeNoCache(ctx, sctx, nodeW, is)
 	if err != nil {
 		return nil, nil, err
+	}
+	// TRACE compiles its child later, after this planning context is gone.
+	if trace, ok := p.(*Trace); ok {
+		if del, ok := trace.StmtNode.(*ast.DeleteStmt); ok && del.Tables != nil {
+			trace.PreparedDeleteDB = &stmt.StmtDB
+		}
 	}
 
 	// check whether this plan is cacheable.

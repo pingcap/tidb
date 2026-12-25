@@ -608,6 +608,11 @@ func (a *ExecStmt) IsReadOnly(vars *variable.SessionVars) bool {
 // RebuildPlan rebuilds current execute statement plan.
 // It returns the current information schema version that 'a' is using.
 func (a *ExecStmt) RebuildPlan(ctx context.Context) (int64, error) {
+	// Transaction retry replays TRACE's child DELETE independently. Restore its
+	// PREPARE database before both the read-only check and target resolution.
+	if db, ok := plannercore.PreparedMultiDeleteDBFromContext(a.GoCtx); ok {
+		ctx = plannercore.WithPreparedMultiDeleteDB(ctx, db)
+	}
 	ret := &plannercore.PreprocessorReturn{}
 	nodeW := resolve.NewNodeW(a.StmtNode)
 	if err := plannercore.Preprocess(ctx, a.Ctx, nodeW, plannercore.InTxnRetry, plannercore.InitTxnContextProvider, plannercore.WithPreprocessorReturn(ret)); err != nil {

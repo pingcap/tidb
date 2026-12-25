@@ -64,6 +64,8 @@ type TraceExec struct {
 	builder *executorBuilder
 	format  string
 
+	preparedDeleteDB *string
+
 	// optimizerTrace indicates 'trace plan statement'
 	optimizerTrace       bool
 	optimizerTraceTarget string
@@ -162,6 +164,9 @@ func (e *TraceExec) executeChild(ctx context.Context, se sqlexec.SQLExecutor) {
 		vars.InRestrictedSQL = origin
 	}()
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnTrace)
+	if e.preparedDeleteDB != nil {
+		ctx = core.WithPreparedMultiDeleteDB(ctx, *e.preparedDeleteDB)
+	}
 	rs, err := se.ExecuteStmt(ctx, e.stmtNode)
 	if err != nil {
 		var errCode uint16

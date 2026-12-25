@@ -25,6 +25,19 @@ import (
 )
 
 func TestPreparedMultiDeleteDatabaseBinding(t *testing.T) {
+	newTestKit := func(t *testing.T, cache int) *testkit.TestKit {
+		t.Helper()
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("create database bind_a")
+		tk.MustExec("create database bind_b")
+		tk.MustExec("create table bind_a.t(id int primary key)")
+		tk.MustExec("create table bind_b.t(id int primary key)")
+		tk.MustExec("insert into bind_a.t values (1)")
+		tk.MustExec("insert into bind_b.t values (1)")
+		tk.MustExec(fmt.Sprintf("set tidb_enable_prepared_plan_cache = %d", cache))
+		return tk
+	}
+
 	for _, cache := range []int{0, 1} {
 		for _, phase := range []string{"first execution", "warmed cache", "schema change"} {
 			for _, target := range []struct{ name, sql string }{
@@ -36,17 +49,9 @@ func TestPreparedMultiDeleteDatabaseBinding(t *testing.T) {
 				t.Run(fmt.Sprintf("cache=%d/%s/%s", cache, phase, target.name), func(t *testing.T) {
 					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
 					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
-					store := testkit.CreateMockStore(t)
-					tk := testkit.NewTestKit(t, store)
-					tk.MustExec("create database bind_a")
-					tk.MustExec("create database bind_b")
-					tk.MustExec("create table bind_a.t(id int primary key)")
-					tk.MustExec("create table bind_b.t(id int primary key)")
-					tk.MustExec("insert into bind_a.t values (1)")
-					tk.MustExec("insert into bind_b.t values (1)")
+					tk := newTestKit(t, cache)
 					tk.MustExec("alter database bind_b read only = 1")
 					tk.MustExec("use bind_a")
-					tk.MustExec(fmt.Sprintf("set tidb_enable_prepared_plan_cache = %d", cache))
 					tk.MustExec("set @id = 1")
 					tk.MustExec("prepare d from '" + target.sql + "'")
 					tk.MustExec("prepare db from 'select database()'")
@@ -76,23 +81,76 @@ func TestPreparedMultiDeleteDatabaseBinding(t *testing.T) {
 				})
 			}
 		}
+		const join = " from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id"
+		const checkTargets = "select (select count(*) from bind_a.t), (select count(*) from bind_b.t), database()"
+		for _, target := range []struct {
+			name, sql string
+			readOnlyB bool
+			want      string
+		}{
+			{"unqualified", "delete t" + join, false, "0 1 bind_b"},
+			{"qualified", "delete bind_a.t" + join, false, "0 1 bind_b"},
+			{"alias", "delete x from bind_a.t x join bind_b.t y on x.id = y.id", false, "0 1 bind_b"},
+			{"alias before table name", "delete t from bind_a.t join bind_b.t as t using(id)", false, "1 0 bind_b"},
+			{"read-only source", "delete t" + join + " where database() = ''bind_b''", true, "0 1 bind_b"},
+		} {
+			t.Run(fmt.Sprintf("cache=%d/trace/%s", cache, target.name), func(t *testing.T) {
+				tk := newTestKit(t, cache)
+				tk.MustExec("use bind_a")
+				tk.MustExec("prepare d from 'trace " + target.sql + "'")
+				if target.readOnlyB {
+					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+					tk.MustExec("alter database bind_b read only = 1")
+				}
+				tk.MustExec("use bind_b")
+				// TRACE runs the DELETE only when its result is consumed.
+				tk.MustQuery("execute d")
+				tk.MustQuery(checkTargets).Check(testkit.Rows(target.want))
+			})
+		}
+		t.Run(fmt.Sprintf("cache=%d/trace/transaction retry", cache), func(t *testing.T) {
+			tk := newTestKit(t, cache)
+			other := testkit.NewTestKit(t, tk.Session().GetStore())
+			tk.MustExec("alter table bind_a.t add column v int default 0")
+			tk.MustExec("set tidb_txn_mode = 'optimistic'")
+			tk.MustExec("use bind_a")
+			tk.MustExec("prepare d from 'trace delete t" + join + "'")
+			tk.MustExec("use bind_b")
+			// Let the TRACE child activate the transaction so it can be retried at COMMIT.
+			tk.MustExec("set autocommit = 0")
+			tk.MustQuery("execute d")
+			require.True(t, tk.Session().GetSessionVars().TxnCtx.CouldRetry)
+			tk.MustQuery(checkTargets).Check(testkit.Rows("0 1 bind_b"))
+
+			// Force a write conflict without changing which rows match the join on replay.
+			other.MustExec("update bind_a.t set v = v + 1 where id = 1")
+			tk.MustExec("commit")
+			require.Positive(t, tk.Session().GetSessionVars().StmtCtx.ExecRetryCount)
+			tk.MustQuery(checkTargets).Check(testkit.Rows("0 1 bind_b"))
+		})
+		t.Run(fmt.Sprintf("cache=%d/trace/no default database", cache), func(t *testing.T) {
+			tk := newTestKit(t, cache)
+			tk.MustQuery("select database()").Check(testkit.Rows("<nil>"))
+			tk.MustExec("prepare d from 'trace format = ''log'' delete t" + join + "'")
+			tk.MustExec("use bind_b")
+			// TRACE reports the unresolved target in its log instead of returning a SQL error.
+			tk.MustQuery("execute d").CheckContain("Unknown table 't' in MULTI DELETE")
+			tk.MustQuery("select id from bind_a.t").Check(testkit.Rows("1"))
+			tk.MustQuery("select id from bind_b.t").Check(testkit.Rows("1"))
+			tk.MustQuery("select database()").Check(testkit.Rows("bind_b"))
+		})
 		t.Run(fmt.Sprintf("cache=%d/read-only target", cache), func(t *testing.T) {
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
-			store := testkit.CreateMockStore(t)
-			tk := testkit.NewTestKit(t, store)
-			tk.MustExec("create database bind_a")
-			tk.MustExec("create database bind_b")
-			tk.MustExec("create table bind_a.t(id int primary key)")
-			tk.MustExec("create table bind_b.t(id int primary key)")
-			tk.MustExec("insert into bind_a.t values (1)")
-			tk.MustExec("insert into bind_b.t values (1)")
+			tk := newTestKit(t, cache)
 			tk.MustExec("use bind_a")
-			tk.MustExec(fmt.Sprintf("set tidb_enable_prepared_plan_cache = %d", cache))
-			tk.MustExec("prepare d from 'delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id'")
+			tk.MustExec("prepare d from 'delete t" + join + "'")
+			tk.MustExec("prepare trace_d from 'trace delete t" + join + "'")
 			tk.MustExec("alter database bind_a read only = 1")
 			tk.MustExec("use bind_b")
 			tk.MustGetErrCode("execute d", 3989)
+			tk.MustGetErrCode("execute trace_d", 3989)
 			tk.MustQuery("select * from bind_a.t").Check(testkit.Rows("1"))
 			tk.MustQuery("select * from bind_b.t").Check(testkit.Rows("1"))
 		})

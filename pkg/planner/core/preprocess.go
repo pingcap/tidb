@@ -279,7 +279,7 @@ type preprocessor struct {
 	// caller, instead of upgrading table metadata to the latest domain schema.
 	useInfoSchemaAsIs bool
 	// readOnlyDefaultDB preserves PREPARE's binding for multi-delete targets.
-	readOnlyDefaultDB string
+	readOnlyDefaultDB *string
 }
 
 type tableSourceCollector struct {
@@ -411,8 +411,10 @@ func (p *preprocessor) extractUpdateSchemas(node *ast.UpdateStmt) []ast.CIStr {
 func (p *preprocessor) extractMultiDeleteSchemas(node *ast.DeleteStmt) []ast.CIStr {
 	dbNames := make([]ast.CIStr, 0, len(node.Tables.Tables))
 	defaultDB := p.sctx.GetSessionVars().CurrentDB
-	if p.readOnlyDefaultDB != "" {
-		defaultDB = p.readOnlyDefaultDB
+	if p.readOnlyDefaultDB != nil {
+		defaultDB = *p.readOnlyDefaultDB
+	} else if stmtDB, ok := PreparedMultiDeleteDBFromContext(p.ctx); ok {
+		defaultDB = stmtDB
 	}
 	updatableList := make(map[string]bool)
 	tableNameByKey := make(map[string]*ast.TableName)

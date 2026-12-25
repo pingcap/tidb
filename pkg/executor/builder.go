@@ -1737,6 +1737,7 @@ func (b *executorBuilder) buildTrace(v *plannercore.Trace) exec.Executor {
 		builder:      b,
 		format:       v.Format,
 
+		preparedDeleteDB:     v.PreparedDeleteDB,
 		optimizerTrace:       v.OptimizerTrace,
 		optimizerTraceTarget: v.OptimizerTraceTarget,
 	}
