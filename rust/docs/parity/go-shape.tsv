@@ -126,7 +126,7 @@ long	tidb-planner::physical_optimize	195
 long	tidb-planner::price_uncached	699
 long	tidb-planner::price_ver1	424
 long	tidb-planner::resolve_indices_itself	308
-long	tidb-planner::rewrite_leaf_call	395
+long	tidb-planner::rewrite_leaf_call	226
 long	tidb-planner::rewrite_leaf_literal	258
 long	tidb-planner::static_global_index_point_lookup	158
 long	tidb-planner::try_batch_point_get_stmt	237

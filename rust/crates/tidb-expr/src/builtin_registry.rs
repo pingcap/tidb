@@ -436,6 +436,17 @@ pub fn verify_args_by_count(name: &str, count: usize) -> Result<(), crate::EvalE
     Err(crate::EvalError::WrongParameterCount(key))
 }
 
+/// Go `VerifyArgsWrapper(name, len(args))` for a written call. An `INTERVAL n
+/// unit` argument is two of Go's: the value and the unit.
+///
+/// # Errors
+///
+/// As [`verify_args_by_count`].
+pub fn verify_written_args(name: &str, args: &[tidb_ast::Expr]) -> Result<(), crate::EvalError> {
+    let intervals = args.iter().filter(|arg| matches!(arg, tidb_ast::Expr::Interval { .. })).count();
+    verify_args_by_count(name, args.len() + intervals)
+}
+
 /// Names registered in Go's `pkg/expression/builtin.go::funcs`.
 ///
 /// This is deliberately wider than the Rust evaluator. A registered but not

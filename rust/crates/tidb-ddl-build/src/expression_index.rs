@@ -502,19 +502,7 @@ impl AdmissibilityScan {
             self.illegal_func = true;
             return false;
         }
-        // Go `VerifyArgsWrapper` -> `baseFunctionClass.verifyArgsByCount`,
-        // over the argument count Go's AST carries: DATE_ADD and its
-        // siblings hold the interval's unit as a third argument.
-        let count = if matches!(
-            name.as_str(),
-            "date_add" | "date_sub" | "adddate" | "subdate"
-        ) && matches!(args, [_, Expr::Interval { .. }])
-        {
-            3
-        } else {
-            args.len()
-        };
-        if tidb_expr::builtin_registry::verify_args_by_count(&name, count).is_err() {
+        if tidb_expr::builtin_registry::verify_written_args(&name, args).is_err() {
             self.fail(tidb_terror::MysqlError::from_terror(
                 &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
                     .gen_with_stack_by_args(&[name.to_string().into()]),
