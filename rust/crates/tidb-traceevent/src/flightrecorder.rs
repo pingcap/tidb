@@ -16,7 +16,7 @@
 //! configuration, and the AND/OR dump-trigger compiler.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 
@@ -554,18 +554,27 @@ pub struct HttpFlightRecorder {
 /// An `atomic.Pointer` there: every statement reads it, a start or stop of the
 /// recorder writes it.
 static GLOBAL_HTTP_FLIGHT_RECORDER: arc_swap::ArcSwapOption<HttpFlightRecorder> = arc_swap::ArcSwapOption::const_empty();
+/// Whether that holds a recorder: Go's nil check of the pointer, which costs
+/// a statement and each of its requests a load where the pointer's own read
+/// registers with `arc_swap`.
+static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn store_global(recorder: Option<Arc<HttpFlightRecorder>>) {
+    let started = recorder.is_some();
     GLOBAL_HTTP_FLIGHT_RECORDER.store(recorder);
+    STARTED.store(started, Ordering::SeqCst);
 }
 
 /// Whether a recorder runs (Go `GetFlightRecorder() != nil`).
 pub fn flight_recorder_started() -> bool {
-    GLOBAL_HTTP_FLIGHT_RECORDER.load().is_some()
+    STARTED.load(Ordering::SeqCst)
 }
 
 /// Go `GetFlightRecorder`.
 pub fn get_flight_recorder() -> Option<Arc<HttpFlightRecorder>> {
+    if !flight_recorder_started() {
+        return None;
+    }
     GLOBAL_HTTP_FLIGHT_RECORDER.load_full()
 }
 
