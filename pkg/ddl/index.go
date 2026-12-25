@@ -917,8 +917,8 @@ func checkIndexTableCache(tbl *model.TableInfo, op string) error {
 	return nil
 }
 
-func validateRenameIndexJob(metaMut *meta.Mutator, job *model.Job) (*model.TableInfo, ast.CIStr, ast.CIStr, error) {
-	tbl, from, to, err := checkRenameIndex(metaMut, job)
+func validateRenameIndexJob(metaMut *meta.Mutator, job *model.Job) (tbl *model.TableInfo, from, to ast.CIStr, err error) {
+	tbl, from, to, err = checkRenameIndex(metaMut, job)
 	if err == nil && tbl != nil {
 		err = checkIndexTableCache(tbl, "Rename Index")
 	}
