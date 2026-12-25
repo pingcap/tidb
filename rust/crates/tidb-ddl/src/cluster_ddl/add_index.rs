@@ -1795,7 +1795,7 @@ pub(crate) fn check_columnar_index_process_from_tikv(table: &TableInfo, index_id
     let tikv_stores: Vec<_> = tikv_stats
         .stores
         .into_iter()
-        .filter(|store| !tiflash_manager::is_tiflash_http_resp(&store.store))
+        .filter(|store| !tidb_util_engine::is_tiflash_http_resp(&store.store))
         .collect();
     let progress =
         tiflash_manager::calculate_columnar_index_progress(table.id, index_id, columnar_index_type, &tikv_stores)

@@ -62,6 +62,7 @@ tidb-redact = { path = "../tidb-redact", features = ["intest"] }
 tidb-sem = { path = "../tidb-sem", features = ["intest"] }
 tidb-sem-compat = { path = "../tidb-sem-compat", features = ["intest"] }
 tidb-sem-v2 = { path = "../tidb-sem-v2", features = ["intest"] }
+tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
 tidb-sessionstates = { path = "../tidb-sessionstates", features = ["failpoints"] }
 tidb-sessmgr = { path = "../tidb-sessmgr", features = ["test-util"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }

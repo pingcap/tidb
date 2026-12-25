@@ -130,7 +130,7 @@ impl TiFlashReplicaManagerCtx {
     /// error; the response is dropped. This node serves the null keyspace
     /// (Go `m.codec.GetKeyspaceID()`).
     fn sync_table_schema_to_tiflash(&self, status_address: &str, table_id: i64) -> Result<(), String> {
-        let schema = if self.security.is_tls_enabled() { "https" } else { "http" };
+        let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(&self.security);
         let stat_url = format!(
             "{schema}://{status_address}/tiflash/sync-schema/keyspace/{}/table/{table_id}",
             tikv_client::tikv::NULLSPACE_ID,
@@ -849,11 +849,7 @@ pub fn sync_tiflash_table_schema(table_id: i64) -> Result<(), String> {
         .stores
         .into_iter()
         .filter(|store| {
-            store
-                .store
-                .labels
-                .iter()
-                .any(|label| label.key == "engine" && label.value == "tiflash")
+            tidb_util_engine::is_tiflash_write_http_resp(&store.store)
         })
         .collect();
     manager.sync_tiflash_table_schema(table_id, &tiflash_stores)
@@ -883,7 +879,7 @@ pub fn collect_columnar_status(
     table_id: i64,
     index_id: Option<i64>,
 ) -> Result<ColumnarStatusResp, String> {
-    let schema = if security.is_tls_enabled() { "https" } else { "http" };
+    let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
     let mut stat_url = format!(
         "{schema}://{status_address}/kvengine/columnar_status?keyspace_id={}&table_id={table_id}",
         tikv_client::tikv::NULLSPACE_ID,
@@ -993,15 +989,6 @@ pub fn calculate_columnar_index_progress(
     })
 }
 
-/// Go `engine.IsTiFlashHTTPResp` tests whether the store is a TiFlash node
-/// from a PD HTTP response.
-pub fn is_tiflash_http_resp(store: &pd_http::MetaStore) -> bool {
-    store
-        .labels
-        .iter()
-        .any(|label| label.key == "engine" && (label.value == "tiflash_compute" || label.value == "tiflash"))
-}
-
 /// Go `helper.ComputeTiFlashStatus`: a count line followed by
 /// space-separated region IDs.
 ///
@@ -1051,11 +1038,7 @@ pub fn collect_tiflash_status(
     status_address: &str,
     table_id: i64,
 ) -> Result<Vec<i64>, String> {
-    let schema = if security.is_tls_enabled() {
-        "https"
-    } else {
-        "http"
-    };
+    let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
     let stat_url = format!(
         "{schema}://{status_address}/tiflash/sync-status/keyspace/{}/table/{table_id}",
         tikv_client::tikv::NULLSPACE_ID,
@@ -1151,8 +1134,8 @@ pub fn get_tiflash_progress_stores(
     let stats = get_tiflash_stores_stat()?;
     let (mut tiflash_stores, mut tikv_stores) = (Vec::new(), Vec::new());
     for store in stats.stores {
-        if is_tiflash_http_resp(&store.store) {
-            if is_tiflash_write_http_resp(&store.store) {
+        if tidb_util_engine::is_tiflash_http_resp(&store.store) {
+            if tidb_util_engine::is_tiflash_write_http_resp(&store.store) {
                 tiflash_stores.push(store);
             }
             continue;
@@ -1160,16 +1143,6 @@ pub fn get_tiflash_progress_stores(
         tikv_stores.push(store);
     }
     Ok((tiflash_stores, tikv_stores))
-}
-
-/// Go `engine.IsTiFlashWriteHTTPResp`: a TiFlash node under the classic
-/// kernel or a TiFlash write node under the next-gen one.
-#[must_use]
-pub fn is_tiflash_write_http_resp(store: &pd_http::MetaStore) -> bool {
-    store
-        .labels
-        .iter()
-        .any(|label| label.key == "engine" && label.value == "tiflash")
 }
 
 /// Go `infosync.MustGetTiFlashProgress`: the cached progress, or the
@@ -1447,13 +1420,13 @@ mod tests {
     /// store.
     #[test]
     fn tiflash_write_stores_exclude_compute_nodes() {
-        assert!(is_tiflash_write_http_resp(
+        assert!(tidb_util_engine::is_tiflash_write_http_resp(
             &store("Up", &[("engine", "tiflash")], "").store
         ));
-        assert!(!is_tiflash_write_http_resp(
+        assert!(!tidb_util_engine::is_tiflash_write_http_resp(
             &store("Up", &[("engine", "tiflash_compute")], "").store
         ));
-        assert!(is_tiflash_http_resp(
+        assert!(tidb_util_engine::is_tiflash_http_resp(
             &store("Up", &[("engine", "tiflash_compute")], "").store
         ));
     }

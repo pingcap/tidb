@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/store/store.go`: opening the node's store. Its driver registry has
+//! Go `pkg/store` (`store.go`, `etcd.go`): opening the node's store and its
+//! etcd client. Its driver registry has
 //! no counterpart: the TiKV and the embedded store are types of their own.
 
 // Every test binary runs on jemalloc, as the server binary does.
@@ -25,6 +26,29 @@ use tidb_kv::driver::tikv_store::{cluster_security, TikvStore};
 use tidb_log::{Field, Value};
 
 use tidb_util::misc::{run_with_retry_context, RETRY_INTERVAL};
+
+/// Go `NewEtcdCli`: a new etcd client over the store's etcd endpoints,
+/// namespaced by the store's keyspace; `None` for a store without endpoints.
+///
+/// # Errors
+/// The endpoints could not be read, or the client could not be built.
+pub fn new_etcd_cli(
+    store: &TikvStore,
+    security: &tidb_pd_client::ClusterSecurity,
+) -> Result<Option<tidb_pd_client::EtcdClient>, String> {
+    let addrs = store.etcd_addrs()?;
+    if addrs.is_empty() {
+        return Ok(None);
+    }
+    let mut client = tidb_pd_client::EtcdClient::connect_with_security(
+        addrs,
+        Duration::from_secs(5),
+        std::sync::Arc::new(security.clone()),
+    )
+    .map_err(|error| error.to_string())?;
+    client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(store));
+    Ok(Some(client))
+}
 
 /// Go `DefaultMaxRetries`: the max retry count.
 const DEFAULT_MAX_RETRIES: usize = 30;

@@ -271,7 +271,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             coprocessor: Coprocessor,
         }
         let host = host.trim_start_matches("http://").trim_start_matches("https://");
-        let scheme = if self.security.is_tls_enabled() { "https" } else { "http" };
+        let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&self.security);
         let client = tidb_store_driver_txn::cluster_http::internal_http_client(&self.security)
             .map_err(Error::Other)?;
         let response = client

@@ -131,6 +131,8 @@ pub mod infoschema_v2;
 mod bundle_builder;
 pub mod metric_table_def;
 pub mod session_tables;
+mod tables;
+pub use tables::resolve_loop_back_addr;
 pub mod virtual_tables;
 pub mod infoschema_meta;
 pub mod metricsschema;

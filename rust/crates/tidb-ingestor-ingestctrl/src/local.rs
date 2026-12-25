@@ -169,10 +169,7 @@ impl Backend {
         mut region_split_size: u64,
         mut region_split_keys: usize,
     ) -> (u64, usize) {
-        let split_conf = self.importer.all_stores(ctx).and_then(|stores| {
-            get_region_split_size_keys(&stores, |host| self.importer.split_conf_from_store(ctx, host))
-        });
-        match split_conf {
+        match get_region_split_size_keys(ctx, &*self.importer) {
             Ok((kv_region_split_size, kv_region_split_keys)) => {
                 region_split_size = region_split_size.max(kv_region_split_size.max(0) as u64);
                 region_split_keys = region_split_keys.max(kv_region_split_keys.max(0) as usize);
@@ -369,7 +366,7 @@ impl Backend {
             .iter()
             .filter(|store| {
                 !store.status_address.is_empty()
-                    && !store.labels.iter().any(|l| l.key == "engine" && l.value == "tiflash")
+                    && !tidb_util_engine::is_tiflash(store)
             })
             .map(|store| (store.id, store.status_address.clone()))
             .collect();
@@ -755,12 +752,7 @@ pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
         return Ok(());
     };
     if available.saturating_mul(100) / capacity < 10 {
-        let kind = if store
-            .store
-            .labels
-            .iter()
-            .any(|label| label.key == "engine" && label.value == "tiflash")
-        {
+        let kind = if tidb_util_engine::is_tiflash_http_resp(&store.store) {
             "TiFlash"
         } else {
             "TiKV"
@@ -769,33 +761,24 @@ pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
     }
     Ok(())
 }
-/// Go `units.RAMInBytes`, for PD heartbeat capacities.
-/// Go `GetRegionSplitSizeKeys`: exclude tombstones and TiFlash, resolve a
-/// wildcard status host against the store address, and try subsequent stores.
-pub fn get_region_split_size_keys(
-    stores: &[tidb_proto::metapb::Store],
-    mut get_config: impl FnMut(&str) -> Result<(i64, i64)>,
-) -> Result<(i64, i64)> {
-    for store in stores {
-        if store.state == tidb_proto::metapb::StoreState::Tombstone as i32
-            || store.status_address.is_empty()
-            || store
-                .labels
-                .iter()
-                .any(|label| label.key == "engine" && label.value == "tiflash")
-        {
+/// Go `GetRegionSplitSizeKeys`: TiKV's region split size and keys, from the
+/// first store that answers.
+///
+/// # Errors
+/// The stores could not be listed, or none answered.
+pub fn get_region_split_size_keys(ctx: &Context, cli: &dyn ImportClient) -> Result<(i64, i64)> {
+    for store in cli.all_stores(ctx)? {
+        if store.status_address.is_empty() || tidb_util_engine::is_tiflash(&store) {
             continue;
         }
-        let mut address = store.status_address.clone();
-        if let Some((host, port)) = address.rsplit_once(':') {
-            if ["0.0.0.0", "::", "[::]"].contains(&host) {
-                if let Some((store_host, _)) = store.address.rsplit_once(':') {
-                    address = format!("{store_host}:{port}");
-                }
-            }
-        }
-        if let Ok(result) = get_config(&address) {
-            return Ok(result);
+        let (mut address, mut status_address) = (store.address, store.status_address);
+        tidb_infoschema::resolve_loop_back_addr(&mut address, &mut status_address);
+        match cli.split_conf_from_store(ctx, &status_address) {
+            Ok(conf) => return Ok(conf),
+            Err(error) => tidb_log::warn(
+                "get region split size and keys failed",
+                &[str_field("error", &error.to_string()), str_field("store", &status_address)],
+            ),
         }
     }
     Err(Error::Other("get region split size and keys failed".into()))
@@ -859,31 +842,6 @@ mod check_tests {
         assert!(tidb_ingestor_errdef::ERR_KV_DISK_FULL.equal(Some(&err)));
         assert!(err.to_string().contains("TiFlash(127.0.0.1:3930)"));
     }
-    /// Go `TestGetRegionSplitSizeKeys`.
-    #[test]
-    fn test_get_region_split_size_keys() {
-        let stores: Vec<_> = (1..=3)
-            .map(|n| tidb_proto::metapb::Store {
-                address: format!("172.16.102.{n}:20160"),
-                status_address: "0.0.0.0:20180".into(),
-                ..Default::default()
-            })
-            .collect();
-        let mut called = Vec::new();
-        assert_eq!(
-            get_region_split_size_keys(&stores, |host| {
-                called.push(host.to_owned());
-                if host == "172.16.102.3:20180" {
-                    Ok((1, 2))
-                } else {
-                    Err(Error::Other("invalid connection".into()))
-                }
-            })
-            .unwrap(),
-            (1, 2)
-        );
-        assert_eq!(called.len(), 3);
-    }
     /// Go `TestCheckRequirementsTiFlash`.
     #[test]
     fn test_check_requirements_ti_flash() {
@@ -915,12 +873,7 @@ pub fn check_multi_ingest_support(
     stores: &[tidb_proto::metapb::Store],
     mut probe: impl FnMut(u64) -> Result<()>,
 ) -> Result<bool> {
-    let is_tiflash = |store: &tidb_proto::metapb::Store| {
-        store
-            .labels
-            .iter()
-            .any(|label| label.key == "engine" && label.value == "tiflash")
-    };
+    use tidb_util_engine::is_tiflash;
     let has_tiflash = stores
         .iter()
         .any(|store| store.state == 0 && is_tiflash(store));
@@ -1116,9 +1069,40 @@ mod external_tests {
     #[derive(Default)]
     struct TwoRegions {
         writes: StdMutex<Vec<Write>>,
+        stores: Vec<metapb::Store>,
+        asked: StdMutex<Vec<String>>,
+    }
+
+    /// Go `TestGetRegionSplitSizeKeys`, with a next-gen TiFlash compute node
+    /// first: it has a status port but no TiKV configuration.
+    #[test]
+    fn test_get_region_split_size_keys() {
+        let store = |n: u64, engine: &str| metapb::Store {
+            address: format!("172.16.102.{n}:20160"),
+            status_address: "0.0.0.0:20180".into(),
+            labels: vec![metapb::StoreLabel { key: "engine".into(), value: engine.into() }],
+            ..Default::default()
+        };
+        let cli = TwoRegions {
+            stores: vec![store(9, "tiflash_compute"), store(8, "tiflash"), store(1, "tikv"), store(2, ""), store(3, "")],
+            ..Default::default()
+        };
+        assert_eq!(get_region_split_size_keys(&Context::background(), &cli).unwrap(), (1, 2));
+        assert_eq!(*cli.asked.lock().unwrap(), ["172.16.102.1:20180", "172.16.102.2:20180", "172.16.102.3:20180"]);
     }
 
     impl ImportClient for TwoRegions {
+        fn all_stores(&self, _: &Context) -> Result<Vec<metapb::Store>> {
+            Ok(self.stores.clone())
+        }
+        fn split_conf_from_store(&self, _: &Context, host: &str) -> Result<(i64, i64)> {
+            self.asked.lock().unwrap().push(host.to_owned());
+            if host == "172.16.102.3:20180" {
+                Ok((1, 2))
+            } else {
+                Err(Error::Other("invalid connection".into()))
+            }
+        }
         fn get_region(&self, key: &[u8]) -> Result<crate::region_job::RegionInfo> {
             let peer = metapb::Peer { id: 1, store_id: 1, ..Default::default() };
             let (id, start, end) =

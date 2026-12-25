@@ -202,7 +202,6 @@ pub use json_path::{
     parse_json_path_expr, JSONPathArraySelection, JSONPathError, JSONPathExpression, JSONPathLeg,
 };
 pub use mydecimal::{
-    trim_go_space,
     format_float_g_shortest, DecimalError, MyDecimal, RoundMode, MYDECIMAL_STRUCT_SIZE,
 };
 pub use mysql_time::{

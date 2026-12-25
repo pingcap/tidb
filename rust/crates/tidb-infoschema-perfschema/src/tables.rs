@@ -206,27 +206,6 @@ pub fn get_data_from_status_by_conn(sctx: &dyn PerfSchemaContext) -> Vec<Vec<Dat
     rows
 }
 
-/// Go `util.InternalHTTPSchema`.
-fn internal_http_schema() -> &'static str {
-    if tidb_config::config_tree::config::get_global_config().security.cluster_ssl_ca.is_empty() {
-        "http"
-    } else {
-        "https"
-    }
-}
-
-/// Go `util.InternalHTTPClient()`.
-pub fn internal_http_client() -> Result<tidb_go_http::Client, String> {
-    let security = &tidb_config::config_tree::config::get_global_config().security;
-    let security = tidb_pd_client::ClusterSecurity::new(
-        security.cluster_ssl_ca.clone(),
-        security.cluster_ssl_cert.clone(),
-        security.cluster_ssl_key.clone(),
-        Vec::new(),
-    );
-    tidb_store_driver_txn::cluster_http::internal_http_client(&security)
-}
-
 /// Go `dataForRemoteProfile`: every server of `node_type` is asked for its
 /// profile at `uri` concurrently; the rows carry the server's address first.
 fn data_for_remote_profile(
@@ -263,6 +242,7 @@ fn data_for_remote_profile(
         }
     }
     let servers = servers?;
+    let security = std::sync::Arc::new(tidb_store_driver_txn::cluster_http::global_cluster_security());
 
     let mut handles = Vec::new();
     for server in servers {
@@ -272,10 +252,11 @@ fn data_for_remote_profile(
             continue;
         }
         let uri = uri.to_owned();
+        let security = std::sync::Arc::clone(&security);
         handles.push(tidb_goruntime::go::spawn_os_thread(move || {
-            let url = format!("{}://{status_addr}{uri}", internal_http_schema());
+            let url = format!("{}://{status_addr}{uri}", tidb_store_driver_txn::cluster_http::internal_http_schema(&security));
             let fetched = (|| {
-                let resp = internal_http_client()?
+                let resp = tidb_store_driver_txn::cluster_http::internal_http_client(&security)?
                     .get(&url)
                     // Forbidden PD follower proxy
                     .header("PD-Allow-follower-handle", "true")

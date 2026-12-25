@@ -448,7 +448,7 @@ fn fetch_store_metrics(
         }
         let url = format!(
             "{}://{}/metrics",
-            crate::memtable_retrievers::internal_http_schema(),
+            tidb_store_driver_txn::cluster_http::internal_http_schema(&tidb_store_driver_txn::cluster_http::global_cluster_security()),
             srv.status_address
         );
         match internal_http_get(&url) {
@@ -464,7 +464,7 @@ fn fetch_store_metrics(
 /// Go `util.InternalHTTPClient().Do(req)`: the client of the global
 /// config's cluster security.
 fn internal_http_get(url: &str) -> Result<MetricsResponse, String> {
-    let response = tidb_infoschema_perfschema::tables::internal_http_client()?
+    let response = tidb_store_driver_txn::cluster_http::internal_http_client(&tidb_store_driver_txn::cluster_http::global_cluster_security())?
         .get(url)
         .send()
         .map_err(|error| error.to_string())?;

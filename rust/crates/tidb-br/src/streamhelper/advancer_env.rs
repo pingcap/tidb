@@ -248,7 +248,7 @@ impl TiKVClusterMeta for ClusterEnv {
             .pd
             .get_all_stores(ctx, true)?
             .into_iter()
-            .filter(|s| !crate::version::is_tiflash(s))
+            .filter(|s| !tidb_util_engine::is_tiflash(s))
             .map(|s| Store { id: s.id, boot_at: u64::try_from(s.start_timestamp).unwrap_or(0) })
             .collect())
     }

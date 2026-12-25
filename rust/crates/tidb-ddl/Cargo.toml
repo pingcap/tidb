@@ -12,6 +12,7 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-stats = { path = "../tidb-stats" }

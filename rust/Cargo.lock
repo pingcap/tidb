@@ -4770,6 +4770,7 @@ dependencies = [
  "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-util-engine",
  "tidb-versioninfo",
  "tikv-client",
  "tokio",
@@ -5482,6 +5483,7 @@ dependencies = [
  "tidb-unistore",
  "tidb-unistore-tikv",
  "tidb-util",
+ "tidb-util-engine",
  "tidb-util-regionsplit",
  "tidb-vardef",
  "tidb-variable",
@@ -6609,6 +6611,7 @@ dependencies = [
  "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-infoschema",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -6630,6 +6633,7 @@ dependencies = [
  "tidb-sem",
  "tidb-sem-compat",
  "tidb-sem-v2",
+ "tidb-sessionctx",
  "tidb-sessionstates",
  "tidb-spill-storage",
  "tidb-sqlescape",
@@ -6907,6 +6911,7 @@ dependencies = [
  "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-util-engine",
  "tikv-client",
 ]
 
@@ -10141,6 +10146,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-infoschema",
  "tidb-ingestor-engineapi",
  "tidb-ingestor-errdef",
  "tidb-ingestor-globalsort",
@@ -10174,6 +10180,7 @@ dependencies = [
  "tidb-sem-compat",
  "tidb-sem-v2",
  "tidb-servermemorylimit",
+ "tidb-sessionctx",
  "tidb-sessionstates",
  "tidb-sessmgr",
  "tidb-set",
@@ -10187,6 +10194,7 @@ dependencies = [
  "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-util-engine",
  "tikv-client",
  "tokio",
  "tokio-stream",
@@ -15692,6 +15700,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-keyspace",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -17000,6 +17009,7 @@ dependencies = [
  "tidb-sem",
  "tidb-sem-compat",
  "tidb-sem-v2",
+ "tidb-sessionctx",
  "tidb-sessionstates",
  "tidb-sessmgr",
  "tidb-spill-storage",
@@ -17268,6 +17278,16 @@ dependencies = [
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-tracing",
+]
+
+[[package]]
+name = "tidb-util-engine"
+version = "0.0.0"
+dependencies = [
+ "tidb-dev-unify",
+ "tidb-jemalloc",
+ "tidb-proto",
+ "tikv-client",
 ]
 
 [[package]]

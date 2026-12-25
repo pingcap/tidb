@@ -976,7 +976,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
         Ok(client) => client,
         Err(error) => return write_error(error),
     };
-    let scheme = if config.security.cluster_ssl_ca.is_empty() { "http" } else { "https" };
+    let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&routes.security);
     for topo in topos {
         if topo.ip == address && topo.status_port as usize == status_port {
             continue;

@@ -83,7 +83,7 @@ pub fn get_all_tikv_stores(
     let stores = pd_client.get_all_stores(ctx, true)?;
     let mut out = Vec::with_capacity(stores.len());
     for store in stores {
-        let tiflash = version::is_tiflash(&store);
+        let tiflash = tidb_util_engine::is_tiflash(&store);
         if tiflash {
             match behavior {
                 StoreBehavior::SkipTiFlash => continue,

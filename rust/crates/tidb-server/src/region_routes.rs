@@ -513,7 +513,7 @@ fn add_scatter_schedule(
     );
     let schedule_url = format!(
         "{}://{}{}",
-        internal_http_schema(security),
+        tidb_store_driver_txn::cluster_http::internal_http_schema(security),
         pd_addrs[0],
         tikv_client::pd_http::SCHEDULERS
     );
@@ -535,7 +535,7 @@ fn delete_scatter_schedule(
     let pd_addrs = get_pd_addr(store)?;
     let schedule_url = format!(
         "{}://{}{}",
-        internal_http_schema(security),
+        tidb_store_driver_txn::cluster_http::internal_http_schema(security),
         pd_addrs[0],
         tikv_client::pd_http::scatter_range_scheduler_with_name(name)
     );
@@ -544,15 +544,6 @@ fn delete_scatter_schedule(
         .send()
         .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-/// Go `util.InternalHTTPSchema`.
-fn internal_http_schema(security: &tidb_pd_client::ClusterSecurity) -> &'static str {
-    if security.is_tls_enabled() {
-        "https"
-    } else {
-        "http"
-    }
 }
 
 /// Go `TableHandler.handleScatterTableRequest`.

@@ -103,12 +103,6 @@ fn remove_v_and_hash(v: &str) -> String {
     v.strip_prefix('v').unwrap_or(v).to_owned()
 }
 
-/// Go `engine.IsTiFlash`.
-#[must_use]
-pub fn is_tiflash(store: &metapb::Store) -> bool {
-    store.labels.iter().any(|l| l.key == "engine" && (l.value == "tiflash_compute" || l.value == "tiflash"))
-}
-
 /// Go `checkTiFlashVersion`.
 fn check_tiflash_version(store: &metapb::Store) -> Result<()> {
     let flash = tidb_go_semver::new_version(&remove_v_and_hash(&store.version)).map_err(|err| {
@@ -153,7 +147,7 @@ pub fn check_cluster_version(
 ) -> Result<()> {
     let stores = client.get_all_stores(ctx, true)?;
     for s in &stores {
-        let tiflash = is_tiflash(s);
+        let tiflash = tidb_util_engine::is_tiflash(s);
         tidb_log::debug(
             "checking compatibility of store in cluster",
             &[

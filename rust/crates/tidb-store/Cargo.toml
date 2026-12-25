@@ -11,6 +11,7 @@ description = "TiDB pkg/store: opening the node's store (Rust)."
 workspace = true
 
 [dependencies]
+tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-log = { path = "../tidb-log" }

@@ -681,17 +681,11 @@ fn get_region_split_size_keys<S: StoreClient>(
     ctx: &Context,
     ddl: &BackfillDdl<S>,
 ) -> Result<(i64, i64), tidb_ingestor_ingestctrl::Error> {
-    use tidb_ingestor_ingestctrl::region_job::ImportClient as _;
-    let security = tidb_config::config_tree::config::get_global_config().security.clone();
-    let security = tidb_pd_client::ClusterSecurity::new(
-        security.cluster_ssl_ca,
-        security.cluster_ssl_cert,
-        security.cluster_ssl_key,
-        security.cluster_verify_cn,
+    let client = tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(
+        ddl.opener.store().clone(),
+        tidb_store_driver_txn::cluster_http::global_cluster_security(),
     );
-    let client = tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(ddl.opener.store().clone(), security);
-    let stores = client.all_stores(ctx)?;
-    tidb_ingestor_ingestctrl::local::get_region_split_size_keys(&stores, |host| client.split_conf_from_store(ctx, host))
+    tidb_ingestor_ingestctrl::local::get_region_split_size_keys(ctx, &client)
 }
 
 /// Go `BackfillCleaner`: deletes a global-sort task's files under its task

@@ -39,6 +39,8 @@
 
 use smallvec::SmallVec;
 
+use tidb_goruntime::go_unicode::trim_space;
+
 use crate::decimal::codec::{self, MyDecimalWords};
 use crate::decimal::{DecimalCodecError, INLINE_DECIMAL_DIGITS};
 
@@ -271,7 +273,7 @@ fn str_to_int(str: &[u8]) -> (i64, Option<DecimalError>) {
     const UINT_CUT_OFF: u64 = MAX_UINT / 10 + 1;
     const INT_CUT_OFF: u64 = (i64::MAX as u64) + 1;
 
-    let trimmed = trim_go_space(str);
+    let trimmed = trim_space(str);
     if trimmed.is_empty() {
         return (0, Some(DecimalError::Truncated));
     }
@@ -321,67 +323,6 @@ fn str_to_int(str: &[u8]) -> (i64, Option<DecimalError>) {
         r = r.wrapping_neg();
     }
     (r as i64, err)
-}
-
-/// Go `strings.TrimSpace` over a raw byte string.
-///
-/// Valid UTF-8 whitespace is decoded as a Unicode scalar, while invalid bytes
-/// remain significant just as they do when Go ranges over a string containing
-/// malformed UTF-8. This keeps the parser byte-oriented without dropping
-/// Unicode whitespace that Go accepts.
-pub fn trim_go_space(bytes: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = bytes.len();
-
-    while start < end {
-        let Some(width) = utf8_char_width(bytes[start]) else {
-            break;
-        };
-        if start + width > end {
-            break;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes[start..start + width]) else {
-            break;
-        };
-        let mut chars = text.chars();
-        let Some(ch) = chars.next() else {
-            break;
-        };
-        if chars.next().is_some() || !ch.is_whitespace() {
-            break;
-        }
-        start += width;
-    }
-
-    while end > start {
-        let mut char_start = end - 1;
-        while char_start > start && (bytes[char_start] & 0xc0) == 0x80 {
-            char_start -= 1;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes[char_start..end]) else {
-            break;
-        };
-        let mut chars = text.chars();
-        let Some(ch) = chars.next() else {
-            break;
-        };
-        if chars.next().is_some() || !ch.is_whitespace() {
-            break;
-        }
-        end = char_start;
-    }
-
-    &bytes[start..end]
-}
-
-fn utf8_char_width(first: u8) -> Option<usize> {
-    match first {
-        0x00..=0x7f => Some(1),
-        0xc2..=0xdf => Some(2),
-        0xe0..=0xef => Some(3),
-        0xf0..=0xf4 => Some(4),
-        _ => None,
-    }
 }
 
 impl MyDecimal {
@@ -1225,7 +1166,7 @@ impl MyDecimal {
                         err = Some(shift_err);
                     }
                 }
-            } else if !trim_go_space(&str[end_idx..]).is_empty() {
+            } else if !trim_space(&str[end_idx..]).is_empty() {
                 err = Some(DecimalError::Truncated);
             }
         }

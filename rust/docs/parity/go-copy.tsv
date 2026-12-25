@@ -2,7 +2,6 @@
 code	tidb-ast::accept tidb-ast::accept_ref	119
 code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51
 code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
-code	tidb-br::is_tiflash tidb-domain-infosync::is_tiflash_http_resp	40
 code	tidb-chunk::go_test_append_chunk tidb-chunk::go_test_truncate_to	124
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
 code	tidb-copr::mpp_error_fields tidb-executor::dispatch_log_fields	41
@@ -179,7 +178,6 @@ code	tidb-ranger::prefix_index_null_ranges_match_go tidb-ranger::prefix_index_ra
 code	tidb-ranger::prefix_index_null_ranges_match_go tidb-ranger::year_index_ranges_match_go	153
 code	tidb-ranger::prefix_index_range_scan_matches_go tidb-ranger::year_index_ranges_match_go	153
 code	tidb-rowcodec::decode_column_datum tidb-tablecodec::unflatten_datum_in_place	59
-code	tidb-server::etcd_client tidb-session::create	59
 code	tidb-server::extract_task_serve_response tidb-server::handle_download_file	103
 code	tidb-server::handle_delete_key tidb-server::handle_mvcc_get_by_idx	116
 code	tidb-session::from_bytes tidb-unistore-tikv::load_data_image	47
@@ -218,7 +216,7 @@ name	check_table_info_valid_extra	2
 name	check_valid	2
 name	child_schema	2
 name	clean_up_temp_dir	2
-name	cluster_security	3
+name	cluster_security	2
 name	collect_table_names	2
 name	column_is_handle	2
 name	column_to_proto	2
@@ -317,8 +315,6 @@ name	init_dashboard_series	3
 name	initialize_temp_dir	2
 name	insertion_sort	2
 name	int64_bits	2
-name	internal_http_client	2
-name	internal_http_schema	3
 name	intersect_sorted_ranges	2
 name	is_binary_literal	2
 name	is_mem_db	2
@@ -327,8 +323,6 @@ name	is_null	3
 name	is_null_rejected	2
 name	is_space	4
 name	is_string	2
-name	is_tiflash_http_resp	2
-name	is_tiflash_write_http_resp	2
 name	is_type_time	2
 name	json_value	2
 name	keep_or_set	2
@@ -544,7 +538,7 @@ text	failed to validate metadata	2
 text	failed to validate pre-release	2
 text	failed to write data to file	2
 text	fulltext index must specify column names	2
-text	get region split size and keys failed	3
+text	get region split size and keys failed	2
 text	has already been registered	2
 text	ignore_plan_cache hint used in SQL query	2
 text	illegal base64 data at input byte	3

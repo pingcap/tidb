@@ -175,15 +175,7 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
     if adjusted_worker_concurrency > 0 {
         cfg.worker_concurrency = adjusted_worker_concurrency;
     }
-    let security = tidb_config::config_tree::config::get_global_config()
-        .security
-        .clone();
-    let security = tidb_pd_client::ClusterSecurity::new(
-        security.cluster_ssl_ca,
-        security.cluster_ssl_cert,
-        security.cluster_ssl_key,
-        security.cluster_verify_cn,
-    );
+    let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
     let backend = Arc::new(Backend::new(
         cfg,
         Arc::new(RemoteImportClient::new(store, security)),

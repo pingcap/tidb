@@ -969,7 +969,7 @@ fn oct_string_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
     // valid UTF-8 value can use Rust's Unicode-equivalent `trim`; malformed
     // bytes cannot be decoded, so trim the ASCII whitespace that Go also
     // recognizes around such a payload and leave every other octet intact.
-    let value = tidb_datatype::trim_go_space(&value);
+    let value = tidb_goruntime::go_unicode::trim_space(&value);
     let prefix_len = value
         .iter()
         .enumerate()
@@ -1043,7 +1043,7 @@ fn radix_integer_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
 /// value` when the text carries anything the numeric parse could not
 /// consume — a remainder after the digit run, or no digits at all.
 fn radix_truncated(value: &[u8]) -> bool {
-    let value = tidb_datatype::trim_go_space(value);
+    let value = tidb_goruntime::go_unicode::trim_space(value);
     let digits = if value.len() > 1 && value.starts_with(b"-") {
         &value[1..]
     } else {
@@ -1057,7 +1057,7 @@ fn radix_truncated(value: &[u8]) -> bool {
 }
 
 fn radix_string_bits_bytes(value: &[u8]) -> u64 {
-    let value = tidb_datatype::trim_go_space(value);
+    let value = tidb_goruntime::go_unicode::trim_space(value);
     let negative = value.len() > 1 && value.starts_with(b"-");
     let digits = if negative {
         &value[1..]

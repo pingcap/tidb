@@ -943,14 +943,6 @@ pub fn check_store_space(necessary: u64, store: &tikv_client::pd_http::StoreInfo
     Ok(())
 }
 
-/// Go `engine.IsTiFlashHTTPResp`.
-fn is_tiflash_http_resp(store: &tikv_client::pd_http::MetaStore) -> bool {
-    store
-        .labels
-        .iter()
-        .any(|l| l.key == "engine" && (l.value == "tiflash" || l.value == "tiflash_compute"))
-}
-
 /// Go `checkDiskSpace`: every store has room for its share, with 10%
 /// (TiKV) or 40% (TiFlash) to spare.
 fn check_disk_space(
@@ -965,7 +957,7 @@ fn check_disk_space(
     let tiflash_cnt = stores
         .stores
         .iter()
-        .filter(|s| is_tiflash_http_resp(&s.store))
+        .filter(|s| tidb_util_engine::is_tiflash_http_resp(&s.store))
         .count() as u64;
     let tikv_cnt = stores.stores.len() as u64 - tiflash_cnt;
     // Go's `base * uint64(ratio*10) / 10`, below 1000 PB.
@@ -989,7 +981,7 @@ fn check_disk_space(
         ctx,
         || {
             for store in get_stores(ctx, mgr)?.stores {
-                let need = if is_tiflash_http_resp(&store.store) {
+                let need = if tidb_util_engine::is_tiflash_http_resp(&store.store) {
                     tiflash_usage
                 } else {
                     tikv_usage

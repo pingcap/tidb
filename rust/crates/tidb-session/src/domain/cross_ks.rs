@@ -478,13 +478,7 @@ impl StoreFactory {
             if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
-            let mut client = tidb_pd_client::EtcdClient::connect_with_security(
-                self.config.pd_endpoints.clone(),
-                Duration::from_secs(5),
-                Arc::new(self.config.cluster_security.clone()),
-            )
-            .map_err(|error| error.to_string())?;
-            client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&store));
+            let client = tidb_store::new_etcd_cli(&store, &self.config.cluster_security)?;
             let opener = TikvStorage::from_capabilities(
                 store.clone(),
                 Duration::from_secs(60),
@@ -513,7 +507,7 @@ impl StoreFactory {
         SessionManager::create_session_manager(
             &self.current_keyspace,
             opener,
-            Some(Arc::new(client)),
+            client.map(Arc::new),
             info,
             self.config.schema_lease,
             None,

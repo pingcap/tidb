@@ -175,7 +175,7 @@ pub fn cluster_session_stack(
     // etcd client; its ID is each domain's DDL and server-info ID.
     let keyspace = tikv_store.get_keyspace().to_owned();
     tidb_ddl::owner_mgr::start_owner_manager(&keyspace, || {
-        new_etcd_cli(config, &tikv_store)
+        tidb_store::new_etcd_cli(&tikv_store, &config.cluster_security)
     })
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     let ddl_owner = tidb_ddl::owner_mgr::get_owner_manager(&keyspace)
@@ -1375,25 +1375,6 @@ impl Drop for OwnerManagerGuard {
     fn drop(&mut self) {
         tidb_ddl::owner_mgr::close_owner_manager(&self.0);
     }
-}
-
-/// Go `storepkg.NewEtcdCli(store)`: a new etcd client over the store's PD
-/// endpoints, namespaced by the store's keyspace; `None` without endpoints.
-fn new_etcd_cli(
-    config: &NodeConfig,
-    store: &tidb_kv::driver::tikv_store::TikvStore,
-) -> Result<Option<tidb_pd_client::EtcdClient>, String> {
-    if config.pd_endpoints.is_empty() {
-        return Ok(None);
-    }
-    let mut client = tidb_pd_client::EtcdClient::connect_with_security(
-        config.pd_endpoints.iter().map(String::as_str),
-        CONTROL_PLANE_TIMEOUT,
-        Arc::new(config.cluster_security.clone()),
-    )
-    .map_err(|error| error.to_string())?;
-    client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(store));
-    Ok(Some(client))
 }
 
 /// Renders the boot-time refusals for the node's ready event.
