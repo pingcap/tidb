@@ -77,6 +77,7 @@ pub(crate) fn partition_pruning(
             ranger_options: context.ranger_options(),
         },
     )
+    .map(|used| used.indices)
 }
 
 pub(super) use tidb_planner::point_get_plan::is_cte;

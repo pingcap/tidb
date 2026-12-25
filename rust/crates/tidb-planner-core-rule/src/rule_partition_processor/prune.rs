@@ -236,13 +236,34 @@ fn list_columns_pruned_ids(
     )
 }
 
+/// What Go's partition pruning answers: `[]int{FullRange}`, or the ordinals.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UsedPartitions {
+    /// The partitions read, in definition order.
+    pub indices: Vec<usize>,
+    /// Go `FullRange`. Hash and key pruning lists the partitions its points
+    /// reach even when those are all of them.
+    pub full_range: bool,
+}
+
+impl UsedPartitions {
+    fn new(
+        pi: &tidb_model::partition::PartitionInfo,
+        partition_names: &[String],
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let indices = remap_partition_indices(pi, partition_names, indices);
+        let full_range = partition_names.is_empty() && indices.len() == pi.definitions.len();
+        Self { indices, full_range }
+    }
+}
+
 /// Go `partitionpruning.PartitionPruning(ctx, tbl, conds, partitionNames,
 /// columns, names)` over the catalog's table `table_id`: the ordinals of the
 /// partitions the conditions can reach, in definition order.
 ///
 /// # Errors
 /// The table is absent or unpartitioned, or a condition cannot be pruned.
-
 pub fn partition_pruning(
     partition: &tidb_table::partition_routing::PartitionExpr,
     table: &tidb_model::TableInfo,
@@ -251,7 +272,7 @@ pub fn partition_pruning(
     partition_names: &[String],
     table_columns: &[tidb_expr::column::Column],
     ctx: &PruneContext<'_>,
-) -> Result<Vec<usize>, tidb_planner_core_base::PlanError> {
+) -> Result<UsedPartitions, tidb_planner_core_base::PlanError> {
     let mut surviving = (0..pi.definitions.len()).collect::<Vec<_>>();
     // Go's hash pruning has no empty-condition shortcut (only the list pruner
     // does): a full range still reaches the BIT-column branch, which drops
@@ -261,7 +282,7 @@ pub fn partition_pruning(
         tidb_table::partition_routing::PartitionKind::Hash
     );
     if (conds.is_empty() && !hash) || partition.dependencies.is_empty() {
-        return Ok(remap_partition_indices(
+        return Ok(UsedPartitions::new(
             pi,
             partition_names,
             0..pi.definitions.len(),
@@ -283,7 +304,7 @@ pub fn partition_pruning(
         })
         .collect::<Option<Vec<_>>>();
     let Some(columns) = columns else {
-        return Ok(remap_partition_indices(
+        return Ok(UsedPartitions::new(
             pi,
             partition_names,
             0..pi.definitions.len(),
@@ -300,7 +321,7 @@ pub fn partition_pruning(
         if let Some(ids) = list_columns_pruned_ids(partition, pi, &conditions, &columns, ctx)? {
             surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
         }
-        return Ok(remap_partition_indices(
+        return Ok(UsedPartitions::new(
             pi,
             partition_names,
             surviving,
@@ -321,7 +342,7 @@ pub fn partition_pruning(
         ) {
             surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
         }
-        return Ok(remap_partition_indices(
+        return Ok(UsedPartitions::new(
             pi,
             partition_names,
             surviving,
@@ -337,7 +358,7 @@ pub fn partition_pruning(
                 surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
             }
         }
-        return Ok(remap_partition_indices(
+        return Ok(UsedPartitions::new(
             pi,
             partition_names,
             surviving,
@@ -356,23 +377,26 @@ pub fn partition_pruning(
             ctx.ranger_options,
         )
     }) else {
-        return Ok(remap_partition_indices(
+        return Ok(UsedPartitions::new(
             pi,
             partition_names,
             0..pi.definitions.len(),
         ));
     };
+    let mut full_range = true;
     let pruned =
         super::pruners::pruned_ids_from_ranger(partition, pi, &detached.ranges, ctx.eval)
             .map_err(|error| tidb_planner_core_base::PlanError::internal(format!("{error:?}")))?;
     if let Some(ids) = pruned {
+        full_range = !matches!(
+            partition.kind,
+            tidb_table::partition_routing::PartitionKind::Hash | tidb_table::partition_routing::PartitionKind::Key
+        );
         surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
     }
-    Ok(remap_partition_indices(
-        pi,
-        partition_names,
-        surviving,
-    ))
+    let mut used = UsedPartitions::new(pi, partition_names, surviving);
+    used.full_range &= full_range;
+    Ok(used)
 }
 
 /// The partitions of `source` its conditions and `PARTITION (...)` names
@@ -385,7 +409,7 @@ pub fn partition_pruning(
 pub fn partition_indices(
     rule_ctx: &tidb_planner_core_operator_logicalop::plan_context::RuleContext<'_>,
     source: &tidb_planner_core_operator_logicalop::DataSource,
-) -> Result<Vec<usize>, tidb_planner_core_base::PlanError> {
+) -> Result<UsedPartitions, tidb_planner_core_base::PlanError> {
     let table = source.table.as_ref().ok_or_else(|| {
         tidb_planner_core_base::PlanError::internal("partitioned logical table is absent from the catalog")
     })?;
@@ -654,7 +678,7 @@ mod list_columns_pruning_tests {
                 &prune_context(&builder, &context),
             )
             .unwrap(),
-            vec![1]
+            UsedPartitions { indices: vec![1], full_range: false }
         );
     }
 }

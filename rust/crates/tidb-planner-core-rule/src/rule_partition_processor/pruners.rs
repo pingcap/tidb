@@ -122,7 +122,7 @@ fn pruned_ids_impl(
         // Every row is in partition 0, so there is nothing to prune away.
         PartitionKind::None => None,
         PartitionKind::Hash => prune_hash_ids(spec, pi, ranges, ctx),
-        PartitionKind::Key => Some(prune_key_ids(spec, pi, ranges)),
+        PartitionKind::Key => prune_key_ids(spec, pi, ranges),
         // Go prunes `PARTITION BY RANGE` by the statement's predicates, not by
         // ranger intervals: see [`scalar_range_pruned_ids`].
         PartitionKind::Range { .. } => None,
@@ -163,7 +163,7 @@ fn pruned_ids_impl(
 /// interval over one KEY column is enumerated while its width is smaller than
 /// the partition count. A partial multi-column key may hash anywhere and
 /// remains a full scan.
-fn prune_key_ids(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> Vec<i64> {
+fn prune_key_ids(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> Option<Vec<i64>> {
     let ids = pi.definitions.map_visible(|definition| definition.id);
     let mut used = vec![false; ids.len()];
     for range in ranges {
@@ -171,10 +171,7 @@ fn prune_key_ids(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> 
             let Ok(ordinal) =
                 tidb_table::partition_routing::key_partition_index_for_tuple(&range.low_val, ids.len() as u64)
             else {
-                return ids
-                    .iter()
-                    .copied()
-                    .collect();
+                return None;
             };
             used[ordinal] = true;
             continue;
@@ -182,16 +179,9 @@ fn prune_key_ids(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> 
         if spec.dependencies.len() == 1 && mark_short_key_range(range, ids.len() as u64, &mut used) {
             continue;
         }
-        return ids
-            .iter()
-            .copied()
-            .collect();
+        return None;
     }
-    ids
-        .iter()
-        .zip(used)
-        .filter_map(|(id, used)| used.then_some(*id))
-        .collect()
+    Some(ids.iter().zip(used).filter_map(|(id, used)| used.then_some(*id)).collect())
 }
 
 fn mark_short_key_range(range: &Range, partitions: u64, used: &mut [bool]) -> bool {
@@ -1969,7 +1959,7 @@ use tidb_charset::Collation;
                 &spec,
                 &[interval(Datum::Int(0), false, Datum::Int(3), false)]
             ),
-            Some(vec![101, 102, 103]),
+            None,
             "Go falls back to FullRange when interval width reaches partition count"
         );
     }

@@ -320,7 +320,7 @@ fn prune_data_source(
         return Ok(dual);
     }
     prune::spend_partition_expression_plan_id(ctx, &source);
-    let indices = prune::partition_indices(ctx, &source)?;
+    let indices = prune::partition_indices(ctx, &source)?.indices;
     if let Some(marker) = ctx.plan_cache_marker {
         marker.set_skip_plan_cache("Static partition pruning mode");
     }
