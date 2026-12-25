@@ -91,7 +91,7 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	}
 
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.rsEncoder.CleanForReuse()
 	if len(params) > 0 {
 		for i := range params {
 			data = data[0:4]
@@ -294,14 +294,14 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 		sql = planCacheStmt.StmtText
 	}
 	execStmt.SetText(charset.EncodingUTF8Impl, sql)
-	clearConnectionAlive := func() {}
+	var aliveFn *func() bool
 	if shouldInstallConnectionAlive(execStmt, vars) {
-		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
-		defer clearConnectionAlive()
+		aliveFn = cc.installConnectionAlive()
+		defer cc.clearConnectionAlive(aliveFn)
 	}
 	rs, err := (&cc.ctx).ExecuteStmt(ctx, execStmt)
 	if rs == nil || err != nil {
-		clearConnectionAlive()
+		cc.clearConnectionAlive(aliveFn)
 	}
 	var detached bool
 	if rs != nil {
@@ -371,7 +371,7 @@ func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatem
 		failpoint.Return(false, errors.New("failpoint avoids eager cursor fetch"))
 	})
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.rsEncoder.CleanForReuse()
 	// fetch all results of the resultSet, and stored them locally, so that the future `FETCH` command can read
 	// the rows directly to avoid running executor and accessing shared params/variables in the session
 	// NOTE: chunk should not be allocated from the connection allocator, which will reset after executing this command

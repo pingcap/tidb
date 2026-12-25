@@ -1052,19 +1052,15 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	sessDom := domain.GetDomain(ctx)
 	var logOnQueryExceedMemQuota func(uint64)
 	if sessDom != nil {
-		logOnQueryExceedMemQuota = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota
+		logOnQueryExceedMemQuota = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuotaFn()
 	}
 	switch vardef.OOMAction.Load() {
 	case vardef.OOMActionCancel:
-		action := &memory.PanicOnExceed{ConnID: vars.ConnectionID, Killer: vars.MemTracker.Killer}
-		action.SetLogHook(logOnQueryExceedMemQuota)
-		vars.MemTracker.SetActionOnExceed(action)
+		vars.MemTracker.SetActionOnExceed(vars.InitOOMPanicAction(logOnQueryExceedMemQuota))
 	case vardef.OOMActionLog:
 		fallthrough
 	default:
-		action := &memory.LogOnExceed{ConnID: vars.ConnectionID}
-		action.SetLogHook(logOnQueryExceedMemQuota)
-		vars.MemTracker.SetActionOnExceed(action)
+		vars.MemTracker.SetActionOnExceed(vars.InitOOMLogAction(logOnQueryExceedMemQuota))
 	}
 	sc.MemTracker.SessionID.Store(vars.ConnectionID)
 	sc.MemTracker.AttachTo(vars.MemTracker)
