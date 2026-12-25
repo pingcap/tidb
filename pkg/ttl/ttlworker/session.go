@@ -242,21 +242,36 @@ type ttlTableSession struct {
 	expire time.Time
 }
 
+type ttlStmtResult struct {
+	rows         []chunk.Row
+	affectedRows uint64
+}
+
 func (s *ttlTableSession) ExecuteSQLWithCheck(ctx context.Context, sql string) ([]chunk.Row, bool, error) {
+	result, retry, err := s.executeCheckedStatement(ctx, sql)
+	return result.rows, retry, err
+}
+
+func (s *ttlTableSession) executeCheckedStatement(ctx context.Context, sql string) (ttlStmtResult, bool, error) {
 	tracer := metrics.PhaseTracerFromCtx(ctx)
 	defer tracer.EnterPhase(tracer.Phase())
 
 	tracer.EnterPhase(metrics.PhaseOther)
 	if !vardef.EnableTTLJob.Load() {
-		return nil, false, errors.New("global TTL job is disabled")
+		return ttlStmtResult{}, false, errors.New("global TTL job is disabled")
 	}
 
-	var result []chunk.Row
+	var result ttlStmtResult
 	shouldRetry := true
 	err := s.RunInTxn(ctx, func() error {
 		tracer.EnterPhase(metrics.PhaseQuery)
 		defer tracer.EnterPhase(tracer.Phase())
 		rows, err := s.ExecuteSQL(ctx, sql)
+		if err == nil {
+			// Metadata validation may execute another statement, and COMMIT will
+			// replace the DELETE's statement context even when the metadata is unchanged.
+			result = ttlStmtResult{rows: rows, affectedRows: s.GetSessionVars().StmtCtx.AffectedRows()}
+		}
 		tracer.EnterPhase(metrics.PhaseCheckTTL)
 		// We must check the configuration after ExecuteSQL because of MDL and the meta the current transaction used
 		// can only be determined after executed one query.
@@ -265,16 +280,11 @@ func (s *ttlTableSession) ExecuteSQLWithCheck(ctx context.Context, sql string) (
 			return errors.Annotatef(validateErr, "table '%s.%s' meta changed, should abort current job", s.tbl.Schema, s.tbl.Name)
 		}
 
-		if err != nil {
-			return err
-		}
-
-		result = rows
-		return nil
+		return err
 	}, session.TxnModeOptimistic)
 
 	if err != nil {
-		return nil, shouldRetry, err
+		return ttlStmtResult{}, shouldRetry, err
 	}
 
 	return result, false, nil

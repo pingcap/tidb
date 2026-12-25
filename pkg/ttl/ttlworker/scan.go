@@ -49,6 +49,8 @@ type ttlStatistics struct {
 	TotalRows   atomic.Uint64
 	SuccessRows atomic.Uint64
 	ErrorRows   atomic.Uint64
+	// SkippedRows are queued keys that no longer matched a committed DELETE.
+	SkippedRows atomic.Uint64
 }
 
 func (s *ttlStatistics) IncTotalRows(cnt int) {
@@ -56,9 +58,10 @@ func (s *ttlStatistics) IncTotalRows(cnt int) {
 	s.TotalRows.Add(uint64(cnt))
 }
 
-func (s *ttlStatistics) IncSuccessRows(cnt int) {
-	metrics.DeleteSuccessExpiredRows.Add(float64(cnt))
-	s.SuccessRows.Add(uint64(cnt))
+func (s *ttlStatistics) recordSuccessfulDelete(queued, affected uint64) {
+	metrics.DeleteSuccessExpiredRows.Add(float64(affected))
+	s.SuccessRows.Add(affected)
+	s.SkippedRows.Add(queued - affected)
 }
 
 func (s *ttlStatistics) IncErrorRows(cnt int) {
@@ -67,13 +70,14 @@ func (s *ttlStatistics) IncErrorRows(cnt int) {
 }
 
 func (s *ttlStatistics) Reset() {
+	s.SkippedRows.Store(0)
 	s.SuccessRows.Store(0)
 	s.ErrorRows.Store(0)
 	s.TotalRows.Store(0)
 }
 
 func (s *ttlStatistics) String() string {
-	return fmt.Sprintf("Total Rows: %d, Success Rows: %d, Error Rows: %d", s.TotalRows.Load(), s.SuccessRows.Load(), s.ErrorRows.Load())
+	return fmt.Sprintf("Total Rows: %d, Success Rows: %d, Error Rows: %d, Skipped Rows: %d", s.TotalRows.Load(), s.SuccessRows.Load(), s.ErrorRows.Load(), s.SkippedRows.Load())
 }
 
 type ttlScanTask struct {

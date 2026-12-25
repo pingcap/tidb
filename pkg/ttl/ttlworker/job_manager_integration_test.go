@@ -524,6 +524,17 @@ func TestTriggerTTLJobWithIndexScan(t *testing.T) {
 	tk.MustExec("insert into t values(3, ?)", expireDateStr)
 	tk.MustExec("insert into t values(4, ?)", nowDateStr)
 
+	// Pause the delete worker after the expired keys have been queued, before
+	// its transaction takes a snapshot. Renew one of those keys from this session.
+	deleteQueued, signalQueued := context.WithCancel(ctx)
+	renewed, resumeDeletes := context.WithCancel(ctx)
+	defer resumeDeletes()
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ttl/ttlworker/beforeTTLDelete", func() {
+		signalQueued()
+		<-renewed.Done()
+	})
+	defer signalQueued()
+
 	// TriggerNewTTLJob does not keep the job's tasks alive until it returns.
 	// Hold the finish transaction before commit so this session can still read
 	// the persisted scan index before the task rows are removed.
@@ -548,9 +559,19 @@ func TestTriggerTTLJobWithIndexScan(t *testing.T) {
 	tk.MustQuery("select scan_index_id from mysql.tidb_ttl_task where job_id = ?", tableResult.JobID).
 		Check(testkit.Rows(strconv.FormatInt(idx.ID, 10)))
 
+	select {
+	case <-deleteQueued.Done():
+		require.NoError(t, ctx.Err())
+	case <-time.After(10 * time.Second):
+		t.Fatal("expired keys were not queued for deletion")
+	}
+	tk.MustExec("update t set t = ? where id = 3", nowDateStr)
+	resumeDeletes()
 	allowFinish()
 	waitTTLJobFinished(t, tk, tblID, timerCli)
-	tk.MustQuery("select id from t order by id asc").Check(testkit.Rows("2", "4"))
+	tk.MustQuery("select id from t order by id asc").Check(testkit.Rows("2", "3", "4"))
+	tk.MustQuery("select expired_rows, deleted_rows, error_delete_rows, status from mysql.tidb_ttl_job_history where job_id = ?", tableResult.JobID).
+		Check(testkit.Rows("2 1 0 finished"))
 }
 
 func TestTTLDeleteWithTimeZoneChange(t *testing.T) {
