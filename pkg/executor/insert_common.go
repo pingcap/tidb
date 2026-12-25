@@ -1436,20 +1436,13 @@ func (e *InsertValues) collectRuntimeStatsEnabled() bool {
 	return false
 }
 
-func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transaction, uk *keyValueWithDupInfo, replace bool, r toBeCheckedRow) (bool, error) {
+func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transaction, uk *keyValueWithDupInfo, replace bool, r toBeCheckedRow, handle kv.Handle) (bool, error) {
 	if !replace {
 		e.Ctx().GetSessionVars().StmtCtx.AppendWarning(uk.dupErr)
 		if txnCtx := e.Ctx().GetSessionVars().TxnCtx; txnCtx.IsPessimistic && e.Ctx().GetSessionVars().LockUnchangedKeys {
 			txnCtx.AddUnchangedKeyForLock(uk.newKey, false)
 		}
 		return true, nil
-	}
-	handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
-	if err != nil {
-		return false, err
-	}
-	if handle == nil {
-		return false, nil
 	}
 	return e.removeRow(ctx, txn, handle, r, true)
 }
@@ -1533,34 +1526,17 @@ func (e *InsertValues) batchCheckAndInsert(
 
 		rowInserted := false
 		for _, uk := range r.uniqueKeys {
-			_, err := txn.Get(ctx, uk.newKey)
-			if err != nil && !kv.IsErrNotFound(err) {
+			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
+			if err != nil {
 				return err
 			}
-			if err == nil {
-				rowInserted, err = e.handleDuplicateKey(ctx, txn, uk, replace, r)
+			if handle != nil {
+				rowInserted, err = e.handleDuplicateKey(ctx, txn, uk, replace, r, handle)
 				if err != nil {
 					return err
 				}
 				if rowInserted {
 					break
-				}
-				continue
-			}
-			if tablecodec.IsTempIndexKey(uk.newKey) {
-				tablecodec.TempIndexKey2IndexKey(uk.newKey)
-				_, err = txn.Get(ctx, uk.newKey)
-				if err != nil && !kv.IsErrNotFound(err) {
-					return err
-				}
-				if err == nil {
-					rowInserted, err = e.handleDuplicateKey(ctx, txn, uk, replace, r)
-					if err != nil {
-						return err
-					}
-					if rowInserted {
-						break
-					}
 				}
 			}
 		}

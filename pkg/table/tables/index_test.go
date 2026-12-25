@@ -959,3 +959,84 @@ func TestGlobalUniqueIndexDeleteGuardPartitionID(t *testing.T) {
 		})
 	}
 }
+
+func TestTempIndexValueCompactsOverwrittenEntries(t *testing.T) {
+	tblInfo := buildTableInfo(t, `create table t (a int primary key, b int, unique key uk(b))`)
+	tblInfo.ID = 200
+	require.Len(t, tblInfo.Indices, 1)
+	idxInfo := tblInfo.Indices[0]
+	idxInfo.ID = 1
+	idxInfo.State = model.StateWriteReorganization
+	idxInfo.BackfillState = model.BackfillStateRunning
+
+	mockCtx := mock.NewContext()
+	store := testkit.CreateMockStore(t)
+	idx, err := tables.NewIndex(tblInfo.ID, tblInfo, idxInfo)
+	require.NoError(t, err)
+
+	vals := []types.Datum{types.NewIntDatum(1)}
+	originKey, distinct, err := idx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, vals, kv.IntHandle(1), nil)
+	require.NoError(t, err)
+	require.True(t, distinct)
+	tempKey := append([]byte(nil), originKey...)
+	tablecodec.IndexKey2TempIndexKey(tempKey)
+
+	t.Run("same-handle-compacted", func(t *testing.T) {
+		h1 := kv.IntHandle(1)
+		h2 := kv.IntHandle(2)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		// Seed a delete marker for a different handle (h2) that must be retained for merge.
+		require.NoError(t, idx.Delete(mockCtx.GetTableCtx(), txn, vals, h2))
+		// Repeatedly replace h1 using DupKeyCheckSkip; overwritten h1 entries should be compacted.
+		for range 10 {
+			require.NoError(t, idx.Delete(mockCtx.GetTableCtx(), txn, vals, h1))
+			_, err = idx.Create(mockCtx.GetTableCtx(), txn, vals, h1, nil, table.DupKeyCheckSkip)
+			require.NoError(t, err)
+		}
+
+		rawTemp, err := txn.Get(context.Background(), tempKey)
+		require.NoError(t, err)
+		decoded, err := tablecodec.DecodeTempIndexValue(rawTemp.Value)
+		require.NoError(t, err)
+		require.Len(t, decoded, 2)
+		require.True(t, decoded[0].Delete)
+		require.Equal(t, h2, decoded[0].Handle)
+		require.False(t, decoded[1].Delete)
+		gotH1, err := tablecodec.DecodeHandleInIndexValue(decoded[1].Value)
+		require.NoError(t, err)
+		require.Equal(t, h1, gotH1)
+		require.NoError(t, txn.Rollback())
+	})
+
+	t.Run("fresh-handles-retain-tombstones", func(t *testing.T) {
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		// Replacing with a fresh handle on each iteration retains one delete tombstone per
+		// superseded handle (matching normal DELETE+INSERT) so merge can cancel any snapshot entry.
+		const totalHandles = 6
+		prev := kv.IntHandle(1)
+		for i := int64(2); i <= totalHandles; i++ {
+			next := kv.IntHandle(i)
+			require.NoError(t, idx.Delete(mockCtx.GetTableCtx(), txn, vals, prev))
+			_, err = idx.Create(mockCtx.GetTableCtx(), txn, vals, next, nil, table.DupKeyCheckSkip)
+			require.NoError(t, err)
+			prev = next
+		}
+
+		rawTemp, err := txn.Get(context.Background(), tempKey)
+		require.NoError(t, err)
+		decoded, err := tablecodec.DecodeTempIndexValue(rawTemp.Value)
+		require.NoError(t, err)
+		require.Len(t, decoded, totalHandles)
+		for i := range totalHandles - 1 {
+			require.True(t, decoded[i].Delete)
+			require.Equal(t, kv.IntHandle(i+1), decoded[i].Handle)
+		}
+		require.False(t, decoded[totalHandles-1].Delete)
+		gotLast, err := tablecodec.DecodeHandleInIndexValue(decoded[totalHandles-1].Value)
+		require.NoError(t, err)
+		require.Equal(t, kv.IntHandle(totalHandles), gotLast)
+		require.NoError(t, txn.Rollback())
+	})
+}
