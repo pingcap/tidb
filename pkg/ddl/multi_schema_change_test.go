@@ -1669,13 +1669,16 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	tk.MustExec("alter table t rename column a to A, add index ia2(a)")
 	tk.MustExec("drop table t")
 
-	for _, tc := range []struct{ index, key string }{
-		{"unique index", "UNI"},
-		{"index", "MUL"},
+	for _, tc := range []struct{ clause, key, nullable string }{
+		{"unique index ix(x)", "UNI", "YES"},
+		{"index ix(x)", "MUL", "YES"},
+		{"primary key(x)", "PRI", "NO"},
 	} {
 		tk.MustExec("create table t(a int, b int)")
-		tk.MustExec("alter table t rename column b to x, add " + tc.index + " ix(x)")
-		assert.Equal(t, tc.key, tk.MustQuery("show columns from t like 'x'").Rows()[0][3])
+		tk.MustExec("alter table t rename column b to x, add " + tc.clause)
+		row := tk.MustQuery("show columns from t like 'x'").Rows()[0]
+		require.Equal(t, tc.key, row[3])
+		require.Equal(t, tc.nullable, row[2])
 		tk.MustExec("drop table t")
 	}
 
@@ -1896,6 +1899,7 @@ func cancelMultiSchemaBackfill(t *testing.T, store kv.Storage, tk *testkit.TestK
 
 func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
 	t.Run("global index", testMultiSchemaGlobalIndexRollback)
+	t.Run("rename with primary key", testRenameWithPrimaryKeyRollback)
 
 	for _, cancelDuringCommit := range []bool{false, true} {
 		name := "invisible implicit primary key"

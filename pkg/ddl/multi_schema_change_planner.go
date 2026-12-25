@@ -73,8 +73,6 @@ const (
 	mscEdgeReleaseBeforeClaim
 	// DROP FOREIGN KEY fk must precede DROP INDEX ip so owner FK checks pass.
 	mscEdgeDropForeignKeyBeforeIndex
-	// Charset options retain statement order, and CONVERT TO follows column renames.
-	mscEdgeCharsetOrder
 )
 
 // An mscEdge orders sub-jobs from -> to. The owner advances them to their last
@@ -369,13 +367,10 @@ func (p *multiSchemaPlanner) buildGraph() error {
 	writers := make(map[mscObjKey]*mscNode)
 	claims := make(map[mscNameSlot]*mscNode)
 	releases := make(map[mscNameSlot]*mscNode)
-	var dropForeignKeys, renameColumns []int
+	var dropForeignKeys []int
 	for _, n := range p.nodes {
-		switch n.spec.Tp {
-		case ast.AlterTableDropForeignKey:
+		if n.spec.Tp == ast.AlterTableDropForeignKey {
 			dropForeignKeys = append(dropForeignKeys, n.id)
-		case ast.AlterTableRenameColumn:
-			renameColumns = append(renameColumns, n.id)
 		}
 		for _, key := range n.writes {
 			if writers[key] != nil {
@@ -393,26 +388,7 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			releases[slot] = n
 		}
 	}
-	var prevCharset *mscNode
 	for _, n := range p.nodes {
-		if n.spec.Tp == ast.AlterTableOption && slices.ContainsFunc(n.spec.Options, func(opt *ast.TableOption) bool {
-			return opt.Tp == ast.TableOptionCharset || opt.Tp == ast.TableOptionCollate
-		}) {
-			if prevCharset != nil {
-				p.edges = append(p.edges, mscEdge{prevCharset.id, n.id, mscEdgeCharsetOrder})
-			}
-			prevCharset = n
-			// A rename publishes a column definition built with the old charset.
-			// TODO(joechenrh): Once RENAME COLUMN updates only the column name on the
-			// owner (e.g. via a RenameOnly flag in ModifyColumnArgs), remove these
-			// rename -> CONVERT TO edges and the key-flag preservation in
-			// adjustTableInfoAfterModifyColumn.
-			if NeedToOverwriteColCharset(n.spec.Options) {
-				for _, id := range renameColumns {
-					p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeCharsetOrder})
-				}
-			}
-		}
 		// The atomic commit batch checks for remaining foreign keys when it starts dropping an index.
 		if n.spec.Tp == ast.AlterTableDropIndex || n.spec.Tp == ast.AlterTableDropPrimaryKey {
 			for _, id := range dropForeignKeys {
@@ -586,7 +562,7 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, edge := range p.edges {
 		from, to := p.nodes[edge.from].spec, p.nodes[edge.to].spec
 		switch edge.kind {
-		case mscEdgeDropForeignKeyBeforeIndex, mscEdgeCharsetOrder:
+		case mscEdgeDropForeignKeyBeforeIndex:
 			continue
 		case mscEdgeReleaseBeforeClaim:
 			slot := p.nodes[edge.to].nameClaims[0]
@@ -643,7 +619,7 @@ func (p *multiSchemaPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind msc
 		switch c.Tp {
 		case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniqKey, ast.ConstraintUniq, ast.ConstraintUniqIndex:
 		case ast.ConstraintPrimaryKey:
-			if kind != mscEdgeCreateBeforeUse || p.origTable.PKIsHandle || p.origTable.IsCommonHandle ||
+			if p.origTable.PKIsHandle || p.origTable.IsCommonHandle ||
 				(c.Option != nil && c.Option.PrimaryKeyTp == ast.PrimaryKeyTypeClustered) {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent primary key")
 			}
