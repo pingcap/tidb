@@ -54,6 +54,11 @@ func convertAddIdxJob2RollbackJob(
 		job.State = model.JobStateRollingback
 		return 0, err
 	}
+	// The ingest error path can request conversion twice in one step. Preserve
+	// the first rollback transition and its schema version.
+	if job.IsRollingback() && jobCtx.stepOutcome != nil {
+		return jobCtx.stepOutcome.schemaVer, errors.Trace(err)
+	}
 
 	dropArgs := &model.ModifyIndexArgs{
 		PartitionIDs: getPartitionIDs(tblInfo),
@@ -69,10 +74,6 @@ func convertAddIdxJob2RollbackJob(
 				col.DelFlag(mysql.PreventNullInsertFlag)
 			}
 		}
-		// If add index job rollbacks in write reorganization state, its need to delete all keys which has been added.
-		// Its work is the same as drop index job do.
-		// The write reorganization state in add index job that likes write only state in drop index job.
-		// So the next state is delete only state.
 		indexInfo.State = model.StateDeleteOnly
 		dropArgs.IndexArgs = append(dropArgs.IndexArgs, &model.IndexArg{
 			IndexName: indexInfo.Name,

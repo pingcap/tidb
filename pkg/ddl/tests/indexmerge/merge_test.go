@@ -16,7 +16,12 @@ package indexmergetest
 
 import (
 	"context"
+<<<<<<< HEAD
 	"encoding/json"
+=======
+	"errors"
+	"slices"
+>>>>>>> b0a5f4353fb (ddl, table, executor: fix duplicate checks during ADD UNIQUE INDEX (#74429))
 	"strconv"
 	"strings"
 	"sync"
@@ -617,6 +622,85 @@ func TestAddIndexMergeReplaceOnMerging(t *testing.T) {
 	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution"))
 }
 
+func TestAddIndexMergeDeletedIntermediateOwner(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	originalLitInitialized := ingest.LitInitialized
+	ingest.LitInitialized = false
+	t.Cleanup(func() { ingest.LitInitialized = originalLitInitialized })
+	for _, insert := range []string{"insert", "insert ignore"} {
+		for _, deleteState := range []model.BackfillState{model.BackfillStateRunning, model.BackfillStateReadyToMerge} {
+			t.Run(insert+"/"+deleteState.String(), func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("drop table if exists t")
+				tk.MustExec("create table t(id int primary key clustered, b int, c int)")
+				tk.MustExec("insert into t values (1, 10, 0)")
+				tkDML := testkit.NewTestKit(t, store)
+				tkDML.MustExec("use test")
+				execDML := func(sql string) error {
+					rs, err := tkDML.Exec(sql)
+					if rs != nil {
+						if closeErr := rs.Close(); err == nil {
+							err = closeErr
+						}
+					}
+					return err
+				}
+
+				var callbackErr error
+				var ranDML, reachedReady, checked bool
+				originalMockDML := ddl.MockDMLExecution
+				t.Cleanup(func() { ddl.MockDMLExecution = originalMockDML })
+				ddl.MockDMLExecution = func() {
+					ranDML = true
+					idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+					if idx == nil || idx.BackfillState != model.BackfillStateRunning {
+						callbackErr = errors.New("expected Running DML after backfill")
+						return
+					}
+					// Backfill has committed b=10 -> handle 1. Keep that row alive at b=20,
+					// then let handle 2 temporarily own b=10 before deleting it.
+					sqls := []string{"update t set b = 20 where id = 1", insert + " into t values (2, 10, 0)"}
+					if deleteState == model.BackfillStateRunning {
+						sqls = append(sqls, "delete from t where id = 2")
+					}
+					for _, sql := range sqls {
+						if callbackErr = execDML(sql); callbackErr != nil {
+							return
+						}
+					}
+				}
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)")
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", func() {
+					if reachedReady || callbackErr != nil {
+						return
+					}
+					reachedReady = true
+					if deleteState == model.BackfillStateReadyToMerge {
+						callbackErr = execDML("delete from t where id = 2")
+					}
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr", func(indexes []*model.IndexInfo) {
+					if indexes[0].BackfillState != model.BackfillStateMerging || checked || callbackErr != nil {
+						return
+					}
+					checked = true
+					// The surviving handle 1 no longer owns b=10. The latest delete for
+					// handle 2 must not hide the earlier delete for handle 1.
+					callbackErr = execDML("insert into t values (3, 10, 9) on duplicate key update c = c + 1")
+				})
+				tk.MustExec("alter table t add unique index idx(b)")
+				require.NoError(t, callbackErr)
+				require.True(t, ranDML)
+				require.True(t, reachedReady)
+				require.True(t, checked)
+				tk.MustQuery("select * from t order by id").Check(testkit.Rows("1 20 0", "3 10 9"))
+				tk.MustExec("admin check table t")
+			})
+		}
+	}
+}
+
 func TestAddIndexMergeInsertToDeletedTempIndex(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 
@@ -1000,6 +1084,7 @@ func TestAddIndexInsertAfterReorgSkipCheck(t *testing.T) {
 	tk.MustExec("admin check table t;")
 }
 
+<<<<<<< HEAD
 // TestMergeTempIndexRUAccountingAcrossRetry covers the regression path of the
 // temp-index merge RU accounting: a merge subtask commits one range, fails and
 // is retried, and after the task succeeds the committed transaction bytes must
@@ -1007,6 +1092,311 @@ func TestAddIndexInsertAfterReorgSkipCheck(t *testing.T) {
 func TestMergeTempIndexRUAccountingAcrossRetry(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("the temp index merge RU is only accounted in the nextgen kernel")
+=======
+func TestAddIndexMergeSkippedDeleteHandleReuse(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	originalLitInitialized := ingest.LitInitialized
+	ingest.LitInitialized = false
+	t.Cleanup(func() { ingest.LitInitialized = originalLitInitialized })
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int, v int, primary key(id) clustered)")
+	tk.MustExec("insert into t values (1, 10), (2, 10)")
+	tkNew := testkit.NewTestKit(t, store)
+	tkNew.MustExec("use test")
+	tkOld := testkit.NewTestKit(t, store)
+	tkOld.MustExec("use test")
+
+	// Drain locking reads as well as executing DML, and report hook errors on the test goroutine.
+	execSQL := func(tk *testkit.TestKit, sql string) error {
+		rs, err := tk.Exec(sql)
+		if rs != nil {
+			chk := rs.NewChunk(nil)
+			for err == nil {
+				err = rs.Next(context.Background(), chk)
+				if chk.NumRows() == 0 {
+					break
+				}
+			}
+			if closeErr := rs.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		return err
+	}
+	var callbackErr, insertErr error
+	var deleted, started, checked, tempSurvived bool
+	var tempKey kv.Key
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type != model.ActionAddIndex || callbackErr != nil {
+			return
+		}
+		idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+		if idx == nil || job.SchemaState != model.StateWriteReorganization {
+			return
+		}
+		if idx.BackfillState == model.BackfillStateRunning && !deleted {
+			deleted = true
+			callbackErr = func() error {
+				if job.SnapshotVer != 0 {
+					return errors.New("Running deletion must precede the first backfill snapshot")
+				}
+				// Backfill sees only handle 2, while the temp key records bDelete(1).
+				if err := execSQL(tkNew, "delete from t where id = 1"); err != nil {
+					return err
+				}
+				iter, err := store.GetSnapshot(kv.MaxVersion).Iter(tablecodec.GetTableIndexKeyRange(job.TableID, tablecodec.TempIndexPrefix|idx.ID))
+				if err != nil {
+					return err
+				}
+				defer iter.Close()
+				if !iter.Valid() {
+					return errors.New("expected a Running delete marker")
+				}
+				tempKey = iter.Key().Clone()
+				value, err := tablecodec.DecodeTempIndexValue(iter.Value())
+				if err != nil {
+					return err
+				}
+				elem := value.Current()
+				if !elem.Delete || elem.KeyVer != tablecodec.TempIndexKeyTypeBackfill || !elem.Handle.Equal(kv.IntHandle(1)) {
+					return errors.New("expected bDelete for handle 1")
+				}
+				return nil
+			}()
+		}
+		if idx.BackfillState == model.BackfillStateMerging && !started {
+			started = true
+			if callbackErr = execSQL(tkOld, "begin pessimistic"); callbackErr == nil {
+				callbackErr = execSQL(tkOld, "select * from t")
+			}
+			if callbackErr != nil {
+				_ = execSQL(tkOld, "rollback")
+			}
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
+		if job.Type != model.ActionAddIndex || !started || checked {
+			return
+		}
+		tbl, err := dom.GetSnapshotMeta(kv.MaxVersion.Ver).GetTable(job.SchemaID, job.TableID)
+		if err != nil {
+			callbackErr = err
+			_ = execSQL(tkOld, "rollback")
+			return
+		}
+		idx := tbl.FindIndexByName("idx")
+		if idx == nil || idx.BackfillState != model.BackfillStateInapplicable {
+			return
+		}
+		checked = true
+		defer func() { _ = execSQL(tkOld, "rollback") }()
+		if callbackErr != nil {
+			return
+		}
+		callbackErr = func() error {
+			_, err := store.GetSnapshot(kv.MaxVersion).Get(context.Background(), tempKey)
+			tempSurvived = err == nil
+			if err != nil && !kv.IsErrNotFound(err) {
+				return err
+			}
+			if err := dom.Reload(); err != nil {
+				return err
+			}
+			// Inapplicable changes only the normal index, so it cannot replace an old bDelete.
+			for _, sql := range []string{"delete from t where id = 2", "insert into t values (1, 10)"} {
+				if err := execSQL(tkNew, sql); err != nil {
+					return err
+				}
+			}
+			version, err := store.CurrentVersion(kv.GlobalTxnScope)
+			if err != nil {
+				return err
+			}
+			// INSERT can reuse an older timestamp. Refresh it while retaining the Merging schema.
+			if err := execSQL(tkOld, "select * from t for update"); err != nil {
+				return err
+			}
+			if tkOld.Session().GetSessionVars().TxnCtx.GetForUpdateTS() <= version.Ver {
+				return errors.New("locking read did not refresh the current-read timestamp")
+			}
+			insertErr = execSQL(tkOld, "insert into t values (3, 10)")
+			return execSQL(tkOld, "commit")
+		}()
+	})
+	tk.MustExec("alter table t add unique index idx(v)")
+	require.NoError(t, callbackErr)
+	require.True(t, deleted)
+	require.True(t, started)
+	require.True(t, checked)
+	require.ErrorContains(t, insertErr, "Duplicate entry '10' for key 't.idx'")
+	require.False(t, tempSurvived, "merge must retire a skipped bDelete")
+	tk.MustQuery("select * from t order by id").Check(testkit.Rows("1 10"))
+	tk.MustExec("admin check table t")
+}
+
+func TestAddIndexStaleTempInsertAfterMerge(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	execSQL := func(tk *testkit.TestKit, sql string) error {
+		rs, err := tk.Exec(sql)
+		if rs != nil {
+			for err == nil {
+				chk := rs.NewChunk(nil)
+				err = rs.Next(context.Background(), chk)
+				if chk.NumRows() == 0 {
+					break
+				}
+			}
+			if closeErr := rs.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		return err
+	}
+	for _, insertState := range []model.SchemaState{model.StateWriteOnly, model.StateWriteReorganization} {
+		for _, tc := range []struct {
+			name         string
+			changeOwner  bool
+			oldSQL       string
+			expectedRows []string
+		}{
+			{"on-duplicate-new-owner", true, "insert into t values (3, 10, 9) on duplicate key update c = c + 1", []string{"1 20 0", "2 10 1"}},
+			{"on-duplicate-free-value", false, "insert into t values (3, 10, 9) on duplicate key update c = c + 1", []string{"1 20 0", "2 30 0", "3 10 9"}},
+			{"ignore-free-value", false, "insert ignore into t values (3, 10, 9)", []string{"1 20 0", "2 30 0", "3 10 9"}},
+			{"insert-free-value", false, "insert into t values (3, 10, 9)", []string{"1 20 0", "2 30 0", "3 10 9"}},
+		} {
+			t.Run(insertState.String()+"/"+tc.name, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("drop table if exists t")
+				tk.MustExec("create table t(id int primary key, v int, c int)")
+				tk.MustExec("insert into t values (2, 30, 0)")
+				tkNew := testkit.NewTestKit(t, store)
+				tkNew.MustExec("use test")
+				tkOld := testkit.NewTestKit(t, store)
+				tkOld.MustExec("use test")
+
+				var callbackErr error
+				var inserted, started, checked bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+					if job.Type != model.ActionAddIndex || callbackErr != nil {
+						return
+					}
+					idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+					if idx == nil {
+						return
+					}
+					if !inserted && job.SchemaState == insertState &&
+						(insertState == model.StateWriteOnly || idx.BackfillState == model.BackfillStateMerging) {
+						inserted = true
+						callbackErr = execSQL(tkNew, "insert into t values (1, 10, 0)")
+					}
+					if callbackErr == nil && idx.BackfillState == model.BackfillStateMerging && !started {
+						started = true
+						if callbackErr = execSQL(tkOld, "begin pessimistic"); callbackErr == nil {
+							callbackErr = execSQL(tkOld, "select * from t")
+						}
+					}
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
+					if job.Type != model.ActionAddIndex || !started || checked {
+						return
+					}
+					tbl, err := dom.GetSnapshotMeta(kv.MaxVersion.Ver).GetTable(job.SchemaID, job.TableID)
+					if err != nil {
+						callbackErr = err
+						return
+					}
+					idx := tbl.FindIndexByName("idx")
+					if idx == nil || idx.BackfillState != model.BackfillStateInapplicable {
+						return
+					}
+					checked = true
+					defer func() { _ = execSQL(tkOld, "rollback") }()
+					if callbackErr != nil {
+						return
+					}
+					callbackErr = func() error {
+						iter, err := store.GetSnapshot(kv.MaxVersion).Iter(tablecodec.GetTableIndexKeyRange(job.TableID, tablecodec.TempIndexPrefix|idx.ID))
+						if err != nil {
+							return err
+						}
+						defer iter.Close()
+						if !iter.Valid() {
+							return errors.New("temporary INSERT did not survive merge")
+						}
+						value, err := tablecodec.DecodeTempIndexValue(iter.Value())
+						if err != nil {
+							return err
+						}
+						keyVer := tablecodec.TempIndexKeyTypeMerge
+						if insertState == model.StateWriteOnly {
+							keyVer = tablecodec.TempIndexKeyTypeDelete
+						}
+						elem := value.Current()
+						if elem.Delete || elem.KeyVer != keyVer {
+							return errors.New("expected the original temporary INSERT for handle 1")
+						}
+						handle, err := tablecodec.DecodeHandleInIndexValue(elem.Value)
+						if err != nil {
+							return err
+						}
+						if !handle.Equal(kv.IntHandle(1)) {
+							return errors.New("expected the original temporary INSERT for handle 1")
+						}
+						if err := dom.Reload(); err != nil {
+							return err
+						}
+						// The new schema updates only the normal index, leaving the old INSERT.
+						if err := execSQL(tkNew, "update t set v = 20 where id = 1"); err != nil {
+							return err
+						}
+						if tc.changeOwner {
+							if err := execSQL(tkNew, "update t set v = 10 where id = 2"); err != nil {
+								return err
+							}
+						}
+						version, err := store.CurrentVersion(kv.GlobalTxnScope)
+						if err != nil {
+							return err
+						}
+						// Keep the Merging schema while reading the new normal-index contents.
+						if err := execSQL(tkOld, "select * from t for update"); err != nil {
+							return err
+						}
+						if tkOld.Session().GetSessionVars().TxnCtx.GetForUpdateTS() <= version.Ver {
+							return errors.New("locking read did not refresh the current-read timestamp")
+						}
+						if err := execSQL(tkOld, tc.oldSQL); err != nil {
+							return err
+						}
+						return execSQL(tkOld, "commit")
+					}()
+				})
+				tk.MustExec("alter table t add unique index idx(v)")
+				require.NoError(t, callbackErr)
+				require.True(t, inserted)
+				require.True(t, started)
+				require.True(t, checked)
+				tk.MustQuery("select * from t order by id").Check(testkit.Rows(tc.expectedRows...))
+				tk.MustExec("admin check table t")
+			})
+		}
+	}
+}
+
+func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+
+	execSQL := func(tk *testkit.TestKit, sql string) error {
+		rs, err := tk.Exec(sql)
+		if rs != nil {
+			if closeErr := rs.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		return err
+>>>>>>> b0a5f4353fb (ddl, table, executor: fix duplicate checks during ADD UNIQUE INDEX (#74429))
 	}
 	store, _ := testkit.CreateMockStoreAndDomain(t)
 	// Force the ingest backfill path, so the temporary index merge runs as a
@@ -1030,9 +1420,174 @@ func TestMergeTempIndexRUAccountingAcrossRetry(t *testing.T) {
 		insertMu  sync.Mutex
 		insertErr error
 	)
+<<<<<<< HEAD
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone", func(job *model.Job) {
 		if job.Type != model.ActionAddIndex || job.TableName != tableName {
 			return
+=======
+
+	t.Run("non-unique-delete-insert", func(t *testing.T) {
+		tk := runRace(t, "alter table t add index idx(b)", writeOnlyDelete, deleteOnlyIns, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("unique-delete-insert", func(t *testing.T) {
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyDelete, deleteOnlyIns, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("non-unique-update-update", func(t *testing.T) {
+		tk := runRace(t, "alter table t add index idx(b)", writeOnlyUpdate, deleteOnlyUpd, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("unique-update-update", func(t *testing.T) {
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyUpdate, deleteOnlyUpd, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("unique-concurrent-dup-insert", func(t *testing.T) {
+		var insertedDup atomic.Bool
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyDelete, deleteOnlyIns, errno.ErrDupEntry, func(job *model.Job, tkX *testkit.TestKit) error {
+			if insertedDup.Load() {
+				return nil
+			}
+			idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+			if idx != nil && idx.BackfillState == model.BackfillStateRunning && job.SnapshotVer != 0 {
+				insertedDup.Store(true)
+				return execSQL(tkX, "insert into t values (3, 1)")
+			}
+			return nil
+		})
+		require.True(t, insertedDup.Load())
+		tk.MustExec("admin check table t")
+	})
+	for _, tc := range []struct {
+		name         string
+		deleteState  model.SchemaState
+		deleteSQL    string
+		reinsert     bool
+		oldSQL       string
+		commitOld    bool
+		expectedRows []string
+	}{
+		{"delete-only-tombstone-after-merge", model.StateDeleteOnly, "delete from t where a = 1", true, "insert into t values (3, 1)", false, []string{"1 1", "2 2"}},
+		{"write-only-tombstone-after-merge", model.StateWriteOnly, "delete from t where a = 1", true, "insert into t values (3, 1)", false, []string{"1 1", "2 2"}},
+		{"delete-only-update-frees-value", model.StateDeleteOnly, "update t set b = 9 where a = 1", false, "insert into t values (3, 1)", true, []string{"1 9", "2 2", "3 1"}},
+		{"delete-only-tombstone-insert-ignore", model.StateDeleteOnly, "delete from t where a = 1", true, "insert ignore into t values (3, 1)", true, []string{"1 1", "2 2"}},
+		{"delete-only-tombstone-on-duplicate-update", model.StateDeleteOnly, "delete from t where a = 1", true, "insert into t values (3, 1) on duplicate key update b = 3", true, []string{"1 3", "2 2"}},
+		{"delete-only-tombstone-replace", model.StateDeleteOnly, "delete from t where a = 1", true, "replace into t values (3, 1)", true, []string{"2 2", "3 1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a int primary key, b int)")
+			tk.MustExec("insert into t values (1, 1), (2, 2)")
+			tkNew := testkit.NewTestKit(t, store)
+			tkNew.MustExec("use test")
+			tkOld := testkit.NewTestKit(t, store)
+			tkOld.MustExec("use test")
+
+			var callbackErr, insertErr error
+			var deleted, started, checked bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+				if job.Type != model.ActionAddIndex || callbackErr != nil {
+					return
+				}
+				if job.SchemaState == tc.deleteState && !deleted {
+					deleted = true
+					callbackErr = execSQL(tkNew, tc.deleteSQL)
+					return
+				}
+				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+				if idx == nil || idx.BackfillState != model.BackfillStateMerging || started {
+					return
+				}
+				// Keep the Merging schema until the next schema has stopped double-writing.
+				started = true
+				if callbackErr = execSQL(tkOld, "begin pessimistic"); callbackErr == nil {
+					callbackErr = execSQL(tkOld, "select * from t")
+				}
+				if callbackErr != nil {
+					_ = execSQL(tkOld, "rollback")
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
+				if job.Type != model.ActionAddIndex || !started || checked {
+					return
+				}
+				tbl, err := dom.GetSnapshotMeta(kv.MaxVersion.Ver).GetTable(job.SchemaID, job.TableID)
+				if err != nil {
+					callbackErr = err
+					_ = execSQL(tkOld, "rollback")
+					return
+				}
+				idx := tbl.FindIndexByName("idx")
+				if idx == nil || idx.BackfillState != model.BackfillStateInapplicable {
+					return
+				}
+				checked = true
+				defer func() { _ = execSQL(tkOld, "rollback") }()
+				if callbackErr != nil {
+					return
+				}
+				callbackErr = func() error {
+					// Merge ignores pre-reorg deletes but leaves their temporary tombstones.
+					iter, err := store.GetSnapshot(kv.MaxVersion).Iter(tablecodec.GetTableIndexKeyRange(job.TableID, tablecodec.TempIndexPrefix|idx.ID))
+					if err != nil {
+						return err
+					}
+					defer iter.Close()
+					if !iter.Valid() {
+						return errors.New("pre-reorg tombstone did not survive merge")
+					}
+					value, err := tablecodec.DecodeTempIndexValue(iter.Value())
+					if err != nil {
+						return err
+					}
+					elem := value.Current()
+					if !elem.Delete || elem.KeyVer != tablecodec.TempIndexKeyTypeDelete || !elem.Handle.Equal(kv.IntHandle(1)) {
+						return errors.New("expected a pre-reorg delete tombstone for handle 1")
+					}
+					if err := dom.Reload(); err != nil {
+						return err
+					}
+					if tc.reinsert {
+						// The new schema writes only the normal index, leaving the old d tombstone.
+						if err := execSQL(tkNew, "insert into t values (1, 1)"); err != nil {
+							return err
+						}
+					}
+					insertErr = execSQL(tkOld, tc.oldSQL)
+					if insertErr == nil && tc.commitOld {
+						return execSQL(tkOld, "commit")
+					}
+					return nil
+				}()
+			})
+			tk.MustExec("alter table t add unique index idx(b)")
+			require.NoError(t, callbackErr)
+			require.True(t, deleted)
+			require.True(t, started)
+			require.True(t, checked)
+			if tc.reinsert {
+				if !tc.commitOld {
+					require.ErrorContains(t, insertErr, "Duplicate entry '1' for key 't.idx'")
+				} else {
+					require.NoError(t, insertErr)
+				}
+			} else {
+				require.NoError(t, insertErr)
+			}
+			tk.MustQuery("select * from t order by a").Check(testkit.Rows(tc.expectedRows...))
+			tk.MustExec("admin check table t")
+		})
+	}
+	t.Run("mdl-off-write-only-insert-on-empty-table", func(t *testing.T) {
+		if kerneltype.IsNextGen() {
+			t.Skip("setting tidb_enable_metadata_lock is not supported in next-gen")
+>>>>>>> b0a5f4353fb (ddl, table, executor: fix duplicate checks during ADD UNIQUE INDEX (#74429))
 		}
 		if !inserted.CompareAndSwap(false, true) {
 			return
