@@ -292,6 +292,8 @@ pub struct TableReaderExecutor {
     desc: bool,
     /// Go `batchCop`.
     batch_cop: bool,
+    /// Go `isFTS`.
+    is_fts: bool,
     /// Go `startTS`.
     start_ts: u64,
     /// Go `SetFromInfoSchema`'s schema version.
@@ -421,6 +423,7 @@ impl TableReaderExecutor {
             keep_order: false,
             desc: false,
             batch_cop: false,
+            is_fts: false,
             start_ts: e.start_ts,
             schema_version: 0,
             columns: e.columns,
@@ -655,6 +658,7 @@ impl TableReaderExecutor {
             keep_order: ts.keep_order,
             desc: ts.desc,
             batch_cop,
+            is_fts: ts.has_full_text_index_push_down(),
             start_ts: store.start_ts(),
             schema_version: is.metadata_version() as i64,
             columns: plan_memo.columns(&ts.columns),
@@ -860,6 +864,7 @@ impl TableReaderExecutor {
                 store_type: self.store_type,
                 partition_id_and_ranges,
                 batch_cop: self.batch_cop,
+                requires_fts: self.is_fts,
                 schema_version: self.schema_version,
                 keep_order: self.keep_order,
                 desc: self.desc,

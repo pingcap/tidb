@@ -109,6 +109,8 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     pub partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
     /// Go `SetAllowBatchCop(e.batchCop)`.
     pub batch_cop: bool,
+    /// Go `TableReaderExecutor.isFTS`.
+    pub requires_fts: bool,
     /// Go `SetFromInfoSchema`'s `SchemaVar`.
     pub schema_version: i64,
     pub start_ts: u64,
@@ -158,6 +160,7 @@ impl<D> TableRead<D> {
             key_ranges: key_ranges.into(),
             partition_id_and_ranges: Vec::new(),
             batch_cop: false,
+            requires_fts: false,
             schema_version: 0,
             start_ts,
             keep_order: false,
@@ -333,6 +336,7 @@ pub(crate) fn open_table_read<'a>(
                 builder
                     .set_store_type(tidb_kv::StoreType::TiFlash)
                     .set_allow_batch_cop(read.batch_cop)
+                    .set_requires_fts(read.requires_fts)
                     .set_schema_version(read.schema_version)
                     .set_partition_id_and_ranges(read.partition_id_and_ranges);
             }

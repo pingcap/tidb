@@ -638,6 +638,9 @@ pub struct Request {
     pub schema_version: i64,
     /// Batch-coprocessor marker.
     pub batch_cop: bool,
+    /// Whether the TiFlash nodes chosen must be able to run full-text index
+    /// scans.
+    pub requires_fts: bool,
     /// Statement task ID.
     pub task_id: u64,
     /// Target TiDB server ID.

@@ -150,6 +150,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     mut ranges_for_each_physical_table: Vec<Ranges>,
     partition_ids: &[i64],
     ctx: &tidb_gocontext::Context,
+    requires_fts: bool,
     is_mpp: bool,
     balance_with_continuity: bool,
     balance_continuous_region_count: usize,
@@ -173,7 +174,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
             )
             .await?);
         }
-        let tasks = if config.use_auto_scaler {
+        let tasks = if should_dispatch_to_auto_scaler_for_disaggregated_tiflash(&config, requires_fts) {
             build_batch_cop_tasks_consistent_hash(
                 store,
                 &ranges_for_each_physical_table,
@@ -198,6 +199,15 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     };
     let (tasks, warnings) = crate::cop_store::with_statement_kv_context(kv_context, build).await?;
     Ok((store_tasks(tasks, partition_ids, &mut ranges_for_each_physical_table), warnings))
+}
+
+/// Go `shouldDispatchToAutoScalerForDisaggregatedTiFlash`: whether a query's
+/// nodes come from the AutoScaler rather than from PD.
+fn should_dispatch_to_auto_scaler_for_disaggregated_tiflash(
+    config: &tidb_config::config_tree::config::Config,
+    requires_fts: bool,
+) -> bool {
+    config.use_auto_scaler && (!config.use_columnar || (requires_fts && !config.use_columnar_fts))
 }
 
 /// Go `bo.Backoff(tikv.BoTiFlashRPC(), err)`: `err` once the budget is spent
@@ -1435,5 +1445,23 @@ mod tests {
             ),
             (vec![3], false)
         );
+    }
+
+    /// Go `testUseColumnarFTSConfig`.
+    #[test]
+    fn a_full_text_query_keeps_to_the_autoscaler_unless_columnar_nodes_take_it() {
+        for bits in 0..16_u8 {
+            let bit = |index: u8| bits & (1 << index) != 0;
+            let (auto_scaler, columnar, columnar_fts, fts) = (bit(0), bit(1), bit(2), bit(3));
+            let mut config = tidb_config::config_tree::config::Config::default();
+            config.use_auto_scaler = auto_scaler;
+            config.use_columnar = columnar;
+            config.use_columnar_fts = columnar_fts;
+            assert_eq!(
+                should_dispatch_to_auto_scaler_for_disaggregated_tiflash(&config, fts),
+                auto_scaler && (!columnar || (fts && !columnar_fts)),
+                "{auto_scaler} {columnar} {columnar_fts} fts={fts}"
+            );
+        }
     }
 }

@@ -492,6 +492,12 @@ impl RequestBuilder {
         self
     }
 
+    /// Go `SetRequiresFTS`: chooses nodes able to run full-text index scans.
+    pub fn set_requires_fts(&mut self, requires_fts: bool) -> &mut Self {
+        self.request.requires_fts = requires_fts;
+        self
+    }
+
     /// Sets the source opt-in for merging batched child data into the main response.
     pub fn set_allow_batch_task_data_merge(&mut self, allow: bool) -> &mut Self {
         self.request.allow_batch_task_data_merge = allow;

@@ -96,6 +96,7 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
         ranges_for_each_physical_table,
         partition_ids,
         ctx,
+        req.requires_fts,
         false,
         false,
         0,

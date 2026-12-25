@@ -768,7 +768,7 @@ impl MppTaskGenerator<'_> {
         // 2. Dynamic prune is not used.
         let mut tiflash_static_prune = false;
         let mut all_partitions_ids = Vec::new();
-        let req = if table.get_partition_info().is_some() {
+        let mut req = if table.get_partition_info().is_some() {
             tiflash_static_prune = !self.ctx.use_dynamic_partition_prune();
             if tiflash_static_prune {
                 let req = MppBuildTasksRequest {
@@ -802,6 +802,7 @@ impl MppTaskGenerator<'_> {
             req
         };
 
+        req.requires_fts = ts.has_full_text_index_push_down();
         let val = req.cache_key();
         let metas = if let Some(metas) = self.table_reader_cache.get(&val) {
             let metas = metas.clone();

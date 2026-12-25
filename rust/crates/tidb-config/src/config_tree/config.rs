@@ -324,6 +324,14 @@ pub struct Config {
     pub auto_scaler_cluster_id: String,
     #[serde(rename = "use-autoscaler")]
     pub use_auto_scaler: bool,
+    /// Whether queries other than full-text ones go to the columnar TiFlash
+    /// nodes PD lists, in disaggregated-TiFlash mode.
+    #[serde(rename = "use-columnar")]
+    pub use_columnar: bool,
+    /// Whether full-text queries go there too; otherwise they keep to the
+    /// AutoScaler's nodes.
+    #[serde(rename = "use-columnar-fts")]
+    pub use_columnar_fts: bool,
     #[serde(rename = "tidb-max-reuse-chunk")]
     pub tidb_max_reuse_chunk: u32,
     #[serde(rename = "tidb-max-reuse-column")]
@@ -443,6 +451,8 @@ impl Default for Config {
             is_tiflash_compute_fixed_pool: false,
             auto_scaler_cluster_id: String::new(),
             use_auto_scaler: false,
+            use_columnar: false,
+            use_columnar_fts: false,
             tidb_max_reuse_chunk: 64,
             tidb_max_reuse_column: 256,
             tidb_enable_exit_check: false,

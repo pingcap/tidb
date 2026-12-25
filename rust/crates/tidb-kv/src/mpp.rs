@@ -411,6 +411,9 @@ pub trait MppCoordinator {
 /// MPP task-allocation request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MppBuildTasksRequest {
+    /// Whether the TiFlash nodes chosen must be able to run full-text index
+    /// scans.
+    pub requires_fts: bool,
     /// Non-partitioned key ranges; `Some(empty)` remains non-partitioned.
     pub key_ranges: Option<Vec<KeyRange>>,
     /// Start timestamp.
@@ -424,6 +427,9 @@ impl MppBuildTasksRequest {
     #[must_use]
     pub fn cache_key(&self) -> String {
         let mut output = String::new();
+        if self.requires_fts {
+            output.push_str("fts:");
+        }
         if let Some(ranges) = self.key_ranges.as_ref() {
             for (index, range) in ranges.iter().enumerate() {
                 let _ = write!(

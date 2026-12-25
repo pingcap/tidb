@@ -1684,7 +1684,7 @@ impl PhysicalTableScan {
         (handle_col, true)
     }
 
-    /// Go `PhysicalTableScan.hasFullTextIndexPushDown`.
+    /// Go `PhysicalTableScan.HasFullTextIndexPushDown`.
     #[must_use]
     pub fn has_full_text_index_push_down(&self) -> bool {
         self.used_columnar_indexes.iter().any(|idx| {

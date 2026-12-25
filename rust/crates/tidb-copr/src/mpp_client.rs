@@ -356,6 +356,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                 ranges_for_each_physical_table,
                 &partition_ids,
                 ctx,
+                request.requires_fts,
                 true,
                 true,
                 crate::batch_cop_tasks::BALANCE_CONTINUOUS_REGION_COUNT,
@@ -1208,7 +1209,7 @@ impl<S: tikv_client::PdClient> MppTarget<S> {
             } else {
                 tikv_client::tikv::EndpointType::TiFlash
             },
-            compute_cache: config.disaggregated_tiflash && !config.use_auto_scaler,
+            compute_cache: config.disaggregated_tiflash && (!config.use_auto_scaler || config.use_columnar),
             rpc_interceptor: rpc_interceptor.clone(),
         }
     }
@@ -2181,7 +2182,8 @@ mod mpp_read_batch_tests {
 
     /// Go `MPPClient.DispatchMPPTask`: a dispatch RPC failure invalidates the
     /// compute-store list only for a cached compute node (disaggregated
-    /// TiFlash without the autoscaler); an application rejection never does.
+    /// TiFlash without the autoscaler, or with columnar nodes); an
+    /// application rejection never does.
     #[test]
     fn compute_cache_batch_dispatch_policy_and_application_errors() {
         let config = tidb_config::config_tree::config::retain_global_config();
@@ -2192,11 +2194,14 @@ mod mpp_read_batch_tests {
             }
         }
         let _restore = Restore(config.clone());
-        for (disaggregated, autoscaler) in [(true, false), (true, true), (false, false)] {
+        for (disaggregated, autoscaler, columnar) in
+            [(true, false, false), (true, true, false), (true, true, true), (false, false, true)]
+        {
             for application_error in [false, true] {
                 let mut current = (*config).clone();
                 current.disaggregated_tiflash = disaggregated;
                 current.use_auto_scaler = autoscaler;
+                current.use_columnar = columnar;
                 tidb_config::config_tree::config::store_global_config(current);
                 let fixture = Fixture::with_opening(
                     false,
@@ -2238,7 +2243,7 @@ mod mpp_read_batch_tests {
                 }
                 assert_eq!(
                     fixture.compute_stores(),
-                    if disaggregated && !autoscaler && !application_error {
+                    if disaggregated && (!autoscaler || columnar) && !application_error {
                         2
                     } else {
                         1
