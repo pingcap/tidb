@@ -1275,6 +1275,44 @@ fn exhaust_physical_plans(
                 index_join_scan_ratio_pruned,
                 &get_constant_cols,
             );
+            // Go `tryToEnumerateIndexJoin`'s conflicting hints. A forced hash
+            // join or a preferred merge join returns before it.
+            if op.prefer_join_type != 0
+                && prop.index_join_prop.is_none()
+                && !prop.is_flash_prop()
+                && op.join_type != tidb_planner_core_base::LogicalJoinType::FullOuter
+                && !op.is_naaj()
+                && !all_join_candidates.iter().any(|candidate| match candidate.strategy {
+                    JoinStrategy::Hash(_) => hash_hints.forced,
+                    JoinStrategy::Merge { .. } => op.prefer_any(&[join_hint_flags::MERGE_JOIN]),
+                    JoinStrategy::Index { .. } => false,
+                })
+            {
+                use join_hint_flags as hint;
+                for (force, filter, message) in [
+                    (
+                        [hint::LEFT_AS_INLJ_INNER, hint::RIGHT_AS_INLJ_INNER],
+                        hint::NO_INDEX_JOIN,
+                        "Some INL_JOIN and NO_INDEX_JOIN hints conflict, NO_INDEX_JOIN may be ignored",
+                    ),
+                    (
+                        [hint::LEFT_AS_INLHJ_INNER, hint::RIGHT_AS_INLHJ_INNER],
+                        hint::NO_INDEX_HASH_JOIN,
+                        "Some INL_HASH_JOIN and NO_INDEX_HASH_JOIN hints conflict, NO_INDEX_HASH_JOIN may be ignored",
+                    ),
+                    (
+                        [hint::LEFT_AS_INLMJ_INNER, hint::RIGHT_AS_INLMJ_INNER],
+                        hint::NO_INDEX_MERGE_JOIN,
+                        "Some INL_MERGE_JOIN and NO_INDEX_MERGE_JOIN hints conflict, NO_INDEX_MERGE_JOIN may be ignored",
+                    ),
+                ] {
+                    if op.prefer_any(&force) && op.prefer_any(&[filter]) {
+                        if let Some(sink) = ctx.mpp_warning_sink {
+                            sink.set_hint_warning(message);
+                        }
+                    }
+                }
+            }
             let (hash_candidates, other_candidates): (Vec<_>, Vec<_>) = all_join_candidates
                 .into_iter()
                 .partition(|candidate| matches!(candidate.strategy, JoinStrategy::Hash(_)));

@@ -1277,7 +1277,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             _ => get_uint64_from_constant(&constant, self.ctx),
         };
         match checked_offset {
-            Some((_, false)) => {}
+            // Go tests the `EvalInt` value: an unsigned offset above
+            // `i64::MAX` is negative there.
+            Some((value, false)) if value as i64 >= 0 => {}
+            // "If it has paramMarker and is in prepare stmt. We don't need to
+            // eval it since its value is not decided yet."
+            _ if param_marker_in_prepare(std::slice::from_ref(value_expr)) => {}
             _ => {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_WINDOW_FRAME_ILLEGAL
@@ -1874,8 +1879,8 @@ fn take_only_child(plan: LogicalPlan) -> LogicalPlan {
 }
 
 /// Go `expression.ParamMarkerInPrepareChecker` over a window function's
-/// arguments: whether the marker visited last is not in an `EXECUTE`, which
-/// is `NewWindowFuncDesc`'s `skipCheckArgs`.
+/// arguments or a frame bound: whether the marker visited last is not in an
+/// `EXECUTE`, which is `NewWindowFuncDesc`'s `skipCheckArgs`.
 fn param_marker_in_prepare(args: &[Expr]) -> bool {
     let mut in_prepare_stmt = false;
     for arg in args {

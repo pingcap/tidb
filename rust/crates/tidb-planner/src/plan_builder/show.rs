@@ -341,7 +341,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
             }
             T::Regions | T::Distributions => {
-                let Some(table) = self.source.try_find_table(&schema_l, &table_l)? else {
+                let table = self.source.try_find_table(&schema_l, &table_l)?;
+                if table.is_none()
+                    && self.source.try_find_view(&schema_l, &table_l)?.is_none()
+                    && self.source.find_sequence(&schema_l, &table_l).is_none()
+                {
                     let (schema, name) = match show.table.as_deref() {
                         Some([schema, name]) => (schema.as_str(), name.as_str()),
                         _ => ("", ""),
@@ -350,10 +354,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                             .fast_gen_by_args(&[tidb_hack::go_to_lower(schema).into(), name.into()]),
                     ));
-                };
+                }
                 let is_temporary = table
-                    .table_info
-                    .as_ref()
+                    .and_then(|table| table.table_info.as_ref())
                     .is_some_and(|info| info.read().temp_table_type != TempTableType::NONE);
                 if is_temporary {
                     return Err(PlanError::from(

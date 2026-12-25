@@ -108,6 +108,28 @@ pub fn schema_changed_error(error: DriverError) -> DriverError {
     )
 }
 
+/// Go `planCachePreprocess` step 3: every table the statement was built over
+/// is still found by its name.
+///
+/// # Errors
+///
+/// `ErrSchemaChanged` over the lookup's 1146.
+pub fn check_related_tables(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    related_tables: &[(String, String)],
+) -> Result<(), DriverError> {
+    for (database, name) in related_tables {
+        // A memory table is never dropped, and may not be loaded yet.
+        if !tidb_metadef::is_mem_db(database) && catalog.table_in(database, name).is_none() {
+            return Err(schema_changed_error(DriverError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[database.into(), name.into()]),
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl PreparedAst {
     /// Go `ast.Prepared` of a statement parsed from `sql` under `schema_version`.
     pub fn from_parsed(
@@ -342,7 +364,8 @@ pub trait PreparedAstCompile: super::CompilerSession {
             self.prepare_stale_read(&statement, &preprocessed)?;
         let parameter_count = crate::parsed_parameter_count(&statement);
         let privilege_requests = self.collect_prepared_privileges(&statement, false)?;
-        let planner_context = self.statement_context_for_stmt(&statement, false);
+        let planner_context =
+            self.statement_context_for_stmt(&statement, false).without_optimize_engine_removal();
         // Go `GeneratePlanCacheStmtWithAST`'s build: a PREPARE of what does
         // not plan is refused now, against the schema it resolves in. The
         // entry keys on the tables the build resolved

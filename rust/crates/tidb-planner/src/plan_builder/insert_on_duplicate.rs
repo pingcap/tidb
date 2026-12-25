@@ -32,7 +32,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
-use tidb_hack::go_to_lower;
+use tidb_hack::GoCaseCompare;
 
 use tidb_infoschema::table_source::TableSource;
 use super::insert_values::InsertTarget;
@@ -130,31 +130,16 @@ fn has_agg(expr: &Expr) -> bool {
     finder.0
 }
 
-/// Go's loose field match in `buildSelectPlanOfInsert`: a column field whose
-/// qualifiers do not conflict with the reference's.
-fn matches_select_field(select: &SelectStmt, path: &[tidb_ast::Name]) -> bool {
-    let split = |path: &[tidb_ast::Name]| -> (String, String, String) {
-        match path {
-            [col] => (String::new(), String::new(), go_to_lower(col)),
-            [tbl, col] => (String::new(), go_to_lower(tbl), go_to_lower(col)),
-            [db, tbl, col, ..] => (go_to_lower(db), go_to_lower(tbl), go_to_lower(col)),
-            [] => Default::default(),
-        }
+/// Go's loose field match in `buildSelectPlanOfInsert`: a column field with
+/// the reference's name whose qualifiers do not conflict with it.
+fn matches_select_field(field_path: &[tidb_ast::Name], path: &[tidb_ast::Name]) -> bool {
+    let mut parts = path.iter().rev();
+    let mut field_parts = field_path.iter().rev();
+    let same_name = match (parts.next(), field_parts.next()) {
+        (Some(name), Some(field_name)) => name.go_lower_eq(field_name),
+        _ => false,
     };
-    let (db, tbl, col) = split(path);
-    select.fields.fields().iter().any(|field| {
-        let SelectField::Expr {
-            expr: Expr::Column(field_path),
-            ..
-        } = field
-        else {
-            return false;
-        };
-        let (field_db, field_tbl, field_col) = split(field_path);
-        (db.is_empty() || field_db.is_empty() || db == field_db)
-            && (tbl.is_empty() || field_tbl.is_empty() || tbl == field_tbl)
-            && col == field_col
-    })
+    same_name && parts.zip(field_parts).all(|(part, field_part)| part.go_lower_eq(field_part))
 }
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
@@ -191,15 +176,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for assignment in &insert.on_duplicate {
             collect_references(&assignment.value, &mut references);
         }
-        let mut seen: Vec<tidb_ast::NamePath> = Vec::new();
-        let mut appended = Vec::new();
+        // Go matches each name against `sel.Fields.Fields`, which holds the
+        // fields appended before it: `b.w` and `w` are one field.
+        let mut appended: Vec<tidb_ast::NamePath> = Vec::new();
         for path in references.values.iter().chain(&references.columns) {
-            if seen.contains(path) {
-                continue;
-            }
-            seen.push(path.clone());
             let in_target = super::find_field_name(&target_names, path).is_some();
-            if in_target || matches_select_field(select, path) {
+            let selected = |path: &[tidb_ast::Name]| {
+                select.fields.fields().iter().any(|field| {
+                    matches!(field, SelectField::Expr { expr: Expr::Column(field_path), .. }
+                        if matches_select_field(field_path, path))
+                })
+            };
+            if in_target || selected(path) || appended.iter().any(|field| matches_select_field(field, path)) {
                 continue;
             }
             appended.push(path.clone());

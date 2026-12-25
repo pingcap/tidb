@@ -279,7 +279,12 @@ fn try_fast_point_physical_plan_with_allocator_mode(
         build_fast_point_physical_plan(select, catalog, current_db, ctx, plan_ids, dml_source)?;
     // Go `checkFastPlanPrivilege` right after the point plan is built; a
     // point plan always reads the statement's one table.
-    let plan = plan.filter(|_| {
+    let plan = plan.filter(|plan| {
+        // Go `tryUpdatePointPlan` / `tryDeletePointPlan` return the
+        // `PhysicalTableDual` before the privileges are checked.
+        if dml_source && matches!(plan, tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_)) {
+            return true;
+        }
         sole_table_ref(&select.from)
             .and_then(|table_ref| split_table_path(&table_ref.name, current_db).ok())
             .is_some_and(|(database, table)| {
@@ -772,12 +777,8 @@ fn overflow_plans_table_dual(
             &table_ref.hints,
         )
     };
-    let mut where_clause = select.where_clause.as_ref();
-    while let Some(tidb_ast::Expr::Paren(inner)) = where_clause {
-        where_clause = Some(inner);
-    }
     let mut pairs = Vec::new();
-    let single_pair = where_clause.is_some_and(|expr| {
+    let single_pair = select.where_clause.as_ref().is_some_and(|expr| {
         matches!(expr, tidb_ast::Expr::Binary(tidb_ast::BinaryOp::Eq, _, _))
             && get_name_value_pairs(expr, &mut pairs, zone)
     });
@@ -1012,6 +1013,15 @@ pub struct BatchPointLookup {
     constants: Option<tidb_planner_core_operator_physicalop::range_rebuild::PointConstantsRebuild>,
 }
 
+/// Go `newBatchPointGetPlan`'s one `ast.ParenthesesExpr` around the column or
+/// an IN-list item: `(key) in ((1), (2))`.
+fn within_parentheses(expr: &tidb_ast::Expr) -> &tidb_ast::Expr {
+    match expr {
+        tidb_ast::Expr::Paren(inner) => inner,
+        other => other,
+    }
+}
+
 /// One IN-list item a batch point plan keys by. Go's `newBatchPointGetPlan`
 /// accepts only a literal (`ValueExpr`) or a marker (`ParamMarkerExpr`),
 /// whose parameter order a cached plan reads again.
@@ -1019,15 +1029,15 @@ fn batch_point_constant(
     item: &tidb_ast::Expr,
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Option<(Datum, Option<usize>)> {
+    if !item.is_literal_or_marker() {
+        return None;
+    }
     let Ok(Expression::Constant(constant)) = rewrite_expr_resolved(
         item,
         &tidb_expr::column_resolver::ZonedNoResolver::new(zone.clone()),
     ) else {
         return None;
     };
-    if constant.deferred_expr.is_some() {
-        return None;
-    }
     let marker = constant
         .param_marker
         .and_then(|marker| usize::try_from(marker.order).ok());
@@ -1210,7 +1220,8 @@ fn try_batch_point_get_stmt(
     // is converted into the indexed column's domain before the key lookup;
     // any value that cannot round-trip exactly declines the fast path and
     // leaves the ordinary scan to preserve the written predicate's answer.
-    if let tidb_ast::Expr::Row(left) = &**expr {
+    let expr = within_parentheses(expr);
+    if let tidb_ast::Expr::Row(left) = expr {
         let mut names = Vec::with_capacity(left.len());
         for column in left {
             let tidb_ast::Expr::Column(path) = column else {
@@ -1245,7 +1256,7 @@ fn try_batch_point_get_stmt(
                 let mut all_key_values = Vec::with_capacity(list.len());
                 let mut constant_rows = Vec::with_capacity(list.len());
                 for candidate in list {
-                    let tidb_ast::Expr::Row(values) = candidate else {
+                    let tidb_ast::Expr::Row(values) = within_parentheses(candidate) else {
                         return Ok(None);
                     };
                     if values.len() != left.len() {
@@ -1322,7 +1333,7 @@ fn try_batch_point_get_stmt(
             let mut index_values = Vec::with_capacity(list.len());
             let mut constant_rows = Vec::with_capacity(list.len());
             for candidate in list {
-                let tidb_ast::Expr::Row(values) = candidate else {
+                let tidb_ast::Expr::Row(values) = within_parentheses(candidate) else {
                     return Ok(None);
                 };
                 if values.len() != left.len() {
@@ -1360,7 +1371,7 @@ fn try_batch_point_get_stmt(
         }
         return Ok(None);
     }
-    let tidb_ast::Expr::Column(path) = &**expr else {
+    let tidb_ast::Expr::Column(path) = expr else {
         return Ok(None);
     };
     let Some(name) = own_column(select.table_ref, path) else {
@@ -1371,7 +1382,7 @@ fn try_batch_point_get_stmt(
     let mut values = Vec::with_capacity(list.len());
     let mut markers = Vec::with_capacity(list.len());
     for item in list {
-        let Some((value, marker)) = batch_point_constant(item, zone) else {
+        let Some((value, marker)) = batch_point_constant(within_parentheses(item), zone) else {
             return Ok(None);
         };
         values.push(value);
@@ -1577,37 +1588,27 @@ fn point_equal_pairs_visiting(
     visit: &mut dyn FnMut(&mut NameValuePair) -> bool,
 ) -> bool {
     use tidb_ast::{BinaryOp, Expr};
-    fn unparenthesized(expr: &Expr) -> &Expr {
-        match expr {
-            Expr::Paren(inner) => unparenthesized(inner),
-            other => other,
-        }
-    }
     match expr {
-        Expr::Paren(inner) => point_equal_pairs_visiting(inner, pairs, zone, params, visit),
         Expr::Binary(BinaryOp::LogicAnd, lhs, rhs) => {
             point_equal_pairs_visiting(lhs, pairs, zone, params, visit)
                 && point_equal_pairs_visiting(rhs, pairs, zone, params, visit)
         }
         Expr::Binary(BinaryOp::Eq, lhs, rhs) => {
-            // Stripped on both sides for the reason the arm above recurses
-            // through `Expr::Paren`: parentheses are syntax, and Go has
-            // unwrapped them before a point-get key is ever looked for, so
-            // `(a)=1` names the same key that `a=1` does.
-            let (column, value_expr) = match (unparenthesized(lhs), unparenthesized(rhs)) {
-                (Expr::Column(path), other) => (path, other),
-                (other, Expr::Column(path)) => (path, other),
+            // Go matches the nodes as written: a parenthesized side or
+            // conjunct (`ast.ParenthesesExpr`) declines the fast plan.
+            let (column, value_expr) = match (&**lhs, &**rhs) {
+                (Expr::Column(path), other) | (other, Expr::Column(path)) => (path, other),
                 _ => return false,
             };
             let Some(name) = column.last() else {
                 return false;
             };
             // A `?` marker IS a literal once its parameter arrived (Go
-            // `ParamMarkerExpression` reads the value the marker carries);
-            // every other shape must resolve to a constant exactly as
-            // [`get_name_value_pairs`] demands — anything needing evaluation
-            // against a row is not a point-get key.
-            let (value, marker) = if let Expr::ParamMarker { order, state, .. } = unparenthesized(value_expr) {
+            // `ParamMarkerExpression` reads the value the marker carries).
+            // Anything but a marker or a literal (`*driver.ValueExpr`)
+            // declines without being evaluated: `-1`, `1+0` and
+            // `timestamp'..'` are the ordinary planner's.
+            let (value, marker) = if let Expr::ParamMarker { order, state, .. } = value_expr {
                 let datum = match params.get(*order) {
                     Some(datum) => datum.clone(),
                     None => match state.read(|state| {
@@ -1624,21 +1625,15 @@ fn point_equal_pairs_visiting(
                 };
                 (datum, Some(*order))
             } else {
-                let Ok(value) = rewrite_expr_resolved(
+                if !value_expr.is_value_expr() {
+                    return false;
+                }
+                let Ok(Expression::Constant(constant)) = rewrite_expr_resolved(
                     value_expr,
                     &tidb_expr::column_resolver::ZonedNoResolver::new(zone.clone()),
                 ) else {
                     return false;
                 };
-                let Expression::Constant(constant) = value else {
-                    return false;
-                };
-                // Go keys only a literal or a marker: a constant built from a
-                // parameter or a deferred function (`NOW()`) is an
-                // expression, whose value a cached point plan cannot replay.
-                if constant.param_marker.is_some() || constant.deferred_expr.is_some() {
-                    return false;
-                }
                 let Ok(value) = constant.eval() else {
                     return false;
                 };

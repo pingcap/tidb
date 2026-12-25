@@ -1,0 +1,235 @@
+## window_range_parameter
+create table t(a int, b int)
+insert into t values(1,1),(2,2),(3,3)
+prepare s1 from 'select sum(a) over (order by a range between ? preceding and current row) from t'
+set @a='1', @b=1.5
+execute s1 using @a
+=> ROWS 1;3;5
+execute s1 using @b
+=> ROWS 1;3;5
+prepare s2 from 'select sum(a) over (order by a range between current row and ? following) from t'
+execute s2 using @a
+=> ROWS 3;5;3
+prepare s7 from 'select sum(a) over (range between ? preceding and current row) from t'
+=> ERR 3587 Window '<unnamed window>' with RANGE N PRECEDING/FOLLOWING frame requires exactly one ORDER BY expression, of numeric or temporal type
+## split_view_and_sequence
+create table t(a int, b int)
+create view v as select * from t
+create sequence sq
+split table v by (1)
+=> ROWS 1|1
+split table sq by (1),(2)
+=> ROWS 2|1
+split table v between (1) and (10) regions 2
+=> ERR 8212 Failed to split region ranges: the region size is too small, expected at least 1000, but got 4
+split table v index a by (1)
+=> ERR 1176 Key 'a' doesn't exist in table 'v'
+split table sq index `primary` by (1)
+=> ERR 1176 Key 'primary' doesn't exist in table 'sq'
+split partition table v by (1)
+=> ERR 1747 PARTITION () clause on non partitioned table
+split table v by (1,2)
+=> ERR 1136 Column count doesn't match value count at row 0
+split table v by (null)
+=> ERR 1048 Column '_tidb_rowid' cannot be null
+show table v index a regions
+=> ERR 1176 Key 'a' doesn't exist in table 'v'
+show table v partition (p0) regions
+=> ERR 1747 PARTITION () clause on non partitioned table
+show table nosuch regions
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+## update_derived_table_warnings
+create table a(id int primary key, x int)
+create table b(id int, b int, key b(b))
+insert into a values(1,1),(2,2)
+insert into b values(1,1),(2,2)
+update a join (select /*+ use_index(zz,b) */ id from b) q on a.id=q.id set a.x=3
+show warnings
+=> ROWS Warning|1815|use_index(test.zz, b) is inapplicable, check whether the table(test.zz) exists
+update a, (select /*+ use_index(zz,b) */ id from b) q set a.x=4 where a.id=q.id
+show warnings
+=> ROWS Warning|1815|use_index(test.zz, b) is inapplicable, check whether the table(test.zz) exists
+delete a from a join (select /*+ use_index(zz,b) */ id from b where id>5) q on a.id=q.id
+show warnings
+=> ROWS Warning|1815|use_index(test.zz, b) is inapplicable, check whether the table(test.zz) exists
+select * from a
+=> ROWS 1|4;2|4
+## on_duplicate_qualified_and_bare
+create table oa(x int primary key, y int, z varchar(30))
+create table ob(x int, y int, v varchar(10), w varchar(10))
+insert into oa values(1,1,'a')
+insert into ob values(1,2,'5','6')
+insert into oa(x,y) select x,y from ob on duplicate key update z=concat(ob.w,w)
+select * from oa
+=> ROWS 1|1|66
+insert into oa(x,y) select x,y from ob on duplicate key update z=w, y=length(ob.w)
+select * from oa
+=> ROWS 1|1|6
+insert into oa(x,y) select x+0,y from ob on duplicate key update z=concat(ob.W,Ob.v,w)
+select * from oa
+=> ROWS 1|1|656
+insert into oa(x,y) select o1.x,o2.y from ob o1 join ob o2 on 1 on duplicate key update z=concat(o1.w,o2.w)
+select * from oa
+=> ROWS 1|1|66
+insert into oa(x,y) select o1.x,o2.y from ob o1 join ob o2 on 1 on duplicate key update z=w
+=> ERR 1052 Column 'w' in field list is ambiguous
+## point_key_shapes
+create table a5(b int primary key, e smallint)
+insert into a5 values(1,1),(2,2),(-1,1)
+update a5 set e=18446744073709551615 where b=1
+show warnings
+=> ROWS 
+update a5 set e=18446744073709551615 where b=(1)
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where (b)=1
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where (b=1)
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where b=-1
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where b=1+0
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where b in (1,2)
+show warnings
+=> ROWS 
+update a5 set e=18446744073709551615 where b in ((1))
+update a5 set e=18446744073709551615 where b in (((1)))
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where b in (1+0,2)
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where (b) in (1,2)
+update a5 set e=18446744073709551615 where (b in (1,2))
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where ((b)) in (1,2)
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where b in (1,2.5)
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a5 set e=18446744073709551615 where b='1'
+show warnings
+=> ROWS 
+select * from a5
+=> ROWS -1|1;1|-1;2|-1
+create table a4(c year unique key, b int, e smallint)
+insert into a4 values(0,1,1),(2020,2,2)
+update a4 set e=18446744073709551615 where c in (0,1)
+=> ERR 1264 Out of range value for column 'e' at row 1
+update a4 set e=18446744073709551615 where c in (0,2020)
+select * from a4
+=> ROWS 0|1|-1;2020|2|-1
+## point_key_conversion_warnings
+create table t16(a int primary key, b varchar(9), c datetime unique)
+insert into t16 values(2,'2','2020-01-01')
+select a from t16 where a=('5x' div 2)
+=> ROWS 2
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '5x'
+select a from t16 where a in (('5x' div 2),3)
+=> ROWS 2
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '5x'
+select a from t16 where a=truncate(1.5,'1x')
+=> ROWS 
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '1x'
+explain select a from t16 where c=timestamp'2020-01-01 00:00:00'
+=> ROWS Projection_4|1.00|root||test.t16.a;└─Point_Get_6|1.00|root|table:t16, index:c(c)|
+create table vc(v varchar(10) primary key, u varchar(10), k int, unique key(u))
+insert into vc values('abc','abc',1)
+select * from vc where v=timestamp'2020-01-01 00:00:00'
+=> ROWS 
+show warnings
+=> ROWS Warning|1292|Incorrect datetime value: 'abc'
+create table db(d double primary key, e double)
+insert into db values(0,0)
+select * from db where d='a' collate utf8mb4_bin
+=> ROWS 0|0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: 'a'
+select * from db where e='a' collate utf8mb4_bin
+=> ROWS 0|0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: 'a'
+## update_planned_as_dual
+create table b3(a tinyint unsigned not null primary key, b int not null)
+insert into b3 values(1,1)
+update b3 set b=default where a=18446744073709551615
+show warnings
+=> ROWS 
+explain update b3 set b=1 where a=18446744073709551615
+=> ROWS TableDual_2|0.00|root||rows:0
+explain delete from b3 where a=18446744073709551615
+=> ROWS TableDual_2|0.00|root||rows:0
+delete from b3 where a=18446744073709551615
+show warnings
+=> ROWS 
+prepare u from 'update b3 set b=2 where a=?'
+prepare d from 'delete from b3 where a=?'
+set @v=18446744073709551615, @w=1
+execute u using @v
+execute d using @v
+execute u using @w
+select * from b3
+=> ROWS 1|2
+execute d using @w
+select * from b3
+=> ROWS 
+## index_join_hint_conflicts
+create table j1(a int, b int, key(a))
+create table j2(a int, b int, key(a))
+select /*+ inl_join(j2) no_index_join(j2) */ * from j1 join j2 on j1.a=j2.a
+=> ROWS 
+show warnings
+=> ROWS Warning|1815|Some INL_JOIN and NO_INDEX_JOIN hints conflict, NO_INDEX_JOIN may be ignored;Warning|1815|Optimizer Hint /*+ INL_JOIN(j2) */ or /*+ TIDB_INLJ(j2) */ is inapplicable
+select /*+ inl_hash_join(j2) no_index_hash_join(j2) */ * from j1 join j2 on j1.a=j2.a
+=> ROWS 
+show warnings
+=> ROWS Warning|1815|Some INL_HASH_JOIN and NO_INDEX_HASH_JOIN hints conflict, NO_INDEX_HASH_JOIN may be ignored;Warning|1815|Optimizer Hint /*+ INL_HASH_JOIN(j2) */ is inapplicable
+select /*+ inl_merge_join(j2) no_index_merge_join(j2) */ * from j1 join j2 on j1.a=j2.a
+=> ROWS 
+show warnings
+=> ROWS Warning|1815|The INDEX MERGE JOIN hint is deprecated for usage, try other hints.
+select /*+ inl_join(j2) */ * from j1 join j2 on j1.a=j2.a
+=> ROWS 
+show warnings
+=> ROWS 
+## execute_after_view_base_rename
+create table r1(a int)
+create view vr as select * from r1
+prepare p1 from 'select * from vr'
+rename table r1 to r2
+execute p1
+=> ERR 8113 Schema change caused error: [schema:1146]Table 'test.r1' doesn't exist
+rename table r2 to r1
+execute p1
+=> ROWS 
+## prepare_tiflash_text
+create table a(id int primary key, x int)
+set tidb_isolation_read_engines='tiflash,tidb'
+prepare s from 'insert into a select * from a'
+=> ERR 1815 Internal : No access path for table 'a' is found with 'tidb_isolation_read_engines' = 'tiflash,tidb', valid values can be 'tikv'. Please check tiflash replica.
+insert into a select * from a
+=> ERR 1815 Internal : No access path for table 'a' is found with 'tidb_isolation_read_engines' = 'tiflash,tidb', valid values can be 'tikv'. Please check tiflash replica or check if the query is not readonly and sql mode is strict.
+## virtual_column_overflow_of_old_row
+set sql_mode=''
+create table t24(i int primary key, a bigint, k int, v bigint as (a+1))
+insert into t24(i,a) values(1,9223372036854775807)
+set sql_mode=default
+update t24 set k=5 where i=1
+=> ERR 1690 BIGINT value is out of range in '(test.t24.a + 1)'
+replace into t24(i,a) values(1,5)
+=> ERR 1690 BIGINT value is out of range in '(test.t24.a + 1)'
+## hidden_using_column
+create table t1(a int, b int)
+create table t2(a int, b int)
+insert into t1 values(1,1),(2,2),(3,3)
+insert into t2 values(1,10),(3,30)
+select t1.a, t2.a, sum(t2.a) over (order by t1.a) from t1 left join t2 using(a) order by t1.a
+=> ROWS 1|1|1;2|NULL|1;3|3|4
+select t1.a from t1 left join t2 using(a) having t2.a is null
+=> ERR 1054 Unknown column 't2.a' in 'having clause'
+select t1.a from t1 left join t2 using(a) order by t2.a, t1.a
+=> ROWS 2;1;3
+select t2.a from t1 right join t2 using(a) order by t1.a
+=> ROWS 1;3
+select t1.a from t1 natural left join t2 order by t2.a desc, t1.a
+=> ROWS 1;2;3

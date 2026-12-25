@@ -111,6 +111,9 @@ pub struct PreparedStatement {
     pub charset_info: tidb_variable::vars::CharsetInfo,
     /// Go `PlanCacheStmt.dbName` / `tblName`.
     pub table_names: crate::compiler::prepared_ast::PreparedTableNames,
+    /// The tables the build resolved (`StmtCtx.RelatedTableIDs`), a view's
+    /// base tables included, as `(database, name)`.
+    pub related_tables: Vec<(String, String)>,
 }
 
 /// SQL names retain their shared connection-wide prepared statement ID.
@@ -471,7 +474,8 @@ pub trait PrepareExec: super::CompilerSession {
         // arm), which ignores truncation.
         let planner_context = self
             .statement_context(false)
-            .with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+            .with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
+            .without_optimize_engine_removal();
         // Go `GeneratePlanCacheStmtWithAST` runs `CacheableWithCtx` here, at
         // PREPARE, and stores the verdict on the `PlanCacheStmt`.
         // Go's PREPARE preprocesses against the session's infoschema, LOCAL
@@ -481,20 +485,24 @@ pub trait PrepareExec: super::CompilerSession {
             Some(catalog) => catalog,
             None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
         };
-        let (cacheable, select_plan, dml_plan) = {
+        let (cacheable, select_plan, dml_plan, related_names) = {
             let cacheable = self.plan_cache_stmt_cacheable(&mut statement, &catalog);
             self.check_prepare_plan(&statement, validated_query.as_ref(), param_count, &catalog, &planner_context)?;
             // Go `GeneratePlanCacheStmtWithAST` keys the entry on the tables
             // the build resolved (`StmtCtx.RelatedTableIDs`), a view's base
             // tables included.
-            let related_tables: Vec<tidb_infoschema::CatalogTableKey> = self
+            let related_names: Vec<(String, String)> = self
                 .statement_related_table_ids()
                 .into_iter()
                 .filter_map(|id| {
                     let (database, table) = catalog.table_by_id(id)?;
                     let name = table.read_meta().name.original().to_owned();
-                    Some(tidb_infoschema::CatalogTableKey::new(database, &name))
+                    Some((database.to_owned(), name))
                 })
+                .collect();
+            let related_tables: Vec<tidb_infoschema::CatalogTableKey> = related_names
+                .iter()
+                .map(|(database, name)| tidb_infoschema::CatalogTableKey::new(database, name))
                 .collect();
             let select_plan = if cacheable.is_ok() {
                 crate::build_prepared_select_plan(
@@ -519,7 +527,7 @@ pub trait PrepareExec: super::CompilerSession {
             } else {
                 None
             };
-            (cacheable, select_plan, dml_plan)
+            (cacheable, select_plan, dml_plan, related_names)
         };
         // Only a statement that CARRIES markers is ever restored (that is what
         // binding does), so only that statement needs its column names pinned
@@ -572,6 +580,7 @@ pub trait PrepareExec: super::CompilerSession {
                 snapshot_ts_evaluator,
                 charset_info,
                 table_names: Default::default(),
+                related_tables: related_names,
             },
         );
         Ok(())

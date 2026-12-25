@@ -536,6 +536,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
             // the full build.
             let mut fast_update_parts = None;
             let fast = match (fast, update.filter(|_| operator.eq_ignore_ascii_case("Update"))) {
+                // Go returns the `PhysicalTableDual` before `buildPointUpdatePlan`.
+                (Some(dual @ PhysicalPlan::TableDual(_)), _) => Some(dual),
                 (Some(point), Some(update)) => {
                     for _ in &update.assignments {
                         let _point_update_filler = plan_ids.alloc();
@@ -578,6 +580,12 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 )
             });
             if let Some(mut fast) = fast {
+                // Go `tryUpdatePointPlan` / `tryDeletePointPlan`: a predicate
+                // no row can satisfy is the statement's whole plan.
+                if matches!(fast, PhysicalPlan::TableDual(_)) {
+                    hooks.prepare_plan(&mut fast, ctx)?;
+                    return Ok((fast, scalar_subqueries));
+                }
                 // Go's `Optimize` returns the fast plan without `optimize`'s
                 // `CheckPrivilege`: `checkFastPlanPrivilege` was its check.
                 fast_plan_checked = true;
@@ -978,9 +986,11 @@ pub fn multi_dml_physical_plan(
             // Go's preprocessor (1248 for an unnamed derived table) runs
             // before the planner builds anything.
             crate::preprocess::validate_query_usage(&select, ctx)?;
-            for (database, table, column) in
-                update_target_columns(update, catalog, current_db, ctx)?
-            {
+            // The read's own build reports the warnings of the table refs.
+            let reported = ctx.warning_count();
+            let targets = update_target_columns(update, catalog, current_db, ctx)?;
+            ctx.truncate_warnings(reported);
+            for (database, table, column) in targets {
                 add_target(database, table, Some(column));
             }
             ("Update", select)

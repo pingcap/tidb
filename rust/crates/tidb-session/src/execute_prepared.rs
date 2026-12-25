@@ -74,6 +74,13 @@ impl Session {
                 tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
             ));
         }
+        // Go `planCachePreprocess` step 3. The version tells whether a name
+        // can be gone; a stale read resolves its tables in its own schema.
+        if !schema_unchanged && prepared.snapshot_ts_evaluator.is_none() {
+            self.with_catalog_mut(|catalog| {
+                tidb_executor::compiler::prepared_ast::check_related_tables(catalog, &prepared.related_tables)
+            })?;
+        }
         // Go `SetParameterValuesIntoSCtx`: each `USING` entry is evaluated to
         // a Datum, and the parameter's TYPE then follows from that value
         // (`InferParamTypeFromDatum`) rather than from anything the PREPARE

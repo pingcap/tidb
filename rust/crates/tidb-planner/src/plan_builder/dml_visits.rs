@@ -59,7 +59,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// (a repeat of the same lowered pair checks nothing new).
     pub fn update_write_visits(&mut self, update: &UpdateStmt) -> Result<Vec<VisitInfo>, PlanError> {
         let mut visits: Vec<VisitInfo> = Vec::new();
-        for target in self.resolve_update_targets(update)? {
+        // The read's own build reported the warnings of the table refs.
+        let reported = self.ctx.warning_count();
+        let targets = self.resolve_update_targets(update)?;
+        self.ctx.truncate_warnings(reported);
+        for target in targets {
             let database = tidb_mysql::to_lowercase(&target.database);
             let table = tidb_mysql::to_lowercase(&target.table);
             if visits
