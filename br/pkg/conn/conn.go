@@ -381,16 +381,18 @@ func (mgr *Mgr) ProcessTiKVConfigs(ctx context.Context, cfg *kvconfig.KVConfig, 
 				importGoroutines.Value = max(importGoroutines.Value, threads+minRestoreConcurrencyOverImportThreads)
 			}
 		}
-		// replace the value
-		cfg.MergeRegionSize = mergeRegionSize
-		cfg.MergeRegionKeyCount = mergeRegionKeyCount
-		cfg.ImportGoroutines = importGoroutines
 		return nil
 	})
 
 	if err != nil {
 		log.Warn("Failed to get config from TiKV; using default", logutil.ShortError(err))
+		return
 	}
+	// Replace the values only after every store succeeds, so that a failure
+	// does not leave values taken from only some of the stores.
+	cfg.MergeRegionSize = mergeRegionSize
+	cfg.MergeRegionKeyCount = mergeRegionKeyCount
+	cfg.ImportGoroutines = importGoroutines
 }
 
 // IsLogBackupEnabled is used for br to check whether tikv has enabled log backup.

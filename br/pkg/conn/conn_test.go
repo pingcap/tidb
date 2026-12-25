@@ -578,6 +578,41 @@ func TestProcessTiKVConfigsMixedStoresWithExplicitKeyCount(t *testing.T) {
 	}
 }
 
+func TestProcessTiKVConfigsKeepsDefaultsWhenAStoreFails(t *testing.T) {
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "{\"coprocessor\": {\"region-split-keys\": 2560000, \"region-split-size\": \"256MiB\"}, \"import\": {\"num-threads\": 128}}")
+	}))
+	defer mockServer.Close()
+
+	// The second store has no status address, so fetching its config fails
+	// after the first store has already succeeded.
+	stores := []*metapb.Store{
+		{
+			Id:            1,
+			State:         metapb.StoreState_Up,
+			Labels:        []*metapb.StoreLabel{{Key: "engine", Value: "tikv"}},
+			Address:       mockServer.URL,
+			StatusAddress: mockServer.URL,
+		},
+		{
+			Id:     2,
+			State:  metapb.StoreState_Up,
+			Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tikv"}},
+		},
+	}
+	mgr := &conn.Mgr{PdController: &pdutil.PdController{}}
+	mgr.PdController.SetPDClient(split.NewFakePDClient(stores, false, nil))
+	kvConfigs := &kvconfig.KVConfig{
+		ImportGoroutines:    kvconfig.ConfigTerm[uint]{Value: conn.DefaultImportNumGoroutines},
+		MergeRegionSize:     kvconfig.ConfigTerm[uint64]{Value: conn.DefaultMergeRegionSizeBytes},
+		MergeRegionKeyCount: kvconfig.ConfigTerm[uint64]{Value: conn.DefaultMergeRegionKeyCount},
+	}
+	mgr.ProcessTiKVConfigs(context.Background(), kvConfigs, mockServer.Client())
+	require.EqualValues(t, conn.DefaultMergeRegionSizeBytes, kvConfigs.MergeRegionSize.Value)
+	require.EqualValues(t, conn.DefaultMergeRegionKeyCount, kvConfigs.MergeRegionKeyCount.Value)
+	require.EqualValues(t, conn.DefaultImportNumGoroutines, kvConfigs.ImportGoroutines.Value)
+}
+
 func TestIsLogBackupEnabled(t *testing.T) {
 	cases := []struct {
 		stores  []*metapb.Store
