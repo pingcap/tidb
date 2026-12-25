@@ -2985,12 +2985,15 @@ var defaultSysVars = []*SysVar{
 		s.RemoveOrderbyInSubquery = TiDBOptOn(val)
 		return nil
 	}},
-	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBMemQuotaQuery, Value: strconv.Itoa(vardef.DefTiDBMemQuotaQuery), Type: vardef.TypeInt, MinValue: -1, MaxValue: math.MaxInt64, SetSession: func(s *SessionVars, val string) error {
-		s.MemQuotaQuery = TidbOptInt64(val, vardef.DefTiDBMemQuotaQuery)
+	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBMemQuotaQuery, Value: strconv.Itoa(vardef.TiDBMemQuotaQueryAuto), Type: vardef.TypeInt, MinValue: vardef.TiDBMemQuotaQueryAuto, MaxValue: math.MaxInt64, SetSession: func(s *SessionVars, val string) error {
+		s.MemQuotaQuery = TidbOptInt64(val, vardef.TiDBMemQuotaQueryAuto)
+		if s.MemQuotaQuery == vardef.TiDBMemQuotaQueryAuto {
+			s.MemQuotaQuery = int64(memory.ServerMemoryLimit.Load() / 2)
+		}
 		s.MemTracker.SetBytesLimit(s.MemQuotaQuery)
 		return nil
 	}, Validation: func(vars *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
-		intVal := TidbOptInt64(normalizedValue, vardef.DefTiDBMemQuotaQuery)
+		intVal := TidbOptInt64(normalizedValue, vardef.TiDBMemQuotaQueryAuto)
 		if intVal > 0 && intVal < 128 {
 			vars.StmtCtx.AppendWarning(ErrTruncatedWrongValue.FastGenByArgs(vardef.TiDBMemQuotaQuery, originalValue))
 			normalizedValue = "128"

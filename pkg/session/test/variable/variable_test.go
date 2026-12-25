@@ -230,6 +230,9 @@ func TestCorrectScopeError(t *testing.T) {
 	variable.UnregisterSysVar("sv_global")
 	variable.UnregisterSysVar("sv_session")
 	variable.UnregisterSysVar("sv_both")
+
+	tk.MustQuery("select @@tidb_mem_quota_query").Check(testkit.Rows("-2"))
+	require.Equal(t, int64(memory.ServerMemoryLimit.Load()/2), tk.Session().GetSessionVars().MemQuotaQuery)
 }
 
 func TestReadDMLBatchSize(t *testing.T) {

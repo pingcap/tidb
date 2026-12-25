@@ -1658,7 +1658,7 @@ const (
 	DefTiDBGCMaxWaitTime                              = 24 * 60 * 60
 	DefMaxAllowedPacket                        uint64 = 67108864
 	DefTiDBEnableBatchDML                             = false
-	DefTiDBMemQuotaQuery                              = 0
+	TiDBMemQuotaQueryAuto                             = -2 // Use half of the server memory limit.
 	DefTiDBStatsCacheMemQuota                         = 0
 	MaxTiDBStatsCacheMemQuota                         = 1024 * 1024 * 1024 * 1024 // 1TB
 	DefTiDBQueryLogMaxLen                             = 4096
@@ -1827,6 +1827,8 @@ const (
 	// DefConnectAttrsSize is the default max aggregate byte size of connection attributes per connection.
 	// This corresponds to performance_schema_session_connect_attrs_size. In TiDB, -1 means no limit up to 64KB.
 	DefConnectAttrsSize int64 = 4096
+	// Deprecated: Avoid using DefTiDBMemQuotaQuery in new code.
+	DefTiDBMemQuotaQuery = memory.DefMemQuotaQuery // 1GB
 )
 
 // Process global variables.

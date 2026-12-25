@@ -95,7 +95,7 @@ func TestNewSessionVars(t *testing.T) {
 	require.Equal(t, int64(vardef.DefTiDBTmpTableMaxSize), vars.TMPTableSize)
 	require.Equal(t, vardef.DefOptEnableAlternativeLogicalPlans, vars.EnableAlternativeLogicalPlans)
 
-	require.Equal(t, int64(vardef.DefTiDBMemQuotaQuery), vars.MemQuota.MemQuotaQuery)
+	assertFieldsGreaterThanZero(t, reflect.ValueOf(vars.MemQuota))
 	assertFieldsGreaterThanZero(t, reflect.ValueOf(vars.BatchSize))
 }
 

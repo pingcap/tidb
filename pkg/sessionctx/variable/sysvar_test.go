@@ -771,8 +771,29 @@ func TestTiDBBatchPendingTiFlashCount(t *testing.T) {
 func TestTiDBMemQuotaQuery(t *testing.T) {
 	sv := GetSysVar(vardef.TiDBMemQuotaQuery)
 	vars := NewSessionVars(nil)
-	require.Equal(t, "0", sv.Value)
-	require.Equal(t, int64(0), vars.MemQuotaQuery)
+
+	require.Equal(t, "-2", sv.Value)
+	oldLimit := memory.ServerMemoryLimit.Load()
+	memory.ServerMemoryLimit.Store(8 << 30)
+	defer memory.ServerMemoryLimit.Store(oldLimit)
+
+	require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, "-2"))
+	require.Equal(t, int64(4<<30), vars.MemQuotaQuery)
+	require.Equal(t, int64(4<<30), vars.MemTracker.GetBytesLimit())
+	value, ok := vars.GetSystemVar(vardef.TiDBMemQuotaQuery)
+	require.True(t, ok)
+	require.Equal(t, "-2", value)
+
+	memory.ServerMemoryLimit.Store(12 << 30)
+	require.Equal(t, int64(4<<30), vars.MemQuotaQuery)
+	require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, "-2"))
+	require.Equal(t, int64(6<<30), vars.MemQuotaQuery)
+	for _, val := range []string{"0", "-1", "1024"} {
+		require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, val))
+		expected, err := strconv.ParseInt(val, 10, 64)
+		require.NoError(t, err)
+		require.Equal(t, expected, vars.MemQuotaQuery)
+	}
 
 	for _, scope := range []vardef.ScopeFlag{vardef.ScopeGlobal, vardef.ScopeSession} {
 		newVal := 32 * 1024 * 1024
@@ -781,8 +802,8 @@ func TestTiDBMemQuotaQuery(t *testing.T) {
 		require.NoError(t, err)
 
 		// min value out of range
-		newVal = -2
-		expected := -1
+		newVal = -3
+		expected := -2
 		val, err = sv.Validate(vars, fmt.Sprintf("%d", newVal), scope)
 		// expected to truncate
 		require.Equal(t, val, fmt.Sprintf("%d", expected))

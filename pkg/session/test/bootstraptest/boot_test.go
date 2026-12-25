@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/stretchr/testify/require"
 )
 
@@ -292,11 +293,8 @@ func TestIssue17979_2(t *testing.T) {
 	require.Equal(t, 0, req.NumRows())
 }
 
-// TestIssue20900_2 tests that a user can upgrade from TiDB 2.1 to latest,
-// and their configuration remains similar. This helps protect against the
-// case that a user had a 32G query memory limit in 2.1, but it is now a 1G limit
-// in TiDB 4.0+. I tested this process, and it does correctly upgrade from 2.1 -> 4.0,
-// but from 4.0 -> 5.0, the new default is picked up.
+// TestIssue20900_2 verifies that an upgrade without a saved query memory quota
+// picks up the current default.
 func TestIssue20900_2(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("Skip this case because there is no upgrade in the first release of next-gen kernel")
@@ -333,8 +331,8 @@ func TestIssue20900_2(t *testing.T) {
 	r := session.MustExecToRecodeSet(t, seV4, "select @@tidb_mem_quota_query")
 	req := r.NewChunk(nil)
 	require.NoError(t, r.Next(ctx, req))
-	require.Equal(t, "0", req.GetRow(0).GetString(0))
-	require.Equal(t, int64(0), seV4.GetSessionVars().MemQuotaQuery)
+	require.Equal(t, "-2", req.GetRow(0).GetString(0))
+	require.Equal(t, int64(memory.ServerMemoryLimit.Load()/2), seV4.GetSessionVars().MemQuotaQuery)
 	r = session.MustExecToRecodeSet(t, seV4, "select variable_value from mysql.tidb where variable_name='default_memory_quota_query'")
 	req = r.NewChunk(nil)
 	require.NoError(t, r.Next(ctx, req))
