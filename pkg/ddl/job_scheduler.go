@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -41,7 +40,6 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/owner"
@@ -668,24 +666,18 @@ func (s *jobScheduler) getJobRunCtx(trace *traceevent.Trace, jobID int64, traceI
 // waits for other TiDB node to synchronize.
 func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobContext, jobW *model.JobW) error {
 	failpoint.InjectCall("beforeTransitOneJobStepAndWaitSync")
-	ownerID := s.ownerManager.ID()
-	// suppose we failed to sync version last time, we need to check and sync it
-	// before run to maintain the 2-version invariant.
-	// if owner not change, we need try to sync when it's un-synced.
-	// if owner changed, we need to try sync it if the job is not started by
-	// current owner.
+	// Recover the previous step before advancing, including on owner change.
 	job := jobW.Job
 	if jobCtx.isUnSynced(job.ID) || (job.Started() && !jobCtx.maybeAlreadyRunOnce(job.ID)) {
+		failpoint.InjectCall("beforeRecoverSchemaVersion", job)
 		if vardef.IsMDLEnabled() {
 			version, err := s.sysTblMgr.GetMDLVer(s.schCtx, job.ID)
 			if err == nil {
 				jobCtx.logger.Info("the job have schema version un-synced",
 					zap.Int64("version", version), zap.Stringer("job", job))
-				err = waitVersionSynced(s.schCtx, jobCtx, job, version)
-				if err != nil {
+				if err = s.syncAndCleanSchemaVersion(jobCtx, job, version); err != nil {
 					return err
 				}
-				s.cleanMDLInfo(job, ownerID)
 			} else if !goerrors.Is(err, systable.ErrNotFound) {
 				jobCtx.logger.Warn("check MDL info failed", zap.Error(err))
 				return err
@@ -697,6 +689,7 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 				return err
 			}
 		}
+		jobCtx.removeUnSynced(job.ID)
 		jobCtx.setAlreadyRunOnce(job.ID)
 	}
 
@@ -711,6 +704,9 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 		}
 	}
 
+	// A commit error can hide a successful commit, and a stale job snapshot
+	// can mean another owner committed this step. Recover either on retry.
+	jobCtx.addUnSynced(job.ID)
 	schemaVer, err := wk.transitOneJobStep(jobCtx, jobW)
 	job = jobW.Job
 	if err != nil {
@@ -727,52 +723,50 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 	})
 
 	failpoint.InjectCall("beforeWaitSchemaSynced", job, schemaVer)
-	// Here means the job enters another state (delete only, write only, public, etc...) or is cancelled.
-	// If the job is done or still running or rolling back, we will wait 2 * lease time or util MDL synced to guarantee other servers to update
-	// the newest schema.
-	if err = updateGlobalVersionAndWaitSynced(s.schCtx, jobCtx, schemaVer, job); err != nil {
+	if err = s.syncAndCleanSchemaVersion(jobCtx, job, schemaVer); err != nil {
 		return err
 	}
-	s.cleanMDLInfo(job, ownerID)
 	jobCtx.removeUnSynced(job.ID)
 
 	failpoint.InjectCall("afterWaitSchemaSynced", job)
 	return nil
 }
 
-// cleanMDLInfo cleans metadata lock info.
-func (s *jobScheduler) cleanMDLInfo(job *model.Job, ownerID string) {
+func (s *jobScheduler) syncAndCleanSchemaVersion(jobCtx *jobContext, job *model.Job, ver int64) error {
+	if err := updateGlobalVersionAndWaitSynced(s.schCtx, jobCtx, ver, job); err != nil {
+		return err
+	}
+	return s.cleanMDLInfo(job, ver)
+}
+
+func (s *jobScheduler) cleanMDLInfo(job *model.Job, ver int64) error {
+	if !vardef.IsMDLEnabled() {
+		return nil
+	}
 	start := time.Now()
 	defer func() {
 		metrics.DDLCleanMDLInfoHist.Observe(time.Since(start).Seconds())
 	}()
-	if !vardef.IsMDLEnabled() {
-		return
-	}
-	var sql string
-	if metadef.IsSystemRelatedDB(strings.ToLower(job.SchemaName)) {
-		// DDLs that modify system tables could only happen in upgrade process,
-		// we should not reference 'owner_id'. Otherwise, there is a circular blocking problem.
-		sql = fmt.Sprintf("delete from mysql.tidb_mdl_info where job_id = %d", job.ID)
-	} else {
-		sql = fmt.Sprintf("delete from mysql.tidb_mdl_info where job_id = %d and owner_id = '%s'", job.ID, ownerID)
-	}
-	sctx, _ := s.sessPool.Get()
-	defer s.sessPool.Put(sctx)
-	se := sess.NewSession(sctx)
-	_, err := se.Execute(s.schCtx, sql, "delete-mdl-info")
-	if err != nil {
-		logutil.DDLLogger().Warn("unexpected error when clean mdl info", zap.Int64("job ID", job.ID), zap.Error(err))
-		return
-	}
-	// TODO we need clean it when version of JobStateRollbackDone is synced also.
-	if job.State == model.JobStateSynced && s.etcdCli != nil {
-		path := fmt.Sprintf("%s/%d/", util.DDLAllSchemaVersionsByJob, job.ID)
-		err = util.DeleteKeysWithPrefixFromEtcd(path, s.etcdCli, etcd.KeyOpDefaultRetryCnt, etcd.KeyOpDefaultTimeout)
+	if ver > 0 {
+		// A successor can acknowledge a previous owner's row, but a delayed
+		// owner must never remove a later step's barrier.
+		sql := fmt.Sprintf("delete from mysql.tidb_mdl_info where job_id = %d and version <= %d", job.ID, ver)
+		sctx, err := s.sessPool.Get()
 		if err != nil {
-			logutil.DDLLogger().Warn("delete versions failed", zap.Int64("job ID", job.ID), zap.Error(err))
+			return err
+		}
+		_, err = sess.NewSession(sctx).Execute(s.schCtx, sql, "delete-mdl-info")
+		s.sessPool.Put(sctx)
+		if err != nil {
+			return errors.Trace(err)
 		}
 	}
+	// Moving a job to history does not itself produce a schema diff.
+	if s.etcdCli != nil && (job.IsSynced() || job.IsRollbackDone() || job.IsCancelled()) {
+		path := fmt.Sprintf("%s/%d/", util.DDLAllSchemaVersionsByJob, job.ID)
+		return util.DeleteKeysWithPrefixFromEtcd(path, s.etcdCli, etcd.KeyOpDefaultRetryCnt, etcd.KeyOpDefaultTimeout)
+	}
+	return nil
 }
 
 func (s *jobScheduler) workerPoolExhausted() bool {

@@ -164,7 +164,18 @@ At a high level:
 2. Followers watch global schema version, reload InfoSchema, and report their own versions (`UpdateSelfVersion`).
 3. Owner waits until all relevant followers report version ≥ target (`WaitVersionSynced`).
 
-When MDL is disabled, some paths fall back to lease-based waiting (see `waitVersionSyncedWithoutMDL` in `pkg/ddl/schema_version.go`).
+A positive committed step version requires this sequence even while the job is
+cancelling. The scheduler marks a step unsynced before attempting it. After an
+error or owner change it checks durable state before advancing the job.
+
+- With MDL, the owner republishes and waits for the version in
+  `mysql.tidb_mdl_info`. Cleanup deletes only versions up to the synced version
+  for that job, regardless of which owner registered them. A missing row means
+  there is no pending barrier. Synced, rollback-done and cancelled jobs also
+  clear their per-job etcd keys, even on a zero-version history step.
+- Without MDL, a positive persisted `LastSchemaVersion` triggers
+  `waitVersionSyncedWithoutMDL` in `pkg/ddl/schema_version.go`. It reads the
+  latest version with a nonempty diff and repeats publication and waiting.
 
 ## Job tables and storage access
 
