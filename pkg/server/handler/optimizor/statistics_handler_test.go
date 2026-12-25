@@ -228,10 +228,7 @@ func checkCorrelation(t *testing.T, client *testserverclient.TestServerClient) {
 }
 
 func checkData(t *testing.T, path string, client *testserverclient.TestServerClient) {
-	db, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
-		config.AllowAllFiles = true
-		config.Params["sql_mode"] = "''"
-	}))
+	db, err := sql.Open("mysql", client.GetDSN())
 	require.NoError(t, err, "Error connecting")
 	tk := testkit.NewDBTestKit(t, db)
 	defer func() {
@@ -241,7 +238,24 @@ func checkData(t *testing.T, path string, client *testserverclient.TestServerCli
 
 	tk.MustExec("use tidb")
 	tk.MustExec("drop stats test")
-	tk.MustExec(fmt.Sprintf("load stats '%s'", path))
+
+	tk.MustExec("create user load_stats_user")
+	userDB, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
+		config.User = "load_stats_user"
+		config.DBName = ""
+		config.AllowAllFiles = true
+	}))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, userDB.Close())
+	}()
+	for _, priv := range []string{"INSERT", "SELECT"} {
+		_, err = userDB.Exec(fmt.Sprintf("load stats '%s'", path))
+		require.ErrorContains(t, err, priv+" command denied to user 'load_stats_user'@'%' for table 'test'")
+		tk.MustExec("grant " + priv + " on tidb.test to load_stats_user")
+	}
+	_, err = userDB.Exec(fmt.Sprintf("load stats '%s'", path))
+	require.NoError(t, err)
 
 	rows := tk.MustQuery("show stats_meta")
 	require.True(t, rows.Next(), "unexpected data")
