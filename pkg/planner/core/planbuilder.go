@@ -4653,6 +4653,10 @@ func (b *PlanBuilder) addInsertRowAlias(insert *ast.InsertStmt, insertPlan *phys
 	schema := expression.NewSchema(insertPlan.Schema4OnDuplicate.Columns...)
 	names := insertPlan.Names4OnDuplicate.Shallow()
 	for i, col := range insertedCols {
+		if col.ID == model.ExtraHandleID {
+			// _tidb_rowid isn't a column of the table. VALUES(_tidb_rowid) can't refer to it either.
+			continue
+		}
 		tableCol := insertPlan.TableSchema.Columns[col.Offset]
 		aliasCol := &expression.Column{
 			UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),

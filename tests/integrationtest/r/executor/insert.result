@@ -2675,4 +2675,44 @@ insert into t_alias select a, b, c from t_alias_src on duplicate key update b = 
 select * from t_alias where a = 1;
 a	b	c
 1	100	7
-drop table t_alias, t_alias_gen, t_alias_ai, t_alias_src;
+create table t_alias_coll (id int primary key, s varchar(10) collate utf8mb4_bin, x varchar(10), y int, z int);
+insert into t_alias_coll values (1, 'a', '', 9, 9);
+insert into t_alias_coll values (1, 'a', '', 0, 0) as new on duplicate key update x = new.s collate utf8mb4_general_ci, y = (t_alias_coll.s = 'A'), z = (new.s = 'A');
+select * from t_alias_coll;
+id	s	x	y	z
+1	a	a	0	0
+insert into t_alias_coll values (1, 'a', '', 0, 0) on duplicate key update x = values(s) collate utf8mb4_general_ci, y = (t_alias_coll.s = 'A') + 2, z = (values(s) = 'A') + 2;
+select * from t_alias_coll;
+id	s	x	y	z
+1	a	a	2	2
+create table t_alias_rowid (a int unique, b int);
+create table t_alias_hidden (a int unique, b int, index i((b + 1)));
+set @@tidb_opt_write_row_id = 1;
+insert into t_alias_rowid (_tidb_rowid, a, b) values (5, 1, 1) as new;
+insert into t_alias_rowid (_tidb_rowid, a, b) values (6, 1, 2) as new on duplicate key update b = new.b;
+select _tidb_rowid, a, b from t_alias_rowid;
+_tidb_rowid	a	b
+5	1	2
+insert into t_alias_rowid (_tidb_rowid, a, b) values (7, 1, 3) as new(x, y, z) on duplicate key update b = y * 10 + z;
+select _tidb_rowid, a, b from t_alias_rowid;
+_tidb_rowid	a	b
+5	1	13
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) on duplicate key update b = values(_tidb_rowid);
+Error 1054 (42S22): Unknown column '_tidb_rowid' in 'field list'
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new on duplicate key update b = new._tidb_rowid;
+Error 1054 (42S22): Unknown column 'new._tidb_rowid' in 'field list'
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new(x, y, z) on duplicate key update b = x;
+Error 1054 (42S22): Unknown column 'x' in 'field list'
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new(y, z) on duplicate key update b = z;
+Error 1353 (HY000): In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+insert into t_alias_hidden (a, b) values (1, 1);
+insert into t_alias_hidden (a, b, _tidb_rowid) values (1, 2, 9) as new on duplicate key update b = new.b;
+select a, b from t_alias_hidden;
+a	b
+1	2
+insert into t_alias_hidden (a, b, _tidb_rowid) values (1, 2, 9) as new on duplicate key update b = new._tidb_rowid;
+Error 1054 (42S22): Unknown column 'new._tidb_rowid' in 'field list'
+admin check table t_alias_rowid;
+admin check table t_alias_hidden;
+set @@tidb_opt_write_row_id = default;
+drop table t_alias, t_alias_gen, t_alias_ai, t_alias_src, t_alias_coll, t_alias_rowid, t_alias_hidden;

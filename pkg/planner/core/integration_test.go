@@ -198,6 +198,27 @@ func TestInsertOnDuplicateUpdateExpressionReuse(t *testing.T) {
 			tk.MustQuery("select * from t_alias where id = 1").Check(testkit.Rows("1 1 21 11 2"))
 		}
 	})
+	t.Run("Collate", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t_collate(id int primary key, s varchar(5) collate utf8mb4_bin, x varchar(5), a int, b int, c int)")
+		for _, reuse := range []string{"off", "on"} {
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			for _, sql := range []string{
+				`insert into t_collate values (1, 'a', '', 9, 9, 9) on duplicate key update
+					x = lower(lower(lower(values(s) collate utf8mb4_general_ci))),
+					a = lower(t_collate.s) = 'A', b = lower(values(s)) = 'A', c = lower(values(s) collate utf8mb4_general_ci) = 'A'`,
+				`insert into t_collate values (1, 'a', '', 9, 9, 9) as new on duplicate key update
+					x = lower(lower(lower(new.s collate utf8mb4_general_ci))),
+					a = lower(t_collate.s) = 'A', b = lower(new.s) = 'A', c = lower(new.s collate utf8mb4_general_ci) = 'A'`,
+			} {
+				tk.MustExec("replace into t_collate values (1, 'a', '', 9, 9, 9)")
+				tk.MustExec(sql)
+				// COLLATE only applies to its own argument.
+				tk.MustQuery("select x, a, b, c from t_collate").Check(testkit.Rows("a 0 0 1"))
+			}
+		}
+	})
 	t.Run("ExplicitEscape", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")

@@ -1192,6 +1192,8 @@ func ColumnInfos2ColumnsAndNames(
 
 // NewValuesFunc creates a new values function.
 func NewValuesFunc(ctx BuildContext, offset int, retTp *types.FieldType) *ScalarFunction {
+	// COLLATE changes the type of its argument in place, so don't share the type with the table column.
+	retTp = retTp.Clone()
 	fc := &valuesFunctionClass{baseFunctionClass{ast.Values, 0, 0}, offset, retTp}
 	bt, err := fc.getFunction(ctx, nil)
 	terror.Log(err)
