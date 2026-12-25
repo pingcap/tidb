@@ -61,6 +61,9 @@ const (
 	// indexLookUpHelperMaxHandles bounds the helper result. A helper range with more handles
 	// is abandoned: the walk then continues as if there were no helper.
 	indexLookUpHelperMaxHandles = 4 << 20
+	// indexLookUpHelperFreeEntries is how many entries the helper scan may read before its
+	// reading is tied to the progress of the walk, see helperBudget.
+	indexLookUpHelperFreeEntries = 16384
 	// indexLookUpHelperFallbackBatch is the number of handles per table task in the fallback.
 	indexLookUpHelperFallbackBatch = 20000
 )
@@ -70,12 +73,15 @@ const (
 	indexLookUpHelperGaveUpError int64 = iota + 1
 	indexLookUpHelperGaveUpHandles
 	indexLookUpHelperGaveUpMemory
+	indexLookUpHelperGaveUpScanEnded
 )
 
 var indexLookUpHelperGaveUpReasons = map[int64]string{
 	indexLookUpHelperGaveUpError:   "error",
 	indexLookUpHelperGaveUpHandles: "too many handles",
 	indexLookUpHelperGaveUpMemory:  "memory quota",
+	// The ordered scan read its whole range first, so there is nothing left to filter.
+	indexLookUpHelperGaveUpScanEnded: "ordered scan ended",
 }
 
 var errIndexLookUpHelperReady = errors.New("index lookup helper is ready")
@@ -126,6 +132,10 @@ type indexLookUpHelper struct {
 	filterScanned atomic.Int64
 	filterFound   atomic.Int64
 	tick          chan struct{}
+	// walkProgress wakes a helper scan that waits for its budget after the index worker
+	// has read more entries. scanDone is closed when the index worker ends.
+	walkProgress chan struct{}
+	scanDone     chan struct{}
 
 	// emitted holds the handles of the rows already returned, so that the fallback does not
 	// return them again. It makes the fallback independent of ties in the required order.
@@ -157,6 +167,8 @@ func (e *IndexLookUpExecutor) startHelper(ctx context.Context) {
 	h.filterScanned.Store(0)
 	h.filterFound.Store(0)
 	h.tick = make(chan struct{}, 1)
+	h.walkProgress = make(chan struct{}, 1)
+	h.scanDone = make(chan struct{})
 	h.fallbackActive, h.fallbackRows, h.fallbackCursor = false, nil, 0
 	h.launch = func() {
 		h.launch = nil
@@ -174,6 +186,38 @@ func (e *IndexLookUpExecutor) loadHelperHandles() *kv.HandleMap {
 		return nil
 	}
 	return e.helper.handles.Load()
+}
+
+// helperBudget is the number of entries the helper scan may have read by now. The helper is
+// extra work on top of the walk, and it pays off only if the walk turns out to be long. So
+// it may cost at most what the walk has cost so far: one unit per ordered index entry read
+// plus the table lookup that entry leads to. The statement then never uses more than about
+// twice the resources of the walk alone, however long both scans run, and a walk that is
+// slowed down by a busy cluster slows its helper down with it.
+func (h *indexLookUpHelper) helperBudget() int64 {
+	return indexLookUpHelperFreeEntries + h.scanned.Load()*(1+indexLookUpHelperLookupCost)
+}
+
+// waitForBudget blocks the helper scan while it is ahead of its budget. It returns false
+// when the helper should end: the index worker is done, or the statement is.
+func (h *indexLookUpHelper) waitForBudget(ctx context.Context, read int64) bool {
+	for {
+		select {
+		case <-h.scanDone:
+			return false
+		default:
+		}
+		if read < h.helperBudget() {
+			return true
+		}
+		select {
+		case <-h.walkProgress:
+		case <-h.scanDone:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 // runHelper reads the whole helper range. Without a result the walk simply continues, so an
@@ -230,8 +274,22 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 	}
 	handles := kv.NewHandleMap()
 	chk := exec.NewFirstChunk(h.reader)
+	var read int64
+	var waited time.Duration
 	for {
 		if ctx.Err() != nil {
+			return
+		}
+		if read >= h.helperBudget() {
+			waitStart := time.Now()
+			ok := h.waitForBudget(ctx, read)
+			waited += time.Since(waitStart)
+			if !ok {
+				giveUp(indexLookUpHelperGaveUpScanEnded, nil)
+				return
+			}
+		} else if !h.waitForBudget(ctx, read) {
+			giveUp(indexLookUpHelperGaveUpScanEnded, nil)
 			return
 		}
 		if err := exec.Next(ctx, h.reader, chk); err != nil {
@@ -241,6 +299,7 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 		if chk.NumRows() == 0 {
 			break
 		}
+		read += int64(chk.NumRows())
 		var delta int64
 		for i := range chk.NumRows() {
 			// Partitioned tables and global indexes get no helper, so the handle is never a
@@ -269,6 +328,7 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 	}
 	if e.stats != nil {
 		atomic.StoreInt64(&e.stats.helperBuild, int64(time.Since(start)))
+		atomic.StoreInt64(&e.stats.helperWait, int64(waited))
 		atomic.StoreInt64(&e.stats.helperHandles, int64(handles.Len()))
 	}
 	published = true
@@ -328,6 +388,10 @@ func (h *indexLookUpHelper) filteredBudget(ctx context.Context, finished <-chan 
 // observeScan is called by the index worker after each index chunk.
 func (h *indexLookUpHelper) observeScan(scanned, found int, filtered bool) {
 	h.scanned.Add(int64(scanned))
+	select {
+	case h.walkProgress <- struct{}{}:
+	default:
+	}
 	if !filtered {
 		return
 	}

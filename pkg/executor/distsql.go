@@ -820,7 +820,8 @@ func (e *IndexLookUpExecutor) startWorkers(ctx context.Context, initBatchSize in
 		e.startHelper(e.workerCtx)
 		failpoint.Inject("indexLookUpHelperFirst", func() {
 			// Finish the helper before the walk starts, so that tests can rely on the
-			// walk seeing its result from the first entry.
+			// walk seeing its result from the first entry. The helper range must fit in
+			// indexLookUpHelperFreeEntries: beyond that the helper waits for the walk.
 			if e.helper.launch != nil {
 				e.helper.launch()
 			}
@@ -950,6 +951,10 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 		defer trace.StartRegion(ctx, "IndexLookUpIndexTask").End()
 		hack.GrowStack16K()
 		defer func() {
+			if e.helper != nil {
+				// Nothing is left for a helper result to filter.
+				close(e.helper.scanDone)
+			}
 			close(e.resultCh)
 			e.idxWorkerWg.Done()
 		}()
@@ -2353,7 +2358,10 @@ type IndexLookUpRunTimeStats struct {
 	helperBuild, helperHandles, helperSkipped int64
 	// helperGaveUp is one of the indexLookUpHelperGaveUp reasons when the helper scan ended
 	// without a result.
-	helperGaveUp                                int64
+	helperGaveUp int64
+	// helperWait is how long the helper scan waited for the walk because it was ahead of
+	// its budget.
+	helperWait                                  int64
 	fallbackTime, fallbackHandles, fallbackRows int64
 }
 
@@ -2391,8 +2399,11 @@ func (e *IndexLookUpRunTimeStats) String() string {
 		if buf.Len() > 0 {
 			buf.WriteString(", ")
 		}
-		fmt.Fprintf(&buf, "helper:{build:%s, handles:%d, skipped:%d", execdetails.FormatDuration(time.Duration(build)),
-			atomic.LoadInt64(&e.helperHandles), atomic.LoadInt64(&e.helperSkipped))
+		fmt.Fprintf(&buf, "helper:{build:%s", execdetails.FormatDuration(time.Duration(build)))
+		if wait := atomic.LoadInt64(&e.helperWait); wait > 0 {
+			fmt.Fprintf(&buf, ", wait:%s", execdetails.FormatDuration(time.Duration(wait)))
+		}
+		fmt.Fprintf(&buf, ", handles:%d, skipped:%d", atomic.LoadInt64(&e.helperHandles), atomic.LoadInt64(&e.helperSkipped))
 		if fallback := atomic.LoadInt64(&e.fallbackTime); fallback > 0 {
 			fmt.Fprintf(&buf, ", fallback:{time:%s, handles:%d, rows:%d}", execdetails.FormatDuration(time.Duration(fallback)),
 				atomic.LoadInt64(&e.fallbackHandles), atomic.LoadInt64(&e.fallbackRows))
@@ -2447,6 +2458,7 @@ func (e *IndexLookUpRunTimeStats) Merge(other execdetails.RuntimeStats) {
 	e.helperBuild += tmp.helperBuild
 	e.helperHandles += tmp.helperHandles
 	e.helperSkipped += tmp.helperSkipped
+	e.helperWait += tmp.helperWait
 	if e.helperGaveUp == 0 {
 		e.helperGaveUp = tmp.helperGaveUp
 	}

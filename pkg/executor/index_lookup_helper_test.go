@@ -15,7 +15,9 @@
 package executor
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -87,4 +89,49 @@ func TestIndexLookUpHelperDeferredStart(t *testing.T) {
 	consume(1000, 0, 0)
 	require.Equal(t, 1, launched)
 	require.EqualValues(t, 1120, h.consumedEntries)
+}
+
+func TestIndexLookUpHelperBudget(t *testing.T) {
+	newHelper := func() *indexLookUpHelper {
+		return &indexLookUpHelper{walkProgress: make(chan struct{}, 1), scanDone: make(chan struct{}), tick: make(chan struct{}, 1)}
+	}
+	ctx := context.Background()
+
+	// A small helper range is read without waiting for the walk.
+	h := newHelper()
+	require.EqualValues(t, indexLookUpHelperFreeEntries, h.helperBudget())
+	require.True(t, h.waitForBudget(ctx, indexLookUpHelperFreeEntries-1))
+
+	// Beyond that the helper may read as much as the walk has cost: every ordered entry
+	// counts as itself plus its table lookup.
+	h.observeScan(1000, 0, false)
+	budget := int64(indexLookUpHelperFreeEntries + 1000*(1+indexLookUpHelperLookupCost))
+	require.Equal(t, budget, h.helperBudget())
+	require.True(t, h.waitForBudget(ctx, budget-1))
+
+	// At its budget the helper waits until the walk has read more.
+	waiting := make(chan bool)
+	go func() { waiting <- h.waitForBudget(ctx, budget) }()
+	select {
+	case <-waiting:
+		require.Fail(t, "the helper did not wait for its budget")
+	case <-time.After(50 * time.Millisecond):
+	}
+	h.observeScan(1, 0, false)
+	require.True(t, <-waiting)
+
+	// A helper is given up when the index worker has read the whole ordered range, whether
+	// it is waiting or not.
+	h = newHelper()
+	go func() { waiting <- h.waitForBudget(ctx, indexLookUpHelperFreeEntries) }()
+	close(h.scanDone)
+	require.False(t, <-waiting)
+	require.False(t, h.waitForBudget(ctx, 0))
+
+	// The end of the statement ends a waiting helper.
+	h = newHelper()
+	cancelCtx, cancel := context.WithCancel(ctx)
+	go func() { waiting <- h.waitForBudget(cancelCtx, indexLookUpHelperFreeEntries) }()
+	cancel()
+	require.False(t, <-waiting)
 }
