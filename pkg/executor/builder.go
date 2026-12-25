@@ -6586,7 +6586,12 @@ func (b *executorBuilder) loadCTEStorages(storageID int) (*CTEStorages, error) {
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		if raw == nil {
+			ok = true
+			return
+		}
+		storageMap, castOK := raw.(map[int]*CTEStorages)
 		ok = castOK
 		if !castOK {
 			return
@@ -6603,10 +6608,17 @@ func (b *executorBuilder) loadOrStoreCTEStorages(storageID int) (*CTEStorages, e
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
-		ok = castOK
-		if !castOK {
-			return
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		var storageMap map[int]*CTEStorages
+		if raw == nil {
+			storageMap = make(map[int]*CTEStorages)
+			b.sctx.GetSessionVars().StmtCtx.CTEStorageMap = storageMap
+			ok = true
+		} else {
+			storageMap, ok = raw.(map[int]*CTEStorages)
+			if !ok {
+				return
+			}
 		}
 		storages = storageMap[storageID]
 		if storages == nil {
