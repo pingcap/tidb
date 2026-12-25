@@ -2673,7 +2673,7 @@ AlterTableSpec:
 |	"ADD" "MASKING" Type ColumnOptionListOpt ColumnPosition
 	{
 		colDef := &ast.ColumnDef{
-			Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+			Name:    &ast.ColumnName{Name: ast.NewCIStr($2)},
 			Tp:      $3.(*types.FieldType),
 			Options: $4.(ast.ColumnOptionList).Options,
 		}
@@ -2696,7 +2696,7 @@ AlterTableSpec:
 		options = append(options, $4.(ast.ColumnOptionList).Options...)
 		tp.AddFlag(mysql.UnsignedFlag)
 		colDef := &ast.ColumnDef{
-			Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+			Name:    &ast.ColumnName{Name: ast.NewCIStr($2)},
 			Tp:      tp,
 			Options: options,
 		}
@@ -2767,7 +2767,7 @@ AlterTableSpec:
 |	"MODIFY" "MASKING" Type ColumnOptionListOpt ColumnPosition
 	{
 		colDef := &ast.ColumnDef{
-			Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+			Name:    &ast.ColumnName{Name: ast.NewCIStr($2)},
 			Tp:      $3.(*types.FieldType),
 			Options: $4.(ast.ColumnOptionList).Options,
 		}
@@ -2790,7 +2790,7 @@ AlterTableSpec:
 		options = append(options, $4.(ast.ColumnOptionList).Options...)
 		tp.AddFlag(mysql.UnsignedFlag)
 		colDef := &ast.ColumnDef{
-			Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+			Name:    &ast.ColumnName{Name: ast.NewCIStr($2)},
 			Tp:      tp,
 			Options: options,
 		}
