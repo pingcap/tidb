@@ -32,6 +32,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"maps"
@@ -732,8 +733,6 @@ func (s *Server) closeListener() {
 		terror.Log(errors.Trace(err))
 		s.socket = nil
 	}
-<<<<<<< HEAD
-=======
 	s.statusMu.Lock()
 	s.statusClosed = true
 	if s.statusListener != nil {
@@ -741,7 +740,6 @@ func (s *Server) closeListener() {
 			terror.Log(errors.Trace(err))
 		}
 	}
->>>>>>> e52b3131151 (server, autoid: coordinate initialization with shutdown (#73665))
 	if statusServer := s.statusServer.Load(); statusServer != nil {
 		err := statusServer.Close()
 		terror.Log(errors.Trace(err))

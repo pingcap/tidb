@@ -176,6 +176,12 @@ func (s *Server) listenStatusHTTPServer() error {
 		s.statusAddr = s.statusListener.Addr().String()
 		s.cfg.Status.StatusPort = uint(s.statusListener.Addr().(*net.TCPAddr).Port)
 	}
+	// Diagnostic HTTP bypasses cmux and tracks connections itself. Leave its
+	// TLS connections unwrapped so net/http can recognize them.
+	if !diagnosticmode.Enabled() {
+		// Track connections before cmux can block reading their protocol prefix.
+		s.statusListener = newStatusListener(s.statusListener)
+	}
 	return nil
 }
 
@@ -704,7 +710,7 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 	m := cmux.New(s.statusListener)
 	// Match connections in order:
 	// First HTTP, and otherwise grpc.
-	httpL := m.Match(cmux.HTTP1Fast())
+	httpL := m.Match(cmux.HTTP1Fast(http.MethodPatch))
 	grpcL := m.Match(cmux.Any())
 
 	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
