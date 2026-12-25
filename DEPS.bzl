@@ -799,8 +799,8 @@ def go_deps():
         name = "com_github_bits_and_blooms_bitset",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/bits-and-blooms/bitset",
-        sum = "h1:Gd2c8lSNf9pKXom5JtD7AaKO8o7fGQ2LtFj1436qilA=",
-        version = "v1.14.3",
+        sum = "h1:95H15Og1clikBrKr/DuzMXkQzECs1M6hhoGXLwLQOZE=",
+        version = "v1.24.4",
     )
     go_repository(
         name = "com_github_bkielbasa_cyclop",
@@ -3558,6 +3558,13 @@ def go_deps():
         version = "v1.0.2-0.20181231171920-c182affec369",
     )
     go_repository(
+        name = "com_github_mdempsky_unconvert",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/mdempsky/unconvert",
+        sum = "h1:KXBP3ozzczYKdX6aHLYRxr0RVkc4Zt2wZk2hZP5yTqc=",
+        version = "v0.0.0-20250216222326-4a038b3d31f5",
+    )
+    go_repository(
         name = "com_github_mdlayher_socket",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/mdlayher/socket",
@@ -3724,6 +3731,13 @@ def go_deps():
         importpath = "github.com/mozillazg/go-httpheader",
         sum = "h1:geV7TrjbL8KXSyvghnFm+NyTux/hxwueTSrwhe88TQQ=",
         version = "v0.2.1",
+    )
+    go_repository(
+        name = "com_github_mschoch_smat",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/mschoch/smat",
+        sum = "h1:8imxQsjDm8yFEAVBe7azKmKSgzSkZXDuKkSq9374khM=",
+        version = "v0.2.0",
     )
     go_repository(
         name = "com_github_muesli_cancelreader",
@@ -4368,6 +4382,13 @@ def go_deps():
         importpath = "github.com/rivo/uniseg",
         sum = "h1:WUdvkW8uEhrYfLC4ZzdpI2ztxP1I582+49Oc5Mq64VQ=",
         version = "v0.4.7",
+    )
+    go_repository(
+        name = "com_github_roaringbitmap_roaring_v2",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/RoaringBitmap/roaring/v2",
+        sum = "h1:skfME6MO8OUV8SHAoYeUqgEm8hYQNNBVH/Y6RkqfdUA=",
+        version = "v2.34.0",
     )
     go_repository(
         name = "com_github_robfig_cron_v3",
