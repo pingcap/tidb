@@ -137,6 +137,11 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 			nKeys++
 		}
 		nKeys += len(r.uniqueKeys)
+		for _, k := range r.uniqueKeys {
+			if tablecodec.IsTempIndexKey(k.newKey) {
+				nKeys++
+			}
+		}
 	}
 	batchKeys := make([]kv.Key, 0, nKeys)
 	for _, r := range rows {
@@ -148,6 +153,12 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 		}
 		for _, k := range r.uniqueKeys {
 			batchKeys = append(batchKeys, k.newKey)
+			if tablecodec.IsTempIndexKey(k.newKey) {
+				// Duplicate resolution may need the current owner in the normal index.
+				originKey := k.newKey.Clone()
+				tablecodec.TempIndexKey2IndexKey(originKey)
+				batchKeys = append(batchKeys, originKey)
+			}
 		}
 	}
 	return txn.BatchGet(ctx, batchKeys)
@@ -280,7 +291,7 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 		}
 
 		for _, uk := range r.uniqueKeys {
-			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
+			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn, uk.tempKeyVer)
 			if err != nil {
 				return err
 			}

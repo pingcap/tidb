@@ -1178,21 +1178,31 @@ func (e *InsertValues) collectRuntimeStatsEnabled() bool {
 }
 
 func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transaction, uk *keyValueWithDupInfo, replace bool, r toBeCheckedRow) (bool, error) {
+<<<<<<< HEAD
 	if !replace {
 		e.Ctx().GetSessionVars().StmtCtx.AppendWarning(uk.dupErr)
 		if txnCtx := e.Ctx().GetSessionVars().TxnCtx; txnCtx.IsPessimistic && e.Ctx().GetSessionVars().LockUnchangedKeys {
 			txnCtx.AddUnchangedKeyForLock(uk.newKey)
+=======
+	if replace || tablecodec.IsTempIndexKey(uk.newKey) {
+		// A temporary key can retain history after its duplicate owner has changed or disappeared.
+		handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn, uk.tempKeyVer)
+		if err != nil {
+			return false, err
 		}
-		return true, nil
+		if handle == nil {
+			return false, nil
+		}
+		if replace {
+			return e.removeRow(ctx, txn, handle, r, true)
+>>>>>>> b0a5f4353fb (ddl, table, executor: fix duplicate checks during ADD UNIQUE INDEX (#74429))
+		}
 	}
-	handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
-	if err != nil {
-		return false, err
+	e.Ctx().GetSessionVars().StmtCtx.AppendWarning(uk.dupErr)
+	if txnCtx := e.Ctx().GetSessionVars().TxnCtx; txnCtx.IsPessimistic && e.Ctx().GetSessionVars().LockUnchangedKeys {
+		txnCtx.AddUnchangedKeyForLock(uk.newKey, false)
 	}
-	if handle == nil {
-		return false, nil
-	}
-	return e.removeRow(ctx, txn, handle, r, true)
+	return true, nil
 }
 
 // batchCheckAndInsert checks rows with duplicate errors.
