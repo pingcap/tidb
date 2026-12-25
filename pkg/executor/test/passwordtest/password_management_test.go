@@ -614,6 +614,33 @@ func TestFailedLoginTrackingAlterUser(t *testing.T) {
 	tk.MustQuery("select user_attributes from mysql.user where user= 'testu1' and host = 'localhost'").
 		Check(testkit.Rows("{\"metadata\": {\"comment\": \"\"}}"))
 
+	// The comment is free text, so characters that are special in JSON must be stored unchanged
+	// and must not add keys to the metadata. See issue #75108.
+	checkComment := func(user, comment string) {
+		tk.MustQuery("select hex(user_attributes->>'$.metadata.comment'), json_length(user_attributes, '$.metadata'), "+
+			"json_length(user_attributes) from mysql.user where user = ?", user).
+			Check(testkit.Rows(fmt.Sprintf("%X 1 1", comment)))
+	}
+	for _, comment := range []string{
+		`x\u0041`,
+		`a"b`,
+		`trailing\`,
+		"line1\nline2\ttab",
+		`it's <b> & 中文 😀`,
+		`x", "injected": "yes`,
+		`x"}, "resource_group": "rg`,
+	} {
+		literal := "'" + strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(comment) + "'"
+		tk.MustExec("CREATE USER comment_create COMMENT " + literal)
+		checkComment("comment_create", comment)
+		tk.MustExec("CREATE USER comment_alter, comment_discard COMMENT 'before'")
+		tk.MustExec("ALTER USER comment_alter COMMENT " + literal)
+		checkComment("comment_alter", comment)
+		tk.MustExec("ALTER USER comment_discard DISCARD OLD PASSWORD COMMENT " + literal)
+		checkComment("comment_discard", comment)
+		tk.MustExec("DROP USER comment_create, comment_alter, comment_discard")
+	}
+
 	// Create user specifying only attribute.
 	tk.MustExec("CREATE USER 'testu2'@'localhost' IDENTIFIED BY 'testu2' ATTRIBUTE '{\"attribute\":\"testattribute\"}'")
 	tk.MustQuery("select user_attributes from mysql.user where user= 'testu2' and host = 'localhost'").
