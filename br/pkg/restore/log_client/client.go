@@ -291,8 +291,10 @@ func (rc *LogClient) Close(ctx context.Context) {
 func (rc *LogClient) rewriteRulesFor(sst SSTs, rules *restoreutils.RewriteRules) (*restoreutils.RewriteRules, error) {
 	if r, ok := sst.(RewrittenSSTs); ok {
 		rewritten := r.RewrittenTo()
+		// A later compaction can set time bounds on the shared table rules
+		// even when the copied SST kept its original table ID.
+		rewriteRules := rules.Clone()
 		if rewritten != sst.TableID() {
-			rewriteRules := rules.Clone()
 			if !rewriteRules.RewriteSourceTableID(rewritten, sst.TableID()) {
 				return nil, errors.Annotatef(
 					berrors.ErrUnknown,
@@ -302,8 +304,8 @@ func (rc *LogClient) rewriteRulesFor(sst SSTs, rules *restoreutils.RewriteRules)
 				)
 			}
 			log.Info("Rewritten rewrite rules.", zap.Stringer("rules", rewriteRules), zap.Int64("table_id", sst.TableID()), zap.Int64("rewritten_to", rewritten))
-			return rewriteRules, nil
 		}
+		return rewriteRules, nil
 	}
 	// Need to set ts range for compacted sst to filter out irrelevant data.
 	if sst.Type() == CompactedSSTsType && !rules.HasSetTs() {

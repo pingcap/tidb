@@ -710,6 +710,29 @@ func newBackupFileSet(oldPrefix, newPrefix int, keys [][2]int) restore.BackupFil
 	}
 }
 
+func TestGroupCopiedAndCompactedSSTs(t *testing.T) {
+	first := newBackupFileSet(2, 3, [][2]int{{2, 5}})
+	second := newBackupFileSet(2, 3, [][2]int{{4, 8}})
+	merged := newBackupFileSet(2, 3, [][2]int{{2, 5}, {4, 8}})
+	for _, set := range []restore.BackupFileSet{first, second, merged} {
+		set.RewriteRules.SetTsRange(10, 20, 30)
+	}
+
+	// The copied SST may have been rewritten from table 1 to 2, or kept ID 2.
+	// Both map to table 3 during PiTR, but only compacted SSTs have time bounds.
+	for _, sourceID := range []int{1, 2} {
+		copied := newBackupFileSet(sourceID, 3, [][2]int{{1, 9}})
+		var batches []restore.BatchBackupFileSet
+		client := NewFakeMetaClient(t, [][]byte{[]byte("035")})
+		err := restore.GroupOverlappedBackupFileSetsIter(context.Background(), client,
+			[]restore.BackupFileSet{copied, second, first}, func(batch restore.BatchBackupFileSet) {
+				batches = append(batches, batch)
+			})
+		require.NoError(t, err)
+		require.Equal(t, []restore.BatchBackupFileSet{{copied}, {merged}}, batches)
+	}
+}
+
 func TestRegionScanner(t *testing.T) {
 	keys := make([][]byte, 0, 100)
 	for i := range 50 {
