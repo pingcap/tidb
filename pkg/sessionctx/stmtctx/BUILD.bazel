@@ -32,6 +32,7 @@ go_library(
         "//pkg/util/linter/constructor",
         "//pkg/util/memory",
         "//pkg/util/nocopy",
+        "//pkg/util/sqlkiller",
         "//pkg/util/topsql/stmtstats",
         "//pkg/util/tracing",
         "@com_github_pingcap_errors//:errors",
@@ -46,6 +47,7 @@ go_test(
     timeout = "short",
     srcs = [
         "main_test.go",
+        "stmtctx_mem_arbitrator_test.go",
         "stmtctx_test.go",
     ],
     embed = [":stmtctx"],
@@ -67,6 +69,7 @@ go_test(
         "//pkg/util/dbterror",
         "//pkg/util/execdetails",
         "//pkg/util/hint",
+        "//pkg/util/sqlkiller",
         "@com_github_pingcap_errors//:errors",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",

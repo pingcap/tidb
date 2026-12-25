@@ -854,6 +854,15 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		tblID2Handle:       v.TblID2Handle,
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
+	// Propagate tighter child chunk bounds (such as PointGet=1 or BatchPointGet=N)
+	// so pessimistic locking point reads and single-table updates do not allocate
+	// default 32-row chunks for 1-row inputs.
+	if srcInitCap := src.InitCap(); srcInitCap > 0 && srcInitCap < e.InitCap() {
+		e.SetInitCap(srcInitCap)
+	}
+	if srcMaxChunkSize := src.MaxChunkSize(); srcMaxChunkSize > 0 && srcMaxChunkSize < e.MaxChunkSize() {
+		e.SetMaxChunkSize(srcMaxChunkSize)
+	}
 
 	// filter out temporary tables because they do not store any record in tikv and should not write any lock
 	is := e.Ctx().GetInfoSchema().(infoschema.InfoSchema)
@@ -6586,7 +6595,15 @@ func (b *executorBuilder) loadCTEStorages(storageID int) (*CTEStorages, error) {
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
+		// ResetContextOfStmt leaves CTEStorageMap nil until a CTE statement calls
+		// loadOrStoreCTEStorages; treat nil as an empty map rather than a failed
+		// type assertion (whereas any non-nil non-map value still reports an error).
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		if raw == nil {
+			ok = true
+			return
+		}
+		storageMap, castOK := raw.(map[int]*CTEStorages)
 		ok = castOK
 		if !castOK {
 			return
@@ -6603,10 +6620,19 @@ func (b *executorBuilder) loadOrStoreCTEStorages(storageID int) (*CTEStorages, e
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
-		ok = castOK
-		if !castOK {
-			return
+		// Lazily initialize CTEStorageMap on the first CTE storage write so
+		// non-CTE queries avoid allocating a map[int]*CTEStorages per statement.
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		var storageMap map[int]*CTEStorages
+		if raw == nil {
+			storageMap = make(map[int]*CTEStorages)
+			b.sctx.GetSessionVars().StmtCtx.CTEStorageMap = storageMap
+			ok = true
+		} else {
+			storageMap, ok = raw.(map[int]*CTEStorages)
+			if !ok {
+				return
+			}
 		}
 		storages = storageMap[storageID]
 		if storages == nil {

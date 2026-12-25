@@ -1050,6 +1050,68 @@ func (ts *SessionExtendedInfoSchema) TableByID(ctx stdctx.Context, id int64) (ta
 	return ts.InfoSchema.TableByID(ctx, id)
 }
 
+// HasLocalTemporaryTable reports whether is has any local temporary tables attached.
+func HasLocalTemporaryTable(is InfoSchema) bool {
+	for {
+		extended, ok := is.(*SessionExtendedInfoSchema)
+		if !ok {
+			return false
+		}
+		if extended.LocalTemporaryTables != nil && extended.LocalTemporaryTables.Count() > 0 {
+			return true
+		}
+		is = extended.InfoSchema
+	}
+}
+
+// UnwrapBaseInfoSchemaWithoutTempTables strips SessionExtendedInfoSchema wrappers
+// that do not have LocalTemporaryTables or mdlPolicySchemas, returning the underlying
+// base InfoSchema and the single MdlTables override map (if any).
+func UnwrapBaseInfoSchemaWithoutTempTables(is InfoSchema) (InfoSchema, *SessionTables, bool) {
+	var mdlTables *SessionTables
+	for {
+		extended, ok := is.(*SessionExtendedInfoSchema)
+		if !ok {
+			break
+		}
+		if extended.LocalTemporaryTables != nil || len(extended.mdlPolicySchemas) != 0 {
+			return nil, nil, false
+		}
+		if extended.MdlTables != nil {
+			if mdlTables != nil {
+				return nil, nil, false
+			}
+			mdlTables = extended.MdlTables
+		}
+		is = extended.InfoSchema
+	}
+	if is == nil || is.SchemaMetaVersion() <= 0 || is.base() == nil {
+		return nil, nil, false
+	}
+	return is, mdlTables, true
+}
+
+// SameSnapshotForPlanCache reports whether a and b point to the exact same
+// immutable InfoSchema snapshot without comparing interface values directly
+// (infoschemaV2 contains a function field if unboxed, and Cache.Upsert zeroes stale entries).
+func SameSnapshotForPlanCache(a, b InfoSchema) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if va, ok := a.(*infoschemaV2); ok {
+		vb, ok2 := b.(*infoschemaV2)
+		if !ok2 || va == nil || vb == nil || va.infoSchema == nil || vb.infoSchema == nil {
+			return false
+		}
+		return va.infoSchema == vb.infoSchema &&
+			va.Data == vb.Data &&
+			va.ts == vb.ts &&
+			va.infoSchema.schemaMetaVersion == vb.infoSchema.schemaMetaVersion
+	}
+	ba, bb := a.base(), b.base()
+	return ba != nil && ba == bb && ba.schemaMetaVersion == bb.schemaMetaVersion
+}
+
 // SchemaByID implements InfoSchema.SchemaByID, it returns a stale DBInfo even if it's dropped.
 func (ts *SessionExtendedInfoSchema) SchemaByID(id int64) (*model.DBInfo, bool) {
 	if ts.LocalTemporaryTables != nil {

@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -125,14 +126,33 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	metadataLockFailed := false
 	// The previous execution's snapshotVersion may alias RelateVersion.
 	stmt.snapshotVersion = nil
+	baseIS, mdlTables, noTempIS := infoschema.UnwrapBaseInfoSchemaWithoutTempTables(is)
+	canReuseBaseTables := noTempIS &&
+		vars.SnapshotInfoschema == nil &&
+		!vars.TxnCtx.IsStaleness &&
+		stmt.baseISCache.matches(baseIS, len(stmt.dbName))
 	// Clear the statement-owned map before rebuilding it to handle table ID swaps
 	// and avoid allocating a new map for every execution.
 	relateVersion := stmt.RelateVersion
 	clear(relateVersion)
 	for i := range stmt.dbName {
-		tbl, err := is.TableByName(ctx, stmt.dbName[i], stmt.tblName[i])
-		if err != nil {
-			return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
+		var tbl table.Table
+		var err error
+		if canReuseBaseTables {
+			if mdlTables != nil {
+				if mdlTbl, ok := mdlTables.TableByName(ctx, stmt.dbName[i], stmt.tblName[i]); ok {
+					tbl = mdlTbl
+				} else {
+					tbl = stmt.baseISCache.rawTables[i]
+				}
+			} else {
+				tbl = stmt.baseISCache.rawTables[i]
+			}
+		} else {
+			tbl, err = is.TableByName(ctx, stmt.dbName[i], stmt.tblName[i])
+			if err != nil {
+				return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
+			}
 		}
 		// newTbl is the 'should be used' table info for this execution.
 		newTbl, err := tryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx.GetPlanCtx(), stmt.dbName[i], tbl, is)
@@ -152,6 +172,47 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		stmt.tbls[i] = newTbl
 		relateVersion[newTbl.Meta().ID] = newTbl.Meta().Revision
 	}
+	if !canReuseBaseTables && noTempIS && !schemaNotMatch && !metadataLockFailed &&
+		vars.SnapshotInfoschema == nil && !vars.TxnCtx.IsStaleness &&
+		len(stmt.dbName) > 0 && len(stmt.tbls) == len(stmt.dbName) {
+		allCacheable := true
+		for i, tbl := range stmt.tbls {
+			if tbl == nil || tbl.Meta().IsView() || !tbl.Type().IsNormalTable() ||
+				tbl.Meta().State != model.StatePublic || tbl.Meta().Name.L != stmt.tblName[i].L {
+				allCacheable = false
+				break
+			}
+		}
+		if allCacheable {
+			if cap(stmt.baseISCache.rawTables) < len(stmt.tbls) {
+				stmt.baseISCache.rawTables = make([]table.Table, len(stmt.tbls))
+			} else {
+				stmt.baseISCache.rawTables = stmt.baseISCache.rawTables[:len(stmt.tbls)]
+			}
+			if mdlTables == nil {
+				copy(stmt.baseISCache.rawTables, stmt.tbls)
+			} else {
+				for i := range stmt.tbls {
+					baseTbl, err := baseIS.TableByName(ctx, stmt.dbName[i], stmt.tblName[i])
+					if err != nil || baseTbl == nil || baseTbl.Meta().IsView() || !baseTbl.Type().IsNormalTable() ||
+						baseTbl.Meta().State != model.StatePublic || baseTbl.Meta().Name.L != stmt.tblName[i].L {
+						allCacheable = false
+						break
+					}
+					stmt.baseISCache.rawTables[i] = baseTbl
+				}
+			}
+		}
+		if allCacheable {
+			stmt.baseISCache.baseIS = baseIS
+			stmt.baseISCache.version = baseIS.SchemaMetaVersion()
+			stmt.baseISCache.noMaskingPolicies = false
+		} else {
+			stmt.baseISCache.reset()
+		}
+	} else if !noTempIS || schemaNotMatch || metadataLockFailed {
+		stmt.baseISCache.reset()
+	}
 
 	// An unnamed ALTER DATABASE is rebound to CurrentDB when its plan is built.
 	// Reprocess it on every execution because USE does not change the schema version.
@@ -168,6 +229,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		// plan but shares this reprocessing path because its target is CurrentDB.
 		stmt.PointGet.Executor = nil
 		stmt.PointGet.ColumnInfos = nil
+		stmt.baseISCache.reset()
 		// Reprocessing after a schema change refreshes resolved table references.
 		// For example, a prepared UPDATE must not retain column information for a
 		// column that is no longer public. Reprocessing an unnamed ALTER DATABASE
@@ -260,18 +322,51 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 // original schema, before the session's MDL table overrides are applied.
 func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt) map[int64]uint64 {
 	hasOverrides := false
-	for {
-		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
-		if !ok {
-			break
+	baseIS, mdlTables, noTempIS := infoschema.UnwrapBaseInfoSchemaWithoutTempTables(is)
+	if !noTempIS {
+		for {
+			extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
+			if !ok {
+				break
+			}
+			if extended.MdlTables != nil || extended.LocalTemporaryTables != nil {
+				hasOverrides = true
+			}
+			is = extended.InfoSchema
 		}
-		if extended.MdlTables != nil || extended.LocalTemporaryTables != nil {
-			hasOverrides = true
-		}
-		is = extended.InfoSchema
+	} else {
+		hasOverrides = mdlTables != nil
+		is = baseIS
 	}
 	if is == nil || len(stmt.tbls) == 0 || len(stmt.tbls) != len(stmt.RelateVersion) {
 		return nil
+	}
+	if noTempIS && stmt.baseISCache.matches(is, len(stmt.tbls)) {
+		if !stmt.baseISCache.noMaskingPolicies {
+			if !infoschema.MaskingPoliciesLoaded(is) {
+				return nil
+			}
+			if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
+				return nil
+			}
+			stmt.baseISCache.noMaskingPolicies = true
+		}
+		allSameRev := true
+		for i, tbl := range stmt.tbls {
+			snapTbl := stmt.baseISCache.rawTables[i]
+			if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() || snapTbl.Meta().ID != tbl.Meta().ID {
+				allSameRev = false
+				break
+			}
+			rev, ok := stmt.RelateVersion[tbl.Meta().ID]
+			if !ok || snapTbl.Meta().Revision != rev {
+				allSameRev = false
+				break
+			}
+		}
+		if allSameRev {
+			return stmt.RelateVersion
+		}
 	}
 	// Policy DDL changes the global schema version without changing the table
 	// revision. Keep that version in the key when policies exist. Deriving a

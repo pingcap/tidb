@@ -979,10 +979,15 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	}
 	sc.SetTimeZone(vars.Location())
 	sc.TaskID = stmtctx.AllocateTaskID()
-	if sc.CTEStorageMap == nil {
-		sc.CTEStorageMap = map[int]*CTEStorages{}
-	} else {
-		clear(sc.CTEStorageMap.(map[int]*CTEStorages))
+	// CTEStorageMap is left nil for non-CTE statements and lazily allocated on
+	// first loadOrStoreCTEStorages. If a previous statement on this reused
+	// StatementContext allocated it, clear it in place to reuse the map bucket.
+	if sc.CTEStorageMap != nil {
+		if storageMap, ok := sc.CTEStorageMap.(map[int]*CTEStorages); ok {
+			clear(storageMap)
+		} else {
+			sc.CTEStorageMap = nil
+		}
 	}
 	// These maps are lazily initialized at their write sites to avoid
 	// allocation overhead for simple queries (e.g. point-gets) that never
@@ -1052,18 +1057,16 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	sessDom := domain.GetDomain(ctx)
 	var logOnQueryExceedMemQuota func(uint64)
 	if sessDom != nil {
-		logOnQueryExceedMemQuota = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota
+		logOnQueryExceedMemQuota = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuotaFn()
 	}
 	switch vardef.OOMAction.Load() {
 	case vardef.OOMActionCancel:
-		action := &memory.PanicOnExceed{ConnID: vars.ConnectionID, Killer: vars.MemTracker.Killer}
-		action.SetLogHook(logOnQueryExceedMemQuota)
+		action := sc.InitOOMPanicAction(vars.ConnectionID, vars.MemTracker.Killer, logOnQueryExceedMemQuota)
 		vars.MemTracker.SetActionOnExceed(action)
 	case vardef.OOMActionLog:
 		fallthrough
 	default:
-		action := &memory.LogOnExceed{ConnID: vars.ConnectionID}
-		action.SetLogHook(logOnQueryExceedMemQuota)
+		action := sc.InitOOMLogAction(vars.ConnectionID, logOnQueryExceedMemQuota)
 		vars.MemTracker.SetActionOnExceed(action)
 	}
 	sc.MemTracker.SessionID.Store(vars.ConnectionID)

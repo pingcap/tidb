@@ -64,6 +64,10 @@ type UpdateExec struct {
 	// the columns ordinals is present in ordinal range format, @see physicalop.TblColPosInfos
 	tblColPosInfos            physicalop.TblColPosInfoSlice
 	assignFlag                []int
+	// reusedModifiedCols buffers per-row `modified` flags passed to updateRecord.
+	// Because updateRecord overwrites the slice in place to report which columns
+	// actually changed value, it is refilled from assignFlag before each row.
+	reusedModifiedCols        []bool
 	evalBuffer                chunk.MutRow
 	allAssignmentsAreConstant bool
 	virtualAssignmentsOffset  int
@@ -286,9 +290,13 @@ func (e *UpdateExec) exec(
 	dupKeyCheck table.DupKeyCheckMode,
 ) error {
 	defer trace.StartRegion(ctx, "UpdateExec").End()
-	bAssignFlag := make([]bool, len(e.assignFlag))
+	if len(e.reusedModifiedCols) != len(e.assignFlag) {
+		e.reusedModifiedCols = make([]bool, len(e.assignFlag))
+	}
+	modifiedCols := e.reusedModifiedCols
+	// Refill before each row because updateRecord mutates `modified` in place.
 	for i, flag := range e.assignFlag {
-		bAssignFlag[i] = flag >= 0
+		modifiedCols[i] = flag >= 0
 	}
 
 	errorHandler := func(sctx sessionctx.Context, assign *expression.Assignment, _ *types.Datum, err error) error {
@@ -319,7 +327,7 @@ func (e *UpdateExec) exec(
 
 		oldData := row[content.Start:content.End]
 		newTableData := newData[content.Start:content.End]
-		flags := bAssignFlag[content.Start:content.End]
+		flags := modifiedCols[content.Start:content.End]
 
 		// Evaluate generated columns and write to table.
 		// Evaluated values will be stored in newRow.
@@ -412,12 +420,21 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 	colsInfo := physicalop.GetUpdateColumnsInfo(e.tblID2table, e.tblColPosInfos, len(fields))
 	globalRowIdx := 0
 	chk := newDMLChildChunk(e, fields, e.Children(0).InitCap())
-	if !e.allAssignmentsAreConstant {
+	// composeNewRow evaluates non-generated RHS expressions directly against the
+	// immutable input chunkRow, so evalBuffer is only needed when generated
+	// columns (OrderedList[virtualAssignmentsOffset:]) must be re-evaluated.
+	if e.virtualAssignmentsOffset < len(e.OrderedList) {
 		e.evalBuffer = chunk.MutRowFromTypes(fields)
 	}
 	composeFunc := e.fastComposeNewRow
 	if !e.allAssignmentsAreConstant {
 		composeFunc = e.composeNewRow
+	}
+	canReuseRowMem := len(e.multiUpdateOnSameTable) == 0 && len(e.fkChecks) == 0 && len(e.fkCascades) == 0
+	var datumBuf, newRowBuf []types.Datum
+	if canReuseRowMem {
+		datumBuf = make([]types.Datum, len(fields))
+		newRowBuf = make([]types.Datum, len(fields))
 	}
 	memUsageOfChk := int64(0)
 	totalNumRows := 0
@@ -470,13 +487,18 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 		}
 		for rowIdx := range chk.NumRows() {
 			chunkRow := chk.GetRow(rowIdx)
-			datumRow := chunkRow.GetDatumRow(fields)
+			var datumRow []types.Datum
+			if canReuseRowMem {
+				datumRow = chunkRow.GetDatumRowWithBuffer(fields, datumBuf)
+			} else {
+				datumRow = chunkRow.GetDatumRow(fields)
+			}
 			// precomputes handles
 			if err := e.prepare(datumRow); err != nil {
 				return 0, err
 			}
 			// compose non-generated columns
-			newRow, err := composeFunc(globalRowIdx, datumRow, colsInfo)
+			newRow, err := composeFunc(globalRowIdx, chunkRow, datumRow, newRowBuf, colsInfo)
 			if err != nil {
 				return 0, err
 			}
@@ -497,7 +519,7 @@ func (e *UpdateExec) updateRows(ctx context.Context) (int, error) {
 			globalRowIdx++
 		}
 		totalNumRows += chk.NumRows()
-		chk = chunk.Renew(chk, e.MaxChunkSize())
+		chk = reuseOrRenewDMLChildChunk(chk, e.MaxChunkSize(), e.Children(0).MaxChunkSize(), canReuseRowMem)
 	}
 	return totalNumRows, nil
 }
@@ -522,8 +544,14 @@ func handleUpdateError(sctx sessionctx.Context, colName ast.CIStr, colInfo *mmod
 	return err
 }
 
-func (e *UpdateExec) fastComposeNewRow(rowIdx int, oldRow []types.Datum, cols []*table.Column) ([]types.Datum, error) {
-	newRowData := types.CloneRow(oldRow)
+func (e *UpdateExec) fastComposeNewRow(rowIdx int, _ chunk.Row, oldRow, newRowBuf []types.Datum, cols []*table.Column) ([]types.Datum, error) {
+	var newRowData []types.Datum
+	if newRowBuf != nil {
+		copy(newRowBuf, oldRow)
+		newRowData = newRowBuf
+	} else {
+		newRowData = types.CloneRow(oldRow)
+	}
 	for _, assign := range e.OrderedList {
 		var colInfo *mmodel.ColumnInfo
 		if cols[assign.Col.Index] != nil {
@@ -554,15 +582,20 @@ func (e *UpdateExec) fastComposeNewRow(rowIdx int, oldRow []types.Datum, cols []
 	return newRowData, nil
 }
 
-func (e *UpdateExec) composeNewRow(rowIdx int, oldRow []types.Datum, cols []*table.Column) ([]types.Datum, error) {
-	newRowData := types.CloneRow(oldRow)
-	e.evalBuffer.SetDatums(newRowData...)
+func (e *UpdateExec) composeNewRow(rowIdx int, chunkRow chunk.Row, oldRow, newRowBuf []types.Datum, cols []*table.Column) ([]types.Datum, error) {
+	var newRowData []types.Datum
+	if newRowBuf != nil {
+		copy(newRowBuf, oldRow)
+		newRowData = newRowBuf
+	} else {
+		newRowData = types.CloneRow(oldRow)
+	}
 	for _, assign := range e.OrderedList[:e.virtualAssignmentsOffset] {
 		tblIdx := e.assignFlag[assign.Col.Index]
 		if tblIdx >= 0 && !e.tableUpdatable[tblIdx] {
 			continue
 		}
-		val, err := assign.Expr.Eval(e.Ctx().GetExprCtx().GetEvalCtx(), e.evalBuffer.ToRow())
+		val, err := assign.Expr.Eval(e.Ctx().GetExprCtx().GetEvalCtx(), chunkRow)
 		if err != nil {
 			return nil, err
 		}
