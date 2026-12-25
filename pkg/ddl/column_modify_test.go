@@ -743,6 +743,26 @@ func TestModifyColumnCharsetClassification(t *testing.T) {
 	tk.MustQuery("select c from t where c = 'A'").Check(testkit.Rows("a"))
 	tk.MustExec("admin check table t")
 
+	// Yoast converts an existing utf8 table, including its indexed permalink hash.
+	tk.MustExec("drop table t")
+	tk.MustExec("create table t (h varchar(40) not null default 'abc', i int, label varchar(20) default 'Ab', key idx(h,label)) default charset=utf8")
+	tk.MustExec("insert into t (i) values (1)")
+	const topology = "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo"
+	testfailpoint.Enable(t, topology, "return(`{\"old\":{}}`)")
+	require.ErrorContains(t, tk.ExecToErr("alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci"), "finish upgrading")
+	testfailpoint.Disable(t, topology)
+	tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+	tk.MustQuery("select i from t force index(idx) where h='ABC' and label='ab'").Check(testkit.Rows("1"))
+	tk.MustExec("insert into t (h,i) values ('😀',2)")
+	tk.MustExec("admin check table t")
+
+	tk.MustExec("drop table t")
+	tk.MustExec("create table t (h varchar(40), unique key idx(h)) default charset=utf8 collate utf8_bin")
+	tk.MustExec("insert into t values ('abc'), ('ABC')")
+	tk.MustGetErrCode("alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci", errno.ErrDupEntry)
+	tk.MustQuery("select h from t force index(idx) where h='abc'").Check(testkit.Rows("abc"))
+	tk.MustExec("admin check table t")
+
 	origNewCollate := collate.NewCollationEnabled()
 	defer collate.SetNewCollationEnabledForTest(origNewCollate)
 	collate.SetNewCollationEnabledForTest(false)
