@@ -55,8 +55,8 @@ TableReader	3333.33	root		data:Selection
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format='brief' select * from t where c = 1;
 id	estRows	task	access object	operator info
-TableReader	1.00	root		data:Selection
-└─Selection	1.00	cop[tikv]		eq(planner__core__casetest__index__partialindex.t.c, 1)
+TableReader	10.00	root		data:Selection
+└─Selection	10.00	cop[tikv]		eq(planner__core__casetest__index__partialindex.t.c, 1)
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ inl_join(t2) */ t1.a, t2.b from t t1, t t2 where t1.a=t2.b;
 id	task	access object	operator info
