@@ -266,7 +266,7 @@ mod tests {
             0,
             tidb_plancodec::TYPE_SELECTION,
             "0",
-            "eq(a, 1)",
+            |output| output.push_str("eq(a, 1)"),
             &mut raw,
         );
         let encoded = tidb_plancodec::compress(raw.as_bytes());

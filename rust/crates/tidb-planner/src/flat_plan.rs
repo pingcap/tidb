@@ -3194,8 +3194,8 @@ fn aggregate_normalized_info(
     functions: &[tidb_expression_aggregation::AggFuncDesc],
     group_by: &[tidb_expr::expression::Expression],
     schema: Option<&tidb_expr::schema::Schema>,
-) -> String {
-    let mut text = String::new();
+    text: &mut String,
+) {
     if !group_by.is_empty() {
         text.push_str("group by:");
         text.push_str(&tidb_expr::expr_util::sorted_explain_normalized_expression_list(group_by));
@@ -3217,7 +3217,6 @@ fn aggregate_normalized_info(
             text.push_str(", ");
         }
     }
-    text
 }
 
 /// Go `PhysicalTopN.ExplainNormalizedInfo` (`physical_topn.go:173`).
@@ -3261,149 +3260,126 @@ fn topn_normalized_info(topn: &tidb_planner_core_operator_physicalop::PhysicalTo
 /// Go `PhysicalPlan.ExplainNormalizedInfo()`: fifteen operators render a
 /// normalized body (constants as `?`, no ranges or statistics, children by
 /// plan type); every other operator inherits the empty base implementation.
-fn physical_normalized_info(
+fn append_normalized_info(
     eval_ctx: &dyn tidb_exprctx::Columns,
     statement_context: &StmtContext,
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
-) -> String {
-    let access = |plan: &PhysicalPlan| {
-        physical_access(plan, catalog, statement_context.hypo_indexes())
-            .map(|mut object| {
-                // Go names a point read's partition from `PartitionIdx(s)`,
-                // which execution sets: a digest never has it.
-                if let (PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_), AccessObject::Scan(scan)) = (plan, &mut object) {
-                    scan.partitions.clear();
-                }
-                object.normalized_string()
-            })
-            .unwrap_or_default()
+    text: &mut String,
+) {
+    let append_access = |text: &mut String| {
+        if let Some(mut object) = physical_access(plan, catalog, statement_context.hypo_indexes()) {
+            // Go names a point read's partition from `PartitionIdx(s)`,
+            // which execution sets: a digest never has it.
+            if let (PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_), AccessObject::Scan(scan)) = (plan, &mut object) {
+                scan.partitions.clear();
+            }
+            object.append_normalized(text);
+        }
     };
     // Go `Table/IndexScan.OperatorInfo(true)`'s range section: nothing for a
     // runtime-decided range, the normalized access conditions for a
     // correlated one, and `range:[?,?]` for any static range list.
-    let scan_ranges = |decided_by_join: bool, has_ranges: bool| {
+    let append_scan_ranges = |text: &mut String, decided_by_join: bool, has_ranges: bool| {
         if decided_by_join {
-            std::borrow::Cow::Borrowed("")
-        } else if let Some(conditions) = correlated_access_conditions(plan) {
-            format!(
-                "range: decided by {}, ",
-                tidb_expr::expr_util::sorted_explain_normalized_expression_list(conditions)
-            )
-            .into()
+            return;
+        }
+        if let Some(conditions) = correlated_access_conditions(plan) {
+            text.push_str("range: decided by ");
+            text.push_str(&tidb_expr::expr_util::sorted_explain_normalized_expression_list(conditions));
+            text.push_str(", ");
         } else if has_ranges {
-            "range:[?,?], ".into()
-        } else {
-            "".into()
+            text.push_str("range:[?,?], ");
         }
     };
     match plan {
         PhysicalPlan::Selection(selection) => {
-            normalized_expression_list(statement_context, &selection.conditions)
+            text.push_str(&normalized_expression_list(statement_context, &selection.conditions));
         }
         PhysicalPlan::Projection(projection) => {
-            normalized_expression_list(statement_context, &projection.exprs)
+            text.push_str(&normalized_expression_list(statement_context, &projection.exprs));
         }
-        PhysicalPlan::TopN(topn) => topn_normalized_info(topn),
+        PhysicalPlan::TopN(topn) => text.push_str(&topn_normalized_info(topn)),
         PhysicalPlan::HashAgg(aggregation) => aggregate_normalized_info(
             &aggregation.agg_funcs,
             &aggregation.group_by_items,
             aggregation.base.base.schema(),
+            text,
         ),
         PhysicalPlan::StreamAgg(aggregation) => aggregate_normalized_info(
             &aggregation.agg_funcs,
             &aggregation.group_by_items,
             aggregation.base.base.schema(),
+            text,
         ),
         PhysicalPlan::HashJoin(join) => {
-            let mut text = hash_join_normalized_info(statement_context, join);
+            text.push_str(&hash_join_normalized_info(statement_context, join));
             text.push_str(&runtime_filters_text(eval_ctx, &join.runtime_filter_list, true));
-            text
         }
         // `PhysicalApply` embeds `PhysicalHashJoin`, so it inherits the method.
         PhysicalPlan::Apply(apply) => {
-            hash_join_normalized_info(statement_context, &apply.hash_join)
+            text.push_str(&hash_join_normalized_info(statement_context, &apply.hash_join));
         }
-        PhysicalPlan::MergeJoin(join) => merge_join_normalized_info(eval_ctx, join),
-        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") }; index_join_normalized_info(eval_ctx, join) },
-        PhysicalPlan::IndexReader(reader) => format!(
-            "index:{}",
-            reader
-                .index_plan
-                .as_deref()
-                .map_or("", physical_operator_name)
-        ),
+        PhysicalPlan::MergeJoin(join) => text.push_str(&merge_join_normalized_info(eval_ctx, join)),
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") }; text.push_str(&index_join_normalized_info(eval_ctx, join)); }
+        PhysicalPlan::IndexReader(reader) => {
+            text.push_str("index:");
+            text.push_str(reader.index_plan.as_deref().map_or("", physical_operator_name));
+        }
         PhysicalPlan::TableScan(scan) => {
-            let ranges = scan_ranges(!scan.range_info.is_empty(), !scan.ranges.is_empty());
-            let pushed_down_filter = if scan.store_type == tidb_kv::store_type::StoreType::TiFlash
+            append_access(text);
+            text.push_str(", ");
+            append_scan_ranges(text, !scan.range_info.is_empty(), !scan.ranges.is_empty());
+            if scan.store_type == tidb_kv::store_type::StoreType::TiFlash
                 && !scan.late_materialization_filter_condition.is_empty()
             {
-                format!(
-                    "pushed down filter:{}, ",
-                    tidb_expr::expr_util::sorted_explain_normalized_expression_list(
-                        &scan.late_materialization_filter_condition
-                    )
-                )
-            } else {
-                String::new()
-            };
-            let columnar_indexes = explain_columnar_indexes(eval_ctx, scan, true)
-                .map(|indexes| format!(", {indexes}"))
-                .unwrap_or_default();
-            let mut text = access(plan);
-            text.push_str(", ");
-            text.push_str(&ranges);
-            text.push_str(&pushed_down_filter);
-            push_scan_keep_order(&mut text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
+                text.push_str("pushed down filter:");
+                text.push_str(&tidb_expr::expr_util::sorted_explain_normalized_expression_list(
+                    &scan.late_materialization_filter_condition,
+                ));
+                text.push_str(", ");
+            }
+            push_scan_keep_order(text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
             text.push_str(&runtime_filters_text(eval_ctx, &scan.runtime_filter_list, false));
-            text.push_str(&columnar_indexes);
-            text
+            if let Some(indexes) = explain_columnar_indexes(eval_ctx, scan, true) {
+                text.push_str(", ");
+                text.push_str(&indexes);
+            }
         }
         PhysicalPlan::IndexScan(scan) => {
-            let ranges = scan_ranges(!scan.range_info.is_empty(), !scan.ranges.is_empty());
-            let mut text = access(plan);
+            append_access(text);
             text.push_str(", ");
-            text.push_str(&ranges);
-            push_scan_keep_order(&mut text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
-            text
+            append_scan_ranges(text, !scan.range_info.is_empty(), !scan.ranges.is_empty());
+            push_scan_keep_order(text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
         }
         PhysicalPlan::PointGet(point) => {
             let common_handle = catalog
                 .physical_kv_table_by_id(point.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let handle = point.index_id.is_none() && !common_handle && !point.ranges.is_empty();
-            let mut info = if handle {
-                "handle:?".to_owned()
-            } else {
-                String::new()
-            };
-            if point.lock {
-                info.push_str(if handle { ", lock" } else { "lock" });
+            append_access(text);
+            if handle {
+                text.push_str(", handle:?");
             }
-            if info.is_empty() {
-                access(plan)
-            } else {
-                format!("{}, {info}", access(plan))
+            if point.lock {
+                text.push_str(", lock");
             }
         }
         PhysicalPlan::BatchPointGet(batch) => {
             let common_handle = catalog
                 .physical_kv_table_by_id(batch.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
-            let mut info = String::new();
+            append_access(text);
             if batch.index_id.is_none() && !common_handle {
-                info.push_str("handle:?, ");
+                text.push_str(", handle:?");
             }
-            info.push_str(&format!(
-                "keep order:{}, desc:{}",
-                batch.keep_order, batch.desc
-            ));
+            text.push_str(if batch.keep_order { ", keep order:true" } else { ", keep order:false" });
+            text.push_str(if batch.desc { ", desc:true" } else { ", desc:false" });
             if batch.lock {
-                info.push_str(", lock");
+                text.push_str(", lock");
             }
-            format!("{}, {info}", access(plan))
         }
-        _ => String::new(),
+        _ => {}
     }
 }
 
@@ -3443,17 +3419,19 @@ pub fn normalize_flat_plan(
             if in_probe && matches!(plan, PhysicalPlan::TableScan(_)) && name.starts_with("Table") {
                 name = "TableRowIDScan";
             }
-            let info = physical_normalized_info(
-                self.statement_context,
-                self.statement_context,
-                plan,
-                self.catalog,
-            );
             tidb_plancodec::normalize_plan_node(
                 depth,
-                &name,
+                name,
                 &tidb_plancodec::encode_task_type_for_normalize(is_root, store),
-                &info,
+                |text| {
+                    append_normalized_info(
+                        self.statement_context,
+                        self.statement_context,
+                        plan,
+                        self.catalog,
+                        text,
+                    );
+                },
                 &mut self.output,
             );
             let next = depth + 1;

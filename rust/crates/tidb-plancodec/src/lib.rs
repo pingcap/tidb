@@ -615,19 +615,20 @@ pub fn encode_plan_node(
     output.push('\n');
 }
 
-/// Appends one node to an uncompressed normalized plan stream.
+/// Appends one node to an uncompressed normalized plan stream; `explain_info`
+/// writes the operator's text in place.
 pub fn normalize_plan_node(
     depth: isize,
     plan_type: &str,
     task_type: &str,
-    explain_info: &str,
+    explain_info: impl FnOnce(&mut String),
     output: &mut String,
 ) {
     append_node_ids(output, depth, plan_type);
     output.push('\t');
     output.push_str(task_type);
     output.push('\t');
-    output.push_str(explain_info);
+    explain_info(output);
     output.push('\n');
 }
 
@@ -1149,7 +1150,7 @@ mod tests {
             "",
             &mut output,
         );
-        normalize_plan_node(3, "unknown", "1", "列\t0", &mut output);
+        normalize_plan_node(3, "unknown", "1", |output| output.push_str("列\t0"), &mut output);
         assert_eq!(
             output,
             "plan\n2\t43_7\t1_0\t1203.12\t列\\t0\\n\t\t\t8 Bytes\t\n3\t0\t1\t列\t0\n"

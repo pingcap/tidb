@@ -39,11 +39,12 @@ pub struct ScanAccessObject {
 impl ScanAccessObject {
     /// Go `NormalizedString`.
     pub fn normalized_string(&self) -> String {
-        self.render(true)
+        let mut output = String::new();
+        self.render(true, &mut output);
+        output
     }
 
-    fn render(&self, normalized: bool) -> String {
-        let mut output = String::new();
+    fn render(&self, normalized: bool, output: &mut String) {
         if !self.table.is_empty() {
             output.push_str("table:");
             output.push_str(&self.table);
@@ -67,7 +68,6 @@ impl ScanAccessObject {
             output.push_str(&index.cols.join(", "));
             output.push(')');
         }
-        output
     }
 
     fn to_pb(&self) -> tipb::ScanAccessObject {
@@ -82,7 +82,9 @@ impl ScanAccessObject {
 
 impl fmt::Display for ScanAccessObject {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.render(false))
+        let mut output = String::new();
+        self.render(false, &mut output);
+        formatter.write_str(&output)
     }
 }
 
@@ -200,6 +202,15 @@ impl AccessObject {
             Self::Scan(object) => object.normalized_string(),
             Self::Other(object) => object.normalized_string(),
             Self::DynamicPartitions(object) => object.normalized_string(),
+        }
+    }
+
+    /// Appends [`Self::normalized_string`] to `output`.
+    pub fn append_normalized(&self, output: &mut String) {
+        match self {
+            Self::Scan(object) => object.render(true, output),
+            Self::Other(object) => output.push_str(&object.0),
+            Self::DynamicPartitions(object) => output.push_str(&object.normalized_string()),
         }
     }
 
