@@ -22,6 +22,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -107,6 +108,41 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 }
 
 func TestPacketIOReadLoopDeadline(t *testing.T) {
+	t.Run("idle read between commands", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			observed := &observedTLSReadConn{Conn: server}
+			conn := util.NewBufferedReadConn(observed)
+			defer conn.Close()
+			p := New(conn)
+			p.SetReadTimeout(time.Second)
+			p.StartReadLoop()
+			synctest.Wait()
+			require.True(t, observed.reading.Load(), "startup immediately watches for disconnects")
+
+			for range 2 {
+				p.SetSequence(0)
+				go func() { _, _ = client.Write([]byte{1, 0, 0, 0, mysql.ComPing}) }()
+				cmd, err := p.ReadCommand()
+				require.NoError(t, err)
+				require.Equal(t, mysql.ComPing, cmd.Type)
+				synctest.Wait()
+				// The second read must extend the first idle deadline.
+				time.Sleep(idlePrefetchDelay / 2)
+				synctest.Wait()
+				require.False(t, observed.reading.Load(), "no idle socket read between short commands")
+			}
+
+			time.Sleep(idlePrefetchDelay / 2)
+			synctest.Wait()
+			require.True(t, observed.reading.Load(), "idle prefetch resumes while SQL runs")
+			require.NoError(t, client.Close())
+			synctest.Wait()
+			require.Equal(t, 0, conn.IsAlive())
+		})
+	})
+
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
@@ -150,6 +186,53 @@ func TestPacketIOReadLoopCommandValidation(t *testing.T) {
 }
 
 func TestPacketIOReadLoopClose(t *testing.T) {
+	for _, action := range []string{"close", "abort", "abort buffered"} {
+		t.Run("inline "+action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer client.Close()
+				conn := util.NewBufferedReadConn(server)
+				defer conn.Close()
+				p := New(conn)
+				p.StartReadLoop()
+				packet := []byte{1, 0, 0, 0, mysql.ComPing}
+				if action == "abort buffered" {
+					packet = append(packet, packet...)
+				}
+				go func() { _, _ = client.Write(packet) }()
+				_, err := p.ReadCommand()
+				require.NoError(t, err)
+				if action == "abort buffered" {
+					p.SetSequence(0)
+					conn.AbortReads()
+					_, err = p.ReadCommand()
+					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+					return
+				}
+
+				// Let the prefetcher park on its idle timer before blocking
+				// in another read. A mutex wait is not durable in synctest.
+				synctest.Wait()
+				result := make(chan error, 1)
+				go func() {
+					_, err := p.ReadPacket()
+					result <- err
+				}()
+				synctest.Wait()
+				// A blocked inline read retains ownership beyond the idle delay.
+				time.Sleep(idlePrefetchDelay)
+				if action == "abort" {
+					conn.AbortReads()
+					require.ErrorIs(t, <-result, os.ErrDeadlineExceeded)
+				} else {
+					require.NoError(t, conn.Close())
+					require.Error(t, <-result)
+					require.Equal(t, 0, conn.IsAlive())
+				}
+			})
+		})
+	}
+
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
@@ -171,13 +254,40 @@ func TestPacketIOReadLoopClose(t *testing.T) {
 
 type panicReadConn struct {
 	net.Conn
+	passThrough bool
 }
 
-func (*panicReadConn) Read([]byte) (int, error) {
+func (c *panicReadConn) Read(data []byte) (int, error) {
+	if c.passThrough {
+		return c.Conn.Read(data)
+	}
 	panic("injected reader panic")
 }
 
 func TestPacketIOReadLoopPanic(t *testing.T) {
+	t.Run("inline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			transport := &panicReadConn{Conn: server, passThrough: true}
+			conn := util.NewBufferedReadConn(transport)
+			defer conn.Close()
+			p := New(conn)
+			p.StartReadLoop()
+			go func() { _, _ = client.Write([]byte{1, 0, 0, 0, mysql.ComPing}) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+
+			transport.passThrough = false
+			_, err = p.ReadPacket()
+			require.ErrorIs(t, err, net.ErrClosed)
+			synctest.Wait()
+			require.Equal(t, 0, conn.IsAlive())
+			_, err = p.ReadCommand()
+			require.ErrorIs(t, err, net.ErrClosed)
+		})
+	})
+
 	for _, source := range []string{"transport", "decoder"} {
 		for _, readKind := range []string{"command", "continuation"} {
 			t.Run(source+"/"+readKind, func(t *testing.T) {

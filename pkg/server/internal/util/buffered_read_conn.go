@@ -29,8 +29,9 @@ import (
 const DefaultReaderSize = 16 * 1024
 
 // BufferedReadConn owns a buffered transport and the lifetime of its protocol
-// reader. After StartReadLoop, only the callback may access Read, Peek, Buffered,
-// and Size; deadlines, interruption, liveness, and Close are concurrency-safe.
+// reader. After StartReadLoop, the callback must serialize access to Read,
+// Peek, Buffered, and Size, including any reads delegated to the handler.
+// Deadlines, interruption, liveness, and Close are concurrency-safe.
 type BufferedReadConn struct {
 	net.Conn
 	rb              *bufio.Reader
