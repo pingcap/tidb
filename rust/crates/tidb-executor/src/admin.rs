@@ -569,6 +569,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             })?;
             ctx.show_retrieval().supply(plan_id, rows);
         }
+        ctx.set_reading_rows();
         let (columns, rows) = self.with_catalog_retrieving(&ctx, |catalog| {
             crate::driver::open_show_plan(&mut physical, catalog, &ctx)?.collect()
         })?;
@@ -1277,12 +1278,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::AdminCleanupIndex(cleanup) => {
                 self.admin_cleanup_index_stmt(cleanup.as_ref()).map(Some)
             }
-            // Go `fetchShowCreateProcedure`'s object is not stored here: the
-            // statement answers nothing.
-            tidb_ast::AdminStmt::Show(show)
-                if show.tp == tidb_ast::ShowStmtType::CreateProcedure =>
-            {
-                Ok(None)
+            tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
+                Ok(Some(StmtOutput::Affected(0)))
             }
             // Go `SimpleExec.executeShutdown` + `asyncDelayShutdown`
             // (pkg/executor/simple.go:3584-3611): the statement answers
@@ -1580,7 +1577,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         trace: &tidb_ast::TraceStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
-        crate::trace::check_options(trace)
+        crate::trace::check(trace, self.preprocess_context())?;
+        self.stmt_ctx_shared().set_reading_rows();
+        crate::trace::refuse_trace_plan(trace)
             .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
         let inner_sql = crate::trace::statement_text(&trace.statement);
         let inner = (*trace.statement).clone();

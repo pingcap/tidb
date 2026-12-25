@@ -222,7 +222,10 @@ fn get_binding_plan_info(
         ("where sql_digest = %?", sql_or_digest.to_owned())
     } else {
         let stmt = tidb_parser::parse(sql_or_digest).map_err(|error| {
-            DriverError::Mysql(tidb_terror::MysqlError::unknown(format!("failed to normalize the SQL: {}", error.message)))
+            DriverError::Mysql(tidb_terror::MysqlError::unknown(format!(
+                "failed to normalize the SQL: {}",
+                error.compatibility_message(sql_or_digest)
+            )))
         })?;
         let db = crate::binding::get_default_db(&stmt, current_db);
         let (normalized, _) = crate::binding::normalize_stmt_for_binding(&stmt, &db);

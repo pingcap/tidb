@@ -130,6 +130,7 @@ pub trait ExplainCompile: super::CompilerSession {
             }
             _ => None,
         } {
+            self.stmt_ctx_shared().set_reading_rows();
             let plans = self.explore_plans_for_sql(&sql_or_digest, explain.analyze)?;
             return Ok(Some(explore_output(&plans)));
         }

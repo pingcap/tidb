@@ -1327,7 +1327,13 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         trace: &tidb_ast::TraceStmt,
     ) -> Result<QueryResult<'s>, SqlQueryError> {
-        tidb_executor::trace::check_options(trace).map_err(SqlQueryError::unknown)?;
+        // Go `Compile`'s errors, which `TiDBContext.ExecuteStmt` files.
+        if let Err(error) = tidb_executor::trace::check(trace, &*self.session) {
+            let error = map_error(error);
+            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+            return Err(error);
+        }
+        tidb_executor::trace::refuse_trace_plan(trace).map_err(SqlQueryError::unknown)?;
         // Go writeChunks allocates the TraceExec record set's chunk before
         // Next calls executeChild. The materialized row builder must reserve
         // those columns before any of the child's executors can take them.
@@ -2323,13 +2329,24 @@ impl<'s> ClusterServerSession<'s> {
                 }
             }
         }
+        // Plan-cache validation must see the current schema before the read
+        // policy is declared. Rebuilding only inside the statement lifecycle
+        // would let a stale row-handle plan choose MaxTS and then fall back to
+        // a newly rebuilt, potentially multi-read plan.
+        self.rebuild_catalog_if_stale();
+        let schema_version = self
+            .session
+            .lock_catalog()
+            .map_err(map_error)?
+            .schema_version();
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
         let sql = statement.sql();
         let prepared_ast = statement.prepared_ast();
         let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
         let charset_info = prepared_ast.map(|prepared| prepared.charset_info().clone());
-        self.session.set_executing_prepared(snapshot_ts_evaluator, charset_info);
+        let schema_unchanged = prepared_ast.is_some_and(|prepared| prepared.schema_version() == schema_version);
+        self.session.set_executing_prepared(snapshot_ts_evaluator, charset_info, schema_unchanged);
         let retained = statement.template();
         let (effective_template, binding) = retained.map_or((None, None), |template| {
             let (effective, binding) = self.session.prepared_statement_with_binding(template, |session| {
@@ -2344,16 +2361,6 @@ impl<'s> ClusterServerSession<'s> {
         // when the compile boundary succeeds (counted once, however many
         // attempts the statement takes).
         let compiles = self.session.successful_compiles();
-        // Plan-cache validation must see the current schema before the read
-        // policy is declared. Rebuilding only inside the statement lifecycle
-        // would let a stale row-handle plan choose MaxTS and then fall back to
-        // a newly rebuilt, potentially multi-read plan.
-        self.rebuild_catalog_if_stale();
-        let schema_version = self
-            .session
-            .lock_catalog()
-            .map_err(map_error)?
-            .schema_version();
         // The statement's resource group, resolved once for both its
         // statement count and its context.
         let resource_group = match effective {

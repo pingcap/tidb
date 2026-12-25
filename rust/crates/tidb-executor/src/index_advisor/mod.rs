@@ -72,6 +72,9 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
         statement: &tidb_ast::RecommendIndexStmt,
     ) -> Result<StmtOutput> {
         use tidb_ast::RecommendIndexStmt as Stmt;
+        if matches!(statement, Stmt::Run { .. } | Stmt::ReturnResult { .. } | Stmt::ShowOption) {
+            self.stmt_ctx_shared().set_reading_rows();
+        }
         match statement {
             Stmt::Run { .. } | Stmt::ReturnResult { .. } => {
                 let (sql, options, persist) = match statement {

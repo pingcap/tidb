@@ -2479,6 +2479,18 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_session_handles(&self) -> Arc<tidb_sessionctx::StmtSessionHandles>;
     /// The session facts Go's preprocessor reads through `sctx`.
     fn preprocess_context(&self) -> &dyn tidb_planner::preprocess::PreprocessContext;
+    /// Files the no-op clauses the preprocessor warned of at PREPARE.
+    fn append_noop_warnings(&mut self, preprocessed: &tidb_planner::preprocess::PreprocessorReturn) {
+        for warning in &preprocessed.noop_warnings {
+            let warning = crate::driver::planner_error_to_driver(warning.clone()).to_mysql_error();
+            self.append_sql_warning(tidb_context::SqlWarn::from_error(
+                tidb_context::WarningLevel::Warning,
+                warning.code,
+                warning.message,
+                warning.identity,
+            ));
+        }
+    }
 
     /// Go `domain.GetDomain(ctx).StatsHandle()`.
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;

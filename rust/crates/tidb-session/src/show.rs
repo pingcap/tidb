@@ -517,10 +517,12 @@ impl tidb_executor::admin::AdminExec for Session {
         let mut physical = match self.plan_show(show, &ctx)? {
             tidb_planner::common_plans::Plan::Physical(physical) => physical,
             tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
+                ctx.set_reading_rows();
                 return tidb_executor::builder::show_next_row_id_exec(self, &plan);
             }
             _ => return Err(DriverError::unsupported("a SHOW planned as no SHOW plan")),
         };
+        ctx.set_reading_rows();
         // A selection the optimizer folded to false leaves no `PhysicalShow`
         // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
         if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {

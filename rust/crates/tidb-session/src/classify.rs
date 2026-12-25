@@ -152,8 +152,8 @@ fn admin_plan_has_result_schema(admin: &tidb_ast::AdminStmt) -> bool {
         }
         // `buildShow`, `buildExplain`, `buildExplainFor`, `buildTrace` and
         // `buildSplitRegion` all set a schema.
-        AdminStmt::Show(_)
-        | AdminStmt::Trace(_)
+        AdminStmt::Show(show) => !tidb_executor::show::answers_no_columns(show.tp),
+        AdminStmt::Trace(_)
         | AdminStmt::ExplainFor(_)
         | AdminStmt::Explain(_)
         | AdminStmt::SplitRegion(_) => true,

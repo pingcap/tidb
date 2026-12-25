@@ -463,6 +463,8 @@ pub const DEF_TIDB_STMT_SUMMARY_HISTORY_SIZE: i64 = 24;
 pub const DEF_TIDB_TTL_ENABLE_INDEX_SCAN: bool = true;
 /// Go master `DefTiDBEnableSharedLockUpgrade`.
 pub const DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE: bool = false;
+/// Go master `DefTiDBEnableOnDuplicateExpressionReuse`.
+pub const DEF_TIDB_ENABLE_ON_DUPLICATE_EXPRESSION_REUSE: bool = false;
 /// Go master `DefTiDBEnableTiKVShortCircuitExpression`.
 pub const DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: bool = false;
 /// Go `DefTiDBStorageClassTransitionHistorySize`.

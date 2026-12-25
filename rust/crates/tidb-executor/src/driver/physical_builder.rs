@@ -2144,31 +2144,31 @@ fn filtered_join_child(
     )))
 }
 
-fn join_equality_with_null(
+/// The equality of one join key pair over the joined row, comparing strings
+/// under `collation` when one is given. Go binds each key to a position of
+/// its own child ([`position_in_child`]), so each is looked up there.
+fn join_key_equality(
     left: &Column,
     right: &Column,
-    schema: &Schema,
-    null_safe: bool,
-) -> Result<Expression, DriverError> {
-    join_equality_with_collation(left, right, schema, null_safe, None)
-}
-
-/// [`join_equality_with_null`] comparing strings under `collation`, which the
-/// comparison's result type carries.
-fn join_equality_with_collation(
-    left: &Column,
-    right: &Column,
-    schema: &Schema,
+    left_schema: &Schema,
+    right_schema: &Schema,
     null_safe: bool,
     collation: Option<tidb_charset::Collation>,
 ) -> Result<Expression, DriverError> {
+    let joined = |key: &Column, child: &Schema, start: usize| {
+        let at = position_in_child(key, child)
+            .ok_or_else(|| DriverError::unsupported("a physical join key does not resolve in its child"))?;
+        let mut key = key.clone();
+        key.index = (start + at) as i64;
+        Ok::<_, DriverError>(Expression::Column(key))
+    };
     let mut expression = tidb_expr::new_function(
         &tidb_exprctx::NoColumns,
         if null_safe { "nulleq" } else { "eq" },
         FieldType::new(FieldTypeCode::Tiny),
         vec![
-            Expression::Column(left.clone()),
-            Expression::Column(right.clone()),
+            joined(left, left_schema, 0)?,
+            joined(right, right_schema, left_schema.len())?,
         ],
     )
     .map_err(|error| DriverError::from(crate::ExecError::Eval(error)))?;
@@ -2177,7 +2177,8 @@ fn join_equality_with_collation(
             .collation
             .set_charset_and_collation(collation.charset().name(), collation.name());
     }
-    resolve_expression(expression, schema)
+    super::planner_bridge::materialize_physical_expression(&mut expression);
+    Ok(expression)
 }
 
 fn join_output_offsets(
@@ -3338,10 +3339,11 @@ fn build_index_join(
                 .and_then(|inner| inner.ret_type.as_deref())
                 .filter(|field_type| field_type.eval_type() == tidb_datatype::EvalType::String)
                 .map(FieldType::collation);
-            join_equality_with_collation(
+            join_key_equality(
                 left,
                 right,
-                &condition_schema,
+                &left_schema,
+                &right_schema,
                 join.is_null_eq.get(index).copied().unwrap_or(false),
                 collation,
             )
@@ -3638,11 +3640,13 @@ fn build_join_over_children(
                     );
                 }
             }
-            join_equality_with_null(
+            join_key_equality(
                 left,
                 right,
-                &condition_schema,
+                &left_schema,
+                &right_schema,
                 is_null_eq.get(index).copied().unwrap_or(false),
+                None,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -8556,6 +8560,7 @@ pub(crate) fn execute_for_explain(
         // takes its write chunk (`rs.NewChunk`) before `Next` runs the tree.
         root.open()?;
         ctx.new_result_write_chunk(explain_fields);
+        ctx.set_reading_rows();
         let mut req = root.new_chunk();
         loop {
             super::next_executor(root.as_mut(), &mut req, &ctx.statement_memory())?;

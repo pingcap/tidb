@@ -956,10 +956,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     .map(|(name, field_type)| crate::show::columns::view_column_description(name, field_type, full))
                     .collect::<Vec<_>>());
             }
-            let crate::TableEntry::Kv(table) = entry else {
-                return Err(DriverError::unsupported(
-                    "SHOW COLUMNS needs a storage-backed table",
-                ));
+            let table = match entry {
+                crate::TableEntry::Kv(table) => table,
+                // A sequence has no columns.
+                crate::TableEntry::Sequence(_) => return Ok(Vec::new()),
+                _ => return Err(DriverError::unsupported("SHOW COLUMNS needs a storage-backed table")),
             };
             // `EXTENDED` adds the hidden columns MySQL keeps internally
             // (`tb.Cols()` rather than `tb.VisibleCols()`).

@@ -442,6 +442,13 @@ pub fn show_privileges_rows() -> Vec<Vec<Datum>> {
     rows
 }
 
+/// The SHOW kinds Go parses and plans but gives no result columns: its executor
+/// runs with nothing to answer, so the client reads an OK.
+pub fn answers_no_columns(tp: tidb_ast::ShowStmtType) -> bool {
+    use tidb_ast::ShowStmtType as T;
+    matches!(tp, T::CreateProcedure | T::Profile)
+}
+
 /// The SHOW kinds Go's `buildShow` plans here (the session's `run_planned_show`);
 /// the rest still answer in the session's SHOW arms.
 pub fn is_planned_show(tp: tidb_ast::ShowStmtType) -> bool {

@@ -13,9 +13,30 @@
 
 use super::super::{SysVarDef, TypeFlag};
 
-pub(super) static ENTRIES: [SysVarDef; 4] = [
+pub(super) static ENTRIES: [SysVarDef; 5] = [
     SysVarDef {
         name: "tidb_enable_adaptive_limit_scan",
+        global_config_name: "",
+        scope: 3,
+        value: "OFF",
+        var_type: TypeFlag::Bool,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 0,
+        max_value: 0,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: None,
+        set_session: None,
+        set_global: None,
+        get_session: None,
+        get_global: None,
+        get_state_value: None,
+    },
+    // Go master f1303ccc41: reuse of expressions across ON DUPLICATE KEY
+    // UPDATE assignments.
+    SysVarDef {
+        name: "tidb_enable_on_duplicate_expression_reuse",
         global_config_name: "",
         scope: 3,
         value: "OFF",

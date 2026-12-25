@@ -973,9 +973,7 @@ pub fn check_table_info_valid_extra(
     check_too_many_indexes(tb_info.indices.len()).map_err(default_admission_error)?;
     for column in &columns {
         let column = column.read();
-        crate::column_field_type::check_column_attributes(&column.field_type).map_err(|error| {
-            DdlAdmissionError::from_mysql_error(error.refusal(column.name.original()))
-        })?;
+        check_column_attributes(column.name.original(), &column.field_type)?;
     }
     check_global_indexes(append_warning, tb_info)?;
     check_columnar_index_if_need_tiflash_replica(tiflash_stores, db_name, tb_info)?;
@@ -2339,6 +2337,14 @@ pub fn build_added_column(
     enable_check_constraint: bool,
     generated_preceding: &[ColumnInfo],
 ) -> Refusal<ColumnInfo> {
+    // Go `checkAndCreateNewColumn`, before `CreateNewColumn`.
+    match built_type {
+        Some(built) => check_column_attributes(&column.name, built)?,
+        None => check_column_attributes(
+            &column.name,
+            &build_field_type(&column.name, &column.ty, table_charset, table_collate)?,
+        )?,
+    }
     // Go `CreateNewColumn`: a default that calls one of these would give the
     // existing rows a value no replica can reproduce, so it is refused before
     // the column is built.
@@ -2436,6 +2442,7 @@ pub fn new_modified_column(
     context: &tidb_metabuild::Context,
 ) -> Refusal<ColumnInfo> {
     let field_type = build_column_field_type(column, table_charset, table_collate, context)?;
+    check_column_attributes(&column.name, &field_type)?;
     Ok(ColumnInfo {
         id: 0,
         name: CiString::from(column.name.as_str()),
@@ -3002,7 +3009,7 @@ fn built_column_field_type(
 /// `OverwriteCollationWithBinaryFlag` over the table's pair, the type with its
 /// flen and decimal (`setCharsetCollationFlenDecimal`, which also turns a
 /// too-long VARCHAR into a TEXT outside strict mode), the deprecated display
-/// width warning, and `checkColumnAttributes`.
+/// width warning.
 fn build_column_field_type(
     column: &ColumnDef,
     table_charset: &str,
@@ -3059,12 +3066,15 @@ fn build_column_field_type(
             ));
         }
     }
-    // Go `checkColumnAttributes` -- each refusal carries go's own errno and
-    // text (1426/1427/3505); flattening them to a generic 1105 turned them
-    // into a Rust Debug leak on the wire.
-    crate::column_field_type::check_column_attributes(&field_type)
-        .map_err(|error| DdlAdmissionError::from_mysql_error(error.refusal(name)))?;
     Ok(field_type)
+}
+
+/// Go `checkColumnAttributes`, which ADD COLUMN and MODIFY COLUMN run on the
+/// declared type and CREATE TABLE on the whole table
+/// ([`check_table_info_valid_extra`]).
+fn check_column_attributes(name: &str, field_type: &FieldType) -> Refusal<()> {
+    crate::column_field_type::check_column_attributes(field_type)
+        .map_err(|error| DdlAdmissionError::from_mysql_error(error.refusal(name)))
 }
 
 /// Go `buildColumnAndConstraint` + `columnDefToCol` for one column.

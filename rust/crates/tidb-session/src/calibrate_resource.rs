@@ -45,6 +45,7 @@ impl Session {
         &mut self,
         stmt: &tidb_ast::CalibrateResourceStmt,
     ) -> Result<StmtOutput, DriverError> {
+        self.stmt_ctx_shared.set_reading_rows();
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_SUPPORT_DISABLED,

@@ -117,7 +117,7 @@ fn generate_plans_in(
 ///
 /// The bind SQL does not parse, or does not plan.
 pub fn prepare_hints(sctx: &mut dyn PlanExploreSession, binding: &mut Binding) -> Result<(), DriverError> {
-    let stmt = tidb_parser::parse(&binding.bind_sql).map_err(|error| plain_error(error.message))?;
+    let stmt = tidb_parser::parse(&binding.bind_sql).map_err(|error| plain_error(error.compatibility_message(&binding.bind_sql)))?;
     let table_names = crate::binding::collect_table_names(&stmt);
     let is_cross_db = table_names.iter().any(|(schema, _)| schema == "*");
     // A cross-database binding uses '*' as its database.
@@ -131,7 +131,10 @@ pub fn prepare_hints(sctx: &mut dyn PlanExploreSession, binding: &mut Binding) -
     // A totally invalid hint escalates its warning to an error.
     if hints_set.restore().is_empty() {
         if let Some(warn) = warns.into_iter().next() {
-            return Err(plain_error(warn));
+            return Err(match warn.terror {
+                Some(terror) => DriverError::from(terror.gen_with_stack(warn.body())),
+                None => plain_error(warn.message),
+            });
         }
     }
     binding.hints = hints_set;

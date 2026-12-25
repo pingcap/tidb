@@ -295,6 +295,10 @@ pub trait ImportIntoExec: ImportIntoSession {
         let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_IMPORT_INTO);
         self.build_import_into_checks(plan)?;
         let from_select = plan.select_plan.is_some();
+        // Go `Next`; an import from a SELECT answers no rows.
+        if !from_select {
+            self.import_statement_context().set_reading_rows();
+        }
         let enable_dist_task = self.enable_dist_task();
         let import_plan = self.new_import_plan(&ctx, plan, stmt)?;
         let table_info = import_plan.table_info.clone().ok_or_else(|| other("import preparation requires target table metadata"))?;

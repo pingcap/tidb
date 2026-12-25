@@ -4142,3 +4142,247 @@ select @@tidb_current_ts > 0
 => RS 0
 select * from t order by a
 => RS 1|1;2|2
+## joins_over_an_eliminated_aggregation
+create table q1(a int primary key, b int, c int)
+create table q2(a int, b int, c int, key(b))
+insert into q1 values(1,1,3),(2,2,4),(3,null,5)
+insert into q2 values(1,1,1),(2,2,2),(5,5,5)
+select x1.b,x3.b from (select a,max(b) b,count(*) d from q1 group by a) x1 join q2 x3 on x3.b=x1.b where x1.d=1 order by 1
+=> RS 1|1;2|2
+select /*+ merge_join(x1,x3) */ x1.b,x3.b from (select a,max(b) b,count(*) d from q1 group by a) x1 join q2 x3 on x3.b=x1.b where x1.d=1 order by 1
+=> RS 1|1;2|2
+select /*+ inl_join(x3) */ x1.b,x3.b from (select a,max(b) b,count(*) d from q1 group by a) x1 join q2 x3 on x3.b=x1.b where x1.d=1 order by 1
+=> RS 1|1;2|2
+select /*+ inl_hash_join(x3) */ x1.b,x3.b from (select a,max(b) b,count(*) d from q1 group by a) x1 join q2 x3 on x3.b=x1.b where x1.d=1 order by 1
+=> RS 1|1;2|2
+select /*+ inl_merge_join(x3) */ x1.b,x3.b from (select a,max(b) b,count(*) d from q1 group by a) x1 join q2 x3 on x3.b=x1.b where x1.d=1 order by 1
+=> RS 1|1;2|2
+select x1.b,x3.b from (select a,max(b) b,count(*) d from q1 group by a) x1 left join q2 x3 on x3.b=x1.b and x1.b>1 where x1.d=1 order by 1
+=> RS 1|NULL;2|2;NULL|NULL
+select x1.b,x3.b from (select a,max(b) b,count(*) d from q1 group by a) x1 right join q2 x3 on x3.b=x1.b and x3.c>x1.b and x1.d=1 order by 1
+=> RS NULL|1;NULL|2;NULL|5
+select x1.b,x1.b in (select b from q2) from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 order by 1
+=> RS 1|1;2|1;NULL|NULL
+select x1.b,x1.b not in (select b from q2) from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 order by 1
+=> RS 1|0;2|0;NULL|NULL
+select x1.b,x1.b in (select b from q2 where q2.c<x1.b+1) from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 order by 1
+=> RS 1|1;2|1;NULL|0
+select x1.b from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 and x1.b in (select b from q2) order by 1
+=> RS 1;2
+select x1.b from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 and x1.b not in (select b from q2 where b is not null) order by 1
+=> RS 
+select x1.b,(select max(c) from q2 where q2.b=x1.b) from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 order by 1
+=> RS 1|1;2|2;NULL|NULL
+select sum(x1.b),x1.b from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 group by x1.b order by 1
+=> RS 1|1;2|2;NULL|NULL
+select x1.b from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 order by x1.b
+=> RS 1;2;NULL
+select x1.b,row_number() over (order by x1.b) from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1
+=> RS 1|2;2|3;NULL|1
+select x1.b from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 union all select b from q2 order by 1
+=> RS 1;1;2;2;5;NULL
+select x1.b from (select a,max(b) b,count(*) d from q1 group by a) x1 where x1.d=1 and x1.b>1 order by 1
+=> RS 2
+## the_hidden_side_of_a_using_join
+create table t1(a int,b int)
+create table t2(a int,b int)
+create table t3(a int,b int,d int)
+insert into t1 values(1,1),(2,2),(3,null)
+insert into t2 values(1,1),(2,3)
+insert into t3 values(1,1,1),(2,2,2),(3,1,5)
+select a from t1 join t2 using(a) order by b
+=> ERR 1052 Column 'b' in field list is ambiguous
+select a from t1 join t2 using(a) where exists(select 1 from t3 where t3.a=t2.a) order by a
+=> RS 1;2
+select a from t1 left join t2 using(a) group by a having max(t2.a)>0 order by a
+=> RS 1;2;3
+select a from t1 left join t2 using(a) group by a order by max(t2.a)
+=> RS 1;2;3
+select a,row_number() over (order by t2.a) from t1 left join t2 using(a) order by a
+=> RS 1|1;2|2;3|3
+select t2.a+0,sum(t2.a) from t1 left join t2 using(a) group by t2.a+0 order by 1
+=> RS 1|1;2|2;NULL|NULL
+select count(t2.a) from t1 left join t2 using(a)
+=> RS 2
+select a,t2.a,(select max(d) from t3 where t3.a=t1.a) from t1 left join t2 using(a) order by a
+=> RS 1|1|1;2|2|2;3|NULL|5
+select a,t2.a from t1 natural left join t2 order by a
+=> RS 1|1;2|NULL;3|NULL
+select max(a) m from t1 order by max(m)
+=> ERR 1111 Invalid use of group function
+with c(a,a) as (select 1,2) select * from c
+=> ERR 1060 Duplicate column name 'a'
+with c as (select 1 a), c as (select 2) select * from c
+=> ERR 1066 Not unique table/alias: '%-.192s'
+select * from {oj t1 left join t2 on t1.a=t2.a} order by t1.a
+=> RS 1|1|1|1;2|2|2|3;3|NULL|NULL|NULL
+select * from (table t1) x order by a
+=> RS 1|1;2|2;3|NULL
+## window_frames_and_parameters
+create table t(a int primary key, b int, d datetime)
+insert into t values(1,1,'2020-01-01'),(2,2,'2020-01-02'),(3,3,null)
+create table s(a int, x int)
+insert into s values(1,10),(2,20)
+select a, * from t
+=> ERR 8122 Wildcard fields without any table name appears in wrong place
+select b, row_number() over (order by (select max(x) from s where s.a=t.a), b) r from t
+=> RS 1|2;2|3;3|1
+select b, sum(b) over (order by b) + (select max(x) from s where s.a=t.a) q from t
+=> RS 1|11;2|23;3|NULL
+select sum(a) over w from t window w as (order by a), w as (order by b)
+=> ERR 3591 Window 'w' is defined twice.
+select sum(a) over (order by d rows interval 1 day preceding) from t
+=> ERR 3596 Window '<unnamed window>': INTERVAL can only be used with RANGE frames.
+prepare s1 from 'select sum(a) over (order by a rows between ? preceding and current row) from t'
+set @a='1'
+execute s1 using @a
+=> RS 1;3;5
+set @a=1.5
+execute s1 using @a
+=> RS 1;3;6
+prepare s2 from 'select count(*) from (select a from t limit ?) x'
+set @a=-1
+execute s2 using @a
+=> ERR 1210 Incorrect arguments to LIMIT
+prepare s3 from 'update t set b=9 order by a limit ?'
+execute s3 using @a
+=> ERR 1210 Incorrect arguments to LIMIT
+select max(b) from t group by a order by b
+=> RS 1;2;3
+## joined_updates_without_a_sql_mode
+create table a(id int primary key,x int,y varchar(10))
+create table b(id int primary key,x int,y varchar(10))
+insert into a values(1,1,'a')
+insert into b values(1,1,'a')
+set sql_mode=''
+update a join (select id,x,y from b group by x) q on a.id=q.id set a.x=q.x+10
+select * from a
+=> RS 1|11|a
+set sql_mode=default
+set tidb_enable_full_outer_join=on
+update a full outer join b on a.id=b.id set a.x=9 where b.id=1
+select * from a
+=> RS 1|9|a
+select a.id,b.id from a full outer join b on a.id=b.id
+=> RS 1|1
+set tidb_isolation_read_engines='tiflash'
+insert into a select id+1,x,y from a
+=> ERR 1815 Internal : No access path for table 'a' is found with 'tidb_isolation_read_engines' = 'tiflash', valid values can be 'tikv'. Please check tiflash replica or check if the query is not readonly and sql mode is strict.
+update a set x=1
+=> ERR 1815 Internal : No access path for table 'a' is found with 'tidb_isolation_read_engines' = 'tiflash', valid values can be 'tikv'. Please check tiflash replica or check if the query is not readonly and sql mode is strict.
+delete from a
+=> ERR 1815 Internal : No access path for table 'a' is found with 'tidb_isolation_read_engines' = 'tiflash', valid values can be 'tikv'. Please check tiflash replica or check if the query is not readonly and sql mode is strict.
+set tidb_isolation_read_engines=default
+select * from a
+=> RS 1|9|a
+insert into a(id,x) select id,x from b on duplicate key update y=concat(b.y,y)
+=> ERR 1052 Column 'y' in field list is ambiguous
+select * from a
+=> RS 1|9|a
+## a_prepared_no_op_clause_is_judged_once
+create table t(a int primary key,b varchar(10))
+insert into t values(1,'x')
+set tidb_enable_noop_functions=WARN
+prepare p from 'select a from t where a=? for share'
+show warnings
+=> RS Warning|1235|function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+prepare q from 'select a,count(*) from t where a=? group by a desc'
+show warnings
+=> RS Warning|1235|function GROUP BY expr ASC|DESC has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+set @a=1
+execute p using @a
+=> RS 1
+show warnings
+=> RS 
+execute q using @a
+=> RS 1|1
+show warnings
+=> RS 
+set tidb_enable_noop_functions=OFF
+execute p using @a
+=> RS 1
+execute q using @a
+=> RS 1|1
+prepare p2 from 'select a from t where a=? for share'
+=> ERR 1235 function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+prepare p3 from 'select a from t where a=? for share skip locked'
+execute p3 using @a
+=> RS 1
+select a from t for share skip locked
+=> RS 1
+select a from t for share nowait
+=> ERR 1235 function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+select a from t lock in share mode
+=> ERR 1235 function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+create table t9(a int)
+execute p using @a
+=> ERR 8113 Schema change caused error: [expression:1235]function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+execute q using @a
+=> ERR 8113 Schema change caused error: [expression:1235]function GROUP BY expr ASC|DESC has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+set tidb_enable_noop_functions=WARN
+execute p using @a
+=> RS 1
+show warnings
+=> RS Warning|1235|function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+## a_reused_plan_reads_a_decimal_at_its_own_scale
+create table r(id int primary key,s varchar(20))
+insert into r values(1,'x')
+prepare w from 'insert into r(id,s) select id+?,? from r where id=1'
+set @z=1,@d=1.25
+execute w using @z,@d
+set @z=10,@d=1.5
+execute w using @z,@d
+set @z=11,@d=1.625
+execute w using @z,@d
+select * from r order by id
+=> RS 11|1.5;12|1.625;1|x;2|1.25
+prepare v from 'select concat(?,\'\'),?,?+1 from r where id=1'
+set @d=1.25
+execute v using @d,@d,@d
+=> RS 1.25|1.25|2.25
+set @d=1.5
+execute v using @d,@d,@d
+=> RS 1.5|1.5|2.5
+set @d=2
+execute v using @d,@d,@d
+=> RS 2|2|3
+## statements_without_a_result
+create sequence sq
+desc sq
+=> RS 
+desc sq a
+=> RS 
+show columns from sq
+=> RS 
+show full columns from sq
+=> RS 
+call mysql.nosuch(1)
+=> ERR 1305 FUNCTION mysql.nosuch does not exist
+call nosuchdb.NoSuch(1)
+=> ERR 1305 FUNCTION nosuchdb.nosuch does not exist
+call nosuch(1)
+=> ERR 8108 Unsupported type *ast.CallStmt
+## create_table_checks_the_name_before_the_types
+create table t2(a datetime(6))
+create table t2(a datetime(7))
+=> ERR 1050 Table 'test.t2' already exists
+create table t2(a float(3,5))
+=> ERR 1427 For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a').
+create table t2(a varchar(70000))
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+create table if not exists t2(a datetime(7))
+create table t3(a datetime(7))
+=> ERR 1426 Too-big precision 7 specified for 'a'. Maximum is 6.
+create table t3(a time(7) default nosuch(1))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `nosuch`.
+alter table t2 add column b datetime(7)
+=> ERR 1426 Too-big precision 7 specified for 'b'. Maximum is 6.
+alter table t2 add column b float(3,5) default rand()
+=> ERR 1427 For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'b').
+alter table t2 add column a datetime(7)
+=> ERR 1060 Duplicate column name 'a'
+alter table t2 add column if not exists a datetime(7)
+alter table t2 modify column a datetime(7)
+=> ERR 1426 Too-big precision 7 specified for 'a'. Maximum is 6.
+alter table t2 change column a c float(3,5)
+=> ERR 1427 For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'c').

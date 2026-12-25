@@ -40,6 +40,8 @@ impl Session {
 
     /// Go `AddExecutor.Next`: the watch's ID in `WATCH_ID`.
     pub(crate) fn add_query_watch(&mut self, stmt: &tidb_ast::AddQueryWatchStmt) -> Result<StmtOutput, DriverError> {
+        // Go `buildQueryWatch`'s `AddExecutor.Next`.
+        self.stmt_ctx_shared.set_reading_rows();
         let manager = self.runaway_manager()?;
         let mut record = self.from_query_watch_option_list(&stmt.options)?;
         validate_watch_record(&mut record, manager.resource_group_ctl.as_ref())?;

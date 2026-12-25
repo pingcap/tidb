@@ -122,7 +122,12 @@ pub(super) fn materialize_physical_expression(expression: &mut Expression) {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
         }
         Expression::Constant(constant) => {
-            constant.param_marker = None;
+            // Go's `GetType` infers a parameter's type from this execution's
+            // value. Only a decimal's scale shows in the result, so the other
+            // types keep the one the plan was built with.
+            if constant.param_marker.take().is_some() && matches!(constant.value, tidb_datatype::Datum::Decimal(_)) {
+                constant.ret_type = Some(tidb_datatype::infer_param_type_from_datum(&constant.value).into());
+            }
             // A deferred constant no rebuild has evaluated (a fresh plan's,
             // such as a masking policy's `CURRENT_USER()`, which Go builds as
             // `Constant{Value: nil, DeferredExpr: fn}`) keeps its expression:

@@ -459,6 +459,7 @@ pub trait PrepareExec: super::CompilerSession {
         let preprocessed =
             tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
                 .map_err(crate::driver::planner_error_to_driver)?;
+        self.append_noop_warnings(&preprocessed);
         self.deny_missing_tables_without_privileges(&statement)?;
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;

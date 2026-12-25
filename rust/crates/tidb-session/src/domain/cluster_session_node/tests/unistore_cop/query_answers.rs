@@ -19,6 +19,10 @@
 use super::sql_kit::*;
 
 go_answers! { "query_answers_go.txt":
+    joins_over_an_eliminated_aggregation,
+    the_hidden_side_of_a_using_join,
+    window_frames_and_parameters,
+    joined_updates_without_a_sql_mode,
     a_computed_column_is_coercible,
     a_computed_column_keeps_its_repertoire,
     a_null_subquery_column,
@@ -141,4 +145,8 @@ go_answers! { "query_answers_go.txt":
     binary_values_in_duplicate_entry_errors,
     columns_named_in_generated_expression_errors,
     failed_prepared_writes_under_lazy_uniqueness_checks,
+    a_prepared_no_op_clause_is_judged_once,
+    a_reused_plan_reads_a_decimal_at_its_own_scale,
+    statements_without_a_result,
+    create_table_checks_the_name_before_the_types,
 }

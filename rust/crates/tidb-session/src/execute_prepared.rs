@@ -33,14 +33,13 @@ impl Session {
         // Go `planCachePreprocess` step 4: under a new schema version the
         // statement is preprocessed again, and if that fails "the real reason
         // for the error is schema changed" -- `ErrSchemaChanged` over the inner
-        // error's `Error()` text, class prefix included. The table-resolution
-        // failure is the preprocess failure this tier can see.
+        // error's `Error()` text, class prefix included.
         let current = self.with_catalog_mut(|catalog| Ok(catalog.schema_version()))?;
         let stale = self
             .prepared_statements
             .get(name)
             .is_some_and(|prepared| prepared.schema_version != current);
-        let result = self.execute_prepared_statement_inner(name, using);
+        let result = self.execute_prepared_statement_inner(name, using, !stale);
         if !stale {
             return result;
         }
@@ -51,20 +50,7 @@ impl Session {
                 }
                 Ok(pending)
             }
-            Err(error) => {
-                let inner = error.clone().to_mysql_error();
-                let table_gone = inner.identity
-                    == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity());
-                if table_gone {
-                    Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_SCHEMA_CHANGED.gen_with_stack(
-                            format!("Schema change caused error: {}", inner.error_string()),
-                        ),
-                    )))
-                } else {
-                    Err(error)
-                }
-            }
+            Err(error) => Err(tidb_executor::compiler::prepared_ast::schema_changed_error(error)),
         }
     }
 
@@ -72,6 +58,7 @@ impl Session {
         &mut self,
         name: &str,
         using: &[Expr],
+        schema_unchanged: bool,
     ) -> Result<PendingExecution, DriverError> {
         let prepared = self
             .prepared_statements
@@ -80,7 +67,7 @@ impl Session {
             .ok_or(DriverError::from(
                 tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[]),
             ))?;
-        self.set_executing_prepared(prepared.snapshot_ts_evaluator, Some(prepared.charset_info.clone()));
+        self.set_executing_prepared(prepared.snapshot_ts_evaluator, Some(prepared.charset_info.clone()), schema_unchanged);
         // Go `planCachePreprocess` step 1, before any value is evaluated.
         if using.len() != prepared.param_count {
             return Err(DriverError::from(

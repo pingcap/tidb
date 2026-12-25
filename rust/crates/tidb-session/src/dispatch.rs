@@ -3666,12 +3666,15 @@ impl Session {
 
     /// Takes what the statement an EXECUTE runs kept from its PREPARE: the
     /// evaluator of its read ts (Go `GetPreparedStmt` in
-    /// `resolveExecuteStmt`) and the charset of its literals.
+    /// `resolveExecuteStmt`), the charset of its literals, and whether its
+    /// preprocessing still stands (`schema_unchanged`).
     pub(crate) fn set_executing_prepared(
         &mut self,
         evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
         charset_info: Option<tidb_variable::vars::CharsetInfo>,
+        schema_unchanged: bool,
     ) {
+        self.executing_preprocessed = schema_unchanged;
         self.executing_snapshot_ts_evaluator = evaluator;
         self.vars.set_prepared_charset_info(charset_info);
     }

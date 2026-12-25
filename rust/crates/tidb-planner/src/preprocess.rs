@@ -111,6 +111,12 @@ pub trait PreprocessContext {
     /// Go `preprocessor`'s `inPrepare` flag: a PREPARE (or a binary-protocol
     /// execution) is being preprocessed.
     fn in_prepare(&self) -> bool;
+    /// Whether the statement being executed was preprocessed at PREPARE under
+    /// this schema version. Go's `planCachePreprocess` then runs no
+    /// `Preprocess`, only `revalidateSQLCalcFoundRows`.
+    fn preprocessed_at_prepare(&self) -> bool {
+        false
+    }
     /// Go `preprocessor.tableByName` for a DDL target: 1046 without a
     /// schema; a missing table is 1146, unless the account holds no
     /// privilege at all on it, which answers 1142 naming `verb`.
@@ -294,6 +300,23 @@ pub fn preprocess_in_prepare(
         prepared_tables_by_name(stmt, ctx)?;
     }
     Ok(result)
+}
+
+/// Go `Preprocess` of the statement a TRACE wraps, which runs (and is
+/// preprocessed again) only later: the walk, and `tableByName` of each table.
+///
+/// # Errors
+///
+/// The walk's error, or the first table that does not resolve.
+pub fn preprocess_traced(stmt: &Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
+    let result = preprocess_with(&mut stmt.clone(), ctx, false)?;
+    if !ctx.in_prepare() {
+        result.check_param_marker()?;
+    }
+    if !result.has_as_of {
+        prepared_tables_by_name(stmt, ctx)?;
+    }
+    Ok(())
 }
 
 /// Go `handleTableName`'s `tableByName` over a statement being prepared: each
@@ -512,7 +535,7 @@ impl Preprocessor<'_> {
     fn check_select_noop_funcs(&mut self, select: &tidb_ast::SelectStmt) {
         use tidb_variable::set_hooks::NoopFuncsMode;
         let mode = self.ctx.noop_funcs_mode();
-        if mode == NoopFuncsMode::On {
+        if mode == NoopFuncsMode::On || self.ctx.preprocessed_at_prepare() {
             return;
         }
         let mut clauses = Vec::new();
@@ -667,6 +690,13 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
             // statements are not walked, so they may hold parameter markers.
             return true;
         }
+        if let Some(call) = node.downcast_ref::<tidb_ast::CallStmt>() {
+            // Go walks the procedure as an `*ast.FuncCallExpr`.
+            if let [schema, name] = &call.name[..] {
+                self.err = Some(function_not_exists(schema.as_str(), name.as_str()));
+                return true;
+            }
+        }
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
             match self.found_rows.check_select(self.ctx.noop_funcs_mode(), select) {
@@ -743,15 +773,7 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
                 tidb_ast::Expr::Cast(cast) => self.err = check_spatial_cast(cast),
                 // Go `*ast.FuncCallExpr`: stored procedures are not supported.
                 tidb_ast::Expr::GenericFuncCall { schema, name, .. } => {
-                    self.err = Some(PlanError::from(
-                        tidb_expr::expression_errors::ERR_FUNCTION_NOT_EXISTS.gen_with_stack(
-                            format!(
-                                "FUNCTION {}.{} does not exist",
-                                tidb_mysql::to_lowercase(schema),
-                                tidb_mysql::to_lowercase(name)
-                            ),
-                        ),
-                    ));
+                    self.err = Some(function_not_exists(schema, name));
                 }
                 _ => {}
             }
@@ -2707,13 +2729,23 @@ fn check_contain_dot_column(create: &CreateTableStmt) -> Result<(), MysqlError> 
 // Go's error constructors this file raises, rendered as the driver rendered
 // them (`tidb-dbterror`'s `to_mysql_error` arms, verbatim).
 
-/// Whether a locking clause is the shared kind, which is the gated one --
-/// `FOR UPDATE` is a real lock in TiDB and is never gated.
+/// Go `ErrFunctionNotExists` for a schema-qualified function.
+fn function_not_exists(schema: &str, name: &str) -> PlanError {
+    PlanError::from(tidb_expr::expression_errors::ERR_FUNCTION_NOT_EXISTS.gen_with_stack(format!(
+        "FUNCTION {}.{} does not exist",
+        tidb_mysql::to_lowercase(schema),
+        tidb_mysql::to_lowercase(name)
+    )))
+}
+
+/// Whether a locking clause is a gated shared one: Go checks `FOR SHARE` and
+/// `FOR SHARE NOWAIT` only. `FOR UPDATE` is a real lock and never gated.
 fn share_lock(lock: &Option<tidb_ast::SelectLock>) -> bool {
     matches!(
         lock,
         Some(tidb_ast::SelectLock {
             kind: tidb_ast::LockKind::Share,
+            wait: tidb_ast::LockWait::Default | tidb_ast::LockWait::NoWait,
             ..
         })
     )

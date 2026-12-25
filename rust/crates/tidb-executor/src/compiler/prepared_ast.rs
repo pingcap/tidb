@@ -90,6 +90,24 @@ impl PreparedTableNames {
     }
 }
 
+/// Go `planCachePreprocess` under a changed schema: a `Preprocess` error is
+/// `ErrSchemaChanged` over its text. A missing table and a refused no-op
+/// clause are the preprocessor's here; any other error is planning's own.
+pub fn schema_changed_error(error: DriverError) -> DriverError {
+    let inner = error.clone().to_mysql_error();
+    let preprocessor = [
+        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity(),
+        tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL.identity(),
+    ];
+    if !inner.identity.is_some_and(|identity| preprocessor.contains(&identity)) {
+        return error;
+    }
+    DriverError::from(
+        tidb_plannererrors::ERR_SCHEMA_CHANGED
+            .gen_with_stack(format!("Schema change caused error: {}", inner.error_string())),
+    )
+}
+
 impl PreparedAst {
     /// Go `ast.Prepared` of a statement parsed from `sql` under `schema_version`.
     pub fn from_parsed(
@@ -179,21 +197,13 @@ impl PreparedAst {
         }
     }
 
-    /// Go `planCachePreprocess`: table lookup failure after schema change is ErrSchemaChanged.
+    /// What an EXECUTE under `current_version` reports for `error`
+    /// ([`schema_changed_error`] once the schema has moved on).
     pub fn schema_change_error(&self, current_version: u64, error: DriverError) -> DriverError {
-        let inner = error.clone().to_mysql_error();
-        if self
-            .schema_version
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != current_version
-            && inner.identity
-                == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity())
-        {
-            return DriverError::from(tidb_plannererrors::ERR_SCHEMA_CHANGED.gen_with_stack(
-                format!("Schema change caused error: {}", inner.error_string()),
-            ));
+        if self.schema_version() == current_version {
+            return error;
         }
-        error
+        schema_changed_error(error)
     }
 
     /// Go `PlanCacheStmt.SchemaVersion`.
@@ -327,6 +337,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
         let preprocessed =
             tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
                 .map_err(crate::driver::planner_error_to_driver)?;
+        self.append_noop_warnings(&preprocessed);
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;
         let parameter_count = crate::parsed_parameter_count(&statement);

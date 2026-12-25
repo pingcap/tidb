@@ -375,7 +375,7 @@ pub fn parse_hints_set(
     charset: &str,
     collation: &str,
     database: &str,
-) -> Result<(HintsSet, Stmt, Vec<String>), String> {
+) -> Result<(HintsSet, Stmt, Vec<tidb_parser::HintDiagnostic>), String> {
     let (mut statements, warnings) =
         tidb_parser::parse_multi_with_connection_and_warnings(sql, charset, collation)
             .map_err(|error| error.compatibility_message(sql))?;
@@ -430,7 +430,7 @@ pub fn parse_hints_set(
         warnings
             .into_iter()
             .find(|warning| is_hint_parse_warning(&warning.message))
-            .map(|warning| vec![warning.message])
+            .map(|warning| vec![warning])
             .unwrap_or_default(),
     ))
 }

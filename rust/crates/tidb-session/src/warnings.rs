@@ -231,6 +231,7 @@ impl Session {
             previous.statement_memory().finish_statement();
         }
         self.in_execute = false;
+        self.executing_preprocessed = false;
         self.vars.set_prepared_charset_info(None);
         self.context_of_stmt_reset = false;
         self.statement_boundary_open = true;
@@ -509,6 +510,13 @@ impl Session {
                     return;
                 }
             }
+        }
+        // Go `HandleNonTransactionalDML` resets no context for the BATCH
+        // itself, only for the statements it runs.
+        if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
+            self.warnings = previous;
+            self.in_show_warning = false;
+            return;
         }
         self.set_previous_warning_counts(&previous);
         // go `clientConn.handleLoadData`: a LOCAL load without the client

@@ -1885,6 +1885,10 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.in_prepare || self.binary_prepared_execution
     }
 
+    fn preprocessed_at_prepare(&self) -> bool {
+        self.executing_preprocessed
+    }
+
     fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)

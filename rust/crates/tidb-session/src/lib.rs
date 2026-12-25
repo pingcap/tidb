@@ -1140,6 +1140,11 @@ pub struct Session {
     /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
     /// running EXECUTE runs, which its preprocess hands the stale read
     /// processor (`resolveExecuteStmt`).
+    /// The statement an EXECUTE runs was preprocessed at PREPARE under this
+    /// schema version ([`PreprocessContext::preprocessed_at_prepare`]).
+    ///
+    /// [`PreprocessContext::preprocessed_at_prepare`]: tidb_planner::preprocess::PreprocessContext::preprocessed_at_prepare
+    executing_preprocessed: bool,
     executing_snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     /// Go `currentPlan` is nil for the running statement: a binary-protocol
     /// EXECUTE, whose process info keeps the last valid plan.
@@ -1417,6 +1422,7 @@ impl Session {
             last_ruv2_metrics: None,
             binary_prepared_execution: false,
             in_execute: false,
+            executing_preprocessed: false,
             executing_snapshot_ts_evaluator: None,
             current_plan_nil: false,
             pending_explain_analyze: None,
@@ -3621,7 +3627,7 @@ impl Session {
             .as_ref()
             .map(StatementCompletion::from)
             .map_err(Clone::clone);
-        self.finish_statement_state(&completion, false);
+        self.finish_statement_state(&completion, self.stmt_ctx_shared.reading_rows());
         self.chunk_alloc_failed = result.is_err();
         result
     }

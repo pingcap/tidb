@@ -2063,6 +2063,17 @@ mod tests {
         assert!(crate::hint_updatable_vars::is_hint_updatable_verified("tidb_enable_tikv_short_circuit_expression"));
     }
 
+    /// Go master `TestVarsutil`'s f1303ccc41 case.
+    #[test]
+    fn on_duplicate_expression_reuse() {
+        let name = "tidb_enable_on_duplicate_expression_reuse";
+        let sv = get_sys_var(name).unwrap();
+        assert_eq!(sv.scope, SCOPE_GLOBAL | SCOPE_SESSION);
+        assert_eq!(sv.var_type, TypeFlag::Bool);
+        assert_eq!(sv.value, "OFF");
+        assert!(crate::hint_updatable_vars::is_hint_updatable_verified(name));
+    }
+
     /// Go `TestDMLMaxExecutionTime` (b82bed1eca2).
     #[test]
     fn dml_max_execution_time() {

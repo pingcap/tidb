@@ -1377,6 +1377,9 @@ pub struct StmtCtxShared {
     /// Go `StmtCtx.PreserveFoundRows`: result consumption does not replace
     /// the preceding `FOUND_ROWS()` value.
     preserve_found_rows: AtomicBool,
+    /// The statement's executor answers rows and its `Next` has started, so
+    /// Go's `ExecuteStmt` has returned the record set.
+    reading_rows: AtomicBool,
     /// Go `statementRUOwner.rootEOF`: the statement's no-delay executor
     /// completed, or its result set returned the empty chunk ending it. A
     /// successful statement does not imply this (a client can close a
@@ -1486,6 +1489,20 @@ impl StmtCtxShared {
         self.preserve_found_rows.store(value, Ordering::Release);
     }
 
+    /// Whether the statement's record set is being read
+    /// ([`Self::set_reading_rows`]).
+    #[must_use]
+    pub fn reading_rows(&self) -> bool {
+        self.reading_rows.load(Ordering::Acquire)
+    }
+
+    /// Marks the start of `Next` of an executor that answers rows. Go's
+    /// `ExecuteStmt` has returned by then, so `TiDBContext.ExecuteStmt` does
+    /// not file an error from here on with the statement's warnings.
+    pub fn set_reading_rows(&self) {
+        self.reading_rows.store(true, Ordering::Release);
+    }
+
     /// Go `ExecStmt.recordStatementRURootEOF`.
     pub fn record_statement_ru_root_eof(&self) {
         self.statement_ru_root_eof.store(true, Ordering::Release);
@@ -1506,6 +1523,7 @@ impl StmtCtxShared {
             read_from_table_cache,
             short_point_get,
             preserve_found_rows,
+            reading_rows,
             statement_ru_root_eof,
             plan_digest,
             reads_masked_column,
@@ -1525,6 +1543,7 @@ impl StmtCtxShared {
         *read_from_table_cache.get_mut() = false;
         *short_point_get.get_mut() = false;
         *preserve_found_rows.get_mut() = false;
+        *reading_rows.get_mut() = false;
         *statement_ru_root_eof.get_mut() = false;
         plan_digest.take();
     }
@@ -7020,6 +7039,11 @@ impl StmtContext {
     /// Go `StmtCtx.ReadFromTableCache = true`.
     pub fn set_read_from_table_cache(&self) {
         self.0.shared().set_read_from_table_cache(true);
+    }
+
+    /// [`StmtCtxShared::set_reading_rows`] of this statement.
+    pub fn set_reading_rows(&self) {
+        self.0.shared().set_reading_rows();
     }
 
     /// Go `ExecStmt.PointGet` in place of `runStmt`: the statement took the

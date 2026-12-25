@@ -35,6 +35,7 @@ impl Session {
                 _ => Ok(()),
             },
             Stmt::Admin(admin) => match &**admin {
+                AdminStmt::Show(show) if tidb_executor::show::answers_no_columns(show.tp) => Ok(()),
                 AdminStmt::Show(show) => self.plan_show(show, ctx).map(drop),
                 AdminStmt::Do(exprs) => {
                     let projection = crate::dispatch::do_projection_query(exprs)?;
