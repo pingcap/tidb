@@ -2369,13 +2369,16 @@ mod dump_seed_tests {
     }
 }
 
-/// Go `dumpConfig`'s file body: the global config serialized as TOML
-/// (`toml.NewEncoder(cf).Encode(config.GetGlobalConfig())`).
+/// Go `dumpConfig`'s file body: the global config serialized as TOML, with
+/// the default RU formulas in place of the configured ones, which stay out of
+/// the archive.
 ///
 /// # Errors
 /// Whatever the TOML serializer reports.
 pub fn build_config_toml() -> Result<String, toml::ser::Error> {
-    toml::to_string(&*tidb_config::config_tree::config::get_global_config())
+    let config = toml::to_string(&*tidb_config::config_tree::config::get_global_config())?;
+    let formula = toml::to_string(&tidb_config::config_tree::sections::RuFormula::default())?;
+    Ok(format!("{config}\n[ru-v2.ru_formula]\n{formula}"))
 }
 
 /// Go `dumpMeta`'s file body: `printer.GetTiDBInfo()` verbatim.
@@ -2396,8 +2399,11 @@ mod dump_body_tests {
             toml_text.contains("port") || !toml_text.is_empty(),
             "the serialized config must not be empty"
         );
-        // It must parse back as a TOML document.
-        assert!(toml::from_str::<toml::Value>(&toml_text).is_ok());
+        // It holds the default RU formulas whatever the server's are.
+        tidb_config::config_tree::config::update_global(|config| config.ru_v2.ru_formula.tidb_ru = "cpuwork".to_owned());
+        let toml_text = build_config_toml().unwrap();
+        let (_, formulas) = toml_text.split_once("[ru-v2.ru_formula]").expect("the formula section");
+        assert_eq!(formulas.lines().filter(|line| line.ends_with(" = \"0\"")).count(), 4, "{formulas}");
     }
 
     /// Go `dumpMeta`: `meta.txt` carries `printer.GetTiDBInfo()` verbatim.

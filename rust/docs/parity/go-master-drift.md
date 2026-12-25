@@ -74,7 +74,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - e6234880eb (`br/pkg/restore`: invalidate the region cache after a restore's split): unported; it only saves retries.
 - 852e1f1029 (Starter metrics carry a `keyspace_id` label): unported.
 - Go defect kept: `getSnapIter` (`pkg/executor/mem_reader.go`) reads a cached table's rows only when the session has no temporary-table data, so a session with a non-empty local temporary table reads a loaded cached table as empty. Rust answers the same (`temporary_table_snapshot` in `physical_builder.rs`); follow Go when it is fixed there.
-- 51bb5e8ece / d2ee89f32e (statement RU formulas `[ru-v2] ru_formula`, the units of nested expressions): unported.
 
 ## Candidates (unverified)
 

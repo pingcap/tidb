@@ -8037,6 +8037,7 @@ dependencies = [
 name = "tidb-executor"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "base64",
  "chrono",
  "flate2",
@@ -14042,6 +14043,7 @@ dependencies = [
  "tidb-replayer",
  "tidb-resolve",
  "tidb-resourcegroup-runaway",
+ "tidb-resourcegroup-ruv2",
  "tidb-rowcodec",
  "tidb-selection",
  "tidb-sem",

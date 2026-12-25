@@ -784,6 +784,7 @@ impl Config {
                 ))
             }
         }
+        self.ru_v2.ru_formula.compile()?;
         tidb_naming::check_keyspace_name(&self.keyspace_name)
             .map_err(|error| format!("invalid keyspace name: {error}"))?;
         self.ru_v2.stmt_weights.validate().map_err(|error| format!("ru-v2.stmt-weights.{error}"))?;

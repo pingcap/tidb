@@ -117,9 +117,28 @@ pub(crate) struct InHashSet {
     bytes: std::collections::HashSet<Vec<u8>>,
     pub(crate) non_const_args: Vec<usize>,
     pub(crate) has_null: bool,
+    /// Go `leafOnlyAtBuild`: only plain constants and columns on the
+    /// right-hand side after coercion.
+    leaf_only_at_build: bool,
+}
+
+/// Go `isInListLeaf`.
+fn is_in_list_leaf(arg: &Expression) -> bool {
+    match arg {
+        Expression::Column(_) | Expression::CorrelatedColumn(_) => true,
+        Expression::Constant(constant) => constant.deferred_expr.is_none() && constant.param_marker.is_none(),
+        _ => false,
+    }
 }
 
 impl InHashSet {
+    /// Go `baseInSig.hasLeafOnlyInList` over the function's `args`:
+    /// projection elimination can replace columns, so just their positions
+    /// are checked again, leaving literals untouched.
+    pub(crate) fn has_leaf_only_in_list(&self, args: &[Expression]) -> bool {
+        self.leaf_only_at_build && self.non_const_args.iter().all(|&i| is_in_list_leaf(&args[i]))
+    }
+
     /// Go `len(b.hashSet) != 0`.
     pub(crate) fn is_empty(&self) -> bool {
         self.values.is_empty() && self.bytes.is_empty()
@@ -266,7 +285,7 @@ fn build_hash_map_for_const_args(
         return Ok(());
     }
     let collator = tidb_datatype::get_collator(bf.collation.charset_and_collation().1);
-    let mut cache = InHashSet::default();
+    let mut cache = InHashSet { leaf_only_at_build: bf.args[1..].iter().all(is_in_list_leaf), ..InHashSet::default() };
     if matches!(domain, EvalType::String | EvalType::Decimal) {
         cache.bytes.reserve(bf.args.len() - 1);
     } else {
@@ -497,3 +516,27 @@ function_class!(
         bf.tp.set_flen(65_535);
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Go TestStatementRUExprWork: projection elimination may substitute an
+    // expression for a cloned column. Duplicate literals are removed before
+    // the column index is recorded.
+    #[test]
+    fn leaf_only_in_list_rechecks_rewritten_columns() {
+        let text = || FieldType::new(FieldTypeCode::VarString);
+        let column = || Expression::Column(crate::column::Column::new(1, text()));
+        let literal = || Expression::Constant(crate::constant::Constant::new(Datum::new_string_datum("abc"), text()));
+        let args = vec![column(), literal(), literal(), column()];
+        let tp = FieldType::new(FieldTypeCode::LongLong);
+        let in_list = crate::new_function_base(&crate::NoColumns, "in", tp, args).unwrap();
+        let Expression::ScalarFunction(function) = &in_list else { panic!("{in_list:?}") };
+        let mut rewritten = (**function).clone();
+        assert_eq!(rewritten.args.len(), 3);
+        assert!(rewritten.has_leaf_only_in_list());
+        rewritten.args[2] = crate::new_function_base(&crate::NoColumns, "md5", text(), vec![column()]).unwrap();
+        assert!(!rewritten.has_leaf_only_in_list());
+    }
+}

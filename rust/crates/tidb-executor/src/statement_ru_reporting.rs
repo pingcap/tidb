@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 
 use tidb_planner::flat_plan::FlatOrigin;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
-use tidb_resourcegroup_ruv2::{StmtUnits, StmtWeights};
+use tidb_resourcegroup_ruv2::{ExprUnits, StatementUnits, StmtUnits};
 
 use crate::statement_ru_result::{StatementRuCalculator, StatementRuFinalizedSnapshot};
 
@@ -37,15 +37,12 @@ pub(crate) const STATEMENT_RU_ENGINE_COUNT: usize = 3;
 /// Go `statementRUEngineNames`.
 const STATEMENT_RU_ENGINE_NAMES: [&str; STATEMENT_RU_ENGINE_COUNT] = ["tidb", "tikv", "tiflash"];
 
-/// Go `statementRUTiFlashMultiplier`: temporary multiplier for TiFlash RU
-/// experiments.
-pub(crate) const STATEMENT_RU_TIFLASH_MULTIPLIER: f64 = 10.0;
-
 /// Go `statementRUComputeUnits`: operator work, by the engine it runs on.
 /// A TiDB reader additionally owns remote scan evidence, attributed to the
 /// storage engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct StatementRuComputeUnits {
+    pub(crate) expr: ExprUnits,
     pub(crate) cpu_work: f64,
     pub(crate) hash_state_rows: f64,
     pub(crate) operator_num: f64,
@@ -213,51 +210,59 @@ pub(crate) fn statement_ru_operator_for_plan(origin: &FlatOrigin<'_>) -> Stateme
 }
 
 impl StatementRuCalculator {
-    /// Go `statementRUCalculator.engineResult`.
-    pub(crate) fn engine_result(&self, weights: &StmtWeights) -> StatementRuEngineResult {
-        let tidb = &self.compute[StatementRuEngine::TiDb as usize];
-        let tikv = &self.compute[StatementRuEngine::TiKv as usize];
-        let tiflash = &self.compute[StatementRuEngine::TiFlash as usize];
+    /// Go `statementRUCalculator.engineUnits`.
+    pub(crate) fn engine_units(&self) -> StatementUnits {
+        let [tidb, tikv, tiflash] = &self.compute;
         let units = &self.units;
-        StatementRuEngineResult {
-            tidb: weights.cpu_work * tidb.cpu_work
-                + weights.hash_state_row * tidb.hash_state_rows
-                + weights.operator_num * tidb.operator_num
-                + weights.join_output_row * (units.join_output_rows - tiflash.join_output_rows)
-                + weights.frontend_compile_byte * units.frontend_compile_bytes
-                + weights.write_statement * units.write_statement,
-            tikv: weights.cpu_work * tikv.cpu_work
-                + weights.hash_state_row * tikv.hash_state_rows
-                + weights.operator_num * tikv.operator_num
-                + weights.scan_byte * (units.scan_bytes - tiflash.scan_bytes)
-                + weights.net_byte * (units.net_bytes - tiflash.net_bytes)
-                + weights.write_key * units.write_keys
-                + weights.write_byte * units.write_bytes,
-            tiflash: self.tiflash_ru(weights),
+        StatementUnits {
+            tidb: StmtUnits {
+                expr: tidb.expr,
+                cpu_work: tidb.cpu_work,
+                hash_state_rows: tidb.hash_state_rows,
+                operator_num: tidb.operator_num,
+                join_output_rows: units.join_output_rows - tiflash.join_output_rows,
+                frontend_compile_bytes: units.frontend_compile_bytes,
+                write_statement: units.write_statement,
+                ..StmtUnits::default()
+            },
+            tikv: StmtUnits {
+                expr: tikv.expr,
+                cpu_work: tikv.cpu_work,
+                hash_state_rows: tikv.hash_state_rows,
+                operator_num: tikv.operator_num,
+                scan_bytes: units.scan_bytes - tiflash.scan_bytes,
+                net_bytes: units.net_bytes - tiflash.net_bytes,
+                write_keys: units.write_keys,
+                write_bytes: units.write_bytes,
+                ..StmtUnits::default()
+            },
+            tiflash: StmtUnits {
+                expr: tiflash.expr,
+                cpu_work: tiflash.cpu_work,
+                hash_state_rows: tiflash.hash_state_rows,
+                operator_num: tiflash.operator_num,
+                join_output_rows: tiflash.join_output_rows,
+                scan_bytes: tiflash.scan_bytes,
+                net_bytes: tiflash.net_bytes,
+                cross_az_net_bytes: tiflash.cross_az_net_bytes,
+                ..StmtUnits::default()
+            },
         }
-    }
-
-    /// Go `statementRUCalculator.tiFlashRU`.
-    pub(crate) fn tiflash_ru(&self, weights: &StmtWeights) -> f64 {
-        let tiflash = &self.compute[StatementRuEngine::TiFlash as usize];
-        weights.cpu_work * tiflash.cpu_work
-            + weights.hash_state_row * tiflash.hash_state_rows
-            + weights.operator_num * tiflash.operator_num
-            + weights.join_output_row * tiflash.join_output_rows
-            + weights.scan_byte * tiflash.scan_bytes
-            + weights.net_byte * tiflash.net_bytes
-            + weights.cross_az_net_byte * tiflash.cross_az_net_bytes
     }
 }
 
 /// Go `statementRUUnitCount`.
-const STATEMENT_RU_UNIT_COUNT: usize = 11;
+const STATEMENT_RU_UNIT_COUNT: usize = 15;
 
 /// Go `statementRUUnitValues`.
 fn statement_ru_unit_values(units: &StmtUnits) -> [(&'static str, f64); STATEMENT_RU_UNIT_COUNT] {
     use tidb_metrics::ru_v2::*;
     [
         (LBL_RUV2_UNIT_CPU_WORK, units.cpu_work),
+        (LBL_RUV2_UNIT_EXPR_HASH, units.expr.hash),
+        (LBL_RUV2_UNIT_EXPR_REGEXP, units.expr.regexp),
+        (LBL_RUV2_UNIT_EXPR_JSON, units.expr.json),
+        (LBL_RUV2_UNIT_EXPR_LIKE, units.expr.like),
         (LBL_RUV2_UNIT_SCAN_BYTES, units.scan_bytes),
         (LBL_RUV2_UNIT_NET_BYTES, units.net_bytes),
         (LBL_RUV2_UNIT_CROSS_AZ_NET_BYTES, units.cross_az_net_bytes),
@@ -376,3 +381,7 @@ pub(crate) fn publish_statement_ru_failure_safely(reason: StatementRuFailureReas
     };
     tidb_metrics::ru_v2::RUV2_STATEMENTS.with_label_values(&[status, reason.as_str()]).inc();
 }
+
+#[cfg(test)]
+#[path = "statement_ru_reporting_test.rs"]
+pub(crate) mod tests;

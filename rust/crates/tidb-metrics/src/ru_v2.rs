@@ -30,6 +30,14 @@ fn register<C: prometheus::core::Collector + Clone + 'static>(collector: prometh
 
 /// Go `LblRUV2Unit`.
 pub const LBL_RUV2_UNIT: &str = "unit";
+/// Go `LblRUV2UnitExprLike`.
+pub const LBL_RUV2_UNIT_EXPR_LIKE: &str = "expr_like";
+/// Go `LblRUV2UnitExprJSON`.
+pub const LBL_RUV2_UNIT_EXPR_JSON: &str = "expr_json";
+/// Go `LblRUV2UnitExprRegexp`.
+pub const LBL_RUV2_UNIT_EXPR_REGEXP: &str = "expr_regexp";
+/// Go `LblRUV2UnitExprHash`.
+pub const LBL_RUV2_UNIT_EXPR_HASH: &str = "expr_hash";
 /// Go `LblRUV2UnitCPUWork`.
 pub const LBL_RUV2_UNIT_CPU_WORK: &str = "cpu_work";
 /// Go `LblRUV2UnitScanBytes`.

@@ -785,6 +785,17 @@ impl ScalarFunction {
         self.pb_builtin.signature()
     }
 
+    /// Go `ScalarFunction.HasLeafOnlyInList`: the `IN` signature knows that
+    /// every list item is a plain constant or column after coercion. An `IN`
+    /// without a hash set (over JSON or vectors) answers `false`.
+    #[must_use]
+    pub fn has_leaf_only_in_list(&self) -> bool {
+        self.extra
+            .get()
+            .and_then(|extra| extra.in_cache.as_ref())
+            .is_some_and(|cache| cache.has_leaf_only_in_list(&self.args))
+    }
+
     /// Go `FuncName.L == ast.Cast`.
     pub fn is_cast(&self) -> bool {
         self.func_name.lowercase() == "cast"

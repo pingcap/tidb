@@ -23,19 +23,21 @@ use tidb_planner::flat_plan::{FlatOperator, FlatOperatorLabel, FlatOrigin, FlatP
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::shuffle::PartitionSplitterType;
-use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalShuffle, PhysicalWindow};
-use tidb_resourcegroup_ruv2::StmtUnits;
+use tidb_expr::expression::Expression;
+use tidb_planner_core_operator_physicalop::{ColWithCmpFuncManager, PhysicalIndexJoin, PhysicalPlan, PhysicalShuffle};
+use tidb_resourcegroup_ruv2::{StatementUnits, StmtUnits};
 
+use crate::statement_ru_expr::StatementRuExprWork;
 use crate::statement_ru_mpp::{
     collect_statement_ru_mpp_network, collect_statement_ru_mpp_scan_bytes, collect_statement_ru_operator_hash_state_rows,
     statement_ru_operator_runs_at_mpp,
 };
 use crate::statement_ru_reporting::{
     statement_ru_failed, statement_ru_operator_for_plan, statement_ru_terminal_failure, StatementRuEngine,
-    StatementRuOperator, StatementRuOperatorState, STATEMENT_RU_TIFLASH_MULTIPLIER,
+    StatementRuOperator, StatementRuOperatorState,
 };
 use crate::statement_ru_result::{
-    classify_statement_ru_scan_evidence, current_statement_ru_weights, new_statement_ru_calculator,
+    classify_statement_ru_scan_evidence, new_statement_ru_calculator,
     StatementRuCalculationSetup, StatementRuCalculator, StatementRuFinalizedSnapshot, StatementRuScanEvidenceState,
 };
 
@@ -412,12 +414,7 @@ fn calculate_statement_ru_plan_child_first(
         return operator_state(Invalid);
     }
     let operator = &tree[operator_index];
-    let weights = current_statement_ru_weights();
-    let (before_subtree, before_subtree_tiflash_ru) = if operator_rus.is_some() {
-        (calculator.units, calculator.tiflash_ru(&weights))
-    } else {
-        (StmtUnits::default(), 0.0)
-    };
+    let before_subtree = operator_rus.is_some().then(|| calculator.engine_units()).unwrap_or_default();
     let mut children = Vec::with_capacity(operator.children_idx.len());
     let mut child_state = Complete;
     for &child_index in &operator.children_idx {
@@ -474,13 +471,8 @@ fn calculate_statement_ru_plan_child_first(
         return operator_state(Invalid);
     }
 
-    let before_cpu = calculator.units.cpu_work;
-    let before_hash_state = calculator.units.hash_state_rows;
-    let before_join_output = calculator.units.join_output_rows;
-    let before_net = calculator.units.net_bytes;
-    let before_cross_az = calculator.units.cross_az_net_bytes;
     let before_operator = calculator.units;
-    let before_operator_tiflash_ru = if operator_rus.is_some() { calculator.tiflash_ru(&weights) } else { 0.0 };
+    let before_operator_engine_units = operator_rus.is_some().then(|| calculator.engine_units()).unwrap_or_default();
     let child_rows = |ordinal: usize| children.get(ordinal).map_or(0.0, |child: &StatementRuOperatorResult| child.output_rows as f64);
 
     match operator.origin {
@@ -643,11 +635,13 @@ fn calculate_statement_ru_plan_child_first(
             }
         }
         FlatOrigin::Plan(PhysicalPlan::Projection(projection)) => {
-            // One expression slot per actual input row.
+            // Expression counts scale linearly with input rows across repeated
+            // executions.
             if !statement_ru_operator_runs_at_supported_site(operator) || children.len() != 1 {
                 return operator_state(Unsupported);
             }
-            if !add_statement_ru_cpu_work(calculator, child_rows(0) * projection.exprs.len() as f64) {
+            let mut work = StatementRuExprWork { evaluate_deferred: operator.is_root, ..StatementRuExprWork::default() };
+            if !work.add_exprs(&projection.exprs, true) || !add_statement_ru_expr_work(calculator, work, child_rows(0)) {
                 return operator_state(Invalid);
             }
         }
@@ -710,31 +704,37 @@ fn calculate_statement_ru_plan_child_first(
             }
         }
         FlatOrigin::Plan(PhysicalPlan::Selection(selection)) => {
-            // Child rows times the condition count, not the survivors.
+            // Child rows, not the survivors, times the per-row expression work
+            // of all conditions, even when evaluation can short-circuit.
             if !statement_ru_operator_runs_at_supported_site(operator) || children.len() != 1 {
                 return operator_state(Unsupported);
             }
-            if !add_statement_ru_cpu_work(calculator, child_rows(0) * selection.conditions.len() as f64) {
+            let mut work = StatementRuExprWork { evaluate_deferred: operator.is_root, ..StatementRuExprWork::default() };
+            if !work.add_exprs(&selection.conditions, true) || !add_statement_ru_expr_work(calculator, work, child_rows(0)) {
                 return operator_state(Invalid);
             }
         }
         FlatOrigin::Plan(PhysicalPlan::Window(window)) => {
+            // Window functions and their arguments, partition/order keys and
+            // frame-bound calculations per input row. The child Sort owns
+            // sorting work.
             if !operator.is_root && !statement_ru_operator_runs_at_mpp(operator) {
                 return operator_state(Unsupported);
             }
             if children.len() != 1 {
                 return operator_state(Invalid);
             }
-            let expressions = statement_ru_window_expression_count(window) as f64;
-            if !add_statement_ru_cpu_work(calculator, child_rows(0) * expressions) {
+            let mut work = StatementRuExprWork { evaluate_deferred: operator.is_root, ..StatementRuExprWork::default() };
+            if !work.add_window(window) || !add_statement_ru_expr_work(calculator, work, child_rows(0)) {
                 return operator_state(Invalid);
             }
         }
-        FlatOrigin::Plan(PhysicalPlan::Sort(_)) => {
+        FlatOrigin::Plan(PhysicalPlan::Sort(sort)) => {
             // n * log2(max(n, 2)) for n child rows.
             if (!operator.is_root && !statement_ru_operator_runs_at_mpp(operator)) || children.len() != 1 {
                 return operator_state(Unsupported);
             }
+            statement_ru_assert_ordering_materialized(&sort.by_items);
             let rows = children[0].output_rows;
             if !add_statement_ru_cpu_work(calculator, statement_ru_sort_work(rows, rows.max(0).unsigned_abs())) {
                 return operator_state(Invalid);
@@ -761,6 +761,16 @@ fn calculate_statement_ru_plan_child_first(
                 }
                 topn.count
             };
+            if !operator.is_root && operator.store_type == StoreType::TiKv {
+                // Cop TopN can evaluate ordering expressions directly on each
+                // input row.
+                let mut work = StatementRuExprWork::default();
+                if !work.add_order_by(&topn.by_items) || !add_statement_ru_expr_work(calculator, work, child_rows(0)) {
+                    return operator_state(Invalid);
+                }
+            } else {
+                statement_ru_assert_ordering_materialized(&topn.by_items);
+            }
             if !add_statement_ru_cpu_work(calculator, statement_ru_sort_work(children[0].output_rows, retained_rows)) {
                 return operator_state(Invalid);
             }
@@ -836,18 +846,18 @@ fn calculate_statement_ru_plan_child_first(
     };
     let units = calculator.units;
     let compute = &mut calculator.compute[engine as usize];
-    compute.cpu_work += units.cpu_work - before_cpu;
-    compute.hash_state_rows += units.hash_state_rows - before_hash_state;
+    compute.expr = compute.expr.add(units.expr.sub(before_operator.expr));
+    compute.cpu_work += units.cpu_work - before_operator.cpu_work;
+    compute.hash_state_rows += units.hash_state_rows - before_operator.hash_state_rows;
     if count_operators {
         calculator.units.operator_num += 1.0;
         compute.operator_num += 1.0;
     }
-    compute.join_output_rows += units.join_output_rows - before_join_output;
-    compute.net_bytes += units.net_bytes - before_net;
-    compute.cross_az_net_bytes += units.cross_az_net_bytes - before_cross_az;
-    let self_units = calculator.units.sub(before_operator);
+    compute.join_output_rows += units.join_output_rows - before_operator.join_output_rows;
+    compute.net_bytes += units.net_bytes - before_operator.net_bytes;
+    compute.cross_az_net_bytes += units.cross_az_net_bytes - before_operator.cross_az_net_bytes;
     if let Some(report) = &mut calculator.report {
-        let mut report_units = self_units;
+        let mut report_units = calculator.units.sub(before_operator);
         if let FlatOrigin::Plan(PhysicalPlan::TableReader(reader)) = operator.origin {
             if reader.store_type == StoreType::TiFlash {
                 report.add(
@@ -864,97 +874,97 @@ fn calculate_statement_ru_plan_child_first(
         if rus.len() != tree.len() {
             return operator_state(Invalid);
         }
-        let mut self_units = self_units;
-        let mut cum_units = calculator.units.sub(before_subtree);
+        let engine_units = calculator.engine_units();
+        let mut self_units = engine_units.sub(before_operator_engine_units);
+        let mut cum_units = engine_units.sub(before_subtree);
         if operator_index == 0 {
-            self_units = self_units.add(root_owned_units);
-            cum_units = cum_units.add(root_owned_units);
+            let root_units = StatementRuCalculator { units: root_owned_units, ..StatementRuCalculator::default() }.engine_units();
+            self_units = self_units.add(root_units);
+            cum_units = cum_units.add(root_units);
         }
-        let mut self_result = tidb_resourcegroup_ruv2::calculate(self_units, weights).unwrap_or_default();
-        let mut cum_result = tidb_resourcegroup_ruv2::calculate(cum_units, weights).unwrap_or_default();
-        let tiflash_ru = calculator.tiflash_ru(&weights);
-        self_result.total_ru += (tiflash_ru - before_operator_tiflash_ru) * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
-        cum_result.total_ru += (tiflash_ru - before_subtree_tiflash_ru) * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
-        rus[operator_index].self_ru = self_result.total_ru;
-        rus[operator_index].cum_ru = cum_result.total_ru;
+        let formula = crate::statement_ru_calculator::statement_ru_formula_calculator();
+        let total_ru = |units: &StatementUnits| {
+            let total = formula.as_ref()?.calculate(units).ok()?.total;
+            (total >= 0.0 && total.is_finite()).then_some(total)
+        };
+        let (Some(self_ru), Some(cum_ru)) = (total_ru(&self_units), total_ru(&cum_units)) else {
+            return operator_state(Invalid);
+        };
+        rus[operator_index].self_ru = self_ru;
+        rus[operator_index].cum_ru = cum_ru;
     }
     StatementRuOperatorResult { state: Complete, output_rows }
 }
 
 /// Go `statementRUJoinContract`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StatementRuJoinContract {
-    pub(crate) input_expression_count: usize,
-    pub(crate) other_condition_count: usize,
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StatementRuJoinContract<'a> {
+    pub(crate) key_slots: usize,
+    pub(crate) compare_filters: Option<&'a ColWithCmpFuncManager>,
+    pub(crate) left: &'a [Expression],
+    pub(crate) right: &'a [Expression],
+    pub(crate) other: &'a [Expression],
     pub(crate) hash_state: bool,
 }
 
 /// Go `statementRUJoinContractForPlan`: the single support matrix for root
-/// joins and MPP HashJoin. Input expression counts exclude the other
-/// conditions:
+/// joins and MPP HashJoin. Input expressions exclude the other conditions:
 ///
 /// - HashJoin  = EqualConditions + NAEqualConditions + Left/RightConditions
 /// - MergeJoin = CompareFuncs + Left/RightConditions
 /// - IndexJoin = OuterJoinKeys + Left/RightConditions + CompareFilters.OpType
 /// - IndexHashJoin = OuterHashKeys + Left/RightConditions + CompareFilters.OpType
-pub(crate) fn statement_ru_join_contract_for_plan(plan: &PhysicalPlan) -> Option<StatementRuJoinContract> {
-    let compare_filter_count =
-        |filters: &Option<tidb_planner_core_operator_physicalop::ColWithCmpFuncManager>| filters.as_ref().map_or(0, |f| f.ops.len());
+pub(crate) fn statement_ru_join_contract_for_plan(plan: &PhysicalPlan) -> Option<StatementRuJoinContract<'_>> {
     let (contract, join_type) = match plan {
         PhysicalPlan::HashJoin(join) => (
             StatementRuJoinContract {
-                other_condition_count: join.other_conditions.len(),
+                key_slots: join.equal_conditions.len() + join.na_equal_conditions.len(),
+                compare_filters: None,
+                left: &join.left_conditions,
+                right: &join.right_conditions,
+                other: &join.other_conditions,
                 hash_state: true,
-                input_expression_count: join.equal_conditions.len()
-                    + join.na_equal_conditions.len()
-                    + join.left_conditions.len()
-                    + join.right_conditions.len(),
             },
             join.join_type,
         ),
         PhysicalPlan::MergeJoin(join) => (
             StatementRuJoinContract {
-                other_condition_count: join.other_conditions.len(),
+                key_slots: join.compare_funcs.len(),
+                compare_filters: None,
+                left: &join.left_conditions,
+                right: &join.right_conditions,
+                other: &join.other_conditions,
                 hash_state: false,
-                input_expression_count: join.compare_funcs.len() + join.left_conditions.len() + join.right_conditions.len(),
             },
             join.join_type,
         ),
-        PhysicalPlan::IndexJoin(join) => (
-            StatementRuJoinContract {
-                other_condition_count: join.other_conditions.len(),
-                hash_state: false,
-                input_expression_count: join.outer_join_keys.len()
-                    + join.left_conditions.len()
-                    + join.right_conditions.len()
-                    + compare_filter_count(&join.compare_filters),
-            },
-            join.join_type,
-        ),
+        PhysicalPlan::IndexJoin(join) => (index_join_contract(join, join.outer_join_keys.len()), join.join_type),
         PhysicalPlan::IndexHashJoin(hash_join) => {
             let join = &hash_join.physical_index_join;
-            (
-                StatementRuJoinContract {
-                    other_condition_count: join.other_conditions.len(),
-                    hash_state: false,
-                    input_expression_count: join.outer_hash_keys.len()
-                        + join.left_conditions.len()
-                        + join.right_conditions.len()
-                        + compare_filter_count(&join.compare_filters),
-                },
-                join.join_type,
-            )
+            (index_join_contract(join, join.outer_hash_keys.len()), join.join_type)
         }
         _ => return None,
     };
     (join_type != LogicalJoinType::FullOuter).then_some(contract)
 }
 
+fn index_join_contract(join: &PhysicalIndexJoin, key_slots: usize) -> StatementRuJoinContract<'_> {
+    StatementRuJoinContract {
+        key_slots,
+        compare_filters: join.compare_filters.as_ref(),
+        left: &join.left_conditions,
+        right: &join.right_conditions,
+        other: &join.other_conditions,
+        hash_state: false,
+    }
+}
+
 /// Go `collectStatementRUJoinUnits`: one supported root join or MPP
 /// HashJoin.
 ///
 /// - CPUWork = (left + right child rows) * input expression count +
-///   joined rows * other condition count
+///   max(outer rows, range builds) * range argument work + joined rows *
+///   other condition count
 /// - JoinOutputRows = candidate pairs processed before other conditions
 /// - HashStateRows = constructed HashJoin lookup-state rows
 ///
@@ -997,8 +1007,39 @@ fn collect_statement_ru_join_units(
         }
     }
     let input_rows = children[0].output_rows as f64 + children[1].output_rows as f64;
-    let cpu_work = input_rows * contract.input_expression_count as f64 + joined_rows * contract.other_condition_count as f64;
-    if !add_statement_ru_cpu_work(&mut delta, cpu_work) || !add_statement_ru_join_output_rows(&mut delta, joined_rows) {
+    let mut input = StatementRuExprWork {
+        base: contract.key_slots as f64,
+        evaluate_deferred: operator.is_root,
+        ..StatementRuExprWork::default()
+    };
+    if let Some(filters) = contract.compare_filters {
+        input.base += filters.ops.len() as f64;
+        // Keep the outer-row estimate even when lookup keys were
+        // deduplicated, but account for repeated range builds across
+        // partitions.
+        let range_rows =
+            runtime_stats_coll.map_or(0, |coll| coll.get_index_join_range_rows(i64::from(operator.origin.id())));
+        if range_rows < 0 {
+            return StatementRuOperatorState::Invalid;
+        }
+        // The outer (build) side comes first unless the flat plan says
+        // otherwise.
+        let outer = usize::from(operator.need_reverse_driver_side);
+        let mut range_work = StatementRuExprWork { evaluate_deferred: true, ..StatementRuExprWork::default() };
+        if !range_work.add_exprs(&filters.args, false)
+            || !add_statement_ru_expr_work(&mut delta, range_work, range_rows.max(children[outer].output_rows) as f64)
+        {
+            return StatementRuOperatorState::Invalid;
+        }
+    }
+    let mut other = StatementRuExprWork { evaluate_deferred: operator.is_root, ..StatementRuExprWork::default() };
+    if !input.add_exprs(contract.left, true)
+        || !input.add_exprs(contract.right, true)
+        || !other.add_exprs(contract.other, true)
+        || !add_statement_ru_expr_work(&mut delta, input, input_rows)
+        || !add_statement_ru_expr_work(&mut delta, other, joined_rows)
+        || !add_statement_ru_join_output_rows(&mut delta, joined_rows)
+    {
         return StatementRuOperatorState::Invalid;
     }
     if contract.hash_state {
@@ -1016,7 +1057,7 @@ fn collect_statement_ru_join_units(
 /// Go `collectStatementRUAggregationUnits`: one supported root, TiKV cop or
 /// MPP aggregation.
 ///
-/// - CPUWork = child rows * (GroupByItems + AggFuncs)
+/// - CPUWork = child rows * group and aggregate expression work
 /// - HashStateRows = root HashAgg group-map rows, observed TiKV HashAgg
 ///   output rows, or reported TiFlash hash-table sizes for MPP HashAgg
 #[allow(clippy::cast_precision_loss, reason = "Go float64 conversions")]
@@ -1031,13 +1072,14 @@ fn collect_statement_ru_aggregation_units(
     if !statement_ru_operator_runs_at_supported_site(operator) {
         return StatementRuOperatorState::Unsupported;
     }
-    let (expression_count, hash_agg) = match operator.origin.plan() {
-        Some(PhysicalPlan::HashAgg(agg)) => (agg.group_by_items.len() + agg.agg_funcs.len(), true),
-        Some(PhysicalPlan::StreamAgg(agg)) => (agg.group_by_items.len() + agg.agg_funcs.len(), false),
+    let (agg_funcs, group_by_items, hash_agg) = match operator.origin.plan() {
+        Some(PhysicalPlan::HashAgg(agg)) => (&agg.agg_funcs, &agg.group_by_items, true),
+        Some(PhysicalPlan::StreamAgg(agg)) => (&agg.agg_funcs, &agg.group_by_items, false),
         _ => return StatementRuOperatorState::Unsupported,
     };
     let child_rows = children.first().map_or(0.0, |child| child.output_rows as f64);
-    if !add_statement_ru_cpu_work(&mut delta, child_rows * expression_count as f64) {
+    let mut work = StatementRuExprWork { evaluate_deferred: operator.is_root, ..StatementRuExprWork::default() };
+    if !work.add_agg(agg_funcs, group_by_items) || !add_statement_ru_expr_work(&mut delta, work, child_rows) {
         return StatementRuOperatorState::Invalid;
     }
     if hash_agg {
@@ -1076,23 +1118,9 @@ pub(crate) fn collect_statement_ru_hash_state_rows(
     StatementRuOperatorState::Complete
 }
 
-/// Go `statementRUWindowExpressionCount`.
-fn statement_ru_window_expression_count(window: &PhysicalWindow) -> usize {
-    let mut count = window.window_func_descs.len() + window.partition_by.len() + window.order_by.len();
-    if let Some(frame) = &window.frame {
-        if let Some(start) = &frame.start {
-            count += start.calc_funcs.len();
-        }
-        if let Some(end) = &frame.end {
-            count += end.calc_funcs.len();
-        }
-    }
-    count
-}
-
 /// Go `collectStatementRUShuffleUnits`: CPUWork = sum_i(n_i * (k_i + 1)),
-/// n_i the output rows of DataSources[i], k_i its ByItems count (+1 for
-/// partitioning each row); worker clones share the row statistic.
+/// n_i the output rows of DataSources[i], k_i its ByItems' expression work
+/// (+1 for partitioning each row); worker clones share the row statistic.
 #[allow(clippy::cast_precision_loss, reason = "Go float64 conversions")]
 fn collect_statement_ru_shuffle_units(
     shuffle: &PhysicalShuffle,
@@ -1107,8 +1135,9 @@ fn collect_statement_ru_shuffle_units(
         if rows.invalid() {
             return StatementRuOperatorState::Invalid;
         }
-        let multiplier = shuffle.by_item_arrays.get(ordinal).map_or(0, Vec::len) + 1;
-        if !add_statement_ru_cpu_work(calculator, rows.rows as f64 * multiplier as f64) {
+        let mut work = StatementRuExprWork { base: 1.0, evaluate_deferred: true, ..StatementRuExprWork::default() };
+        let by_items = shuffle.by_item_arrays.get(ordinal).map_or(&[][..], Vec::as_slice);
+        if !work.add_exprs(by_items, true) || !add_statement_ru_expr_work(calculator, work, rows.rows as f64) {
             return StatementRuOperatorState::Invalid;
         }
     }
@@ -1270,6 +1299,24 @@ pub(crate) fn statement_ru_sort_work(input_rows: i64, retained_rows: u64) -> f64
     input_rows as f64 * rows_to_retain.max(2.0).log2()
 }
 
+/// Go `statementRUAssertOrderingMaterialized`.
+fn statement_ru_assert_ordering_materialized(by_items: &[tidb_expression_aggregation::ByItems]) {
+    tidb_intest::assert_func_with_message(
+        Some(|| by_items.iter().all(|item| !matches!(item.expr, Expression::ScalarFunction(_)))),
+        "statement RU expects Sort/TopN ordering expressions to be materialized",
+    );
+}
+
+/// Go `addStatementRUExprWork`.
+fn add_statement_ru_expr_work(calculator: &mut StatementRuCalculator, work: StatementRuExprWork, rows: f64) -> bool {
+    let expr = &mut calculator.units.expr;
+    expr.like += rows * work.units.like;
+    expr.json += rows * work.units.json;
+    expr.regexp += rows * work.units.regexp;
+    expr.hash += rows * work.units.hash;
+    add_statement_ru_cpu_work(calculator, rows * work.base)
+}
+
 /// Go `addStatementRUCPUWork`.
 pub(crate) fn add_statement_ru_cpu_work(calculator: &mut StatementRuCalculator, work: f64) -> bool {
     if work < 0.0 || !work.is_finite() {
@@ -1309,15 +1356,11 @@ pub(crate) fn add_statement_ru_join_output_rows(calculator: &mut StatementRuCalc
 /// Go `mergeStatementRUUnitDelta`: commits one fully validated occurrence;
 /// a copy keeps a later field overflow from retaining a partial occurrence.
 pub(crate) fn merge_statement_ru_unit_delta(calculator: &mut StatementRuCalculator, delta: StmtUnits) -> bool {
-    let mut merged = calculator.clone();
-    if !add_statement_ru_cpu_work(&mut merged, delta.cpu_work)
-        || !add_statement_ru_scan_bytes(&mut merged, delta.scan_bytes)
-        || !add_statement_ru_hash_state_rows(&mut merged, delta.hash_state_rows)
-        || !add_statement_ru_join_output_rows(&mut merged, delta.join_output_rows)
-    {
+    let merged = calculator.units.add(delta);
+    if !delta.valid() || !merged.valid() {
         return false;
     }
-    *calculator = merged;
+    calculator.units = merged;
     true
 }
 

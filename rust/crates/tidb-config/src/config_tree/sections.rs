@@ -36,6 +36,11 @@ pub struct RuV2Config {
     /// Go `ReportMode`: [`RU_REPORT_MODE_RESULT`] or [`RU_REPORT_MODE_FULL`].
     #[serde(rename = "report-mode")]
     pub report_mode: String,
+    /// Go `RUFormula` (`ru_formula`): the statement RU formulas, read at
+    /// startup only. Go tags it `json:"-"`; the one TOML encoding, the plan
+    /// replayer's `config.toml`, writes the default formulas itself.
+    #[serde(rename = "ru_formula", skip_serializing)]
+    pub ru_formula: RuFormula,
     /// Go's embedded `ruv2.StmtWeights` (`stmt-weights`): convert RU v2 raw
     /// work units to RU; finite and non-negative, zero disables a charge.
     #[serde(rename = "stmt-weights")]
@@ -50,9 +55,43 @@ impl Default for RuV2Config {
     fn default() -> Self {
         RuV2Config {
             report_mode: RU_REPORT_MODE_RESULT.to_owned(),
+            ru_formula: RuFormula::default(),
             stmt_weights: tidb_resourcegroup_ruv2::default_weights(),
             ddl_weights: tidb_resourcegroup_ruv2::default_ddl_weights(),
         }
+    }
+}
+
+/// Go `RUFormula`: the startup-only statement RU formulas.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuFormula {
+    /// Go `TotalRU`.
+    pub total_ru: String,
+    /// Go `TiDBRU`.
+    pub tidb_ru: String,
+    /// Go `TiKVRU`.
+    pub tikv_ru: String,
+    /// Go `TiFlashRU`.
+    pub tiflash_ru: String,
+}
+
+impl Default for RuFormula {
+    /// Go `DefaultRUFormula`: formulas that charge zero RU.
+    fn default() -> Self {
+        let zero = || "0".to_owned();
+        RuFormula { total_ru: zero(), tidb_ru: zero(), tikv_ru: zero(), tiflash_ru: zero() }
+    }
+}
+
+impl RuFormula {
+    /// Go `ruv2.CompileFormula` over the four formulas.
+    ///
+    /// # Errors
+    /// The first formula Go refuses, in its message.
+    pub fn compile(&self) -> Result<tidb_resourcegroup_ruv2::CompiledFormula, String> {
+        tidb_resourcegroup_ruv2::compile_formula(&self.tidb_ru, &self.tikv_ru, &self.tiflash_ru, &self.total_ru)
+            .map_err(|error| format!("invalid ru-v2.ru_formula: {error}"))
     }
 }
 

@@ -30,7 +30,7 @@ fn node(id: i32, tp: &str) -> BasePhysicalPlan {
     BasePhysicalPlan::with_id(id, tp, 0)
 }
 
-pub(super) fn table_reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
+pub(crate) fn table_reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
     PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: node(reader_id, "TableReader"),
         table_plan: Some(Box::new(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
@@ -84,7 +84,9 @@ fn test_statement_ru_result_value_contracts_finalize() {
         join_output_rows: 8.0,
         ..StmtUnits::default()
     };
-    let calculator = StatementRuCalculator { units, ..StatementRuCalculator::default() };
+    let mut calculator = StatementRuCalculator { units, ..StatementRuCalculator::default() };
+    calculator.compute[0].cpu_work = units.cpu_work;
+    calculator.compute[0].hash_state_rows = units.hash_state_rows;
     let (finalized, ok) = calculator.finalize();
     assert!(ok);
     assert_eq!(finalized.result, StmtResult { total_ru: 65.0 });

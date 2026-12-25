@@ -224,6 +224,47 @@ fn config_example_matches_global_config_except_auto_tls() {
     assert_eq!(conf, expected);
 }
 
+// Go `TestConfig` "RU formula defaults and config file".
+#[test]
+fn ru_formula_defaults_and_config_file() {
+    let formula = |total: &str, tidb: &str, tikv: &str, tiflash: &str| tidb_config::config_tree::sections::RuFormula {
+        total_ru: total.to_owned(),
+        tidb_ru: tidb.to_owned(),
+        tikv_ru: tikv.to_owned(),
+        tiflash_ru: tiflash.to_owned(),
+    };
+    let mut conf = new_config();
+    assert_eq!(conf.ru_v2.ru_formula, formula("0", "0", "0", "0"));
+    conf.load_str(
+        "config.toml",
+        r#"[ru-v2.ru_formula]
+total_ru = "cpuwork * 1.5 + scanbyte * 0.15"
+tidb_ru = "cpuwork * 2"
+tikv_ru = "scanbyte * 3"
+tiflash_ru = "cpuwork * 10"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        conf.ru_v2.ru_formula,
+        formula("cpuwork * 1.5 + scanbyte * 0.15", "cpuwork * 2", "scanbyte * 3", "cpuwork * 10")
+    );
+    conf.valid().unwrap();
+    let data = serde_json::to_string(&conf).unwrap();
+    assert!(!data.contains("ru_formula") && !data.contains("cpuwork * 1.5"), "{data}");
+
+    let mut partial = new_config();
+    partial.load_str("config.toml", "[ru-v2.ru_formula]\ntidb_ru = \"cpuwork\"\n").unwrap();
+    assert_eq!(partial.ru_v2.ru_formula, formula("0", "cpuwork", "0", "0"));
+
+    // Go `Config.Valid`.
+    partial.ru_v2.ru_formula.tikv_ru = "cpuwork / 2".to_owned();
+    assert_eq!(
+        partial.valid().unwrap_err(),
+        "invalid ru-v2.ru_formula: invalid tikvRU expression: unsupported binary operator"
+    );
+}
+
 // Go `TestConfig` "cross AZ weight is not configurable".
 #[test]
 fn cross_az_weight_is_not_configurable() {

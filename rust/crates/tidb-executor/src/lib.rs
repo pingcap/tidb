@@ -71,6 +71,8 @@ pub mod stats_exec;
 pub mod record_set;
 pub mod staticrecordset;
 pub mod stmt_ctx_build;
+pub mod statement_ru_calculator;
+mod statement_ru_expr;
 mod statement_ru_mpp;
 pub mod statement_ru_plan_walk;
 mod statement_ru_reporting;

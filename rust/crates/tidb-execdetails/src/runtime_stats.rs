@@ -1104,6 +1104,8 @@ pub(crate) struct RuntimeStatsCollInner {
     spare_cops: Vec<Arc<Mutex<CopRuntimeStats>>>,
     /// Go `RuntimeStatsColl.analyzeScanBytes`.
     analyze_scan_bytes: PlanMap<f64>,
+    /// Go `RuntimeStatsColl.indexJoinRangeRows`.
+    index_join_range_rows: PlanMap<i64>,
     /// Go `RuntimeStatsColl.tiFlashExecutionUnits`.
     pub(crate) tiflash_execution_units: PlanMap<crate::tiflash_execution_units::TiFlashExecutionUnits>,
     /// Go `RuntimeStatsColl.copResponseSummaryExpected`.
@@ -1325,6 +1327,7 @@ impl RuntimeStatsColl {
                 inner.cop_stats.clear();
                 inner.tiflash_execution_units.clear();
                 inner.analyze_scan_bytes.clear();
+                inner.index_join_range_rows.clear();
                 inner.cop_response_summary_expected.clear();
                 RuntimeStatsColl {
                     inner: Mutex::new(inner),
@@ -1347,6 +1350,9 @@ impl RuntimeStatsColl {
         }
         if !inner.analyze_scan_bytes.is_empty() {
             inner.analyze_scan_bytes.clear();
+        }
+        if !inner.index_join_range_rows.is_empty() {
+            inner.index_join_range_rows.clear();
         }
         if !inner.cop_response_summary_expected.is_empty() {
             inner.cop_response_summary_expected.clear();
@@ -1385,6 +1391,35 @@ impl RuntimeStatsColl {
             .analyze_scan_bytes
             .get(&plan_id)
             .copied()
+    }
+
+    /// Go `RuntimeStatsColl.RecordIndexJoinRangeRows`: counts a batch of outer
+    /// keys entering `BuildRangesByRow`. The same keys may be evaluated
+    /// separately for multiple partitions.
+    pub fn record_index_join_range_rows(&self, plan_id: i64, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        let total = inner.index_join_range_rows.entry(plan_id).or_default();
+        *total = i64::try_from(rows)
+            .ok()
+            .filter(|_| *total >= 0)
+            .and_then(|rows| total.checked_add(rows))
+            .unwrap_or(-1);
+    }
+
+    /// Go `RuntimeStatsColl.GetIndexJoinRangeRows`: zero without evidence and
+    /// a negative value on overflow.
+    #[must_use]
+    pub fn get_index_join_range_rows(&self, plan_id: i64) -> i64 {
+        self.inner
+            .lock()
+            .expect("RuntimeStatsColl mutex poisoned")
+            .index_join_range_rows
+            .get(&plan_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Go `RuntimeStatsColl.RegisterStats`: registers a group stat for an
@@ -2286,6 +2321,24 @@ mod tests {
 
     /// Port of Go `TestCopRuntimeStats` (`execdetails_test.go`), expected
     /// strings byte for byte.
+    // Go `TestRootRuntimeStats` "index join range rows".
+    #[test]
+    fn index_join_range_rows() {
+        let coll = RuntimeStatsColl::new(None);
+        coll.record_index_join_range_rows(1, 3);
+        coll.record_index_join_range_rows(1, 5);
+        assert_eq!(coll.get_index_join_range_rows(1), 8);
+        assert_eq!(coll.get_index_join_range_rows(2), 0);
+        coll.record_index_join_range_rows(1, i64::MAX as usize);
+        assert_eq!(coll.get_index_join_range_rows(1), -1);
+        coll.record_index_join_range_rows(1, 1);
+        assert_eq!(coll.get_index_join_range_rows(1), -1);
+        coll.reset();
+        assert_eq!(coll.get_index_join_range_rows(1), 0);
+        coll.record_index_join_range_rows(1, 3);
+        assert_eq!(RuntimeStatsColl::new(Some(coll)).get_index_join_range_rows(1), 0);
+    }
+
     #[test]
     fn cop_runtime_stats() {
         let stats = RuntimeStatsColl::new(None);

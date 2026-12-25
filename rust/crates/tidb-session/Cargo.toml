@@ -217,6 +217,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-resolve = { path = "../tidb-resolve" }
 
 [dev-dependencies]
+tidb-resourcegroup-ruv2 = { path = "../tidb-resourcegroup-ruv2" }
 tidb-privilege-ldap = { path = "../tidb-privilege-ldap" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-planner-util = { path = "../tidb-planner-util" }

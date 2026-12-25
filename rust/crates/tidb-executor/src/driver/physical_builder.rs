@@ -2527,6 +2527,8 @@ struct DataReaderBuilder {
     global_index: bool,
     key_off2_idx_off: Vec<i64>,
     compare_filters: Option<tidb_planner_core_operator_physicalop::ColWithCmpFuncManager>,
+    /// Go `indexJoinPlanID`.
+    index_join_plan_id: i64,
     /// The inner table's id, the index and the statistics `Close` reports
     /// the index usage under.
     logical_table_id: i64,
@@ -2615,6 +2617,7 @@ impl DataReaderBuilder {
             index_join_keys: join.inner_join_keys.clone(),
             key_off2_idx_off: join.key_off2_idx_off.clone(),
             compare_filters: join.compare_filters.clone(),
+            index_join_plan_id: i64::from(join.base.base.id()),
             logical_table_id: table.table_id(),
             usage_index_id,
             stats: crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
@@ -2634,6 +2637,18 @@ impl DataReaderBuilder {
                 .as_ref()
                 .map(|source| IndexJoinInnerStats::new(Arc::clone(source), i64::from(plan.id()))),
         })
+    }
+
+    /// Go `RecordIndexJoinRangeRows` in `buildKvRangesForIndexJoin` and
+    /// `buildRangesForIndexJoin`: a batch of outer keys whose next-column
+    /// ranges are built.
+    fn record_range_rows(&self, probes: &tidb_executor_join::index_lookup::IndexJoinProbes) {
+        if self.compare_filters.is_none() || self.ranges.is_empty() {
+            return;
+        }
+        if let Some(coll) = self.ctx.executor_runtime_stats_source().and_then(|source| source.runtime_stats_coll()) {
+            coll.record_index_join_range_rows(self.index_join_plan_id, probes.keys.len());
+        }
     }
 
     /// Go `buildExecutorForIndexJoinInternal`.
@@ -2801,6 +2816,7 @@ impl DataReaderBuilder {
         // partition is left.
         let dual = |meta| Box::new(crate::table_dual::TableDualExec::new(meta, 0)) as Box<dyn Executor>;
         let kv_ranges = |(table_id, index_id)| {
+            self.record_range_rows(probes);
             crate::index_join_reader::build_kv_ranges_for_index_join(
                 &tidb_exprctx::Columns::time_zone(&self.ctx),
                 table_id,
@@ -2908,6 +2924,7 @@ impl DataReaderBuilder {
         };
         let cwc = self.compare_filters.as_ref();
         if self.global_index {
+            self.record_range_rows(probes);
             let ranges =
                 crate::index_join_reader::build_ranges_for_index_join(probes, &self.ranges, &self.key_off2_idx_off, cwc)?;
             return Ok(Some(Some(IndexJoinPartitionRanges { partitions: None, ranges, range_map: None })));
@@ -2925,6 +2942,7 @@ impl DataReaderBuilder {
                 range_map: Some(range_map),
             })));
         }
+        self.record_range_rows(probes);
         let ranges = crate::index_join_reader::build_ranges_for_index_join(probes, &self.ranges, &self.key_off2_idx_off, cwc)?;
         Ok(Some(Some(IndexJoinPartitionRanges { partitions: Some(used_partition), ranges, range_map: None })))
     }
@@ -2993,8 +3011,10 @@ impl DataReaderBuilder {
         let mut next_range = std::collections::HashMap::with_capacity(used_partitions.len());
         for &pid in used_partitions {
             let contents: Vec<usize> = (0..content_pos.len()).filter(|&i| content_pos[i] == Some(pid)).collect();
+            let contents = sub_probes(probes, &contents);
+            self.record_range_rows(&contents);
             let ranges = crate::index_join_reader::build_ranges_for_index_join(
-                &sub_probes(probes, &contents),
+                &contents,
                 &self.ranges,
                 &self.key_off2_idx_off,
                 self.compare_filters.as_ref(),
@@ -3058,6 +3078,7 @@ impl DataReaderBuilder {
             };
             for (pid, group) in &groups {
                 let tracker = if can_locate_by_key { None } else { probes.mem_tracker.as_ref() };
+                self.record_range_rows(group);
                 kv_ranges.extend(crate::index_join_reader::build_kv_ranges_for_index_join(
                     &zone,
                     *pid,

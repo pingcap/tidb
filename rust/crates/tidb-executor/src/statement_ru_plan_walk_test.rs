@@ -491,3 +491,227 @@ fn test_index_reader_counts_its_pushed_scan() {
     assert_eq!(result.state, StatementRuOperatorState::Complete);
     assert_eq!(calculator.units.operator_num, 1.0);
 }
+
+fn text_column() -> Column {
+    Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString))
+}
+
+fn md5() -> Expression {
+    let tp = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
+    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "md5", tp, vec![Expression::Column(text_column())]).unwrap()
+}
+
+// "projection hash work after fractional sort".
+#[test]
+fn test_projection_hash_work_after_fractional_sort() {
+    let _formula = crate::statement_ru_reporting::tests::use_statement_ru_formula(
+        "cpu_work + 4 * expr_hash + operator_num",
+        "0",
+        "0",
+    );
+    let memtable = PhysicalPlan::MemTable(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalMemTable {
+        base: node(3, "MemTableScan", Vec::new()),
+        ..Default::default()
+    }));
+    let sort = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSort {
+        base: node(2, "Sort", vec![memtable]),
+        ..Default::default()
+    }));
+    let projection = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
+        base: node(1, "Projection", vec![sort]),
+        exprs: vec![md5()],
+        ..Default::default()
+    }));
+    let coll = RuntimeStatsColl::new(None);
+    for id in 1..=3 {
+        record_root_rows(&coll, id, 5);
+    }
+    let (finalized, operators, ok) = calculate_statement_ru_with_operators(
+        &flatten_physical_plan(&projection, false, &[]),
+        StatementRuPlanInfo::default(),
+        Some(&coll),
+        None,
+        StatementRuWriteSnapshot::default(),
+        StatementRuCalculationSetup { full_report: true, frontend_compile_bytes: 0.0 },
+        true,
+    );
+    assert!(ok);
+    assert_eq!(finalized.units.expr.hash, 5.0);
+    let reported = finalized
+        .report
+        .as_ref()
+        .unwrap()
+        .entries()
+        .iter()
+        .find(|entry| entry.operator == StatementRuOperator::Projection)
+        .unwrap();
+    assert_eq!((reported.engine, reported.units.expr.hash), (StatementRuEngine::TiDb, 5.0));
+    let operators = operators.unwrap();
+    assert!((operators.main[0].self_ru - 26.0).abs() < 1e-9, "{:?}", operators.main[0]);
+    assert!((operators.main[0].cum_ru - finalized.result.total_ru).abs() < 1e-9, "{:?}", operators.main[0]);
+}
+
+// "<kind> range expression without candidates", and more range builds than
+// outer rows, which a partitioned inner side makes.
+#[test]
+fn test_index_join_range_expression_without_candidates() {
+    for kind in ["index", "index_hash"] {
+        for (range_rows, evaluations) in [(0, 3.0), (1, 3.0), (5, 5.0), (usize::MAX, 0.0)] {
+            let mut plan = join(kind, 0);
+            let index_join = match &mut plan {
+                PhysicalPlan::IndexJoin(join) => &mut **join,
+                PhysicalPlan::IndexHashJoin(join) => &mut join.physical_index_join,
+                _ => unreachable!(),
+            };
+            index_join.left_conditions.clear();
+            index_join.right_conditions.clear();
+            index_join.compare_filters = Some(ColWithCmpFuncManager {
+                target_col: text_column(),
+                target_index_offset: 0,
+                col_length: 0,
+                ops: vec![IndexJoinCompareOp::Gt],
+                args: vec![md5()],
+            });
+            let coll = RuntimeStatsColl::new(None);
+            record_root_rows(&coll, 2, 3);
+            record_root_rows(&coll, 4, 0);
+            record_root_rows(&coll, 1, 0);
+            coll.record_index_join_range_rows(1, range_rows);
+            let (result, calculator) = walk(&plan, Some(&coll));
+            if range_rows == usize::MAX {
+                assert_eq!(result.state, StatementRuOperatorState::Invalid, "{kind}");
+                continue;
+            }
+            assert_eq!(result.state, StatementRuOperatorState::Complete, "{kind}");
+            // The key and the comparison per input row, the range argument
+            // per range build.
+            assert_eq!(calculator.units.cpu_work, 6.0 + evaluations, "{kind} {range_rows}");
+            assert_eq!(calculator.units.expr.hash, evaluations, "{kind} {range_rows}");
+            assert_eq!(calculator.units.operator_num, 3.0, "{kind}");
+        }
+    }
+}
+
+// "root Window": functions, partition/order keys, bounds and their casts.
+#[test]
+fn test_window_expression_work() {
+    use tidb_planner_core_operator_logicalop::window::{FrameBound, WindowFrame};
+    let order_col = Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+    let decimal_bound = tidb_expr::builtin_cast::build_cast_function(
+        &tidb_expr::wrap_cast::ColumnsBuildContext(&tidb_exprctx::NoColumns),
+        Expression::Column(order_col.clone()),
+        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::NewDecimal),
+    )
+    .unwrap();
+    let bound = |calc: Expression| {
+        let mut bound = FrameBound { calc_funcs: vec![calc], ..FrameBound::default() };
+        bound.update_compare_cols(&tidb_exprctx::NoColumns, std::slice::from_ref(&order_col)).unwrap();
+        bound
+    };
+    let func = || tidb_expression_aggregation::WindowFuncDesc {
+        base: tidb_expression_aggregation::BaseFuncDesc {
+            name: "row_number".into(),
+            args: Vec::new().into(),
+            ret_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+        },
+    };
+    let item = || tidb_planner_property::ColumnSortItem { col: order_col.clone(), desc: false };
+    let window = PhysicalPlan::Window(tidb_planner_core_operator_physicalop::PlanBox::new(
+        tidb_planner_core_operator_physicalop::PhysicalWindow {
+            base: node(1, "Window", vec![reader(2, 3)]),
+            window_func_descs: vec![func(), func()],
+            partition_by: vec![item()],
+            order_by: vec![item()],
+            frame: Some(WindowFrame {
+                start: Some(bound(decimal_bound)),
+                end: Some(bound(Expression::Column(order_col.clone()))),
+                ..WindowFrame::default()
+            }),
+            ..Default::default()
+        },
+    ));
+    let coll = RuntimeStatsColl::new(None);
+    record_root_rows(&coll, 2, 8);
+    let (result, calculator) = walk(&window, Some(&coll));
+    assert_eq!(result.state, StatementRuOperatorState::Complete);
+    assert_eq!(calculator.units.cpu_work, 8.0 * (2.0 + 2.0 + 2.0 + 1.0));
+}
+
+// "TiKV TopN": a pushed TopN evaluates its ordering expressions per row.
+#[test]
+fn test_cop_topn_ordering_expressions() {
+    let mut plan = reader(1, 2);
+    let PhysicalPlan::TableReader(table_reader) = &mut plan else { unreachable!() };
+    let scan = *table_reader.table_plan.take().unwrap();
+    let by = |expr| tidb_expression_aggregation::ByItems { expr, desc: false };
+    table_reader.table_plan = Some(Box::new(PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN {
+        base: node(3, "TopN", vec![scan]),
+        by_items: vec![by(md5()), by(Expression::Column(text_column()))],
+        count: 8,
+        ..Default::default()
+    }))));
+    let coll = RuntimeStatsColl::new(None);
+    record_cop_rows(&coll, 2, 100);
+    let (result, calculator) = walk(&plan, Some(&coll));
+    assert_eq!(result.state, StatementRuOperatorState::Complete);
+    assert_eq!(calculator.units.cpu_work, 300.0 + 100.0);
+    assert_eq!(calculator.units.expr.hash, 100.0);
+    assert_eq!(calculator.compute[StatementRuEngine::TiKv as usize].expr.hash, 100.0);
+}
+
+// Go TestStatementRUMPPPublication's residual work: an MPP join evaluates
+// the other conditions per candidate pair, and a deferred constant travels
+// as its value.
+#[test]
+fn test_mpp_join_residual_expression_work() {
+    let scan = |id| PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
+        base: node(id, "TableFullScan", Vec::new()),
+        store_type: StoreType::TiFlash,
+        ..Default::default()
+    }));
+    let text = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
+    let mut deferred = tidb_expr::constant::Constant::new(tidb_datatype::Datum::new_string_datum("abc"), text);
+    deferred.deferred_expr = Some(Box::new(md5()));
+    let deferred = Expression::Constant(deferred);
+    let join = PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {
+        base: node(2, "HashJoin", vec![scan(3), scan(4)]),
+        inner_child_idx: 1,
+        equal_conditions: vec![eq().into()],
+        other_conditions: vec![deferred, md5()],
+        ..Default::default()
+    }));
+    let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
+        base: node(1, "TableReader", Vec::new()),
+        table_plan: Some(Box::new(join)),
+        store_type: StoreType::TiFlash,
+        read_req_type: ReadReqType::Mpp,
+        ..Default::default()
+    }));
+    let coll = RuntimeStatsColl::new(None);
+    for (id, name, rows, joined) in [(3, "TableFullScan", 5, 0), (4, "TableFullScan", 14, 0), (2, "HashJoin", 9, 20)] {
+        coll.record_tiflash_execution_summaries(
+            &[2, 3, 4],
+            &[tidb_proto::ExecutorExecutionSummary {
+                executor_id: Some(format!("{name}_{id}")),
+                num_produced_rows: Some(rows),
+                tiflash_join_stats: Some(tidb_proto::tipb::TiFlashJoinStats { joined_rows: Some(joined) }),
+                ..Default::default()
+            }],
+        );
+    }
+    let _formula = crate::statement_ru_reporting::tests::use_statement_ru_formula("0", "0", "4 * expr_hash");
+    let (priced, ok) = calculate_statement_ru(
+        &flatten_physical_plan(&plan, false, &[]),
+        StatementRuPlanInfo::default(),
+        Some(&coll),
+        None,
+        StatementRuWriteSnapshot::default(),
+        StatementRuCalculationSetup::default(),
+        true,
+    );
+    assert!(ok, "{:?}", priced.failure);
+    assert_eq!(priced.units.cpu_work, 19.0 + 20.0 * 2.0);
+    assert_eq!(priced.units.join_output_rows, 20.0);
+    assert_eq!(priced.units.expr.hash, 20.0);
+    assert_eq!((priced.engine_ru.tiflash, priced.result.total_ru), (80.0, 80.0));
+}
