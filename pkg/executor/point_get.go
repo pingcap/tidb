@@ -633,7 +633,7 @@ func fillRowChecksum(
 
 // getAndLock uses the value returned by the lock request in RC, which locks only existing keys.
 // RR locks before reading, including missing keys. The subsequent get can
-// reuse the value and commit TS from the pessimistic lock cache.
+// reuse the cached value. Its version was recorded when the lock succeeded.
 func (e *PointGetExecutor) getAndLock(ctx context.Context, key kv.Key) (val []byte, err error) {
 	if e.Ctx().GetSessionVars().IsPessimisticReadConsistency() {
 		// Only Lock the existing keys in RC isolation.
@@ -716,11 +716,11 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		if v, ok := lockCtx.Values[string(key)]; ok && !v.AlreadyLocked {
-			seVars.TxnCtx.SetPessimisticLockCache(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
-		}
+		lockCtx.IterateValuesNotLocked(func(k, v []byte) {
+			seVars.TxnCtx.SetPessimisticLockCache(k, v)
+		})
 		if len(e.handleVal) > 0 {
-			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, kv.NewValueEntry(e.handleVal, 0))
+			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, e.handleVal)
 		}
 		if lockOnlyIfExists {
 			return e.getValueFromLockCtx(ctx, lockCtx, key)
@@ -735,9 +735,8 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 	key []byte) ([]byte, error) {
 	if val, ok := lockCtx.Values[string(key)]; ok {
 		if val.Exists {
-			return e.rowValue(key, kv.NewValueEntry(val.Value, val.ValueCommitTS))
+			return val.Value, nil
 		} else if val.AlreadyLocked {
-			// An already locked key may have a newer value in the transaction buffer.
 			val, err := e.get(ctx, key)
 			if err != nil {
 				if !kv.ErrNotExist.Equal(err) {
@@ -750,35 +749,6 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 	}
 
 	return nil, nil
-}
-
-// Locking point reads consume the row directly. A DML parent can still filter it.
-func pointVersionRecorder(e *exec.BaseExecutor, t *model.TableInfo, lock bool, inputs *inputVersions) func([]byte, uint64) error {
-	if !kv.EnableExpectedRowVersion || t.TempTableType != model.TempTableNone {
-		return nil
-	}
-	if lock {
-		return e.Ctx().GetSessionVars().ObserveRowVersion
-	}
-	if inputs != nil {
-		// A self-join can read the same table through a non-target alias.
-		for _, h := range inputs.targets[t.ID] {
-			if e.Schema().Contains(h.GetCol(0)) {
-				return inputs.stage
-			}
-		}
-	}
-	return nil
-}
-
-// Only table records carry row versions. A unique index lookup also reads index keys.
-func (e *PointGetExecutor) rowValue(key kv.Key, entry kv.ValueEntry) ([]byte, error) {
-	if e.recordVersion != nil && tablecodec.IsRecordKey(key) {
-		if err := e.recordVersion(key, entry.CommitTS); err != nil {
-			return nil, err
-		}
-	}
-	return entry.Value, nil
 }
 
 // get checks the transaction buffer before the lock cache and snapshot.
@@ -804,9 +774,10 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		}
 		// key does not exist in mem buffer, check the lock cache
 		if e.lock {
-			entry, ok := e.Ctx().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(key)
+			var ok bool
+			val, ok = e.Ctx().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(key)
 			if ok {
-				return e.rowValue(key, entry)
+				return val, nil
 			}
 		}
 		// fallthrough to snapshot get.
@@ -839,7 +810,7 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 	if err != nil && !(e.lock && kv.IsErrNotFound(err)) {
 		return nil, err
 	}
-	return e.rowValue(key, entry)
+	return entry.Value, e.recordVersion(key, entry.CommitTS)
 }
 
 func (e *PointGetExecutor) verifyTxnScope() error {

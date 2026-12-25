@@ -193,7 +193,7 @@ type TxnCtxNeedToRestore struct {
 
 	// pessimisticLockCache is the cache for pessimistic locked keys,
 	// The value never changes during the transaction.
-	pessimisticLockCache map[string]kv.ValueEntry
+	pessimisticLockCache map[string][]byte
 
 	// CachedTables is not nil if the transaction write on cached table.
 	CachedTables map[int64]any
@@ -279,7 +279,7 @@ type TxnCtxNoNeedToRestore struct {
 	// It is merged into `pessimisticLockCache` after a statement finishes.
 	// Read results cannot be directly written into pessimisticLockCache because failed statement need to rollback
 	// its pessimistic locks.
-	CurrentStmtPessimisticLockCache map[string]kv.ValueEntry
+	CurrentStmtPessimisticLockCache map[string][]byte
 }
 
 // SavepointRecord indicates a transaction's savepoint record.
@@ -409,23 +409,32 @@ func (s *SessionVars) ObserveRowVersion(key []byte, ts uint64) error {
 	return s.TxnCtx.RowVersions.Observe(key, ts)
 }
 
-// GetKeyInPessimisticLockCache returns the cached lock value and its commit timestamp, checking the current statement first.
-func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val kv.ValueEntry, ok bool) {
-	val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
-	if !ok {
-		val, ok = tc.pessimisticLockCache[string(key)]
+// GetKeyInPessimisticLockCache gets a key in pessimistic lock cache.
+func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val []byte, ok bool) {
+	if tc.pessimisticLockCache == nil && tc.CurrentStmtPessimisticLockCache == nil {
+		return nil, false
 	}
-	if ok {
-		tc.PessimisticCacheHit++
+	if tc.CurrentStmtPessimisticLockCache != nil {
+		val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
+		if ok {
+			tc.PessimisticCacheHit++
+			return
+		}
+	}
+	if tc.pessimisticLockCache != nil {
+		val, ok = tc.pessimisticLockCache[string(key)]
+		if ok {
+			tc.PessimisticCacheHit++
+		}
 	}
 	return
 }
 
-// SetPessimisticLockCache stores the lock value and its commit timestamp.
+// SetPessimisticLockCache sets a key value pair in pessimistic lock cache.
 // The value is buffered in the statement cache until the current statement finishes.
-func (tc *TransactionContext) SetPessimisticLockCache(key kv.Key, val kv.ValueEntry) {
+func (tc *TransactionContext) SetPessimisticLockCache(key kv.Key, val []byte) {
 	if tc.CurrentStmtPessimisticLockCache == nil {
-		tc.CurrentStmtPessimisticLockCache = make(map[string]kv.ValueEntry)
+		tc.CurrentStmtPessimisticLockCache = make(map[string][]byte)
 	}
 	tc.CurrentStmtPessimisticLockCache[string(key)] = val
 }
@@ -571,14 +580,16 @@ func (tc *TransactionContext) RollbackToSavepoint(name string) *SavepointRecord 
 	return nil
 }
 
-// FlushStmtPessimisticLockCache transfers the first successful statement's cache
-// to the transaction and merges later entries into it.
+// FlushStmtPessimisticLockCache merges the current statement pessimistic lock cache into transaction pessimistic lock
+// cache. The caller may need to clear the stmt cache itself.
 func (tc *TransactionContext) FlushStmtPessimisticLockCache() {
-	if tc.pessimisticLockCache == nil {
-		tc.pessimisticLockCache = tc.CurrentStmtPessimisticLockCache
-	} else {
-		maps.Copy(tc.pessimisticLockCache, tc.CurrentStmtPessimisticLockCache)
+	if tc.CurrentStmtPessimisticLockCache == nil {
+		return
 	}
+	if tc.pessimisticLockCache == nil {
+		tc.pessimisticLockCache = make(map[string][]byte)
+	}
+	maps.Copy(tc.pessimisticLockCache, tc.CurrentStmtPessimisticLockCache)
 	tc.CurrentStmtPessimisticLockCache = nil
 }
 

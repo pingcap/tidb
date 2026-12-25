@@ -1220,6 +1220,12 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		tk.MustHavePlan(sql, "LocalIndexLookUp")
 		tk.MustQuery(sql).Check(testkit.Rows("1 10", "2 20", "3 30"))
 	})
+	t.Run("ordered partitions", func(t *testing.T) {
+		tk.MustExec("create table rv_part(id int primary key clustered, v int) partition by hash(id) partitions 2")
+		tk.MustExec("insert into rv_part values (1,0),(2,0)")
+		tk.MustExec("update /*+ merge_join(p,i) */ rv_part p join rv_inputs i on p.id=i.id set p.v=p.v+i.v")
+		tk.MustQuery("select * from rv_part order by id").Check(testkit.Rows("1 10", "2 20"))
+	})
 	tk.MustExec("set tidb_enable_shared_lock_promotion=1")
 	const partial = "update rv_inputs set v=v+(id=1)"
 	checkWrite := func(t *testing.T, mode, sql string, ts uint64) {
@@ -1262,6 +1268,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		{"optimistic", "replace into rv_inputs(id,i,v) values(4,11,7)"},
 		{"pessimistic", "update rv_inputs set v=v+1 where v=5"},
 		{"pessimistic", "delete from rv_inputs where v=5"},
+		{"pessimistic", "select id from rv_inputs where id=1 for update"},
 		{"pessimistic", "select id from rv_inputs where v=5 for update"},
 		{"pessimistic", "select id from rv_inputs join rv_join using(v) for update of rv_inputs"},
 		{"pessimistic", "select /*+ use_index_merge(rv_inputs,primary,i) */ id from rv_inputs where id=7 or i=11 for update"},

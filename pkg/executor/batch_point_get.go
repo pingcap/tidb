@@ -242,7 +242,6 @@ func (e *BatchPointGetExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		if err != nil {
 			return err
 		}
-
 		e.index++
 	}
 
@@ -483,12 +482,8 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 			// RR also prewrites locks on missing keys. A tombstone from our own
 			// transaction retains its original input version.
 			if e.recordVersion != nil && e.lock && !rc {
-				if _, localErr := e.txn.GetMemBuffer().GetLocal(ctx, key); kv.IsErrNotFound(localErr) {
-					if err := e.recordVersion(key, 0); err != nil {
-						return err
-					}
-				} else if localErr != nil {
-					return localErr
+				if err := observeStoredRow(ctx, e.txn.GetMemBuffer(), e.recordVersion, key, 0); err != nil {
+					return err
 				}
 			}
 			if e.idxInfo != nil && (!e.tblInfo.IsCommonHandle || !e.idxInfo.Primary) &&
@@ -565,8 +560,8 @@ func LockKeys(ctx context.Context, sctx sessionctx.Context, lockWaitTime int64, 
 		// When doLockKeys returns without error, no other goroutines access the map,
 		// it's safe to read it without mutex.
 		for _, key := range keys {
-			if v, ok := lctx.Values[string(key)]; ok && !v.AlreadyLocked {
-				txnCtx.SetPessimisticLockCache(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
+			if v, ok := lctx.GetValueNotLocked(key); ok {
+				txnCtx.SetPessimisticLockCache(key, v)
 			}
 		}
 	}
@@ -581,8 +576,9 @@ type PessimisticLockCacheGetter struct {
 
 // Get implements the kv.Getter interface.
 func (getter *PessimisticLockCacheGetter) Get(_ context.Context, key kv.Key, options ...kv.GetOption) (kv.ValueEntry, error) {
+	// Lock values were observed before entering the cache.
 	if val, ok := getter.txnCtx.GetKeyInPessimisticLockCache(key); ok {
-		return val, nil
+		return kv.NewValueEntry(val, 0), nil
 	}
 	return kv.ValueEntry{}, kv.ErrNotExist
 }

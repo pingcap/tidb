@@ -215,11 +215,11 @@ func (e *InsertExec) updateDupRow(
 	txn kv.Transaction,
 	row toBeCheckedRow,
 	handle kv.Handle,
-	raw []byte,
+	_ []*expression.Assignment,
 	dupKeyCheck table.DupKeyCheckMode,
 	autoColIdx int,
 ) error {
-	oldRow, err := e.getOldRow(ctx, txn, row.t, handle, raw)
+	oldRow, err := getOldRow(ctx, e.Ctx(), txn, row.t, handle, e.GenExprs)
 	if err != nil {
 		return err
 	}
@@ -281,16 +281,19 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 	for i, r := range toBeCheckedRows {
 		var onInsert kv.RowVersions
 		if r.handleKey != nil {
-			var entry kv.ValueEntry
-			entry, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, true)
+			handle, err := tablecodec.DecodeRowKey(r.handleKey.newKey)
+			if err != nil {
+				return err
+			}
+
+			if kv.EnableExpectedRowVersion {
+				// Keep a snapshot miss only if the proposed handle is actually written.
+				_, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, false)
+			}
 			if err == nil {
-				handle, err := tablecodec.DecodeRowKey(r.handleKey.newKey)
-				if err != nil {
-					return err
-				}
-				if err := e.updateDupRow(ctx, i, txn, r, handle, entry.Value, updateDupKeyCheck, autoColIdx); err != nil {
-					return err
-				}
+				err = e.updateDupRow(ctx, i, txn, r, handle, e.OnDuplicate, updateDupKeyCheck, autoColIdx)
+			}
+			if err == nil {
 				continue
 			}
 			if !kv.IsErrNotFound(err) {
@@ -306,7 +309,7 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 			if handle == nil {
 				continue
 			}
-			err = e.updateDupRow(ctx, i, txn, r, handle, nil, updateDupKeyCheck, autoColIdx)
+			err = e.updateDupRow(ctx, i, txn, r, handle, e.OnDuplicate, updateDupKeyCheck, autoColIdx)
 			if err != nil {
 				if kv.IsErrNotFound(err) {
 					// Data index inconsistent? A unique key provide the handle information, but the

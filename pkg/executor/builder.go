@@ -5800,9 +5800,16 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 	if err != nil {
 		return nil, err
 	}
-	e.scan = builder.inputs.prepareScan(e, e.table, e.dagPB)
+	e.resultHandler = &tableResultHandler{}
+	dag, tps := e.dagPB, exec.RetTypes(e)
+	if builder.inputs != nil {
+		if v := builder.inputs.prepareScan(e, e.table, e.dagPB); v != nil {
+			e.resultHandler.versions = v
+			dag, tps = v.dag, v.types
+		}
+	}
 	kvReq, err := reqBuilderWithRange.
-		SetDAGRequest(e.scan.dag).
+		SetDAGRequest(dag).
 		SetStartTS(startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
@@ -5819,8 +5826,7 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 		return nil, err
 	}
 	e.kvRanges = kvReq.KeyRanges.AppendSelfTo(e.kvRanges)
-	e.resultHandler = &tableResultHandler{}
-	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, e.scan.types, getPhysicalPlanIDs(e.plans), e.ID())
+	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, tps, getPhysicalPlanIDs(e.plans), e.ID())
 	if err != nil {
 		return nil, err
 	}
@@ -6871,37 +6877,4 @@ func (b *executorBuilder) buildCompareMaterializedView(v *plannercore.CompareMat
 		BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 		stmt:         v.Statement,
 	}
-}
-
-// buildInput collects handles for readers below DML and locking plans.
-func (b *executorBuilder) buildInput(p base.PhysicalPlan, targets map[int64][]plannerutil.HandleCols, dml physicalop.TblColPosInfoSlice, stream bool) exec.Executor {
-	if !kv.EnableExpectedRowVersion {
-		return b.build(p)
-	}
-	sv := b.sctx.GetSessionVars()
-	// A cascade must not discard its parent's pending rows between batches.
-	stream = stream && sv.StmtCtx.RowInput == nil
-	if b.inputs == nil {
-		if sv.StmtCtx.RowInput == nil {
-			sv.StmtCtx.RowInput = &pendingVersions{observe: sv.ObserveRowVersion, sc: sv.StmtCtx}
-		}
-		// Parent lookup workers may still use their targets when a cascade reuses b.
-		b.inputs = &inputVersions{
-			pendingVersions: sv.StmtCtx.RowInput.(*pendingVersions),
-			targets:         make(map[int64][]plannerutil.HandleCols),
-		}
-		defer func() { b.inputs = nil }()
-	}
-	// Separate locking branches can read the same table through different aliases.
-	for id, handles := range targets {
-		b.inputs.targets[id] = append(b.inputs.targets[id], handles...)
-	}
-	for _, t := range dml {
-		b.inputs.targets[t.TblID] = append(b.inputs.targets[t.TblID], t.HandleCols)
-	}
-	src := b.build(p)
-	if reader, ok := src.(*TableReaderExecutor); ok && stream {
-		reader.immediate = true
-	}
-	return src
 }

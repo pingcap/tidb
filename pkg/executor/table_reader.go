@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"slices"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -45,14 +44,9 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/table"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
-	pkgutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/codec"
-	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
@@ -143,10 +137,7 @@ func newTableReaderExecutorContext(sctx sessionctx.Context) tableReaderExecutorC
 
 // TableReaderExecutor sends DAG request and reads table data from kv layer.
 type TableReaderExecutor struct {
-	immediate  bool
-	versions   *inputVersions
-	scan       rowScan
-	inputChunk *chunk.Chunk
+	versions *inputVersions
 	tableReaderExecutorContext
 	exec.BaseExecutorV2
 	indexUsageReporter *exec.IndexUsageReporter
@@ -191,6 +182,7 @@ type TableReaderExecutor struct {
 	memTracker       *memory.Tracker
 	selectResultHook // for testing
 
+	immediate bool
 	keepOrder bool
 	desc      bool
 	// byItems only for partition table with orderBy + pushedLimit
@@ -292,8 +284,16 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 		}
 	}
 
-	e.scan = e.versions.prepareScan(e, e.table, e.dagPB)
 	e.resultHandler = &tableResultHandler{}
+	if e.versions != nil {
+		// All ranges, including separately sorted partitions, must use the same
+		// output layout. A correlated reader rebuilds the template on the next Open.
+		template := e.dagPB
+		if v := e.versions.prepareScan(e, e.table, template); v != nil {
+			e.resultHandler.versions, e.dagPB = v, v.dag
+			defer func() { e.dagPB = template }()
+		}
+	}
 
 	// To make the code more clean, we use a unified `groupedRanges` to represent the ranges to be read, no matter
 	// whether they are from `e.ranges` or `e.groupedRanges`.
@@ -391,7 +391,7 @@ func (e *TableReaderExecutor) Next(ctx context.Context, req *chunk.Chunk) error 
 		}
 		return tableName
 	}), e.ranges)
-	if err := e.nextInput(ctx, req); err != nil {
+	if err := e.resultHandler.nextChunk(ctx, req); err != nil {
 		return err
 	}
 
@@ -446,7 +446,7 @@ func (e *TableReaderExecutor) buildRespForGroupedRanges(ctx context.Context, gro
 			e.kvRanges = sortAndGetKVRangesFromReqs(kvReqs)
 			var results []distsql.SelectResult
 			for _, kvReq := range kvReqs {
-				result, err := e.SelectResult(ctx, e.dctx, kvReq, e.scan.types, getPhysicalPlanIDs(e.plans), e.ID())
+				result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
 				if err != nil {
 					return nil, err
 				}
@@ -460,7 +460,7 @@ func (e *TableReaderExecutor) buildRespForGroupedRanges(ctx context.Context, gro
 			return nil, err
 		}
 		e.kvRanges = sortAndGetKVRangesFromReqs([]*kv.Request{kvReq})
-		result, err := e.SelectResult(ctx, e.dctx, kvReq, e.scan.types, getPhysicalPlanIDs(e.plans), e.ID())
+		result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
 		if err != nil {
 			return nil, err
 		}
@@ -481,9 +481,13 @@ func (e *TableReaderExecutor) buildRespForGroupedRanges(ctx context.Context, gro
 		kvReqs = append(kvReqs, kvReq)
 	}
 	e.kvRanges = sortAndGetKVRangesFromReqs(kvReqs)
+	tps := exec.RetTypes(e)
+	if v := e.resultHandler.versions; v != nil {
+		tps = v.types
+	}
 	results := make([]distsql.SelectResult, 0, len(kvReqs))
 	for _, kvReq := range kvReqs {
-		result, err := e.SelectResult(ctx, e.dctx, kvReq, e.scan.types, getPhysicalPlanIDs(e.plans), e.ID())
+		result, err := e.SelectResult(ctx, e.dctx, kvReq, tps, getPhysicalPlanIDs(e.plans), e.ID())
 		if err != nil {
 			return nil, err
 		}
@@ -539,13 +543,13 @@ func (e *TableReaderExecutor) buildKVReqSeparately(ctx context.Context, ranges [
 	}
 	kvReqs := make([]*kv.Request, 0, len(kvRanges))
 	for i, kvRange := range kvRanges {
-		if err := internalutil.UpdateExecutorTableID(ctx, e.scan.dag.RootExecutor, true, []int64{pids[i]}); err != nil {
+		if err := internalutil.UpdateExecutorTableID(ctx, e.dagPB.RootExecutor, true, []int64{pids[i]}); err != nil {
 			return nil, err
 		}
 		var builder distsql.RequestBuilder
 		reqBuilder := builder.SetKeyRanges(kvRange)
 		kvReq, err := reqBuilder.
-			SetDAGRequest(e.scan.dag).
+			SetDAGRequest(e.dagPB).
 			SetStartTS(e.startTS).
 			SetDesc(e.desc).
 			SetKeepOrder(e.keepOrder).
@@ -581,13 +585,13 @@ func (e *TableReaderExecutor) buildKVReqForPartitionTableScan(ctx context.Contex
 			KeyRanges: kvRange,
 		})
 	}
-	if err := internalutil.UpdateExecutorTableID(ctx, e.scan.dag.RootExecutor, true, pids); err != nil {
+	if err := internalutil.UpdateExecutorTableID(ctx, e.dagPB.RootExecutor, true, pids); err != nil {
 		return nil, err
 	}
 	var builder distsql.RequestBuilder
 	reqBuilder := builder.SetPartitionIDAndRanges(partitionIDAndRanges)
 	kvReq, err := reqBuilder.
-		SetDAGRequest(e.scan.dag).
+		SetDAGRequest(e.dagPB).
 		SetStartTS(e.startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
@@ -632,7 +636,7 @@ func (e *TableReaderExecutor) buildKVReq(ctx context.Context, ranges []*ranger.R
 		}
 	}
 	reqBuilder.
-		SetDAGRequest(e.scan.dag).
+		SetDAGRequest(e.dagPB).
 		SetStartTS(e.startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
@@ -683,6 +687,7 @@ func buildVirtualColumnInfo(schema *expression.Schema, columns []*model.ColumnIn
 }
 
 type tableResultHandler struct {
+	versions *rowVersionScan
 	// If the pk is unsigned and we have KeepOrder=true and want ascending order,
 	// `optionalResult` will handles the request whose range is in signed int range, and
 	// `result` will handle the request whose range is exceed signed int range.
@@ -696,6 +701,12 @@ type tableResultHandler struct {
 }
 
 func (tr *tableResultHandler) open(optionalResult, result distsql.SelectResult) {
+	if v := tr.versions; v != nil {
+		if optionalResult != nil {
+			optionalResult = &versionedSelectResult{SelectResult: optionalResult, rowVersionScan: v}
+		}
+		result = &versionedSelectResult{SelectResult: result, rowVersionScan: v}
+	}
 	if optionalResult == nil {
 		tr.optionalFinished = true
 		tr.result = result
@@ -742,184 +753,4 @@ func (tr *tableResultHandler) Close() error {
 	err := closeAll(tr.optionalResult, tr.result)
 	tr.optionalResult, tr.result = nil, nil
 	return err
-}
-
-// rowScan keeps the storage request, its decoding types and the matching row
-// offsets together for one Open. The executor schema and request template stay intact.
-type rowScan struct {
-	dag   *tipb.DAGRequest
-	types []*types.FieldType
-	stage func(chunk.Row) error
-}
-
-func (v *inputVersions) prepareScan(e exec.Executor, t table.Table, req *tipb.DAGRequest) rowScan {
-	out := rowScan{dag: req, types: e.RetFieldTypes()}
-	if v == nil {
-		return out
-	}
-	m := t.Meta()
-	if m == nil || m.TempTableType != model.TempTableNone {
-		return out
-	}
-	var handle util.HandleCols
-	for _, target := range v.targets[m.ID] {
-		if h, err := target.ResolveIndices(e.Schema()); err == nil {
-			handle = h
-			break
-		}
-	}
-	pos := slices.IndexFunc(req.Executors, func(op *tipb.Executor) bool { return op.TblScan != nil })
-	if handle == nil || pos < 0 {
-		return out
-	}
-
-	dag := *req
-	dag.Executors = slices.Clone(req.Executors)
-	first := *dag.Executors[pos]
-	scan := *first.TblScan
-	first.TblScan = &scan
-	dag.Executors[pos] = &first
-	add := func(meta *model.ColumnInfo) int {
-		// Explicit commit timestamps and partitioned locking reads can
-		// already return this column through a pushed projection.
-		if i := slices.IndexFunc(e.Schema().Columns, func(c *expression.Column) bool { return c.ID == meta.ID }); i >= 0 {
-			return i
-		}
-		off := slices.IndexFunc(scan.Columns, func(col *tipb.ColumnInfo) bool { return col.ColumnId == meta.ID })
-		if off < 0 {
-			off = len(scan.Columns)
-			scan.Columns = append(slices.Clip(scan.Columns), pkgutil.ColumnToProto(meta, false, false))
-		}
-		for i := pos + 1; i < len(dag.Executors); i++ {
-			op := dag.Executors[i]
-			if op.Projection == nil {
-				continue
-			}
-			cp, proj := *op, *op.Projection
-			ref := &tipb.Expr{Tp: tipb.ExprType_ColumnRef, Val: codec.EncodeInt(nil, int64(off)), FieldType: expression.ToPBFieldType(&meta.FieldType)}
-			off = len(proj.Exprs)
-			proj.Exprs = append(slices.Clip(proj.Exprs), ref)
-			cp.Projection = &proj
-			dag.Executors[i] = &cp
-		}
-		dag.OutputOffsets = append(slices.Clip(dag.OutputOffsets), uint32(off))
-		out.types = append(slices.Clip(out.types), &meta.FieldType)
-		return len(out.types) - 1
-	}
-	ts, partition := add(model.NewExtraCommitTSColInfo()), -1
-	if m.GetPartitionInfo() != nil {
-		partition = add(model.NewExtraPhysTblIDColInfo())
-	}
-	out.dag = &dag
-	tableID := getPhysicalTableID(t)
-	out.stage = func(row chunk.Row) error {
-		if row.IsNull(ts) {
-			return errors.New("input: missing commit TS")
-		}
-		id := tableID
-		if partition >= 0 {
-			id = row.GetInt64(partition)
-		}
-		h, err := handle.BuildHandle(v.sc, row)
-		if err != nil {
-			return err
-		}
-		return v.stage(tablecodec.EncodeRowKeyWithHandle(id, h), row.GetUint64(ts))
-	}
-	return out
-}
-
-func (e *TableReaderExecutor) nextInput(ctx context.Context, req *chunk.Chunk) error {
-	input := req
-	if len(e.scan.types) > len(e.RetFieldTypes()) {
-		if e.inputChunk == nil {
-			e.inputChunk = chunk.New(e.scan.types, req.Capacity(), e.MaxChunkSize())
-		}
-		input = e.inputChunk
-		input.Reset()
-		input.SetRequiredRows(req.RequiredRows(), e.MaxChunkSize())
-	}
-	if err := e.resultHandler.nextChunk(ctx, input); err != nil {
-		return err
-	}
-	if e.scan.stage == nil {
-		return nil
-	}
-	if e.immediate {
-		e.versions.nextBatch()
-	}
-	for i := range input.NumRows() {
-		if err := e.scan.stage(input.GetRow(i)); err != nil {
-			return err
-		}
-	}
-	if input != req {
-		req.Reset()
-		for i := range req.NumCols() {
-			req.SetCol(i, input.SetCol(i, req.Column(i)))
-		}
-	}
-	return nil
-}
-
-// Readers in one executor tree share the same handle columns.
-type inputVersions struct {
-	*pendingVersions
-	targets map[int64][]util.HandleCols
-}
-
-// A statement attempt shares pending row versions across cascades and batches.
-type pendingVersions struct {
-	observe  func([]byte, uint64) error
-	sc       *stmtctx.StatementContext
-	mu       sync.Mutex
-	pending  hack.MemAwareMap[string, uint64]
-	keyBytes int64
-}
-
-func (r *pendingVersions) stage(key []byte, ts uint64) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if old, ok := r.pending.Get(string(key)); ok {
-		if old != ts {
-			return errors.New("inconsistent committed versions in one statement")
-		}
-		return nil
-	}
-	if r.pending.M == nil {
-		r.sc.MemTracker.Consume(r.pending.Init(make(map[string]uint64)))
-	}
-	r.keyBytes += int64(len(key))
-	r.sc.MemTracker.Consume(r.pending.Set(string(key), ts) + int64(len(key)))
-	return nil
-}
-
-func (r *pendingVersions) Take(key []byte) error {
-	r.mu.Lock()
-	ts, ok := r.pending.Get(string(key))
-	if ok {
-		delete(r.pending.M, string(key))
-		r.keyBytes -= int64(len(key))
-		r.sc.MemTracker.Consume(-int64(len(key)))
-	}
-	r.mu.Unlock()
-	if ok {
-		return r.observe(key, ts)
-	}
-	return nil
-}
-
-// Only the synchronous reader of a single-table DML can discard the previous batch.
-func (r *pendingVersions) nextBatch() {
-	clear(r.pending.M)
-	r.sc.MemTracker.Consume(-r.keyBytes)
-	r.keyBytes = 0
-}
-
-func (r *pendingVersions) Release() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.sc.MemTracker.Consume(-r.keyBytes - int64(r.pending.Bytes))
-	r.pending = hack.MemAwareMap[string, uint64]{}
-	r.keyBytes = 0
 }
