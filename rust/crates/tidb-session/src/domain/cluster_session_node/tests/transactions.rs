@@ -462,12 +462,12 @@ fn an_explicit_transaction_holds_one_transaction_for_every_statement() {
 }
 
 /// Go `TIDB_CURRENT_TSO()` reads the session transaction context rather than
-/// allocating a timestamp of its own. An autocommit statement publishes the
-/// timestamp its first table read opened, while an explicit transaction keeps
-/// one value until COMMIT and then returns to zero.
+/// allocating a timestamp of its own. An autocommit statement reads zero,
+/// while an explicit transaction keeps one value until COMMIT and then
+/// returns to zero.
 #[test]
 fn current_tso_follows_the_cluster_transaction_lifecycle() {
-    let (mut session, cluster) = open_session();
+    let (mut session, _cluster) = open_session();
     session
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
@@ -481,12 +481,9 @@ fn current_tso_follows_the_cluster_transaction_lifecycle() {
     let Datum::Int(autocommit_tso) = autocommit[0][0] else {
         panic!("TIDB_CURRENT_TSO must return a signed integer")
     };
-    assert!(autocommit_tso > 0, "the table read opens the statement TSO");
-    assert_eq!(
-        autocommit_tso as u64,
-        cluster.clock.load(Ordering::Acquire),
-        "the builtin reports the timestamp of the read that produced its row"
-    );
+    // Go answers 0 here (checked on a Go server): the builtin is evaluated
+    // before the autocommit statement's read opens its transaction.
+    assert_eq!(autocommit_tso, 0, "an autocommit read has no transaction when the builtin is evaluated");
     assert_eq!(
         rows(&mut session, "SELECT TIDB_CURRENT_TSO()"),
         vec![vec![Datum::Int(0)]],
