@@ -927,6 +927,8 @@ curl -X POST "http://{TiDBIP}:10080/tidb-pool/activate" \
 
 `keyspace_name` is required. Starter obtains the metric `keyspace_id` from the initialized storage codec, so the activation request does not need to supply it. Activation fields such as `metadata`, `export_id`, `max_idle_seconds`, `run_auto_analyze`, and `tidb_enable_ddl` are also supported.
 
+If cluster TLS and `security.cluster-verify-cn` are configured, the status port requires a client certificate whose Common Name is listed in `cluster-verify-cn`, both before and after activation.
+
 ## Test-only APIs (enableTestAPI failpoint)
 
 These APIs are only registered when the `enableTestAPI` failpoint is enabled.
