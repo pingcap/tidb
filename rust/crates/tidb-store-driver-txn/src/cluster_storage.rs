@@ -738,7 +738,8 @@ impl MutationBuffer {
 
     /// Go `MemBuffer.InspectStage(h, f)`.
     pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
-        let mut current = Key::from_bytes(Vec::new());
+        // Room for most row and index keys, which come in growing lengths.
+        let mut current = Key::from_bytes(Vec::with_capacity(64));
         self.owned_state().memdb.inspect_stage(handle, |key, flags, value| {
             current.assign(key);
             inspect(

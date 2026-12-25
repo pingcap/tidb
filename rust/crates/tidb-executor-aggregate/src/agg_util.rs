@@ -150,10 +150,11 @@ impl GroupKeys {
     }
 
     /// Appends one item's bytes to every row's key: `append` is called for
-    /// each row in turn.
-    fn append_item(&mut self, mut append: impl FnMut(usize, &mut KeyWriter<'_>) -> Result<(), ExecError>) -> Result<(), ExecError> {
+    /// each row in turn, about `item_bytes` in all.
+    fn append_item(&mut self, item_bytes: usize, mut append: impl FnMut(usize, &mut KeyWriter<'_>) -> Result<(), ExecError>) -> Result<(), ExecError> {
         std::mem::swap(&mut self.encoded, &mut self.prefixes);
         self.encoded.clear();
+        self.encoded.bytes.reserve(self.prefixes.bytes.len() + item_bytes);
         for (row, cap) in self.key_caps.iter_mut().enumerate() {
             let start = self.encoded.bytes.len();
             self.encoded.bytes.extend_from_slice(self.prefixes.get(row));
@@ -293,7 +294,8 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         let has_nulls = col_read.null_count() > 0;
                         let borrowed_data = col_read.borrow_var_data();
                         let sel = input.sel();
-                        group_key.append_item(|row, key| {
+                        let data_bytes = if sel.is_none() { borrowed_data.map_or(0, <[u8]>::len) } else { 0 };
+                        group_key.append_item(data_bytes + 3 * num_rows, |row, key| {
                             let phys = sel.map_or(row, |s| s[row]);
                             if has_nulls && col_read.is_null(phys) {
                                 key.append(&[NIL_FLAG]);
@@ -332,7 +334,7 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         let has_nulls = col_read.null_count() > 0;
                         let is_unsigned = field_type.is_unsigned() && col_code != FieldTypeCode::Year;
                         let sel = input.sel();
-                        group_key.append_item(|row, key| {
+                        group_key.append_item(4 * num_rows, |row, key| {
                             let phys = sel.map_or(row, |s| s[row]);
                             if has_nulls && col_read.is_null(phys) {
                                 key.append(&[NIL_FLAG]);
@@ -355,7 +357,7 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
             }
         }
 
-        group_key.append_item(|row, key| {
+        group_key.append_item(0, |row, key| {
             let value = item.eval(ctx, input.get_row(row)).map_err(ExecError::Eval)?;
             encoded.clear();
             tidb_codec::append_hash_group_key_in_timezone(&timezone, &value, &key_type, &mut encoded)
