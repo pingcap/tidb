@@ -1467,7 +1467,12 @@ func (e *NestedLoopApplyExec) Next(ctx context.Context, req *chunk.Chunk) (err e
 				var key []byte
 				for _, col := range e.OuterSchema {
 					*col.Data = e.outerRow.GetDatum(col.Index, col.RetType)
-					key, err = codec.EncodeKey(e.Ctx().GetSessionVars().StmtCtx.TimeZone(), key, *col.Data)
+					// Key the cache by the exact value, not by its collation key as
+					// EncodeKey does. Values that are equal under the outer column's
+					// collation, such as 'a' and 'A' under utf8mb4_general_ci, can
+					// still give different inner results: the inner side may compare
+					// them with another collation or return them unchanged.
+					key, err = codec.EncodeValue(e.Ctx().GetSessionVars().StmtCtx.TimeZone(), key, *col.Data)
 					err = e.Ctx().GetSessionVars().StmtCtx.HandleError(err)
 					if err != nil {
 						return err

@@ -139,3 +139,17 @@ select case when t1.a is null
 	from t1 where t1.a=1 order by a limit 1;
 set tidb_enable_parallel_apply=default;
 
+# TestIssue74157
+drop table if exists co, ci;
+create table co (id int primary key, k varchar(8) collate utf8mb4_general_ci);
+create table ci (k varchar(8) collate utf8mb4_bin, key (k));
+insert into co values (1, 'a'), (2, 'A'), (3, 'a'), (4, 'A');
+insert into ci values ('a');
+analyze table co, ci;
+set tidb_enable_parallel_apply=false;
+select co.id from co where exists (select /*+ NO_DECORRELATE() */ 1 from ci where ci.k = co.k) order by co.id;
+select co.id, (select /*+ NO_DECORRELATE() */ concat(co.k, ci.k) from ci) as v from co order by co.id;
+set tidb_enable_parallel_apply=true;
+select co.id from co where exists (select /*+ NO_DECORRELATE() */ 1 from ci where ci.k = co.k) order by co.id;
+select co.id, (select /*+ NO_DECORRELATE() */ concat(co.k, ci.k) from ci) as v from co order by co.id;
+set tidb_enable_parallel_apply=default;
