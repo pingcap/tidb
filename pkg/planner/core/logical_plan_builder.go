@@ -6997,7 +6997,7 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 	sessionVars := b.ctx.GetSessionVars()
 
 	localResolveCtx := resolve.NewContext()
-	// Collect visitInfo.
+	targetStart := len(b.visitInfo)
 	if ds.Tables != nil {
 		// Delete a, b from a, b, c, d... add a and b.
 		updatableList := make(map[string]bool)
@@ -7064,6 +7064,7 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, dbName, v.Name.L, "", authErr)
 		}
 	}
+	targetEnd := len(b.visitInfo)
 
 	// For explicit column usage, should use the all-public columns.
 	if ds.Where != nil {
@@ -7095,6 +7096,14 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	// At statement level, keep checking WHERE and ORDER BY columns before
+	// the DELETE targets so the original access-denied error takes precedence.
+	if targetEnd < len(b.visitInfo) {
+		targets := slices.Clone(b.visitInfo[targetStart:targetEnd])
+		b.visitInfo = append(b.visitInfo[:targetStart], b.visitInfo[targetEnd:]...)
+		b.visitInfo = append(b.visitInfo, targets...)
 	}
 
 	del := Delete{

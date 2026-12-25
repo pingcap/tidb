@@ -3046,8 +3046,16 @@ func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
 	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before UPDATE target privilege check")
 
-	err = tk.ExecToErr(`DELETE FROM pre_eval_secret.victim WHERE id = (SELECT UUID_TO_BIN('bad'))`)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	// Without a subquery the statement still checks the WHERE column first.
+	tk.MustGetErrCode(`DELETE FROM pre_eval_secret.victim WHERE id = 1`, mysql.ErrColumnaccessDenied)
+	for _, sql := range []string{
+		`DELETE FROM pre_eval_secret.victim WHERE id = (SELECT UUID_TO_BIN('bad'))`,
+		`DELETE v FROM pre_eval_secret.victim AS v WHERE v.id = (SELECT UUID_TO_BIN('bad'))`,
+	} {
+		err = tk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql: %s, unexpected error: %v", sql, err)
+		require.Contains(t, err.Error(), "DELETE command denied")
+	}
 
 	// Local temporary tables are exempt from privilege checks; the early
 	// subquery check must keep that exemption.
