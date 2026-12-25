@@ -1537,3 +1537,17 @@ fn quoted_string_search_handles_utf8_escapes_and_end_of_input() {
         LiteralValue::String(b"a\\".to_vec()),
     );
 }
+
+/// A token list ends at an invalid token, as Go's parser never scans past
+/// one: the empty token of `.1e` would come back forever.
+#[test]
+fn a_token_list_ends_at_an_invalid_token() {
+    use crate::{Lexer, TokenKind};
+
+    for sql in ["select .1e from t", "select 1 .1e+", "select 'a", "select 0x1 .2E"] {
+        let kinds: Vec<TokenKind> = Lexer::new(sql).tokenize().iter().map(|token| token.kind).collect();
+        assert!(kinds.ends_with(&[TokenKind::Invalid, TokenKind::Eof]), "{sql}: {kinds:?}");
+        assert!(kinds.len() < 6, "{sql}: {kinds:?}");
+        assert_eq!(Lexer::new(sql).tokenize_borrowed().len(), kinds.len(), "{sql}");
+    }
+}

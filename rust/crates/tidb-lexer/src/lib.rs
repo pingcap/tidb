@@ -274,6 +274,7 @@ impl<'a> Lexer<'a> {
     pub fn tokenize_with_warnings(mut self) -> (Vec<Token>, Vec<String>) {
         let mut out = Vec::new();
         loop {
+            self.stop_after_invalid(out.last().map(|token: &Token| token.kind));
             let t = self.next_token();
             let is_eof = t.kind == TokenKind::Eof;
             out.push(t);
@@ -304,6 +305,7 @@ impl<'a> Lexer<'a> {
         out.clear();
         out.reserve((self.r.src().len() / 4 + 2).min(4096));
         loop {
+            self.stop_after_invalid(out.last().map(|token: &BorrowedToken<'a>| token.kind));
             let t = self.next_token_borrowed();
             let is_eof = t.kind == TokenKind::Eof;
             out.push(t);
@@ -312,6 +314,15 @@ impl<'a> Lexer<'a> {
             }
         }
         (out, self.warnings)
+    }
+
+    /// No grammar rule takes an invalid token, so Go's parser, which asks for
+    /// one token at a time, never scans past one; the token may be empty
+    /// (`.1e`), and scanning on would return it forever.
+    fn stop_after_invalid(&mut self, last: Option<TokenKind>) {
+        if last == Some(TokenKind::Invalid) {
+            self.r.set_offset(self.r.src().len());
+        }
     }
 
     /// Returns the next token, applying keyword recognition and the scanner's
