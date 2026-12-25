@@ -2635,11 +2635,14 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
 		if binParam, ok := execStmt.BinaryArgs.([]param.BinaryParam); ok {
-			args, err := expression.ExecBinaryParam(s.GetSessionVars().StmtCtx.TypeCtx(), binParam)
+			args, usedCache, err := expression.ExecBinaryParamWithCache(sessVars, binParam)
 			if err != nil {
 				return nil, err
 			}
 			execStmt.BinaryArgs = args
+			if usedCache {
+				defer expression.ResetBinaryParamCache(sessVars, len(args))
+			}
 		}
 	}
 

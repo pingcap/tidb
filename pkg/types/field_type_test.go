@@ -19,6 +19,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/stretchr/testify/require"
 )
 
@@ -462,5 +463,43 @@ func TestAggregateEvalType(t *testing.T) {
 			require.Equal(t, ETDecimal, aggregatedEvalType)
 			require.Equal(t, mysql.BinaryFlag, flag)
 		}
+	}
+}
+
+func TestInferParamTypeFromDatum(t *testing.T) {
+	bytesWithDefaultCollation := NewBytesDatum([]byte("abc"))
+	bytesWithDefaultCollation.SetCollation(mysql.DefaultCollationName)
+	strWithBinCollation := NewStringDatum("abc")
+	strWithBinCollation.SetCollation(mysql.DefaultCollationName)
+	strWithUTF8Bin := NewStringDatum("abc")
+	strWithUTF8Bin.SetCollation("utf8mb4_general_ci")
+
+	datums := []Datum{
+		NewDatum(nil),
+		NewIntDatum(-42),
+		NewUintDatum(42),
+		NewFloat32Datum(1.5),
+		NewFloat64Datum(2.5),
+		NewStringDatum("hello"),
+		strWithBinCollation,
+		strWithUTF8Bin,
+		NewBytesDatum([]byte("bin")),
+		bytesWithDefaultCollation,
+		NewDecimalDatum(NewDecFromStringForTest("12.34")),
+	}
+	for i := range datums {
+		d := &datums[i]
+		got := NewFieldType(mysql.TypeUnspecified)
+		InferParamTypeFromDatum(d, got)
+
+		want := NewFieldType(mysql.TypeUnspecified)
+		InferParamTypeFromUnderlyingValue(d.GetValue(), want)
+		if IsStringKind(d.k) && d.collation != "" {
+			if c, err := collate.GetCollationByName(d.collation); err == nil && c != nil {
+				want.SetCharset(c.CharsetName)
+				want.SetCollate(d.collation)
+			}
+		}
+		require.Equal(t, want, got)
 	}
 }
