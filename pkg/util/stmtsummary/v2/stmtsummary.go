@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -765,18 +766,10 @@ func (*mockStmtStorage) sync() error {
 // Called with r's lock held (see onEvict).
 func cloneRecordForLog(r *StmtRecord) *StmtRecord {
 	c := *r
-	if len(r.AuthUsers) > 0 {
-		c.AuthUsers = make(map[string]struct{}, len(r.AuthUsers))
-		for u := range r.AuthUsers {
-			c.AuthUsers[u] = struct{}{}
-		}
-	}
-	if len(r.BackoffTypes) > 0 {
-		c.BackoffTypes = make(map[string]int, len(r.BackoffTypes))
-		for k, v := range r.BackoffTypes {
-			c.BackoffTypes[k] = v
-		}
-	}
+	// Clone the maps even when they are empty: a record can be evicted before its
+	// first Add, which then writes to the original maps.
+	c.AuthUsers = maps.Clone(r.AuthUsers)
+	c.BackoffTypes = maps.Clone(r.BackoffTypes)
 	// IndexNames is a slice; shallow copy is fine because it is append-only.
 	return &c
 }
