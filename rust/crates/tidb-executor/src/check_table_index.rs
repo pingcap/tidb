@@ -106,6 +106,9 @@ pub(crate) struct CheckTableExec {
     done: bool,
     /// Go `checkIndex`.
     pub(crate) check_index: bool,
+    /// Whether `tidb_enable_fast_table_check` is on: the check of a partial
+    /// multi-valued index is then not refused.
+    fast_check: bool,
 }
 
 impl CheckTableExec {
@@ -116,8 +119,9 @@ impl CheckTableExec {
         index_infos: Vec<GoShared<IndexInfo>>,
         srcs: Vec<IndexLookUpExecutor>,
         check_index: bool,
+        fast_check: bool,
     ) -> Self {
-        Self { db_name, table_name, index_infos, srcs, done: false, check_index }
+        Self { db_name, table_name, index_infos, srcs, done: false, check_index, fast_check }
     }
 
     /// Go `Open`: every lookup opened.
@@ -181,13 +185,13 @@ impl CheckTableExec {
         let mut idx_names = Vec::with_capacity(self.index_infos.len());
         for idx in &self.index_infos {
             let idx = idx.read();
-            if idx.mv_index || idx.is_columnar_index() {
-                continue;
-            }
-            if idx.has_condition() {
+            if idx.has_condition() && !self.fast_check {
                 return Err(DriverError::from(
                     crate::executor_errors::ERR_CHECK_PARTIAL_INDEX_WITHOUT_FAST_CHECK.gen_with_stack_by_args(&[]),
                 ));
+            }
+            if idx.mv_index || idx.is_columnar_index() {
+                continue;
             }
             idx_names.push(idx.name.original().to_owned());
         }

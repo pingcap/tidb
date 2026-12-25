@@ -146,17 +146,25 @@ impl Session {
     }
 
     /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint'` of the hinted
-    /// statement, planned without bindings.
+    /// statement, planned without bindings. Go runs it as an internal
+    /// statement of its own, so its variables are bound and its warnings are
+    /// dropped.
     pub(crate) fn validate_binding_statement(&mut self, hinted: &Stmt) -> Result<(), DriverError> {
-        let explain = tidb_ast::ExplainStmt {
-            analyze: false,
-            format: "hint".to_owned(),
-            target: tidb_ast::ExplainTarget::Statement(Box::new(hinted.clone())),
-        };
+        let mut hinted = hinted.clone();
+        let warnings = self.warnings.len();
+        let _fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         let use_plan_baselines = self.vars.use_plan_baselines();
         self.vars.set_use_plan_baselines(false);
-        let explained = tidb_executor::compiler::ExplainCompile::explain_stmt(self, &explain);
+        let explained = self.bind_variables(&mut hinted).and_then(|()| {
+            let explain = tidb_ast::ExplainStmt {
+                analyze: false,
+                format: "hint".to_owned(),
+                target: tidb_ast::ExplainTarget::Statement(Box::new(hinted)),
+            };
+            tidb_executor::compiler::ExplainCompile::explain_stmt(self, &explain)
+        });
         self.vars.set_use_plan_baselines(use_plan_baselines);
+        self.truncate_warnings(warnings);
         explained.map(|_| ())
     }
 

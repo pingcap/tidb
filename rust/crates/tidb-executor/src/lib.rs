@@ -208,6 +208,7 @@ mod check_index_range;
 mod admin_index_exec;
 #[cfg(test)]
 mod tests_passwordtest_source;
+pub mod traffic;
 pub mod union_scan;
 pub mod view;
 

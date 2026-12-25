@@ -250,6 +250,10 @@ pub trait DdlExec {
                         tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message),
                     ))
                 };
+                // Go's preprocessor resolves the named tables first.
+                for table in &flashback.tables {
+                    self.require_table_exists(table).map_err(map_error)?;
+                }
                 if !flashback.tables.is_empty() {
                     return Err(unsupported("Unsupported FLASHBACK table TO TIMESTAMP"));
                 }

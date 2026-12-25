@@ -21,8 +21,8 @@
 //! Go's `funcs` maps each name to a `functionClass` whose `getFunction`
 //! performs THREE jobs: arity verification, argument/return type inference,
 //! and collation derivation. This module ports the FIRST of those three
-//! completely and exactly -- [`FUNCTION_CLASSES`] carries all 314 entries of
-//! the Go map literal with each class's `baseFunctionClass{name, minArgs,
+//! for every entry of the Go map literal except `embed_text` --
+//! [`FUNCTION_CLASSES`] carries 315 of its 316 with each class's `baseFunctionClass{name, minArgs,
 //! maxArgs}` arity pair, so [`verify_args_by_count`] is a faithful
 //! `VerifyArgsWrapper`.
 //!
@@ -367,6 +367,7 @@ static FUNCTION_CLASSES: &[(&str, usize, Option<usize>)] = &[
     ("vec_l2_norm", 1, Some(1)),
     ("vec_negative_inner_product", 2, Some(2)),
     ("version", 0, Some(0)),
+    ("version_with_update", 0, Some(0)),
     ("vitess_hash", 1, Some(1)),
     ("week", 1, Some(2)),
     ("weekday", 1, Some(1)),
@@ -496,10 +497,11 @@ mod tests {
         assert!(FUNCTION_CLASSES
             .windows(2)
             .all(|pair| pair[0].0 < pair[1].0));
-        // Go master's `funcs` map literal (`builtin.go`), `default_func`
-        // included: its class answers 1305 FUNCTION DEFAULT does not exist
-        // when built. SOUNDEX (7844a33138d) is the 310th.
-        assert_eq!(FUNCTION_CLASSES.len(), 314, "Go funcs map has 314 entries");
+        // Go master's `funcs` map literal (`builtin.go`) has 316 entries,
+        // `default_func` included: its class answers 1305 FUNCTION DEFAULT
+        // does not exist when built. `embed_text` is the one missing here.
+        assert!(!is_registered_builtin("embed_text"));
+        assert_eq!(FUNCTION_CLASSES.len(), 315);
     }
 
     /// Spot-checks arities transcribed from Go's `funcs` map literal,

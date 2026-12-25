@@ -397,6 +397,39 @@ fn a_sandboxed_session_may_only_fix_its_own_password() {
     sandbox.run("SELECT 1").unwrap();
 }
 
+/// Go `SimpleExec.checkSandboxMode` and `executeSetPwd`: a sandboxed account
+/// that may alter users stays in the sandbox unless it changes its own
+/// password, and Go's `USER()` form never leaves it.
+#[test]
+fn a_sandboxed_administrator_stays_until_its_own_password_changes() {
+    let mut session = session_with_privileges();
+    session.run("CREATE USER adm IDENTIFIED BY 'old'").unwrap();
+    session.run("GRANT ALL ON *.* TO adm").unwrap();
+    session.run("CREATE USER oth IDENTIFIED BY 'other'").unwrap();
+    let registry = session.privileges.clone().unwrap();
+    let mut sandbox = session_as(&registry, session.catalog.clone(), "adm", "%");
+    sandbox.enable_sandbox_mode();
+    for sql in [
+        "SET PASSWORD FOR oth = 'x'",
+        "ALTER USER oth IDENTIFIED BY 'x'",
+        "ALTER USER oth COMMENT 'x'",
+        "ALTER USER adm COMMENT 'x'",
+        "ALTER USER USER() IDENTIFIED BY 'x'",
+    ] {
+        crate::tests_support::assert_err(
+            sandbox.run(sql),
+            1820,
+            "You must reset your password using ALTER USER statement before executing this statement",
+        );
+        assert!(sandbox.in_sandbox_mode(), "{sql}");
+    }
+    assert_eq!(registry.auth_string("oth", "%"), Some(tidb_privilege::encode_password("other")));
+    // The own account among others is enough, as in Go.
+    sandbox.run("ALTER USER oth IDENTIFIED BY 'y', adm IDENTIFIED BY 'new'").unwrap();
+    assert!(!sandbox.in_sandbox_mode());
+    sandbox.run("SELECT 1").unwrap();
+}
+
 /// The account's `mysql.password_history` rows, as Go's tests count them.
 fn history_count(session: &mut Session, user: &str, host: &str) -> usize {
     row_text(session.run(&format!(

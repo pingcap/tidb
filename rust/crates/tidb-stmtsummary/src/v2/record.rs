@@ -1233,7 +1233,7 @@ impl StmtRecord {
             "max_rocksdb_block_read_byte",
             &self.max_rocksdb_block_read_byte,
         )?;
-        map.serialize_entry("ia_remote_exec_count", &self.ia_exec_count)?;
+        map.serialize_entry("ia_exec_count", &self.ia_exec_count)?;
         map.serialize_entry(
             "sum_ia_remote_read_segment_count",
             &self.sum_ia_remote_read_segment_count,
@@ -1672,7 +1672,7 @@ mod tests {
             serde_json::json!({"stmt_meta_a": "value_a"})
         );
         assert_eq!(items["digest"], serde_json::json!(record2.digest));
-        assert_eq!(items["ia_remote_exec_count"], serde_json::json!(2));
+        assert_eq!(items["ia_exec_count"], serde_json::json!(2));
         assert!(items.contains_key("sum_ia_remote_read_segment_count"));
         assert!(items.contains_key("max_ia_remote_read_segment_count"));
         assert!(!items.contains_key("sum_ia_read_segment_count"));
@@ -1686,7 +1686,7 @@ mod tests {
         );
         assert_eq!(items["evicted"], serde_json::json!(true));
         assert_eq!(items["digest"], serde_json::json!(record2.digest));
-        assert_eq!(items["ia_remote_exec_count"], serde_json::json!(2));
+        assert_eq!(items["ia_exec_count"], serde_json::json!(2));
 
         store_global_config(restore);
     }

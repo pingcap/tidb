@@ -27,8 +27,9 @@ use crate::binding_cache::SharedBindingCache;
 /// Go `NewBindingHandle`'s `sPool`: the domain's internal sessions. Each
 /// operation owns its transaction; no user transaction supplies storage.
 pub trait BindingSessionPool: Send + Sync {
-    /// Incremental SELECT with Go's clock-skew boundary, or initial full load.
-    fn load(&self, boundary: Option<&str>) -> Result<Vec<Vec<tidb_datatype::Datum>>, String>;
+    /// Go `readBindingsFromStorage`: the bindings updated after Go's
+    /// clock-skew boundary, or every one.
+    fn load(&self, boundary: Option<&str>) -> Result<Vec<crate::binding::Binding>, String>;
     /// Go's serialized tombstone GC transaction.
     fn gc(&self) -> Result<(), String>;
     /// Persist usage in bounded transactions and acknowledge committed batches.
@@ -279,7 +280,7 @@ mod tests {
         use tidb_owner::Manager;
         struct Pool(AtomicUsize);
         impl BindingSessionPool for Pool {
-            fn load(&self, _: Option<&str>) -> Result<Vec<Vec<tidb_datatype::Datum>>, String> {
+            fn load(&self, _: Option<&str>) -> Result<Vec<crate::binding::Binding>, String> {
                 unreachable!()
             }
             fn gc(&self) -> Result<(), String> {

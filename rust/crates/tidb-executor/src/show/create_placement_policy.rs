@@ -18,21 +18,22 @@ use tidb_datatype::Datum;
 
 
 /// Go `ShowExec.fetchShowCreatePlacementPolicy` (`executor/show.go:1774`):
-/// one row of the policy's ORIGINAL-cased name and its `CREATE` text.
+/// one row of the name as the statement wrote it (`e.DBName.O`) and the
+/// `CREATE` text of the policy's stored name.
 ///
 /// The text is Go's `ConstructResultOfShowCreatePlacementPolicy` (`:1742`):
 /// ``CREATE PLACEMENT POLICY `name` <settings>``, where the settings clause
 /// is `PlacementSettings.String()`. Go interpolates the name with `%s`
 /// between literal backticks rather than escaping it.
 #[must_use]
-pub fn rows(name: &str, settings_clause: &str) -> Vec<Vec<Datum>> {
+pub fn rows(requested: &str, name: &str, settings_clause: &str) -> Vec<Vec<Datum>> {
     let create = if settings_clause.is_empty() {
         format!("CREATE PLACEMENT POLICY `{name}` ")
     } else {
         format!("CREATE PLACEMENT POLICY `{name}` {settings_clause}")
     };
     vec![vec![
-        Datum::Bytes(name.as_bytes().to_vec()),
+        Datum::Bytes(requested.as_bytes().to_vec()),
         Datum::Bytes(create.into_bytes()),
     ]]
 }

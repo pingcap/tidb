@@ -1766,7 +1766,9 @@ fn a_prepared_statement_without_a_plan_binds_its_parameters() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
-    let StmtOutput::Rows { rows, .. } = session.run_with_params("SELECT @a, @b, @@max_execution_time", &[]).unwrap() else {
+    // A SELECT runs under `max_execution_time`, so it is read back lifted.
+    session.run("SET @c = @@max_execution_time, max_execution_time = 0").unwrap();
+    let StmtOutput::Rows { rows, .. } = session.run_with_params("SELECT @a, @b, @c", &[]).unwrap() else {
         panic!("SELECT answers rows");
     };
     assert_eq!(rows, vec![vec![Datum::Int(10), Datum::Int(1), Datum::Int(1)]]);

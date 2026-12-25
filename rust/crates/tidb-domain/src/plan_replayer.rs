@@ -194,6 +194,8 @@ pub const CAPTURE_MARKER: &str = "capture";
 pub enum PlanReplayerError {
     /// Go `errors.New("failed to parse the file :" + s)` (`plan_replayer.go:62`).
     ParseFileTime(String),
+    /// A statement's error, with the code Go's error value keeps.
+    Sql(Box<tidb_terror::MysqlError>),
     /// Anything a collaborator reports: the SQL executor, the storage, or the
     /// dumper. Go wraps some of these with `errors.Trace`, which adds no
     /// semantics.
@@ -204,6 +206,7 @@ impl std::fmt::Display for PlanReplayerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ParseFileTime(name) => write!(f, "failed to parse the file :{name}"),
+            Self::Sql(error) => f.write_str(&error.message),
             Self::Other(msg) => f.write_str(msg),
         }
     }
@@ -353,7 +356,10 @@ pub fn exec_restricted_sql<E: RestrictedSqlExecutor + ?Sized>(
 }
 
 pub(crate) fn sql_exec_error(error: tidb_sqlexec::SqlExecError) -> PlanReplayerError {
-    PlanReplayerError::Other(error.to_string())
+    match error.downcast::<tidb_terror::MysqlError>() {
+        Ok(error) => PlanReplayerError::Sql(error),
+        Err(error) => PlanReplayerError::Other(error.to_string()),
+    }
 }
 
 /// boundary: Go `extstore.GetGlobalExtStorage(ctx)` plus the two

@@ -110,13 +110,20 @@ fn generate_plans_in(
     Ok(())
 }
 
-/// Go `prepareHints` (`binding.go`) for a binding built in code: its hints,
+/// Go `prepareHints` (`binding.go`) for a binding built in code or read from
+/// storage: its hints,
 /// tables and digests from its bind SQL, which must still plan.
 ///
 /// # Errors
 ///
 /// The bind SQL does not parse, or does not plan.
-pub fn prepare_hints(sctx: &mut dyn PlanExploreSession, binding: &mut Binding) -> Result<(), DriverError> {
+pub fn prepare_hints<R>(sctx: &mut R, binding: &mut Binding) -> Result<(), DriverError>
+where
+    R: crate::binding_utils::InternalSqlRunner + ?Sized,
+{
+    if binding.status == crate::binding::STATUS_DELETED {
+        return Ok(());
+    }
     let stmt = tidb_parser::parse(&binding.bind_sql).map_err(|error| plain_error(error.compatibility_message(&binding.bind_sql)))?;
     let table_names = crate::binding::collect_table_names(&stmt);
     let is_cross_db = table_names.iter().any(|(schema, _)| schema == "*");

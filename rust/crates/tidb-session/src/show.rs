@@ -546,6 +546,14 @@ impl tidb_executor::admin::AdminExec for Session {
     ) -> Result<Option<StmtOutput>, DriverError> {
         // Only a dump answers rows.
         self.in_no_delay_executor = !matches!(stmt, tidb_ast::PlanReplayerStmt::Dump { .. });
+        // Go's preprocessor resolves the tables of the explained statement.
+        if let tidb_ast::PlanReplayerStmt::Dump { target, .. } = stmt {
+            if let tidb_ast::PlanReplayerTarget::Statement(statement) = target.as_ref() {
+                for path in tidb_planner::preprocess::resolve_ctx_table_names(statement) {
+                    self.require_table_exists(&path)?;
+                }
+            }
+        }
         tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(self, stmt)
     }
 
@@ -567,6 +575,10 @@ impl tidb_executor::admin::AdminExec for Session {
         stmt: &tidb_ast::CalibrateResourceStmt,
     ) -> Result<StmtOutput, DriverError> {
         self.calibrate_resource(stmt)
+    }
+
+    fn cluster_server_info(&mut self) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, DriverError> {
+        self.calibrate_cluster_info()
     }
 
     fn server_id(&self) -> u64 {

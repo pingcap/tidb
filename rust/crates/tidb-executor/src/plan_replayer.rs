@@ -63,6 +63,29 @@ fn create_file() -> Result<(Box<dyn tidb_replayer::WriteCloser + Send>, String),
     Ok((Box::new(file), file_name))
 }
 
+/// Go `appendPlanReplayerDumpResult`: the Item/Value rows of a dump. A
+/// presigned download URL carries its usage and validity; otherwise the token
+/// is the dump's local file name.
+fn plan_replayer_dump_result(token: &str) -> Vec<[String; 2]> {
+    if !is_plan_replayer_download_url(token) {
+        return vec![["File token".to_owned(), token.to_owned()]];
+    }
+    let expire = replayer::PLAN_REPLAYER_PRESIGN_EXPIRE.as_nanos() as i64;
+    vec![
+        ["Download URL".to_owned(), token.to_owned()],
+        ["Expires in".to_owned(), tidb_goruntime::go_duration::format_go_duration(expire)],
+        ["Browser".to_owned(), "Open the Download URL directly before it expires".to_owned()],
+        ["curl".to_owned(), format!("curl -L '{token}' -o plan_replayer.zip")],
+        ["Note".to_owned(), "If the URL expires, rerun PLAN REPLAYER DUMP to get a new one".to_owned()],
+    ]
+}
+
+/// Go `isPlanReplayerDownloadURL`: an http(s) URL with a host.
+fn is_plan_replayer_download_url(token: &str) -> bool {
+    tidb_go_url::parse(token)
+        .is_ok_and(|url| (url.scheme == b"http" || url.scheme == b"https") && !url.host.is_empty())
+}
+
 /// Go `buildPlanReplayer`'s output schema.
 fn item_value_columns() -> Vec<(String, FieldType)> {
     vec![
@@ -79,7 +102,11 @@ fn valid_plan_replayer_digest(digest: &str) -> bool {
 /// The session reach Go's `PlanReplayerExec` takes from its `sctx`.
 pub trait PlanReplayerSession {
     /// Go `GetTxnManager(sctx).GetStmtReadTS()`.
-    fn statement_read_ts(&self) -> u64;
+    ///
+    /// # Errors
+    ///
+    /// The statement's transaction could not be activated.
+    fn statement_read_ts(&self) -> Result<u64, DriverError>;
     /// Go's `PlanReplayerLoadVarKey` session value: a load's file path.
     fn plan_replayer_load_info(&mut self) -> &mut Option<String>;
     /// Go's `PlanReplayerDumpVarKey` session value.
@@ -187,7 +214,7 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                 let (file, file_name) = create_file()?;
                 // Go `GetTxnManager(sctx).GetStmtReadTS()`: the statement's read
                 // snapshot.
-                let start_ts = self.statement_read_ts();
+                let start_ts = self.statement_read_ts()?;
                 let mut dump_info = PlanReplayerDumpInfo {
                     analyze: *analyze,
                     file: Some(file),
@@ -208,10 +235,18 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                 let token = self.plan_replayer_dump(&mut dump_info, exec_stmts)?;
                 Ok(Some(StmtOutput::Rows {
                     columns: item_value_columns(),
-                    rows: vec![vec![
-                        Datum::String(tidb_datatype::StringDatum::new("File token", tidb_charset::Collation::Utf8Mb4Bin)),
-                        Datum::String(tidb_datatype::StringDatum::new(token.as_str(), tidb_charset::Collation::Utf8Mb4Bin)),
-                    ]],
+                    rows: plan_replayer_dump_result(&token)
+                        .into_iter()
+                        .map(|row| {
+                            row.map(|text| {
+                                Datum::String(tidb_datatype::StringDatum::new(
+                                    text.as_str(),
+                                    tidb_charset::Collation::Utf8Mb4Bin,
+                                ))
+                            })
+                            .to_vec()
+                        })
+                        .collect(),
                 }))
             }
         }
@@ -284,7 +319,6 @@ pub trait PlanReplayerExec: PlanReplayerSession {
         dump_info: &mut PlanReplayerDumpInfo,
         exec_stmts: Vec<String>,
     ) -> Result<String, DriverError> {
-        let unknown = |message: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
         let mut task = replayer::PlanReplayerDumpTask {
             file_name: Some(dump_info.file_name.clone()),
             start_ts: dump_info.start_ts,
@@ -294,7 +328,12 @@ pub trait PlanReplayerExec: PlanReplayerSession {
             ..replayer::PlanReplayerDumpTask::default()
         };
         let mut file = dump_info.file.take().expect("the dump's file is open");
-        self.dump_plan_replayer_info(&mut task, file.as_mut()).map_err(|error| unknown(error.to_string()))?;
+        self.dump_plan_replayer_info(&mut task, file.as_mut()).map_err(|error| {
+            DriverError::Mysql(match error {
+                replayer::PlanReplayerError::Sql(error) => *error,
+                error => tidb_terror::MysqlError::unknown(error.to_string()),
+            })
+        })?;
         let token = task.presigned_url.filter(|url| !url.is_empty()).unwrap_or_else(|| dump_info.file_name.clone());
         self.set_last_plan_replayer_token(token.clone());
         Ok(token)
@@ -674,4 +713,25 @@ fn extract_plan_replayer_target_sql(data: &[u8]) -> Result<String, SqlQueryError
         return Ok(target_sql);
     }
     Err(unknown("plan replayer: target SQL file sql/sql0.sql not found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `appendPlanReplayerDumpResult` and `isPlanReplayerDownloadURL`.
+    #[test]
+    fn a_download_url_answers_its_usage() {
+        let token = "replayer_abc_1.zip";
+        assert_eq!(plan_replayer_dump_result(token), [["File token".to_owned(), token.to_owned()]]);
+        assert!(!is_plan_replayer_download_url("s3://bucket/a.zip"));
+        assert!(!is_plan_replayer_download_url("https:///a.zip"));
+        let url = "https://bucket.example.com/a.zip?sig=1";
+        let rows = plan_replayer_dump_result(url);
+        assert_eq!(rows[0], ["Download URL", url]);
+        assert_eq!(rows[1], ["Expires in", "1h0m0s"]);
+        assert_eq!(rows[2][0], "Browser");
+        assert_eq!(rows[3], ["curl", "curl -L 'https://bucket.example.com/a.zip?sig=1' -o plan_replayer.zip"]);
+        assert_eq!(rows[4][0], "Note");
+    }
 }

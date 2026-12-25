@@ -459,6 +459,7 @@ fn is_disallowed_function(name: &str) -> bool {
             | "current_user"
             | "session_user"
             | "version"
+            | "version_with_update"
             | "found_rows"
             | "last_insert_id"
             | "system_user"

@@ -420,3 +420,49 @@ fn alter_user_protects_a_restricted_user_admin_under_sem() {
     );
     allowed.unwrap();
 }
+
+/// Go `MySQLPrivilege.RequestDynamicVerification`: SUPER from one active role
+/// and GRANT OPTION from another together satisfy a grantable dynamic check.
+#[test]
+fn a_grantable_dynamic_check_joins_every_active_role() {
+    let mut session = session_with_privileges();
+    for sql in [
+        "CREATE USER ru",
+        "CREATE USER rv",
+        "CREATE ROLE ra, rb",
+        "GRANT SUPER ON *.* TO ra",
+        "GRANT SELECT ON *.* TO rb WITH GRANT OPTION",
+        "GRANT ra, rb TO ru",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let registry = session.privileges.clone().unwrap();
+    let mut user = session_as(&registry, session.catalog.clone(), "ru", "%");
+    user.run("SET ROLE ra").unwrap();
+    assert_eq!(user.run("GRANT BACKUP_ADMIN ON *.* TO rv").unwrap_err().to_mysql_error().code, 1227);
+    user.run("SET ROLE ALL").unwrap();
+    user.run("GRANT BACKUP_ADMIN ON *.* TO rv").unwrap();
+}
+
+/// Go `showGrants` prints a `mysql.global_grants` row whose privilege no
+/// plugin registers.
+#[test]
+fn show_grants_prints_an_unregistered_dynamic_privilege() {
+    let mut session = session_with_privileges();
+    session.run("CREATE USER udp").unwrap();
+    session
+        .run(
+            "INSERT INTO mysql.global_grants (user, host, priv, with_grant_option) \
+             VALUES ('udp','%','NOSUCH_DYN_PRIV','N'),('udp','%','BACKUP_ADMIN','Y')",
+        )
+        .unwrap();
+    session.run("FLUSH PRIVILEGES").unwrap();
+    assert_eq!(
+        row_text(session.run("SHOW GRANTS FOR udp")),
+        [
+            ["GRANT USAGE ON *.* TO `udp`@`%`"],
+            ["GRANT NOSUCH_DYN_PRIV ON *.* TO `udp`@`%`"],
+            ["GRANT BACKUP_ADMIN ON *.* TO `udp`@`%` WITH GRANT OPTION"],
+        ]
+    );
+}

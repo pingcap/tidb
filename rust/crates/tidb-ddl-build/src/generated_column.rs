@@ -153,6 +153,7 @@ const DISALLOWED_FUNCTIONS: &[&str] = &[
     "uuid_short",
     "values",
     "version",
+    "version_with_update",
 ];
 
 /// Whether `name` may not appear in a generated column (Go

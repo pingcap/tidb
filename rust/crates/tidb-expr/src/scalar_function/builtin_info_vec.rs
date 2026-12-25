@@ -30,6 +30,7 @@ pub(super) fn supported(function: &ScalarFunction) -> bool {
             | "found_rows"
             | "last_insert_id"
             | "version"
+            | "version_with_update"
             | "tidb_decode_key"
     )
 }

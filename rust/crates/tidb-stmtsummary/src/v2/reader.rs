@@ -422,7 +422,7 @@ fn apply_record_field(
         "max_rocksdb_block_read_byte" => {
             record.max_rocksdb_block_read_byte = as_u64(key, member)?;
         }
-        "ia_remote_exec_count" => record.ia_exec_count = as_i64(key, member)?,
+        "ia_exec_count" => record.ia_exec_count = as_i64(key, member)?,
         "sum_ia_remote_read_segment_count" => {
             record.sum_ia_remote_read_segment_count = as_u64(key, member)?;
         }
@@ -1981,7 +1981,7 @@ pub(crate) mod tests {
 
         std::fs::write(
             &filename1,
-            "{\"begin\":1672128520,\"end\":1672128530,\"digest\":\"digest1\",\"exec_count\":10,\"ia_remote_exec_count\":3}\n\
+            "{\"begin\":1672128520,\"end\":1672128530,\"digest\":\"digest1\",\"exec_count\":10,\"ia_exec_count\":3}\n\
              {\"begin\":1672129270,\"end\":1672129280,\"digest\":\"digest2\",\"exec_count\":20}\n\
              {\"begin\":1672129270,\"end\":1672129280,\"digest\":\"evicted_digest\",\"exec_count\":99,\"evicted\":true}\n",
         )

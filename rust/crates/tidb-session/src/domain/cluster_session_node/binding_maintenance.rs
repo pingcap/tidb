@@ -17,12 +17,11 @@
 use super::{Domain, InternalBindingWriter};
 use tidb_bindinfo::binding::Binding;
 use crate::binding_arm::GlobalBindingWriter;
-use tidb_bindinfo::binding_utils::{InternalSqlRunner, BINDING_STORAGE_COLUMNS};
+use tidb_bindinfo::binding_utils::InternalSqlRunner;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Weak,
 };
-use tidb_datatype::Datum;
 
 pub(super) struct BindingSessions {
     factory: Weak<Domain>,
@@ -69,16 +68,16 @@ impl BindingSessions {
 }
 impl tidb_bindinfo::cluster_binding_seam::BindingSessionPool for BindingSessions {
     /// Go `LoadFromStorageToCache`'s `callWithSCtx(h.sPool, false, ...)`.
-    fn load(&self, boundary: Option<&str>) -> Result<Vec<Vec<Datum>>, String> {
+    fn load(&self, boundary: Option<&str>) -> Result<Vec<Binding>, String> {
         let (condition, args) = match boundary {
             Some(boundary) => (
-                "USE INDEX (time_index) WHERE update_time > %?",
+                "USE INDEX (time_index) WHERE update_time > %? ORDER BY update_time, create_time",
                 vec![tidb_sqlescape::SqlArg::from(boundary)],
             ),
-            None => ("", Vec::new()),
+            None => ("ORDER BY update_time, create_time", Vec::new()),
         };
         self.call_with_sctx(|runner| {
-            tidb_bindinfo::binding_utils::exec_rows(runner, &format!("SELECT {BINDING_STORAGE_COLUMNS} FROM mysql.bind_info {condition} ORDER BY update_time, create_time"), &args).map_err(|e| e.to_string())
+            tidb_bindinfo::binding_utils::read_bindings_from_storage(runner, condition, &args).map_err(|e| e.to_string())
         })
     }
     fn gc(&self) -> Result<(), String> {
@@ -149,6 +148,15 @@ impl InternalSqlRunner for PooledBindingRunner<'_> {
     fn affected_rows(&self) -> u64 {
         tidb_stats_handle_util::StatsSessionContext::affected_rows(self.context)
     }
+
+    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
+        let unknown = |message: String| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
+        let hinted = tidb_parser::parse(bind_sql).map_err(|error| unknown(error.message))?;
+        let state = &super::sessions::cluster_stats_session(self.context).state;
+        let mut slot = state.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = slot.as_mut().ok_or_else(|| unknown("the session is closed".to_owned()))?;
+        session.validate_binding_statement(&hinted)
+    }
 }
 
 /// A storage session of the node as Go bindinfo's pooled `sctx`.
@@ -171,6 +179,12 @@ impl InternalSqlRunner for BindingRunner {
 
     fn affected_rows(&self) -> u64 {
         self.0.affected_rows()
+    }
+
+    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
+        let hinted = tidb_parser::parse(bind_sql)
+            .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error.message)))?;
+        self.0.with_session(|session| session.validate_binding_statement(&hinted))
     }
 }
 
@@ -282,12 +296,6 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
                 tidb_executor::calculate_plan_digest(query, catalog, current_db, ctx)
             }, query)
         })
-    }
-
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
-        let hinted = tidb_parser::parse(bind_sql)
-            .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error.message)))?;
-        self.0.with_session(|session| session.validate_binding_statement(&hinted))
     }
 
     fn table_info_by_name(

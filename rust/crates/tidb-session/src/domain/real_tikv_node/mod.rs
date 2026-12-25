@@ -101,7 +101,7 @@ pub fn new_privilege_handle(
     session_pool: Arc<tidb_domain_core::sys_session::DomainSysSessionPool>,
 ) {
     users.accounts().set_privilege_loader(Arc::new(
-        tidb_domain_core::cluster_privileges::SysSessionPrivilegeLoader { session_pool },
+        tidb_domain_core::cluster_privileges::SysSessionPrivilegeLoader { session_pool, global_vars: users.global_vars() },
     ));
 }
 

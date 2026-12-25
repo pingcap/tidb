@@ -1180,10 +1180,9 @@ impl PrivilegeRegistry {
         self.has_global_priv(user, host, tidb_mysql::SuperPriv)
     }
 
-    /// [`Self::has_dynamic_priv`] widened to the account's active roles, the
-    /// same way [`Self::has_global_priv_with_roles`] widens the static check
-    /// (captured: `SHOW GRANTS` merges a role's DYNAMIC privileges into the
-    /// account's own dynamic line once the role is active).
+    /// Go `MySQLPrivilege.RequestDynamicVerification(activeRoles, ...)`: each
+    /// step asks the account and its effective roles together, so the
+    /// explicit row, `GRANT OPTION` and SUPER may come from different roles.
     #[must_use]
     pub fn has_dynamic_priv_with_roles(
         &self,
@@ -1194,11 +1193,19 @@ impl PrivilegeRegistry {
         with_grant: bool,
     ) -> bool {
         let _view = self.read_view();
-        self.identities_for_check(user, host, active_roles)
-            .into_iter()
-            .any(|(role_user, role_host)| {
-                self.request_dynamic_verification(&role_user, &role_host, name, with_grant)
-            })
+        let name = go_to_upper(name);
+        if self.has_explicitly_granted_dynamic_privilege_with_roles(user, host, active_roles, &name, with_grant) {
+            return true;
+        }
+        if tidb_sem_compat::is_enabled()
+            && tidb_sem_compat::is_restricted_privilege(&name)
+        {
+            return false;
+        }
+        if with_grant && !self.has_global_priv_with_roles(user, host, active_roles, tidb_mysql::GrantPriv) {
+            return false;
+        }
+        self.has_global_priv_with_roles(user, host, active_roles, tidb_mysql::SuperPriv)
     }
 
     /// Go `MySQLPrivilege.HasExplicitlyGrantedDynamicPrivilege(activeRoles,

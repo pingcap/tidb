@@ -25,7 +25,7 @@ use tidb_table::sequence::SequenceDef;
 /// keywords, and that `SHOW CREATE TABLE` over a sequence prints this same
 /// text rather than a `CREATE TABLE`.
 #[must_use]
-pub fn show_create_sequence(sequence: &SequenceDef) -> String {
+pub fn show_create_sequence(sequence: &SequenceDef, sql_mode: tidb_mysql::SqlMode) -> String {
     let info = sequence.allocator.info();
     let cache = if info.cache {
         format!("cache {}", info.cache_value)
@@ -34,8 +34,9 @@ pub fn show_create_sequence(sequence: &SequenceDef) -> String {
     };
     let cycle = if info.cycle { "cycle" } else { "nocycle" };
     let mut text = format!(
-        "CREATE SEQUENCE `{}` start with {} minvalue {} maxvalue {} increment by {} {} {} ENGINE=InnoDB",
-        sequence.name, info.start, info.min_value, info.max_value, info.increment, cache, cycle
+        "CREATE SEQUENCE {} start with {} minvalue {} maxvalue {} increment by {} {} {} ENGINE=InnoDB",
+        String::from_utf8_lossy(&tidb_stringutil::escape(sequence.name.as_bytes(), sql_mode)),
+        info.start, info.min_value, info.max_value, info.increment, cache, cycle
     );
     if !sequence.comment.is_empty() {
         let mut escaped = String::with_capacity(sequence.comment.len());

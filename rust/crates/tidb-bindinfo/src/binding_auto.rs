@@ -102,13 +102,6 @@ pub trait PlanExploreSession: InternalSqlRunner {
     ///
     /// The statement does not plan.
     fn calculate_plan_digest(&mut self, stmt: &Stmt) -> Result<String, DriverError>;
-    /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint' <bind SQL>` with
-    /// plan baselines off.
-    ///
-    /// # Errors
-    ///
-    /// The bind SQL does not plan.
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError>;
     /// Go `GetLatestInfoSchema().TableInfoByName(schema, table)`.
     fn table_info_by_name(&mut self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
     /// Go `SessionVars.OptimizerUseInvisibleIndexes`.
@@ -242,17 +235,6 @@ fn get_binding_plan_info(
     for mut binding in bindings {
         if binding.status == crate::binding::STATUS_DELETED {
             continue;
-        }
-        // Go's `readBindingsFromStorage` ran `prepareHints`: the hints as
-        // `hint.ParseHintsSet` normalizes them (query-block names, database).
-        let db_name = if binding.table_names.iter().any(|(schema, _)| schema == "*") {
-            "*".to_owned()
-        } else {
-            binding.db.clone()
-        };
-        match tidb_hint::parse_hints_set(&binding.bind_sql, &binding.charset, &binding.collation, &db_name) {
-            Ok((hints, _, _)) => binding.hints = hints,
-            Err(_) => continue, // Go logs and drops a binding whose hints do not parse
         }
         if binding.plan_digest.is_empty() {
             let mut plan_digest = String::new();

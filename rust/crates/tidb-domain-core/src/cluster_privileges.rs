@@ -203,9 +203,17 @@ pub fn priv_reload_event(registry: &PrivilegeRegistry, event: &PrivilegeEvent) -
 pub struct SysSessionPrivilegeLoader {
     /// The domain's system sessions.
     pub session_pool: Arc<crate::sys_session::DomainSysSessionPool>,
+    /// Go `Handle.globalVars`.
+    pub global_vars: tidb_domain::global_sysvars::GlobalSysvars,
 }
 
 impl tidb_privilege::PrivilegeLoader for SysSessionPrivilegeLoader {
+    fn default_auth_plugin(&self) -> String {
+        self.global_vars
+            .get("default_authentication_plugin")
+            .unwrap_or_default()
+    }
+
     fn with_tables(
         &self,
         load: &mut dyn FnMut(&mut dyn PrivilegeTables) -> Result<(), SystemTableError>,
@@ -855,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dynamic_privilege_this_node_does_not_model_is_named_rather_than_dropped() {
+    fn a_dynamic_privilege_no_plugin_registers_is_kept() {
         let loaded = ClusterPrivileges {
             users: vec![user("bridge", "%", "", false, Vec::new())],
             dynamic_grants: vec![
@@ -878,9 +886,11 @@ mod tests {
         assert!(built
             .registry
             .request_dynamic_verification("bridge", "%", "SYSTEM_VARIABLES_ADMIN", false));
-        assert_eq!(built.skipped.len(), 1);
-        assert_eq!(built.skipped[0].privilege, "NOT_A_REAL_PRIVILEGE");
-        assert_eq!(built.skipped[0].account, "'bridge'@'%'");
+        assert!(built.skipped.is_empty());
+        // Go `showGrants` prints it, although no statement can grant it.
+        assert!(built
+            .registry
+            .has_explicitly_granted_dynamic_privilege("bridge", "%", "NOT_A_REAL_PRIVILEGE", false));
     }
 
     #[test]

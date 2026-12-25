@@ -435,7 +435,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
             }
             // Go `buildCompleteDeltaRefreshPlanRows`.
             RefreshMaterializedViewMode::CompleteDeltaApply => {
-                delta_rows = self.render_mv_refresh_plan_rows_for_implement(s, ImplementWindow::default())?;
+                delta_rows = self.render_mv_refresh_plan_rows_for_implement(s, ImplementWindow::default(), false)?;
             }
             // Go `buildFastMergePlanRows`.
             RefreshMaterializedViewMode::Fast => {
@@ -536,7 +536,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
             )));
         }
         window.target_refresh_read_tso = target;
-        self.render_mv_refresh_plan_rows_for_implement(s, window)
+        self.render_mv_refresh_plan_rows_for_implement(s, window, true)
     }
 
     /// Go master `renderPlanRowsForInternalStmt` over the internal
@@ -546,8 +546,12 @@ pub trait MvRefreshObservabilityExec: MvSession {
         &self,
         s: &RefreshMaterializedViewStmt,
         window: ImplementWindow,
+        scan_user_table: bool,
     ) -> Result<Vec<Vec<String>>, DriverError> {
         let mut sys = self.open_mv_refresh_observe_internal_session()?;
+        // Go `enableInternalSQLScanUserTableForPlan`; the session is discarded
+        // afterwards, so nothing is restored.
+        sys.vars_mut().internal_sql_scan_user_table = scan_user_table;
         let mut refresh_stmt = s.clone();
         refresh_stmt.observe_type = tidb_ast::RefreshMaterializedViewObserveType::None;
         refresh_stmt.as_of = None;

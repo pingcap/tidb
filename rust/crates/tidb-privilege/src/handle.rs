@@ -43,6 +43,21 @@ pub trait PrivilegeLoader: Send + Sync {
         &self,
         load: &mut dyn FnMut(&mut dyn PrivilegeTables) -> Result<(), SystemTableError>,
     ) -> Result<(), String>;
+
+    /// Go `h.globalVars.GetGlobalSysVar(vardef.DefaultAuthPlugin)`, empty on
+    /// its error.
+    fn default_auth_plugin(&self) -> String;
+}
+
+/// Go `decodeUserTableRow`'s `plugin` column: a row that names none has the
+/// global `default_authentication_plugin`.
+fn fill_default_auth_plugin(loader: &dyn PrivilegeLoader, data: &mut ClusterPrivileges) {
+    if data.users.iter().any(|user| user.plugin.is_empty()) {
+        let plugin = loader.default_auth_plugin();
+        for user in data.users.iter_mut().filter(|user| user.plugin.is_empty()) {
+            user.plugin.clone_from(&plugin);
+        }
+    }
 }
 
 /// Go `Handle`'s fields beside the published `priv`.
@@ -94,6 +109,18 @@ impl PrivilegeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = data;
     }
 
+    fn load_all_rows(&self) -> Result<ClusterPrivileges, String> {
+        let loader = self.privilege_loader()?;
+        let mut loaded = None;
+        loader.with_tables(&mut |tables| {
+            loaded = Some(load_all(tables)?);
+            Ok(())
+        })?;
+        let mut loaded = loaded.expect("a successful load");
+        fill_default_auth_plugin(&*loader, &mut loaded);
+        Ok(loaded)
+    }
+
     /// Go `MySQLPrivilege.LoadAll` through this registry's session pool,
     /// without publishing: the cluster's accounts as of now, for one account
     /// statement to validate against.
@@ -102,12 +129,7 @@ impl PrivilegeRegistry {
     ///
     /// No session pool, or the load failed.
     pub fn load_current(&self) -> Result<PrivilegeRegistry, String> {
-        let mut loaded = None;
-        self.privilege_loader()?.with_tables(&mut |tables| {
-            loaded = Some(load_all(tables)?);
-            Ok(())
-        })?;
-        Ok(crate::load::registry_from_cluster(&loaded.expect("a successful load")).registry)
+        Ok(crate::load::registry_from_cluster(&self.load_all_rows()?).registry)
     }
 
     /// Go `Handle.UpdateAll`: every user's rows.
@@ -117,12 +139,7 @@ impl PrivilegeRegistry {
     /// No session pool, or the load failed (a missing `mysql.user` included,
     /// Go `errLoadPrivilege`).
     pub fn update_all(&self) -> Result<(), String> {
-        let mut loaded = None;
-        self.privilege_loader()?.with_tables(&mut |tables| {
-            loaded = Some(load_all(tables)?);
-            Ok(())
-        })?;
-        self.publish(loaded.expect("a successful load"));
+        self.publish(self.load_all_rows()?);
         self.handle.full_data.store(true, Ordering::Release);
         Ok(())
     }
@@ -202,8 +219,9 @@ impl PrivilegeRegistry {
     /// Go `Handle.updateUsers`: the whole role graph, then the rows of
     /// `user_list` and every role they hold, merged in.
     fn update_users(&self, user_list: &[String]) -> Result<(), String> {
+        let loader = self.privilege_loader()?;
         let mut loaded = None;
-        self.privilege_loader()?.with_tables(&mut |tables| {
+        loader.with_tables(&mut |tables| {
             let role_edges = load_role_graph(tables)?;
             let users = find_user_and_all_roles(user_list, &role_edges);
             let mut diff = load_some_users(tables, &users)?;
@@ -211,7 +229,8 @@ impl PrivilegeRegistry {
             loaded = Some((diff, users));
             Ok(())
         })?;
-        let (diff, users) = loaded.expect("a successful load");
+        let (mut diff, users) = loaded.expect("a successful load");
+        fill_default_auth_plugin(&*loader, &mut diff);
         self.merge(&diff, &users);
         Ok(())
     }

@@ -756,10 +756,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 Some(tidb_ast::CreateUserAuth::By(password)) => (default_auth_plugin.as_str(), password.as_str()),
                 Some(tidb_ast::CreateUserAuth::With { plugin, credential }) => (
                     plugin.as_str(),
+                    // Go validates `AuthOpt.AuthString`, which `AS '<hash>'` leaves empty.
                     match credential {
-                        None => "",
-                        Some(tidb_ast::CreateUserCredential::By(password))
-                        | Some(tidb_ast::CreateUserCredential::As(password)) => password.as_str(),
+                        None | Some(tidb_ast::CreateUserCredential::As(_)) => "",
+                        Some(tidb_ast::CreateUserCredential::By(password)) => password.as_str(),
                     },
                 ),
             };
@@ -1371,14 +1371,12 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             self.require_system_user_privilege_over(&spec.user, &spec.host, privileges)?;
         }
         for spec in users {
-            if self.user_exists(&spec.user, &spec.host)? {
-                // Go `executeDropUser` deletes the account's `mysql.user`
-                // row in the same transaction; a target that never existed
-                // (reachable only under IF EXISTS) deletes nothing.
-                self.mirror_drop_user_row(&spec.user, &spec.host)?;
-                self.mirror_delete_password_history(&spec.user, &spec.host)?;
-                self.mirror_drop_user_privileges(&spec.user, &spec.host)?;
-            }
+            // Go `executeDropUser` deletes from every table, also for a
+            // target without a `mysql.user` row (under IF EXISTS), whose
+            // leftover grants a later user of that name would inherit.
+            self.mirror_drop_user_row(&spec.user, &spec.host)?;
+            self.mirror_delete_password_history(&spec.user, &spec.host)?;
+            self.mirror_drop_user_privileges(&spec.user, &spec.host)?;
         }
         // A dropped role stops being active in THIS session too; the edge it
         // was activated through is gone, so keeping it would confer
@@ -1472,7 +1470,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 }
             }
             tidb_ast::GrantLevel::Database(database) => {
-                let database = self.resolve_grant_database(database.as_deref())?;
+                let database = self.get_target_schema_name(self.resolve_grant_database(database.as_deref())?)?;
                 let privs = self.resolve_scoped_privs(&grant.privileges, ScopeKind::Database)?;
                 let mask = privs.iter().fold(0u64, |mask, priv_| mask | priv_.bit()) | with_grant;
                 self.grant_column_list_outside_table_scope(grant, Some(&database))?;
@@ -1486,7 +1484,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 }
             }
             tidb_ast::GrantLevel::Table { database, table } => {
-                let database = self.resolve_grant_database(database.as_deref())?;
+                let database = self.get_target_schema_name(self.resolve_grant_database(database.as_deref())?)?;
                 let TableScopePrivs {
                     table: privs,
                     columns,
@@ -1499,6 +1497,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 // (A)` prints back as `SELECT(a)`.
                 let columns = self.resolve_grant_columns(&database, table, &columns)?;
                 let target = self.lock_catalog()?.table_info_by_name(&database, table).map(|(_, info)| info.read().clone_like_go());
+                // Go `e.Level.TableName = tbl.Meta().Name.O`: `t` and `T`
+                // write to the same privilege row.
+                let table = target.as_ref().map_or(table.as_str(), |target| target.name.original());
                 tls_policy = load_tls_policy()?;
                 // Go `GrantExec.Next` appends a GRANT element under `WITH
                 // GRANT OPTION`; `ALL` is told apart because Go's
@@ -1570,7 +1571,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let tidb_ast::GrantLevel::Table { database, table } = &grant.level else {
             return Ok(());
         };
-        let database = self.resolve_grant_database(database.as_deref())?;
+        let explicit_database = database.is_some();
+        let database = self.get_target_schema_name(self.resolve_grant_database(database.as_deref())?)?;
         // A dynamic privilege is refused later, for its level.
         let privileges: Vec<tidb_ast::GrantPrivilege> =
             grant.privileges.iter().filter(|privilege| !privilege.dynamic).cloned().collect();
@@ -1578,8 +1580,11 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let catalog = self.lock_catalog()?;
         // Go allows a GRANT on a table that does not exist only when the
         // privilege list includes `CREATE` (issues #28533, #29268).
+        // The database a statement names must exist even then.
         let creates = privileges.iter().any(|privilege| matches!(privilege.name.as_str(), "ALL" | "CREATE"));
-        if !creates && catalog.table_in(&database, table).is_none() {
+        if (!creates && catalog.shared_table_in(&database, table).is_none())
+            || (explicit_database && catalog.schema_by_name(&database).is_none())
+        {
             return Err(DriverError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(&database).into(), table.into()]),
@@ -1837,6 +1842,13 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
             )),
         }
+    }
+
+    /// Go `getTargetSchemaName`: the database's name as its schema stores it,
+    /// or the written name of a database that does not exist.
+    fn get_target_schema_name(&self, database: String) -> Result<String, DriverError> {
+        let stored = self.lock_catalog()?.schema_by_name(&database).map(|info| info.read().name.original().to_owned());
+        Ok(stored.unwrap_or(database))
     }
 
     /// Resolves a TABLE-scope `GRANT`/`REVOKE` privilege list, splitting the

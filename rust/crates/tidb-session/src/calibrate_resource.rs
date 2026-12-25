@@ -63,7 +63,7 @@ impl Session {
     }
 
     /// Go `infoschema.GetClusterServerInfo(e.Ctx())`.
-    fn calibrate_cluster_info(&mut self) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, DriverError> {
+    pub(crate) fn calibrate_cluster_info(&mut self) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, DriverError> {
         let mut warnings = Vec::new();
         calibrate::get_cluster_server_info(self.cluster_topology.as_deref(), &mut warnings).map_err(unknown)
     }

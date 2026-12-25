@@ -21,9 +21,9 @@ use tidb_model::{ActionType, Job, JobState, SchemaState};
 
 use crate::SessionExtendedInfoSchema;
 
-/// Go `ts2Time` over a TSO: its physical milliseconds in the process's
-/// local zone.
-pub fn ts_2_time(timestamp: u64) -> Time {
+/// Go `ts2Time` over a TSO: its physical milliseconds in the session's zone
+/// (`DDLJobRetriever.TZLoc`).
+pub fn ts_2_time(timestamp: u64, tz: &tidb_datatype::SessionTimeZone) -> Time {
     use chrono::TimeZone;
     // Go `model.TSConvert2Time`.
     let milliseconds = tidb_model::GoTime::from_tso(timestamp).unix_milli();
@@ -31,7 +31,7 @@ pub fn ts_2_time(timestamp: u64) -> Time {
         .timestamp_millis_opt(milliseconds)
         .single()
         .unwrap_or_else(chrono::Utc::now);
-    let core = tidb_datatype::core_time_from_datetime(utc.with_timezone(&chrono::Local));
+    let core = tidb_datatype::core_time_from_datetime(utc.with_timezone(tz));
     Time::new(core, TimeType::DateTime, 6)
         .or_else(|_| Time::new(core, TimeType::DateTime, 0))
         .expect("a TSO's time is a valid DATETIME")
@@ -48,7 +48,12 @@ pub fn ts_2_time(timestamp: u64) -> Time {
 ///
 /// A job that records neither name gets them from `catalog`, the session's
 /// info schema, by its schema and table IDs.
-pub fn ddl_job_rows(job: &Job, in_show_stmt: bool, catalog: &SessionExtendedInfoSchema) -> Vec<Vec<Datum>> {
+pub fn ddl_job_rows(
+    job: &Job,
+    in_show_stmt: bool,
+    catalog: &SessionExtendedInfoSchema,
+    tz: &tidb_datatype::SessionTimeZone,
+) -> Vec<Vec<Datum>> {
     let history = job.binlog_info.as_ref().map(|info| info.read().clone());
     let mut schema_name = job.schema_name.to_utf8_lossy_go();
     let mut table_name = String::new();
@@ -99,12 +104,12 @@ pub fn ddl_job_rows(job: &Job, in_show_stmt: bool, catalog: &SessionExtendedInfo
     let text = |value: &str| Datum::Bytes(value.as_bytes().to_vec());
     let time_or_null = |ts: u64| {
         if ts > 0 {
-            Datum::Time(ts_2_time(ts))
+            Datum::Time(ts_2_time(ts, tz))
         } else {
             Datum::Null
         }
     };
-    let create_time = Datum::Time(ts_2_time(job.start_ts));
+    let create_time = Datum::Time(ts_2_time(job.start_ts, tz));
     let finish_time = time_or_null(finish_ts);
     let last_column = |comment: String| {
         if in_show_stmt {

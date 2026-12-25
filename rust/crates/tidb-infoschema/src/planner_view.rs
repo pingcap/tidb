@@ -40,6 +40,8 @@ pub struct PlannerCatalog {
     hypo_indexes: Option<Arc<tidb_variable::hypo_index::HypoIndexes>>,
     /// Go `SessionVars.HypoTiFlashReplicas`, present only for an `EXPLAIN`.
     hypo_tiflash_replicas: Option<Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>>,
+    /// A `HYPO_INDEX` hint in a statement that is no EXPLAIN.
+    hypo_index_hint_outside_explain: bool,
     /// The table ids the open transaction has staged writes under, which Go
     /// reads through `Context.HasDirtyContent` (`tableHasDirtyContent`).
     dirty_tables: tidb_kv::staged_writes::DirtyTableIds,
@@ -143,6 +145,14 @@ impl PlannerCatalog {
     ) -> Self {
         self.hypo_indexes = hypo_indexes;
         self.hypo_tiflash_replicas = hypo_tiflash_replicas;
+        self
+    }
+
+    /// The statement carries a `HYPO_INDEX` hint and is no EXPLAIN: each data
+    /// source warns about it.
+    #[must_use]
+    pub fn with_hypo_index_hint_outside_explain(mut self) -> Self {
+        self.hypo_index_hint_outside_explain = true;
         self
     }
 }
@@ -563,6 +573,10 @@ impl crate::table_source::TableSource for PlannerCatalog {
         cache.masking_policy_by_table_column(&tidb_gocontext::Context::background(), table_id, column_id)
     }
 
+    fn hypo_index_hint_outside_explain(&self) -> bool {
+        self.hypo_index_hint_outside_explain
+    }
+
     fn hypo_indexes(
         &self,
         db_name: &str,
@@ -684,6 +698,7 @@ impl SessionExtendedInfoSchema {
             schema_meta_version: self.metadata_version(),
             hypo_indexes: None,
             hypo_tiflash_replicas: None,
+            hypo_index_hint_outside_explain: false,
             dirty_tables: tidb_kv::staged_writes::DirtyTableIds::new(),
             privilege_verifier: None,
             mdl_related_table: None,

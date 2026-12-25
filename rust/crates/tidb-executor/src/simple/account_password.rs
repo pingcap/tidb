@@ -60,6 +60,28 @@ pub(super) fn require_auth_plugin(plugin: &str) -> Result<(), DriverError> {
 
 /// Go's executor arms, over the session [`super::account_tables::AccountSession`] gives them.
 pub trait AccountPasswordExec: super::account::AccountExec {
+    /// Go `SimpleExec.checkSandboxMode`: one of the specs gives the session's
+    /// own user name (or `CURRENT_USER`) a new password or hash.
+    ///
+    /// # Errors
+    ///
+    /// Go `ErrMustChangePassword`.
+    fn check_sandbox_mode(&self, specs: &[tidb_ast::CreateUserSpec]) -> Result<(), DriverError> {
+        // Go `SessionVars.User.Username`, the claimed name.
+        let session_user = self.session_vars().login_user.as_deref().and_then(|user| user.rsplit_once('@')).map(|(user, _)| user);
+        for spec in specs {
+            let has_auth_string = matches!(
+                spec.auth,
+                Some(tidb_ast::CreateUserAuth::By(_) | tidb_ast::CreateUserAuth::With { credential: Some(_), .. })
+            );
+            if has_auth_string && (spec.user.current_user || session_user == Some(spec.user.user.as_str()))
+            {
+                return Ok(());
+            }
+        }
+        Err(DriverError::from(tidb_exeerrors::ERR_MUST_CHANGE_PASSWORD.gen_with_stack_by_args(&[])))
+    }
+
     /// The per-account admission gate of Go `executeAlterUser`: whether the
     /// statement needs the CREATE USER administrator check for this account,
     /// and the refusal when the caller lacks it. It runs for every spec,
@@ -150,6 +172,12 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         &mut self,
         alter: &tidb_ast::AlterUserStmt,
     ) -> Result<(), DriverError> {
+        // Go reads `s.Specs` before `USER()` becomes a spec, so `ALTER USER
+        // USER() ...` never leaves the sandbox.
+        let disable_sandbox_mode = self.session_vars().sandbox_mode;
+        if disable_sandbox_mode {
+            self.check_sandbox_mode(&alter.users)?;
+        }
         let options = PasswordOrLockOptions::load(&alter.password_options)?;
         let tls_policy = tls_policy_of(&alter.tls_options)?;
         if self.privilege_registry().is_none() {
@@ -604,14 +632,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     .gen_with_stack_by_args(&[account.into()]),
             ));
         }
-        // A sandboxed session escapes by giving ITSELF a new password, which
-        // is the only thing it was allowed in here to do (Go's
-        // `executeAlterUser` -> `checkSandboxMode`, whose gate ran before the
-        // statement reached this driver).
-        if self.session_vars().sandbox_mode
-            && (alter.user_function_auth.is_some()
-                || alter.users.iter().any(|spec| spec.auth.is_some()))
-        {
+        if disable_sandbox_mode {
             self.session_vars_mut().sandbox_mode = false;
         }
         Ok(())
@@ -648,10 +669,9 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         let (user, host) = self.resolve_account(spec)?;
         // Go `executor/show.go`'s `fetchShowCreateUser` (around line 1873):
         // this statement renders `IDENTIFIED WITH '<plugin>' AS '<hash>'`,
-        // so naming ANOTHER account needs `SELECT` on `mysql.user` -- the
+        // so naming an account needs `SELECT` on `mysql.user` -- the
         // privilege that would let the caller read the stored hash directly.
         if !spec.current_user
-            && !self.is_own_account(&user, &host)
             && !self.has_scoped_privilege(
                 tidb_mysql::consts::SystemDB,
                 tidb_mysql::consts::UserTable,
@@ -863,11 +883,21 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 return Err(DriverError::from(tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED.gen_with_stack_by_args(&[user.into(), host.into()])));
             }
         }
+        let disable_sandbox_mode = self.session_vars().sandbox_mode;
+        if disable_sandbox_mode && !(set_for_self || self.is_own_account(&user, &go_to_lower(&host))) {
+            return Err(DriverError::from(tidb_exeerrors::ERR_MUST_CHANGE_PASSWORD.gen_with_stack_by_args(&[])));
+        }
         self.validate_password_if_enabled(&set_password.password)?;
         let auth_string = tidb_privilege::encode_password_for_plugin(
             &plugin,
             &tidb_privilege::PluginCredential::By(&set_password.password),
         )?;
+        if plugin == tidb_mysql::consts::AuthSocket {
+            self.append_sql_warning(tidb_context::SqlWarn::raised(
+                tidb_context::WarningLevel::Note,
+                tidb_exeerrors::ERR_SET_PASSWORD_AUTH_PLUGIN.gen_with_stack_by_args(&[user.as_str().into(), host.as_str().into()]),
+            ));
+        }
         // Go `buildAdditionalPasswordEntry`'s gate, before the UPDATE runs:
         // an empty current primary cannot be retained as the secondary.
         if set_password.retain_current_password && current_auth_string.is_empty() {
@@ -911,9 +941,12 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             );
             self.run_user_table_write(&sql)?;
         }
-        self.session_vars_mut().sandbox_mode = false;
         // Go `executeSetPwd`: `NotifyUpdatePrivilege([]string{u})`.
-        self.notify_update_privilege(vec![user])
+        self.notify_update_privilege(vec![user])?;
+        if disable_sandbox_mode {
+            self.session_vars_mut().sandbox_mode = false;
+        }
+        Ok(())
     }
 }
 

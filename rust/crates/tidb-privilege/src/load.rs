@@ -22,7 +22,7 @@ use crate::loaded::{
     LoadedRoleEdge, LoadedTableGrant, LoadedUser,
 };
 
-use super::{is_dynamic_privilege, Account, PrivilegeType, PrivilegeRegistry};
+use super::{Account, PrivilegeType, PrivilegeRegistry};
 
 /// The plugin a `mysql.user` row with an empty `plugin` authenticates with.
 const DEFAULT_AUTH_PLUGIN: &str = tidb_mysql::consts::AuthNativePassword;
@@ -151,21 +151,14 @@ pub fn registry_from_cluster(loaded: &ClusterPrivileges) -> LoadedRegistry {
     }
 
     for grant in &loaded.dynamic_grants {
-        if is_dynamic_privilege(&grant.privilege) {
-            registry.grant_dynamic(
-                &grant.user,
-                &grant.host,
-                &grant.privilege,
-                grant.with_grant_option,
-            );
-        } else {
-            skipped.push(SkippedGrant::new(
-                "mysql.global_grants",
-                &grant.user,
-                &grant.host,
-                &grant.privilege,
-            ));
-        }
+        // Go `decodeGlobalGrantsTableRow` keeps a privilege no plugin of this
+        // server registers: SHOW GRANTS prints it.
+        registry.grant_dynamic(
+            &grant.user,
+            &grant.host,
+            &grant.privilege,
+            grant.with_grant_option,
+        );
     }
 
     for edge in &loaded.role_edges {

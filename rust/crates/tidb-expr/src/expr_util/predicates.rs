@@ -728,6 +728,7 @@ pub const ILLEGAL_FUNCTIONS_4_GENERATED_COLUMNS: &[&str] = &[
     "uuid_short",
     "values",
     "version",
+    "version_with_update",
 ];
 
 /// Whether `name` (lowercase) is in [`ILLEGAL_FUNCTIONS_4_GENERATED_COLUMNS`].

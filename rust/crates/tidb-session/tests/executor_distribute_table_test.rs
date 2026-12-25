@@ -45,6 +45,10 @@ struct MockState {
 }
 
 impl tidb_domain_infosync::region::PdHttpClient for MockDistributePdCli {
+    fn get_regions_replicated_state_by_key_range(&self, _key_range: &pd_http::KeyRange) -> Result<String, String> {
+        unimplemented!("DISTRIBUTE TABLE does not ask for it")
+    }
+
     fn get_region_distribution_by_key_range(
         &self,
         key_range: &pd_http::KeyRange,
@@ -341,5 +345,60 @@ fn test_cancel_distribution_job() {
     // cancel job successfully
     cli.state.lock().unwrap().jobs.push(json!({"job-id": 1.0}).as_object().unwrap().clone());
     assert!(tk.exec_to_err("cancel distribution job 1").is_none());
+    recover_cli();
+}
+
+/// A PD answering `GetRegionsReplicatedStateByKeyRange` per key range.
+struct MockReplicatedPdCli(HashMap<Vec<u8>, &'static str>);
+
+impl tidb_domain_infosync::region::PdHttpClient for MockReplicatedPdCli {
+    fn get_regions_replicated_state_by_key_range(&self, key_range: &pd_http::KeyRange) -> Result<String, String> {
+        Ok(self.0.get(&key_range.start_key).copied().unwrap_or("REPLICATED").to_owned())
+    }
+
+    fn get_region_distribution_by_key_range(
+        &self,
+        _key_range: &pd_http::KeyRange,
+        _engine: &str,
+    ) -> Result<pd_http::RegionDistributions, String> {
+        unimplemented!("SHOW PLACEMENT does not ask for it")
+    }
+
+    fn get_scheduler_config(&self, _scheduler_name: &str) -> Result<Value, String> {
+        unimplemented!("SHOW PLACEMENT does not ask for it")
+    }
+
+    fn create_scheduler_with_input(&self, _name: &str, _input: &mut HashMap<String, Value>) -> Result<(), String> {
+        unimplemented!("SHOW PLACEMENT does not ask for it")
+    }
+
+    fn cancel_scheduler_job(&self, _scheduler_name: &str, _job_id: u64) -> Result<(), String> {
+        unimplemented!("SHOW PLACEMENT does not ask for it")
+    }
+}
+
+/// Go `ShowExec.fetchShowPlacementForTable` over `infosync.GetReplicationState`:
+/// PD's state of each physical table, a partitioned table having the least
+/// complete state of its partitions.
+#[test]
+fn show_placement_asks_pd_for_the_schedule_state() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create placement policy p1 followers=2");
+    tk.must_exec("create table t1 (a int) placement policy p1");
+    tk.must_exec(
+        "create table tp (a int) placement policy p1 partition by range (a) \
+         (partition p0 values less than (10), partition p1 values less than (20))",
+    );
+    let partition = physical_ids(&mut tk, "tp", &["p1"])[0];
+    let recover_cli = tidb_domain_infosync::region::set_pd_http_cli_for_test(Arc::new(MockReplicatedPdCli(
+        [(table_key(partition), "INPROGRESS")].into_iter().collect(),
+    )));
+    tk.must_query("show placement for table t1").check(["TABLE test.t1 FOLLOWERS=2 SCHEDULED"]);
+    tk.must_query("show placement for table tp").check(["TABLE test.tp FOLLOWERS=2 INPROGRESS"]);
+    tk.must_query("show placement for table tp partition p0")
+        .check(["TABLE test.tp PARTITION p0 FOLLOWERS=2 SCHEDULED"]);
+    tk.must_query("show placement for table tp partition p1")
+        .check(["TABLE test.tp PARTITION p1 FOLLOWERS=2 INPROGRESS"]);
     recover_cli();
 }

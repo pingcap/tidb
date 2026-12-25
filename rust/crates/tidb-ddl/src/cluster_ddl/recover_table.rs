@@ -1150,7 +1150,9 @@ fn unknown(message: String) -> DdlPlanError {
     DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(message))
 }
 
-/// Go `executor.RecoverTable` and its DDLExec history lookup.
+/// Go `executor.RecoverTable` and its DDLExec history lookup. `gc_safe_point`
+/// is Go `gcutil.GetGCSafePoint`, which a lookup by job id reads only once
+/// the job is found.
 pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &SessionExtendedInfoSchema,
@@ -1159,12 +1161,12 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
     new_name: &String,
     flashback: &bool,
     job_context: &dyn DdlSessionContext,
-    gc_safe_point: u64,
+    gc_safe_point: &dyn Fn() -> Result<u64, DdlPlanError>,
     at: &dyn SnapshotMetaAt,
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
     let (job, mut table_info) = match by_name {
         Some((schema, table)) => {
-            recover_table_by_name(snapshot, catalog, schema, table, gc_safe_point, at, *flashback)?
+            recover_table_by_name(snapshot, catalog, schema, table, gc_safe_point()?, at, *flashback)?
         }
         None => {
             // Go `getRecoverTableByJobID`.
@@ -1188,7 +1190,7 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
                 )));
             }
             let snapshot_ts = get_recover_snapshot_ts(&job);
-            tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point).map_err(
+            tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point()?).map_err(
                 |error| {
                     gc_error(match error {
                         tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => {

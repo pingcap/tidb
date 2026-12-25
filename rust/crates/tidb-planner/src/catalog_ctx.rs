@@ -67,6 +67,8 @@ impl PlannerCatalogContext for PlannerCatalog {
                 ctx.hypo_indexes_shared(),
                 ctx.hypo_tiflash_replicas_shared(),
             )
+        } else if ctx.hypo_indexes().is_some_and(tidb_variable::hypo_index::HypoIndexes::has_hinted) {
+            self.with_hypo_index_hint_outside_explain()
         } else {
             self
         }

@@ -1622,9 +1622,6 @@ pub(super) fn recover_table<S: StoreClient>(
         .map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
     executor.with_meta(context.as_ref(), |snapshot, _, _| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-        let safe_point = crate::cluster_ddl::recover_table::get_gc_safe_point(
-            executor.scheduler.session_pool.as_ref(),
-        )?;
         let at = crate::real_tikv_ddl::StoreSnapshotMeta {
             opener: Arc::clone(&executor.opener),
         };
@@ -1636,7 +1633,9 @@ pub(super) fn recover_table<S: StoreClient>(
             &new_name.to_owned(),
             &flashback,
             context.as_ref(),
-            safe_point,
+            &|| {
+                crate::cluster_ddl::recover_table::get_gc_safe_point(executor.scheduler.session_pool.as_ref())
+            },
             &at,
         )?;
         Ok(Some(AddIndexSubmission::Job(Box::new(job), Vec::new())))

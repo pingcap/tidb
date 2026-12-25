@@ -116,7 +116,15 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn hypo_indexes(&self) -> std::sync::Arc<tidb_variable::hypo_index::HypoIndexes> {
-        std::sync::Arc::clone(&self.hypo_indexes)
+        let hinted = &self.stmt_hints.hinted_hypo_indexes;
+        if hinted.is_empty() {
+            return std::sync::Arc::clone(&self.hypo_indexes);
+        }
+        std::sync::Arc::new(self.hypo_indexes.with_hinted(hinted.iter().flat_map(|(database, tables)| {
+            tables.iter().flat_map(move |(table, indexes)| {
+                indexes.values().map(move |index| (database.as_str(), table.as_str(), index))
+            })
+        })))
     }
 
     fn advisory_locks_ref(&self) -> &tidb_sessionctx::advisory_lock_state::AdvisoryLockSession {

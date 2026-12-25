@@ -402,8 +402,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         }
         // Go `fetchShowCreatePlacementPolicy` (`executor/show.go:1774`)
         // looks the policy up and reports `ErrPlacementPolicyNotExists`
-        // (8239) for a name that is not there. The row is the policy's
-        // ORIGINAL-cased name beside
+        // (8239) for a name that is not there. The row is the written name
+        // beside
         // `ConstructResultOfShowCreatePlacementPolicy` (`:1742`).
         if contents.tp == tidb_ast::ShowStmtType::CreatePlacementPolicy {
             let policy_name = &contents.db_name;
@@ -425,7 +425,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         )
                     })
             })?;
-            return Ok(crate::show::create_placement_policy::rows(&reported, &clause));
+            return Ok(crate::show::create_placement_policy::rows(policy_name, &reported, &clause));
         }
         // `SHOW CREATE SEQUENCE` and `SHOW CREATE TABLE` take the
         // SAME path: Go's `buildShow` picks the column names from
@@ -455,7 +455,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         // A view answers either spelling with the same row, which
         // is Go's own behaviour; only `SHOW CREATE VIEW` on a base
         // table is refused.
-        let ansi_quotes = self.session_vars().sql_mode().has_ansi_quotes_mode();
+        let sql_mode = self.session_vars().sql_mode();
+        let ansi_quotes = sql_mode.has_ansi_quotes_mode();
         // Go `preprocess.go` detaches the LOCAL temporary tables for
         // `SHOW CREATE VIEW` as for `SHOW CREATE SEQUENCE`: a
         // temporary table of the same name does not shadow either.
@@ -491,7 +492,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     )),
                 )),
                 crate::TableEntry::Sequence(sequence) => Ok((
-                    crate::show_create_sequence(sequence),
+                    crate::show_create_sequence(sequence, sql_mode),
                     sequence.name.clone(),
                     None,
                 )),
@@ -1675,7 +1676,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                                 .gen_with_stack_by_args(&[(database.clone()).into()]),
                         ));
                     };
-                    Ok(database_rows(catalog, &name)?.into_iter().collect())
+                    Ok(database_rows(catalog, &mut ScheduleStates::new(), &name)?.into_iter().collect())
                 })
             }
             tidb_ast::ShowStmtType::PlacementForTable => {
@@ -1686,7 +1687,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 self.with_catalog_mut(|catalog| {
                     let (database, entry_name, entry) =
                         placement_table(catalog, &database, &table_name)?;
-                    table_rows(catalog, &database, entry, &entry_name)
+                    table_rows(catalog, &mut ScheduleStates::new(), &database, entry, &entry_name)
                         .map(|(own, _)| own.into_iter().collect())
                 })
             }
@@ -1728,19 +1729,17 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         .map(|reference| reference.read().clone());
                     let placement = crate::show_regions::get_policy_placement(catalog, policy.as_ref())?
                         .or(table_placement);
-                    Ok(placement
-                        .map(|placement| {
-                            row(
-                                format!(
-                                    "TABLE {database}.{entry_name} PARTITION {}",
-                                    definition.name
-                                ),
-                                &placement,
-                                PENDING,
-                            )
-                        })
-                        .into_iter()
-                        .collect())
+                    let Some(placement) = placement else {
+                        return Ok(Vec::new());
+                    };
+                    Ok(vec![row(
+                        format!(
+                            "TABLE {database}.{entry_name} PARTITION {}",
+                            definition.name
+                        ),
+                        &placement,
+                        fetch_schedule_state(&mut ScheduleStates::new(), definition.id)?,
+                    )])
                 })
             }
             // Go `fetchShowPlacementLabels`, whose restricted SQL fails with
@@ -1850,9 +1849,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 .collect();
             let mut names = catalog.database_names();
             names.sort();
+            let mut schedule_state = ScheduleStates::new();
             let mut databases = Vec::new();
             for name in &names {
-                databases.push((name.clone(), database_rows(catalog, name)?));
+                databases.push((name.clone(), database_rows(catalog, &mut schedule_state, name)?));
             }
             // The v2 infoschema walks its table btree downwards, so the
             // schemas come out by lower-cased name, last first.
@@ -1865,7 +1865,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     let Some(entry) = catalog.table_in(&database, &table_name) else {
                         continue;
                     };
-                    let (own, partitions) = table_rows(catalog, &database, entry, &table_name)?;
+                    let (own, partitions) = table_rows(catalog, &mut schedule_state, &database, entry, &table_name)?;
                     let rows: Vec<_> = own.into_iter().chain(partitions).collect();
                     if !rows.is_empty() {
                         sets.push(TableSet {
@@ -1895,8 +1895,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             }
         }
         // Go `fetchRangesPlacementPlocy`: the `global`, then the `meta`
-        // range, when a policy holds it (`infosync.GetReplicationState` is
-        // PENDING without PD).
+        // range, when a policy holds it.
         for range_bundle_id in [
             tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL,
             tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META,
@@ -1920,10 +1919,15 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     "Policy with name '{policy_name}' not found"
                 ))));
             };
+            let (start_key, end_key) = tidb_placement::get_range_start_and_end_key_hex(range_bundle_id);
+            let state = replication_state(
+                &tidb_goruntime::go_hex::decode_string(&start_key).unwrap_or_default(),
+                &tidb_goruntime::go_hex::decode_string(&end_key).unwrap_or_default(),
+            )?;
             rows.push(vec![
                 Datum::Bytes(format!("RANGE {range_bundle_id}").into_bytes()),
                 Datum::Bytes(settings.into_bytes()),
-                Datum::Bytes(crate::show::placement::PENDING.as_bytes().to_vec()),
+                Datum::Bytes(state.to_string().into_bytes()),
             ]);
         }
         Ok(rows)

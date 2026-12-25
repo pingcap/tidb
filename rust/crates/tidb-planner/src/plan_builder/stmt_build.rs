@@ -256,7 +256,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // Go `buildAnalyze`.
                 Plan::Analyze(Box::new(self.build_analyze(analyze)?))
             }
-            AdminStmt::AnalyzeIncremental(_) => {
+            AdminStmt::AnalyzeIncremental(analyze) => {
+                // Go's preprocessor resolves the tables before the build.
+                for path in &analyze.tables {
+                    self.require_table_exists(path)?;
+                }
                 return Err(PlanError::internal(
                     "the incremental analyze feature has already been removed in TiDB v7.5.0, so this will have no effect",
                 ));
@@ -784,6 +788,30 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             statement,
             stale_txn_start_ts: 0,
         })))
+    }
+
+    /// Go `preprocessor.handleTableName`: a table, view or sequence that
+    /// must exist.
+    fn require_table_exists(&self, path: &[tidb_ast::Name]) -> Result<(), PlanError> {
+        let (schema, name) = match path {
+            [name] => (tidb_hack::go_to_lower(self.source.current_database()), name),
+            [.., schema, name] => (tidb_hack::go_to_lower(schema), name),
+            [] => return Ok(()),
+        };
+        if schema.is_empty() {
+            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+        }
+        let name_l = tidb_hack::go_to_lower(name);
+        if self.source.try_find_table(&schema, &name_l).map_err(PlanError::from)?.is_none()
+            && self.source.try_find_view(&schema, &name_l)?.is_none()
+            && self.source.find_sequence(&schema, &name_l).is_none()
+        {
+            return Err(PlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[schema.into(), name.to_string().into()]),
+            ));
+        }
+        Ok(())
     }
 
     /// Go `buildTraffic`.
