@@ -178,8 +178,9 @@ fn stats_priority_queue_response(path: &str, source: Option<&StatsPriorityQueue>
 /// db, table)`: the response's JSON text.
 pub type TtlJobTrigger = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 
-/// Go `TTLJobTriggerHandler` (`/test/ttl/trigger/{db}/{table}`), which Go
-/// registers for tests to accelerate a TTL job's schedule.
+/// Go's `enableTestAPI`-failpoint `TTLJobTriggerHandler`
+/// (`/test/ttl/trigger/{db}/{table}`), with which tests accelerate a TTL
+/// job's schedule.
 fn ttl_job_trigger_response(
     path: &str,
     request: &str,
@@ -188,6 +189,7 @@ fn ttl_job_trigger_response(
     let route = &*url_path(path);
     let rest = route.strip_prefix("/test/ttl/trigger/")?;
     let (db, table) = rest.split_once('/').filter(|(db, table)| !db.is_empty() && !table.is_empty() && !table.contains('/'))?;
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI")?;
     if request.split_whitespace().next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
@@ -500,7 +502,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
         .expect("status response headers")
 }
 
-/// Go `DDLHookHandler` at `/test/ddl/hook`: POST `ddl_hook=ctc_hook` makes
+/// Go's `enableTestAPI`-failpoint `DDLHookHandler` at `/test/ddl/hook`: POST `ddl_hook=ctc_hook` makes
 /// each step of a `MODIFY COLUMN` job in a delete-only, write-only or
 /// write-reorganization state wait half a second before it runs
 /// (`beforeRunOneJobStep`), and `default_hook` removes that.
@@ -510,6 +512,7 @@ pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String
     if route != "/test/ddl/hook" {
         return None;
     }
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI")?;
     if request.split(' ').next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
@@ -1546,8 +1549,8 @@ fn route_response_with_context(
             crate::mvcc_routes::mvcc_response(path, store.as_ref(), schema.as_ref())
         })
         .or_else(|| delete_key_answer(path, request, routes))
-        .or_else(|| test_handler_answer(path, request, routes))
         .or_else(|| ddl_hook_answer(path, request))
+        .or_else(|| test_handler_answer(path, request, routes))
     {
         match answer {
             Ok(body) => (200, "application/json", write_data(&body)),
@@ -3099,7 +3102,9 @@ mod schema_route_tests {
         let routes = routes.lock().unwrap().clone();
         let text = |(code, _, body): (u16, String, Vec<u8>)| (code, String::from_utf8(body).unwrap());
 
-        assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)).0, 404, "no test API without enableTestAPI");
+        for path in ["/test/gc/resolvelock?safepoint=5", "/test/ddl/hook"] {
+            assert_eq!(text(routed(path, &routes)).0, 404, "{path}: no test API without enableTestAPI");
+        }
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return").unwrap();
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)), (200, String::new()));
         assert_eq!(text(routed("/test/GC/ResolveLock?safepoint=6", &routes)), (200, String::new()));
@@ -3107,7 +3112,8 @@ mod schema_route_tests {
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=x", &routes)), (400, "parse safePoint(x) failed".to_owned()));
         assert_eq!(text(routed("/test/gc/resolvelock", &routes)), (400, "parse safePoint() failed".to_owned()));
         assert_eq!(text(routed("/test/gc/other", &routes)), (400, "operation(other) not supported".to_owned()));
-        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "module(ddl) not supported".to_owned()));
+        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "This api only support POST method".to_owned()));
+        assert_eq!(text(routed("/test/ddl/other", &routes)), (400, "module(ddl) not supported".to_owned()));
         assert_eq!(
             text(routed("/test/gc/resolvelock?safepoint=7", &routes)),
             (400, "resolveLocks failed: region unavailable".to_owned())
@@ -3396,7 +3402,9 @@ mod schema_route_tests {
     }
 
     /// Go `TTLJobTriggerHandler`: POST only, the names lowered, the
-    /// response written with `WriteData` and an error with `WriteError`.
+    /// response written with `WriteData` and an error with `WriteError`; no
+    /// route without `enableTestAPI`.
+    #[cfg(feature = "failpoints")]
     #[test]
     fn ttl_trigger_route_is_gos_post_only_handler() {
         let trigger: TtlJobTrigger = Arc::new(|db: &str, table: &str| {
@@ -3417,6 +3425,8 @@ mod schema_route_tests {
                 .unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };
+        assert_eq!(post("/test/ttl/trigger/test/t1").0, 404);
+        let _api = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return");
         assert_eq!(
             post("/test/ttl/trigger/Test/T1"),
             (

@@ -190,6 +190,17 @@ fn serve_login(
     capabilities: u32,
     fields: &[u8],
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    let (mut wire, factory, worker) = start_login(registry, capabilities, fields);
+    assert_eq!(wire.read(2)[0], 0, "low_priv logs in");
+    (wire, factory, worker)
+}
+
+/// [`serve_login`] up to the server's answer.
+fn start_login(
+    registry: tidb_privilege::PrivilegeRegistry,
+    capabilities: u32,
+    fields: &[u8],
+) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
     let users = ConfiguredUserStore::from_accounts(registry);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -223,9 +234,7 @@ fn serve_login(
     response.push(0);
     response.extend_from_slice(fields);
     write_packet(&mut client, 1, &response);
-    let mut wire = Wire { client, reader, salt };
-    assert_eq!(wire.read(2)[0], 0, "low_priv logs in");
-    (wire, factory, worker)
+    (Wire { client, reader, salt }, factory, worker)
 }
 
 /// A `COM_CHANGE_USER` payload: user, auth, an empty database, the
@@ -266,6 +275,44 @@ fn test_change_user_auth() {
     write_packet(&mut wire.client, 0, &[0x0e]); // COM_PING
     assert_eq!(wire.read(1)[0], 0);
     quit(wire, worker);
+}
+
+/// Go `userForErrorStats`: an error counts for the connection's user after
+/// its login, and for the empty user before: the name need not exist.
+#[test]
+fn errors_count_for_the_user_after_the_login() {
+    let count = |user: &str, code: u16| {
+        tidb_errno::infoschema::user_stats()
+            .get(user)
+            .and_then(|codes| codes.get(&code))
+            .map_or(0, |summary| summary.error_count)
+    };
+    let accounts = || vec![account("low_priv", NATIVE, ""), account("counted_user", NATIVE, "")];
+    let access_denied = 1045;
+    let before = count("", access_denied);
+    let registry = registry_from_user_rows(vec![account("counted_user", NATIVE, "")]);
+    let plugin = [NATIVE.as_bytes(), &[0]].concat();
+    let (mut wire, _factory, worker) = start_login(registry, CLIENT_PLUGIN_AUTH, &plugin);
+    assert_eq!(wire.read(2)[0], 0xff, "low_priv does not exist");
+    worker.join().unwrap().unwrap();
+    assert_eq!((count("", access_denied), count("low_priv", access_denied)), (before + 1, 0));
+
+    // A refused change counts for the user that stays, and what comes after
+    // a change counts for the new one.
+    let (mut wire, _factory, worker) = serve_low_priv(accounts());
+    let malformed = |wire: &mut Wire| {
+        write_packet(&mut wire.client, 0, &[COM_CHANGE_USER, b'x', 0]);
+        assert_eq!(wire.read(1)[0], 0xff, "a malformed packet");
+    };
+    let code = 1105;
+    let old_user = count("low_priv", code);
+    malformed(&mut wire);
+    assert!(count("low_priv", code) > old_user);
+    write_packet(&mut wire.client, 0, &change_user_packet("counted_user", &[], Some(NATIVE)));
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    malformed(&mut wire);
+    quit(wire, worker);
+    assert_eq!(count("counted_user", code), 1);
 }
 
 /// Go `handleResetConnection` reopens the session for `SessionVars.User`, the

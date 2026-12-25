@@ -3417,3 +3417,25 @@ fn a_set_null_cascade_leaves_the_next_cascade_its_index_entry_as_go() {
         ]
     );
 }
+
+/// Go `TestForeignKeyOnUpdateUnchangedKey`: `EXPLAIN ANALYZE` shows that a
+/// cascade had no key to work on when the update keeps the referenced value.
+/// (Its other statements are `foreign_key_on_update_unchanged_key` in
+/// `testdata/query_answers_go.txt`.)
+#[test]
+fn an_update_that_keeps_the_key_runs_no_cascade_as_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table fk_sn_p (id int primary key, v int)",
+        "create table fk_sn_c (id int primary key, pid int, foreign key (pid) references fk_sn_p(id) on update set null)",
+        "insert into fk_sn_p values (1, 10), (2, 20)",
+        "insert into fk_sn_c values (100, 1), (200, 2)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let plan = analyzed(&mut session, "explain analyze update fk_sn_p set id = 1, v = 20 where id = 1");
+    let cascade = plan.iter().find(|row| row.contains("Foreign_Key_Cascade")).expect("the cascade's row");
+    assert!(cascade.contains("total:0s"), "{cascade}");
+    assert!(!cascade.contains("foreign_keys:"), "{cascade}");
+    assert_eq!(rows(&mut session, "select * from fk_sn_c order by id"), [["100", "1"], ["200", "2"]]);
+}

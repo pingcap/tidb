@@ -1765,12 +1765,10 @@ pub struct TiFlashSystemTableExtractor {
     pub skip_request: bool,
     /// Go `TiFlashInstances`.
     pub tiflash_instances: StringSet,
-    /// Go `TiDBDatabases`: the quoted, comma-joined lower-cased names.
-    pub tidb_databases: String,
-    /// Go `TiDBTables`: the quoted, comma-joined lower-cased names.
-    pub tidb_tables: String,
-    database_set: StringSet,
-    table_set: StringSet,
+    /// Go `TiDBDatabases`: the lower-cased names.
+    pub tidb_databases: StringSet,
+    /// Go `TiDBTables`: the lower-cased names.
+    pub tidb_tables: StringSet,
 }
 
 impl TiFlashSystemTableExtractor {
@@ -1794,10 +1792,8 @@ impl TiFlashSystemTableExtractor {
             return Vec::new();
         }
         self.tiflash_instances = tiflash_instances;
-        self.tidb_databases = extract_string_from_string_set(&tidb_databases);
-        self.tidb_tables = extract_string_from_string_set(&tidb_tables);
-        self.database_set = tidb_databases;
-        self.table_set = tidb_tables;
+        self.tidb_databases = tidb_databases;
+        self.tidb_tables = tidb_tables;
         remained
     }
 
@@ -1813,10 +1809,10 @@ impl TiFlashSystemTableExtractor {
             ));
         }
         if !self.tidb_databases.is_empty() {
-            parts.push(format!("tidb_databases:[{}]", self.tidb_databases));
+            parts.push(format!("tidb_databases:[{}]", extract_string_from_string_set(&self.tidb_databases)));
         }
         if !self.tidb_tables.is_empty() {
-            parts.push(format!("tidb_tables:[{}]", self.tidb_tables));
+            parts.push(format!("tidb_tables:[{}]", extract_string_from_string_set(&self.tidb_tables)));
         }
         trim_explain(&parts)
     }
@@ -2261,8 +2257,8 @@ impl MemTableExtractor {
             Self::TiFlashSystemTable(e) => {
                 !e.skip_request
                     && set_keeps(&e.tiflash_instances, value("tiflash_instance"), false)
-                    && set_keeps(&e.database_set, value("tidb_database"), true)
-                    && set_keeps(&e.table_set, value("tidb_table"), true)
+                    && set_keeps(&e.tidb_databases, value("tidb_database"), true)
+                    && set_keeps(&e.tidb_tables, value("tidb_table"), true)
             }
             Self::StatementsSummary(e) => {
                 !e.skip_request

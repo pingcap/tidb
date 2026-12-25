@@ -74,6 +74,18 @@ struct VisibilityContext {
     active_roles: Vec<tidb_privilege::Account>,
 }
 
+impl VisibilityContext {
+    fn has_restricted_tables_admin(&self) -> bool {
+        self.registry.has_dynamic_priv_with_roles(
+            &self.user,
+            &self.host,
+            &self.active_roles,
+            "RESTRICTED_TABLES_ADMIN",
+            false,
+        )
+    }
+}
+
 /// Which of Go's two masks a retriever filters with.
 #[derive(Clone, Copy)]
 pub enum PrivMask {
@@ -110,6 +122,14 @@ impl SchemaVisibility {
                 active_roles: active_roles.to_vec(),
             }),
         }
+    }
+
+    /// Whether SEM hides the cluster's addresses from the session: it is on,
+    /// and the session has no privilege checker or lacks
+    /// `RESTRICTED_TABLES_ADMIN`.
+    pub(crate) fn sem_hides_addresses(&self) -> bool {
+        tidb_sem_compat::is_enabled()
+            && !self.context.as_ref().is_some_and(VisibilityContext::has_restricted_tables_admin)
     }
 
     /// Go `RequestVerification(activeRoles, database, table, "", mask)`.
@@ -151,13 +171,7 @@ impl SchemaVisibility {
         let Some(context) = &self.context else {
             return true;
         };
-        let has_restricted_tables_admin = context.registry.has_dynamic_priv_with_roles(
-            &context.user,
-            &context.host,
-            &context.active_roles,
-            "RESTRICTED_TABLES_ADMIN",
-            false,
-        );
+        let has_restricted_tables_admin = context.has_restricted_tables_admin();
         if let Some(verdict) = tidb_privilege::verification::sem_verdict_mask(
             database,
             table,
@@ -2697,6 +2711,31 @@ fn go_sprint_json(value: &serde_json::Value) -> String {
     }
 }
 
+/// Go `escapeTiFlashStringLiteral`: `value` as a SQL string literal for a query
+/// sent to TiFlash. TiFlash's parser does not know MySQL's `\Z` for ASCII SUB
+/// (0x1a) and reads it as a `Z`, so that escape is written `\x1a`.
+fn escape_tiflash_string_literal(value: &str) -> String {
+    let escaped = tidb_sqlescape::must_escape_sql_text("%?", &[tidb_sqlescape::SqlArg::String(value.as_bytes())]);
+    if !value.contains('\x1a') {
+        return escaped;
+    }
+    let mut out = String::with_capacity(escaped.len() + 2);
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        match (c, if c == '\\' { chars.next() } else { None }) {
+            (_, Some('Z')) => out.push_str("\\x1a"),
+            (_, Some(next)) => out.extend(['\\', next]),
+            (_, None) => out.push(c),
+        }
+    }
+    out
+}
+
+/// Go `escapeTiFlashStringList`.
+fn escape_tiflash_string_list(values: &std::collections::BTreeSet<String>) -> String {
+    values.iter().map(|value| escape_tiflash_string_literal(value)).collect::<Vec<_>>().join(",")
+}
+
 /// Go `TiFlashSystemTableRetriever.retrieve` over every selected instance:
 /// `initialize` lists the TiFlash stores (`GetStoreServerInfo`, filtered by
 /// the extractor's `TiFlashInstances`) and `dataForTiFlashSystemTables` pages
@@ -2749,14 +2788,16 @@ pub(crate) fn tiflash_system_table_rows(
         crate::DriverError::unsupported("Get tiflash system tables can only run with tikv compatible storage")
     })?;
     let target_table = tiflash_target_table_name(table_name).unwrap_or_default();
-    // Go adds `keyspace_id=` only under a keyspace name, which this port
-    // does not run (O15).
     let mut filters = Vec::new();
+    // Add filter for keyspace_id if tidb is running in the keyspace mode.
+    if !tidb_keyspace::is_keyspace_name_empty(&tidb_keyspace::get_keyspace_name_by_settings()) {
+        filters.push(format!("keyspace_id={}", client.keyspace_id()));
+    }
     if !extractor.tidb_databases.is_empty() {
-        filters.push(format!("tidb_database IN ({})", extractor.tidb_databases.replace('"', "'")));
+        filters.push(format!("tidb_database IN ({})", escape_tiflash_string_list(&extractor.tidb_databases)));
     }
     if !extractor.tidb_tables.is_empty() {
-        filters.push(format!("tidb_table IN ({})", extractor.tidb_tables.replace('"', "'")));
+        filters.push(format!("tidb_table IN ({})", escape_tiflash_string_list(&extractor.tidb_tables)));
     }
     let mut base_sql = format!("SELECT * FROM system.{target_table}");
     if !filters.is_empty() {
@@ -3055,6 +3096,10 @@ mod tiflash_system_table_tests {
             self.sent.lock().unwrap().push((address.to_owned(), sql.to_owned()));
             Ok(serde_json::to_vec(&(self.answer)(address, sql)).unwrap())
         }
+
+        fn keyspace_id(&self) -> u32 {
+            7
+        }
     }
 
     fn store(server_type: &str, address: &str) -> ClusterServer {
@@ -3090,7 +3135,7 @@ mod tiflash_system_table_tests {
         };
         let stores = [store("tikv", "kv:20160"), store("tiflash", "tf1:3930"), store("tiflash", "tf2:3930")];
         let mut extractor = TiFlashSystemTableExtractor::default();
-        extractor.tidb_databases = "\"test\"".to_owned();
+        extractor.tidb_databases.insert("test".to_owned());
         let read = |columns: &[&str], extractor: &TiFlashSystemTableExtractor| {
             tiflash_system_table_rows("TIFLASH_TABLES", &names(columns), extractor, &stores, Some(&client), &catalog)
         };
@@ -3104,7 +3149,8 @@ mod tiflash_system_table_tests {
         assert_eq!(rows[1024][at("TIFLASH_INSTANCE")], text("tf1:3930"));
         assert_eq!(rows[1025][at("TIFLASH_INSTANCE")], text("tf2:3930"));
         let sent: Vec<_> = client.sent.lock().unwrap().drain(..).collect();
-        let base = "SELECT * FROM system.dt_tables WHERE tidb_database IN ('test')";
+        let keyspace = if tidb_config_kerneltype::is_next_gen() { "keyspace_id=7 AND " } else { "" };
+        let base = format!("SELECT * FROM system.dt_tables WHERE {keyspace}tidb_database IN ('test')");
         assert_eq!(
             sent,
             [
@@ -3133,6 +3179,38 @@ mod tiflash_system_table_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("strconv.ParseInt: parsing \"1e+06\": invalid syntax"), "{error}");
+    }
+
+    /// Go `TestTiFlashSystemTableQueryEscaping`: the names of the predicates
+    /// stay string literals in the query TiFlash runs.
+    #[test]
+    fn test_tiflash_system_table_query_escaping() {
+        let client = FakeTiFlash {
+            sent: Mutex::new(Vec::new()),
+            answer: Box::new(|_, _| serde_json::json!({"meta": [], "data": []})),
+        };
+        let mut extractor = TiFlashSystemTableExtractor::default();
+        extractor.tidb_databases.insert("test'\x1a or 1=1 -- ".to_owned());
+        extractor.tidb_tables.insert("t'\x1a or 1=1 -- ".to_owned());
+        extractor.tidb_tables.insert("a\\Z\"b".to_owned());
+        let rows = tiflash_system_table_rows(
+            "TIFLASH_TABLES",
+            &names(&["TIDB_DATABASE"]),
+            &extractor,
+            &[store("tiflash", "tf1:3930")],
+            Some(&client),
+            &tidb_infoschema_perfschema::mock_catalog(),
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        let keyspace = if tidb_config_kerneltype::is_next_gen() { "keyspace_id=7 AND " } else { "" };
+        assert_eq!(
+            client.sent.lock().unwrap()[0].1,
+            format!(
+                "SELECT * FROM system.dt_tables WHERE {keyspace}tidb_database IN ('test\\'\\x1a or 1=1 -- ') \
+                 AND tidb_table IN ('a\\\\Z\\\"b','t\\'\\x1a or 1=1 -- ') LIMIT 0, 1024"
+            )
+        );
     }
 
     /// Go's TIFLASH_INDEXES names its column and index from the TableInfo of

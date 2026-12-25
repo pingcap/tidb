@@ -81,6 +81,10 @@ impl tidb_kv::tiflash_system_table::TiFlashSystemTableClient for ClusterTiFlashS
     fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
         self.transactions.get_tiflash_system_table(address, sql, timeout)
     }
+
+    fn keyspace_id(&self) -> u32 {
+        self.transactions.keyspace_id()
+    }
 }
 
 /// Go `statsSyncLoad`'s storage loader: reads one table item's statistics.

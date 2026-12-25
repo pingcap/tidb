@@ -1588,7 +1588,6 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // the protocol parser.
     let mut response_user = response.user.to_string_lossy().into_owned();
     let response_db_name = response.db_name.to_string_lossy().into_owned();
-    output.set_user(response_user.clone());
     // Go rejects an insecure transport immediately after parsing the full
     // handshake response, before selecting an account plugin or sending an
     // AuthSwitchRequest. Keep the returned token so the account verifier
@@ -1833,6 +1832,9 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             exit: ConnectionExit::SessionRejected,
         });
     }
+    // Go `userForErrorStats`: the client's user name need not exist before the
+    // login succeeds, so the errors before that count for the empty user.
+    output.set_user(response_user.clone());
     // Go `clientConn.connectInfo`: the handshake's attributes ride the
     // session's `ConnectionInfo`.
     engine.set_connection_attributes(
@@ -2077,6 +2079,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         engine.close_for_reset();
         *engine = replacement;
         *current_user.borrow_mut() = (new_user.clone(), identity);
+        output.get_mut().set_user(new_user.clone());
         *cc_auth_plugin.borrow_mut() = auth_plugin;
         events.info.connection_info = info;
         // Go `handleCommonConnectionReset`.

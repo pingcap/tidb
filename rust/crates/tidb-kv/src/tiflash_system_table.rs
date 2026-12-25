@@ -26,4 +26,7 @@ pub trait TiFlashSystemTableClient: Send + Sync {
     /// store at `address` and returns the response's `Data` (TiFlash's JSON
     /// result).
     fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String>;
+
+    /// Go `sctx.GetStore().GetCodec().GetKeyspaceID()`.
+    fn keyspace_id(&self) -> u32;
 }

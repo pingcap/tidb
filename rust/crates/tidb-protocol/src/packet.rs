@@ -630,6 +630,14 @@ impl<W: Write> PacketIoWriter<W> {
         }
     }
 
+    /// Borrows the underlying stream to change what it carries besides bytes.
+    pub fn get_mut(&mut self) -> &mut W {
+        match &mut self.output {
+            PacketOutput::Uncompressed(inner) => inner,
+            PacketOutput::Compressed(writer) => writer.get_mut(),
+        }
+    }
+
     /// Consumes the writer and returns the underlying stream.
     pub fn into_inner(self) -> W {
         match self.output {

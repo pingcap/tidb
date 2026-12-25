@@ -46,6 +46,9 @@ pub fn data_for_analyze_status_helper(
             .map(Datum::Time)
             .map_err(|error| DriverError::unsupported(error.to_string()))
     };
+    // Hide the address as TIDB_SERVERS_INFO does. On next-gen it can also be
+    // the address of a service node that all keyspaces share.
+    let hide_instance = visibility.sem_hides_addresses();
     let mut result_rows = Vec::new();
     for job in jobs {
         // Go asks for `mysql.AllPrivMask`: any effective static table
@@ -155,7 +158,11 @@ pub fn data_for_analyze_status_helper(
             Datum::new_string_datum(job.state.into_bytes()),
             job.fail_reason
                 .map_or(Datum::Null, |value| Datum::new_string_datum(value.into_bytes())),
-            Datum::new_string_datum(job.instance.into_bytes()),
+            if hide_instance {
+                Datum::Null
+            } else {
+                Datum::new_string_datum(job.instance.into_bytes())
+            },
             job.process_id.map_or(Datum::Null, Datum::UInt),
             remaining,
             progress,

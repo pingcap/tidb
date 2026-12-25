@@ -492,3 +492,37 @@ fn test_plan_generation() {
         assert_eq!(plans, expected, "sql: {sql}");
     }
 }
+
+/// Go `TestSecurityEnhancedModeInfoschema`: SEM hides the server that ran an
+/// analyze job from a user without RESTRICTED_TABLES_ADMIN.
+#[test]
+fn sem_hides_the_instance_of_analyze_jobs() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = session(&stack, 1);
+    exec_all(
+        &mut root,
+        &[
+            "create table t (a int)",
+            "create user uroot1 identified by 'pw', uroot3 identified by 'pw'",
+            "grant super on *.* to uroot1",
+            "grant select on test.* to uroot1, uroot3",
+            "grant restricted_tables_admin on *.* to uroot3",
+            "insert into mysql.analyze_jobs (table_schema, table_name, job_info, state, instance) \
+             values ('test', 't', 'analyze table', 'finished', '10.0.0.1:4000')",
+        ],
+    );
+    let instances = |tk: &mut _| {
+        let table = q(tk, "select instance from information_schema.analyze_status where table_name = 't'");
+        let shown = q(tk, "show analyze status where table_name = 't'");
+        (table[0][0].clone(), shown[0][9].clone())
+    };
+    let address = || ("10.0.0.1:4000".to_owned(), "10.0.0.1:4000".to_owned());
+    let hidden = || ("NULL".to_owned(), "NULL".to_owned());
+    let mut uroot1 = login_without_database(&stack, &users, "uroot1", 2);
+    let mut uroot3 = login_without_database(&stack, &users, "uroot3", 3);
+    assert_eq!(instances(&mut uroot1), address());
+    tidb_sem::enable();
+    let seen = (instances(&mut uroot1), instances(&mut uroot3));
+    tidb_sem::disable();
+    assert_eq!(seen, (hidden(), address()));
+}

@@ -1495,6 +1495,7 @@ mod tests {
             )
             .unwrap()
         };
+        let _api = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return");
         run(factory, "create table test.hooked (a int)");
         run(factory, "insert into test.hooked values (1)");
         assert_eq!(hook("GET", "ddl_hook=ctc_hook").unwrap_err(), "This api only support POST method");

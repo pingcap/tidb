@@ -1759,11 +1759,12 @@ fn max_connections_is_checked_when_the_session_opens() {
     assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1040);
     assert_eq!(&reply[3..9], b"#08004");
     assert_eq!(String::from_utf8_lossy(&reply[9..]), "Too many connections");
+    // Go `userForErrorStats`: an error before the login counts for no user.
     let rows = run_query(
         &mut first,
         &mut first_reader,
         "SELECT error_count FROM information_schema.client_errors_summary_by_user \
-         WHERE error_number = 1040 AND user = 'root'",
+         WHERE error_number = 1040 AND user = ''",
     );
     assert_eq!(rows, vec![vec!["1".to_owned()]]);
 
