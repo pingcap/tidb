@@ -588,6 +588,14 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::with_catalog_mut(self, body)
     }
 
+    fn with_catalog_retrieving<T>(
+        &mut self,
+        ctx: &tidb_sessionctx::StmtContext,
+        attempt: impl FnMut(&mut tidb_infoschema::SessionExtendedInfoSchema) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        Session::with_catalog_retrieving(self, ctx, attempt)
+    }
+
     fn statement_txn_mode(&self) -> SessionTxnMode {
         Session::statement_txn_mode(self)
     }

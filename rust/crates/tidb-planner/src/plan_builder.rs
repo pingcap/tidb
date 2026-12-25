@@ -634,6 +634,10 @@ pub struct EvaluatedSubquery {
 pub type SubqueryEvaluator<'a> =
     &'a dyn Fn(&LogicalPlan, SubqueryKind, u64, bool) -> Result<EvaluatedSubquery, PlanError>;
 
+/// The statement's privilege check over the visit infos collected so far.
+pub type SubQueryPrivilegeCheck<'a> =
+    &'a dyn Fn(&[visit_info::VisitInfo]) -> Result<(), PlanError>;
+
 /// Go `evalFieldDefaultValue` (`expression_rewriter.go:3303`) over the
 /// executor's catalog and statement context: the constant `DEFAULT(column)`
 /// reads for the public column `column` of `database.table`. The planner
@@ -734,6 +738,10 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// documented planner-only boundary (the `EvaluateSeparately` outcome is
     /// reported as an error instead of a wrong plan).
     pub subquery_evaluator: Option<SubqueryEvaluator<'a>>,
+    /// Go `CheckPrivilege(activeRoles, pm, VisitInfo4PrivCheck(...))` over the
+    /// session's privilege manager, for
+    /// [`Self::check_sub_query_privilege`]; `None` where Go has no manager.
+    pub sub_query_privilege_check: Option<SubQueryPrivilegeCheck<'a>>,
     /// A builder that only resolves the names a DML statement writes
     /// (`resolve_update_targets` and its siblings, a pass Go folds into its
     /// one `buildUpdate`/`buildDelete`): an uncorrelated subquery stands in as
@@ -2000,6 +2008,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             in_straight_join: false,
             handle_helper: HandleColHelper::new(),
             subquery_evaluator: None,
+            sub_query_privilege_check: None,
             resolve_names_only: false,
             session_ctx: None,
             mpp_warning_sink: None,
@@ -2125,6 +2134,28 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     pub const fn with_subquery_evaluator(mut self, evaluator: SubqueryEvaluator<'a>) -> Self {
         self.subquery_evaluator = Some(evaluator);
         self
+    }
+
+    /// Installs [`Self::sub_query_privilege_check`].
+    #[must_use]
+    pub const fn with_sub_query_privilege_check(mut self, check: SubQueryPrivilegeCheck<'a>) -> Self {
+        self.sub_query_privilege_check = Some(check);
+        self
+    }
+
+    /// Go `checkSubQueryPrivilege(ctx)`: "checks the privileges collected so
+    /// far before a non-correlated subquery is pre-evaluated during plan
+    /// building. The statement-level CheckPrivilege runs only after the whole
+    /// plan is built, so this check narrows the window where a statement that
+    /// is finally denied could still observe the subquery result through
+    /// error messages, warnings or timing."
+    ///
+    /// # Errors
+    ///
+    /// The first denial.
+    pub(crate) fn check_sub_query_privilege(&self) -> Result<(), PlanError> {
+        self.sub_query_privilege_check
+            .map_or(Ok(()), |check| check(&self.visit_info))
     }
 
     /// Installs Go's `RaiseWarningWhenMPPEnforced` sink
@@ -2708,6 +2739,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         kind: SubqueryKind,
         negated: bool,
     ) -> Result<Expression, PlanError> {
+        self.check_sub_query_privilege()?;
         let Some(evaluator) = self.subquery_evaluator else {
             if self.resolve_names_only {
                 return Ok(match (kind, inner.schema()) {

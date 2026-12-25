@@ -146,15 +146,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `DDLJobRetriever.initial`: the running jobs, then the meta
     /// history newest first, read on a fresh system-session transaction.
     fn all_ddl_jobs(&mut self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError>;
-    /// Runs `attempt` over the statement's catalog, answering the memory
-    /// tables it asks for (Go's `MemTableReaderExec` retrievers) and
-    /// retrying.
-    fn with_catalog_retrieving<T>(
-        &mut self,
-        ctx: &crate::StmtContext,
-        attempt: impl FnMut(&mut crate::SessionExtendedInfoSchema) -> Result<T, DriverError>,
-    ) -> Result<T, DriverError>;
-
     /// Resolves a written table path against the current database.
     fn split_table_path(
         &self,

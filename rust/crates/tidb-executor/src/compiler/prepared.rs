@@ -303,15 +303,11 @@ pub trait PrepareExec: super::CompilerSession {
         // marker's `Datum.SetNull()` and `InExecute = false`; an INSERT's,
         // UPDATE's or DELETE's is the build its visit infos are kept from,
         // below.
-        let marked;
-        let ctx = if param_count == 0 {
-            planner_context
-        } else {
-            marked = planner_context
-                .with_isolated_warnings()
-                .with_prepared_params(vec![Datum::Null; param_count].into());
-            &marked
-        };
+        let mut ctx = self.with_sub_query_privilege_check(planner_context.clone());
+        if param_count > 0 {
+            ctx = ctx.with_isolated_warnings().with_prepared_params(vec![Datum::Null; param_count].into());
+        }
+        let ctx = &ctx;
         match validated_query {
             Some(tidb_ast::Stmt::Query(query)) => {
                 self.retrieving_memory_tables(ctx, |session| {

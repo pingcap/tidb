@@ -417,6 +417,8 @@ impl Session {
             }
         }
         let database = self.current_database().to_owned();
+        // For Go `checkSubQueryPrivilege`, in a SET and in its PREPARE.
+        let ctx = &self.with_sub_query_privilege_check(ctx.clone());
         let (plan, visits) = self.with_catalog_retrieving(ctx, |catalog| {
             tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx)
         })?;

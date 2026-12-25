@@ -405,6 +405,26 @@ pub fn statement_request_of_visit(
     }
 }
 
+/// The `CheckPrivilege` of Go `PlanBuilder.checkSubQueryPrivilege`: the
+/// privileges alone, before a subquery runs while the plan is built. A
+/// context without the check belongs to internal SQL.
+///
+/// # Errors
+/// The first denial among `visits`.
+pub fn check_sub_query_privilege(
+    ctx: &tidb_sessionctx::StmtContext,
+    visits: &[crate::plan_builder::visit_info::VisitInfo],
+) -> Result<(), tidb_planner_core_base::PlanError> {
+    let Some(check) = ctx
+        .plan_privilege_check_any()
+        .and_then(|check| check.downcast_ref::<PlanPrivilegeCheck>())
+    else {
+        return Ok(());
+    };
+    let requests: Vec<_> = visits.iter().map(statement_request_of_visit).collect();
+    check(&requests).map_err(crate::optimize::driver_error_to_plan)
+}
+
 /// [`check_plan_privilege`] over requests already derived from visit infos.
 pub fn check_plan_privilege_requests(
     ctx: &tidb_sessionctx::StmtContext,

@@ -608,6 +608,25 @@ impl LogicalPlan {
                         );
                         outer_fd
                     }
+                    // "Only an uncorrelated, condition-free outer semi apply
+                    // (i.e. an uncorrelated EXISTS/NOT EXISTS) appends a
+                    // boolean column whose value is constant for the whole
+                    // statement. Conditional outer semi applies (for example
+                    // scalarized IN/NOT IN) depend on the current outer row."
+                    LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+                        if apply.cor_cols.is_empty()
+                            && crate::correlated_misc::extract_correlated_cols_4_logical_plan(right).is_empty()
+                            && apply.join.equal_conditions.is_empty()
+                            && apply.join.na_eq_conditions.is_empty()
+                            && apply.join.left_conditions.is_empty()
+                            && apply.join.right_conditions.is_empty()
+                            && apply.join.other_conditions.is_empty() =>
+                    {
+                        if let Some(result) = self.schema().and_then(|schema| schema.columns.last()) {
+                            left_fd.add_constants(FastIntSet::new([result.unique_id]));
+                        }
+                        left_fd
+                    }
                     _ => FdSet::new(),
                 }
             }
@@ -1259,5 +1278,26 @@ mod tests {
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         fd.make_not_null(FastIntSet::new([10]));
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
+    }
+
+    /// Go `TestOuterSemiApplyExtractFD` (7ebd126223): a scalarized IN's
+    /// boolean depends on the outer row; an uncorrelated EXISTS's is one
+    /// value for the statement.
+    #[test]
+    fn outer_semi_apply_is_constant_only_without_conditions() {
+        for join_type in [LogicalJoinType::LeftOuterSemi, LogicalJoinType::AntiLeftOuterSemi] {
+            let fd = |condition: Option<ScalarFunction>| {
+                let mut apply = LogicalApply::new(BaseLogicalPlan::default(), join_type);
+                apply.join.base.set_children(vec![data_source(&[1, 2], 0), data_source(&[10, 11], 0)]);
+                apply.join.base.base.set_schema(Some(schema(&[1, 2, 20])));
+                apply.join.equal_conditions.extend(condition.map(Into::into));
+                LogicalPlan::Apply(Box::new(apply)).extract_fd(&tidb_exprctx::NoColumns)
+            };
+            let in_condition = scalar("eq", vec![Expression::Column(column(1)), Expression::Column(column(10))]);
+            assert!(!fd(Some(in_condition)).constant_cols().has(20));
+            let exists = fd(None);
+            assert!(exists.constant_cols().has(20));
+            assert!(exists.in_closure(&FastIntSet::new([1]), &FastIntSet::new([2])));
+        }
     }
 }

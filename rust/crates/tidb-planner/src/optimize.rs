@@ -474,6 +474,9 @@ impl BuilderParts<'_> {
         let evaluator = |inner: &LogicalPlan, kind: SubqueryKind, opt_flag: u64, evaluate: bool| {
             evaluate_subquery(self, inner, kind, opt_flag, evaluate)
         };
+        let privilege_check = |visits: &[VisitInfo]| {
+            crate::privilege_check::check_sub_query_privilege(ctx, visits)
+        };
         let prune_fallback = |table_id: i64, table_name: &str| {
             dynamic_prune_fallback(catalog, ctx, table_id, table_name)
         };
@@ -486,6 +489,7 @@ impl BuilderParts<'_> {
         let mut builder =
             PlanBuilder::new(&source, ctx, self.plan_ids, self.column_ids, session_zone)
                 .with_subquery_evaluator(&evaluator)
+                .with_sub_query_privilege_check(&privilege_check)
                 .with_default_evaluator(&defaults)
                 .with_insert_default_evaluator(&insert_defaults)
                 .with_mpp_warning_sink(ctx);

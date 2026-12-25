@@ -908,15 +908,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             )?;
         } else if let Some(on) = join_node.on.as_ref() {
             self.cur_clause = ClauseCode::On;
-            let on_condition = self.rewrite_on_condition(
+            let (join, on_condition) = self.rewrite_on_condition(
                 on,
-                LogicalPlan::Join(Box::new(join_plan.clone())),
+                LogicalPlan::Join(Box::new(join_plan)),
                 || {
                     PlanError::from(tidb_terror::MysqlError::unknown(
                         "ON condition doesn't support subqueries yet",
                     ))
                 },
             )?;
+            let LogicalPlan::Join(join) = join else {
+                unreachable!("an ON clause keeps its join");
+            };
+            join_plan = *join;
             // `:930` "Keep these expressions as a LogicalSelection upon the
             // inner join, in order to apply possible decorrelate
             // optimizations. The ON clause is actually treated as a WHERE
@@ -931,6 +935,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             let builder = RealFunctionBuilder::new(self.ctx);
             let opts = SubstituteOptions::new(&builder);
+            // A subquery attached to the right child added its columns there.
+            let (right_schema, _) = snapshot_schema_and_names(&join_plan.base.children()[1]);
             join_plan.attach_on_conds(&on_condition, &left_schema, &right_schema, &opts);
         }
         Ok(LogicalPlan::Join(Box::new(join_plan)))
@@ -938,15 +944,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
     /// Go `b.rewrite(ctx, joinNode.On.Expr, join, nil, false)`: the ON clause
     /// is rewritten over the join, so an uncorrelated scalar or EXISTS
-    /// subquery is planned and evaluated into a constant; one that would
+    /// subquery is planned and evaluated into a constant, or joined to the
+    /// join's right child when none may run while planning; one that would
     /// replace the join with an apply or a semi-join (`newPlan != join`) is
-    /// `refused`.
+    /// `refused`. Answers the join and the clause's conjuncts.
     fn rewrite_on_condition(
         &mut self,
         on: &tidb_ast::Expr,
         join: LogicalPlan,
         refused: impl FnOnce() -> PlanError,
-    ) -> Result<Vec<Expression>, PlanError> {
+    ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         let join_id = join.id();
         let mut scratch = Self::clause_scratch(on);
         let (join, lowered) = self.lower_scalar_subqueries(join, &mut scratch, &BTreeMap::new())?;
@@ -958,7 +965,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let (schema, _) = snapshot_schema_and_names(&join);
             markers.insert(MarkerKind::Column, schema.columns.clone());
         }
-        Ok(into_cnf_items(self.rewrite_scalar_with_plan(&scratch, &join, &markers)?))
+        let condition = into_cnf_items(self.rewrite_scalar_with_plan(&scratch, &join, &markers)?);
+        Ok((join, condition))
     }
 
     /// Go `buildLateralJoin(ctx, leftPlan, rightPlan, joinNode)` (`:956`):
@@ -1080,9 +1088,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         if let Some(on) = join_node.on.as_ref() {
             self.cur_clause = ClauseCode::On;
-            let on_condition = self.rewrite_on_condition(
+            let (lateral, on_condition) = self.rewrite_on_condition(
                 on,
-                LogicalPlan::Apply(Box::new(apply.clone())),
+                LogicalPlan::Apply(Box::new(apply)),
                 || {
                     PlanError::from(
                         tidb_plannererrors::ERR_INVALID_LATERAL_JOIN
@@ -1090,8 +1098,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     )
                 },
             )?;
+            let LogicalPlan::Apply(lateral) = lateral else {
+                unreachable!("an ON clause keeps its join");
+            };
+            apply = *lateral;
             let builder = RealFunctionBuilder::new(self.ctx);
             let opts = SubstituteOptions::new(&builder);
+            // A subquery attached to the right child added its columns there.
+            let (right_schema, _) = snapshot_schema_and_names(&apply.join.base.children()[1]);
             apply.join.attach_on_conds(&on_condition, &left_schema, &right_schema, &opts);
         }
 
@@ -1578,6 +1592,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let view_depth = self.view_depth;
         self.view_depth += 1;
         let guard = self.check_recursive_view(&view.db_name, &view.view_name)?;
+        let statement = match self.parse_view_body(view) {
+            Ok(statement) => statement,
+            Err(error) => {
+                guard.release(self);
+                return Err(error);
+            }
+        };
         // Go relaxes truncation only while folding this view's constant
         // predicates; the outer statement keeps its own semantics.
         let outer_ignore_truncate = std::mem::replace(
@@ -1593,7 +1614,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // so its records must not reach the statement's (see
         // [`super::create_view`]).
         let outer_expanded = std::mem::take(&mut self.expanded_selects);
-        let built = self.build_view_body(view, inherited_hints);
+        let built = self.build_view_body(view, statement, inherited_hints);
         self.expanded_selects = outer_expanded;
         self.ignore_truncate_err_for_view_predicate_folding = outer_ignore_truncate;
         guard.release(self);
@@ -1668,15 +1689,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(plan)
     }
 
-    fn build_view_body(
-        &mut self,
-        view: &SourceView,
-        inherited_hints: tidb_hint::ViewHintContext,
-    ) -> Result<LogicalPlan, PlanError> {
+    /// The body's parse and what Go checks before it swaps in the body's
+    /// own visit info.
+    fn parse_view_body(&mut self, view: &SourceView) -> Result<tidb_ast::Stmt, PlanError> {
         // Go parses the body with the session's charset and parser switches
         // (`GetCharsetInfo`, `BuildParserConfig`) on a fresh parser.
         let (charset, collation) = self.ctx.connection_charset_info();
-        let mut statement = tidb_parser::parse_with_config_and_connection(
+        let statement = tidb_parser::parse_with_config_and_connection(
             &view.select_sql,
             self.parser_config,
             charset,
@@ -1691,6 +1710,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 self.check_view_for_found_rows(query)?;
             }
         }
+        if !self.flags.disable_subquery_preprocessing && !view.security_definer {
+            // "Verify the enclosing statement's privileges before swapping in
+            // the view-body visit slice, so a nested pre-evaluation in an
+            // INVOKER view body cannot run before outer FROM/DML target or
+            // the view's own SELECT privileges are checked. DEFINER view
+            // bodies ... must not run this caller-side pre-check."
+            self.check_sub_query_privilege()?;
+        }
+        Ok(statement)
+    }
+
+    fn build_view_body(
+        &mut self,
+        view: &SourceView,
+        mut statement: tidb_ast::Stmt,
+        inherited_hints: tidb_hint::ViewHintContext,
+    ) -> Result<LogicalPlan, PlanError> {
         let (view_hint_handler, view_hint_state) =
             tidb_hint::QBHintHandler::for_view_body(&mut statement, inherited_hints);
         let tidb_ast::Stmt::Query(query) = statement else {
@@ -1712,10 +1748,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let outer_next_qb_offset = std::mem::replace(&mut self.next_qb_offset, 0);
         // Go gives the body a fresh `PlannerSelectBlockAsName`.
         let outer_block_as_names = std::mem::take(&mut self.select_block_as_names);
+        // "A DEFINER view's body is verified against the definer's privileges
+        // only after it is built. Pre-evaluating non-correlated subqueries
+        // during the build would run them before that verification ... Defer
+        // them to execution time for DEFINER views. INVOKER views keep
+        // evaluating with the caller's privileges, checking each subquery
+        // before it runs."
+        let outer_disable_preprocessing = self.flags.disable_subquery_preprocessing;
+        self.flags.disable_subquery_preprocessing |= view.security_definer;
         let built = match query.as_ref() {
             QueryStmt::Select(select) => self.build_select(select).map(|(plan, _)| plan),
             QueryStmt::SetOpr(set_operation) => self.build_set_opr(set_operation),
         };
+        self.flags.disable_subquery_preprocessing = outer_disable_preprocessing;
         self.next_qb_offset = outer_next_qb_offset;
         self.select_block_as_names = outer_block_as_names;
         self.flush_hint_build_warnings();
@@ -1729,8 +1774,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/BuildDataSourceFailed");
             // Go BuildDataSourceFromView preserves these planner errors;
             // ordinary missing dependencies instead invalidate the view.
-            // A message-only refusal of this tier is `ErrInternal`'s kind.
-            if matches!(error.kind(), PlanErrorKind::Internal)
+            // A message-only refusal of this tier is `ErrInternal`'s kind,
+            // and an ask for a memory table's rows is no error: the session
+            // retrieves them and plans again.
+            if matches!(error.kind(), PlanErrorKind::Internal | PlanErrorKind::MemTableRetrievalNeeded)
                 || [
                     &pe::ERR_VIEW_RECURSIVE,
                     &pe::ERR_NO_SUCH_TABLE,
@@ -1738,6 +1785,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     &pe::ERR_FIELD_NOT_IN_GROUP_BY,
                     &pe::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS,
                     &pe::ERR_VIEW_NO_EXPLAIN,
+                    // "A subquery denied by the pre-evaluation privilege
+                    // check reports the same access-denied error the
+                    // statement-level check would raise."
+                    &pe::ERR_TABLEACCESS_DENIED,
+                    &pe::ERR_SPECIFIC_ACCESS_DENIED,
+                    &pe::ERR_PRIVILEGE_CHECK_FAIL,
+                    &pe::ERR_DBACCESS_DENIED,
                     &pe::ERR_NOT_SUPPORTED_YET,
                 ]
                 .into_iter()

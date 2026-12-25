@@ -793,6 +793,37 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         LogicalPlan::Aggregation(Box::new(agg))
     }
 
+    /// Go `attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)`:
+    /// "wraps the right child of joinPlan with an Apply that evaluates an
+    /// uncorrelated scalar subquery and returns its hidden output columns."
+    fn attach_scalar_subquery_to_join_right(
+        &self,
+        join_plan: LogicalPlan,
+        np: LogicalPlan,
+        no_decorrelate: bool,
+    ) -> Result<(LogicalPlan, Vec<Column>), RewriteError> {
+        attach_subquery_to_join_right(join_plan, |right| {
+            self.build_apply_with_join_type(right, np, LogicalJoinType::LeftOuter, no_decorrelate)
+        })
+    }
+
+    /// Go `attachExistsSubqueryToJoinRight(joinPlan, np, not,
+    /// semiJoinRewrite, noDecorrelate)`: "wraps the right child of joinPlan
+    /// with a LeftOuterSemiJoin Apply that evaluates an uncorrelated EXISTS
+    /// subquery"; the boolean is the last column answered.
+    fn attach_exists_subquery_to_join_right(
+        &mut self,
+        join_plan: LogicalPlan,
+        np: LogicalPlan,
+        not: bool,
+        semi_join_rewrite: bool,
+        no_decorrelate: bool,
+    ) -> Result<(LogicalPlan, Vec<Column>), RewriteError> {
+        attach_subquery_to_join_right(join_plan, |right| {
+            self.build_semi_apply(right, np, &[], true, not, semi_join_rewrite, no_decorrelate)
+        })
+    }
+
     /// Go `PlanBuilder.buildApplyWithJoinType(outer, inner, tp, mark)`
     /// (`logical_plan_builder.go:5697`): the apply a SCALAR subquery becomes.
     ///
@@ -1556,6 +1587,18 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             return Ok(ScalarSubqueryOutcome::EvaluateSeparately { outer, inner: np });
         }
         let as_scalar = self.as_scalar;
+        if self.attaches_to_join_right(&outer, &np) {
+            let (plan, columns) = self.attach_exists_subquery_to_join_right(
+                outer,
+                np,
+                not,
+                semi_join_rewrite,
+                no_decorrelate,
+            )?;
+            let result = columns.into_iter().next_back().ok_or(RewriteError::MissingSchema)?;
+            self.ctx_stack_append(Expression::Column(result), FieldName::default());
+            return Ok(ScalarSubqueryOutcome::Applied(plan));
+        }
         let mut plan = self.build_semi_apply(
             outer,
             np,
@@ -1947,6 +1990,12 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         if !self.must_build_apply(&np) {
             return Ok(ScalarSubqueryOutcome::EvaluateSeparately { outer, inner: np });
         }
+        if self.attaches_to_join_right(&outer, &np) {
+            let (plan, columns) = self.attach_scalar_subquery_to_join_right(outer, np, no_decorrelate)?;
+            let value = self.row_of_schema(&Schema::new(columns))?;
+            self.ctx_stack_append(value, FieldName::default());
+            return Ok(ScalarSubqueryOutcome::Applied(plan));
+        }
         let np_schema = np.schema().ok_or(RewriteError::MissingSchema)?.clone();
         let mut plan =
             self.build_apply_with_join_type(outer, np, LogicalJoinType::LeftOuter, no_decorrelate)?;
@@ -2128,6 +2177,21 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             || has_cte_consumer_in_sub_plan(np)
     }
 
+    /// Whether `np` joins the ON clause's join below its right child: "When
+    /// preprocessing is disabled (a DEFINER view body), an uncorrelated
+    /// EXISTS subquery in a JOIN ON condition cannot be folded into a
+    /// constant nor turned into an Apply over the whole join: the ON handler
+    /// rejects a changed plan. Attach it to the join's right child instead,
+    /// so the ON condition can reference the resulting boolean column as an
+    /// expression." A scalar subquery does the same.
+    fn attaches_to_join_right(&self, outer: &LogicalPlan, np: &LogicalPlan) -> bool {
+        self.plan_ctx.cur_clause == ClauseCode::On
+            && self.env.flags.disable_subquery_preprocessing
+            && matches!(outer, LogicalPlan::Join(_) | LogicalPlan::Apply(_))
+            && extract_correlated_cols_4_logical_plan(np).is_empty()
+            && !has_cte_consumer_in_sub_plan(np)
+    }
+
     /// Go `b.buildLimit(np, &ast.Limit{Count: 1}, np.QueryBlockOffset())`, the
     /// one shape `handleExistSubquery` needs.
     fn build_limit_one(&self, child: LogicalPlan) -> LogicalPlan {
@@ -2142,6 +2206,73 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         limit.base.set_children(vec![child]);
         LogicalPlan::Limit(Box::new(limit))
     }
+}
+
+/// Go `attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)`: the right
+/// child of the ON clause's join becomes `wrap(right)`, whose appended columns
+/// end the join's output as hidden columns. "Attaching it to the right child
+/// preserves the join semantics for every join type because the subquery only
+/// appends columns without changing right rows." Answers the join and the
+/// hidden columns as the right child has them, before the outer join made
+/// them nullable.
+fn attach_subquery_to_join_right(
+    mut join_plan: LogicalPlan,
+    wrap: impl FnOnce(LogicalPlan) -> Result<LogicalPlan, RewriteError>,
+) -> Result<(LogicalPlan, Vec<Column>), RewriteError> {
+    // Go `onClauseJoinPlan`.
+    let join = match &mut join_plan {
+        LogicalPlan::Join(join) => &mut **join,
+        LogicalPlan::Apply(apply) => &mut apply.join,
+        _ => unreachable!("an ON clause is rewritten over a join"),
+    };
+    let mut children = join.base.take_children();
+    let right = children.pop().ok_or(RewriteError::MissingSchema)?;
+    let orig_right_len = right.schema().ok_or(RewriteError::MissingSchema)?.len();
+    let mut new_right = wrap(right)?;
+    let mut right_schema = new_right.schema().ok_or(RewriteError::MissingSchema)?.clone();
+    for column in &mut right_schema.columns[orig_right_len..] {
+        column.is_hidden = true;
+    }
+    let hidden = right_schema.columns[orig_right_len..].to_vec();
+    new_right.base_mut().base.set_schema(Some(right_schema));
+    let left_full_len = crate::plan_builder::from::join_full_schema(&children[0])
+        .map(|(schema, _)| schema.len())
+        .or_else(|| children[0].schema().map(Schema::len))
+        .unwrap_or_default();
+    children.push(new_right);
+    join.base.set_children(children);
+
+    // "Append the hidden columns to the existing join schema instead of
+    // rebuilding it from the children: the outer-join nullability reset
+    // already applied to the join schema must be preserved. The appended
+    // columns belong to the inner side for LEFT/FULL joins, so clear their
+    // NotNull flag as well."
+    let nullable = matches!(join.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::FullOuter);
+    let mut schema = join.base.base.schema().ok_or(RewriteError::MissingSchema)?.clone();
+    let orig_len = schema.len();
+    schema.columns.extend(hidden.iter().cloned());
+    if nullable {
+        let len = schema.len();
+        tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, orig_len, len);
+    }
+    let hidden_in_join = schema.columns[orig_len..].to_vec();
+    let mut names = join.base.base.output_names().to_vec();
+    names.resize(schema.len(), FieldName::default());
+    join.base.base.set_schema(Some(schema));
+    join.base.base.set_output_names(names);
+    if let Some(full_schema) = join.full_schema.as_mut().filter(|schema| schema.len() == join.full_names.len()) {
+        // "The FullSchema of a RIGHT JOIN is ordered as (right, left), so the
+        // new right-side columns go after the existing right-side columns."
+        let insert_pos = if join.join_type == LogicalJoinType::RightOuter {
+            full_schema.len() - left_full_len
+        } else {
+            full_schema.len()
+        };
+        full_schema.columns.splice(insert_pos..insert_pos, hidden_in_join.iter().cloned());
+        join.full_names
+            .splice(insert_pos..insert_pos, hidden_in_join.iter().map(|_| FieldName::default()));
+    }
+    Ok((join_plan, hidden))
 }
 
 /// Go's `rColCopy := *rCol; rColCopy.InOperand = true`.

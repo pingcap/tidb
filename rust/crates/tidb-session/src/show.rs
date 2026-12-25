@@ -400,14 +400,6 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::all_ddl_jobs(self)
     }
 
-    fn with_catalog_retrieving<T>(
-        &mut self,
-        ctx: &tidb_sessionctx::StmtContext,
-        attempt: impl FnMut(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>,
-    ) -> Result<T, DriverError> {
-        Session::with_catalog_retrieving(self, ctx, attempt)
-    }
-
     fn explain_stmt(
         &mut self,
         explain: &tidb_ast::ExplainStmt,

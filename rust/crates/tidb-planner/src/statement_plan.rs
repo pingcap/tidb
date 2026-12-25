@@ -854,8 +854,12 @@ fn query_visit_info_inner(
     let defaults = |database: &str, table: &str, column: &str| {
         hooks.field_default(ctx, database, table, column)
     };
+    let privilege_check = |visits: &[crate::plan_builder::visit_info::VisitInfo]| {
+        crate::privilege_check::check_sub_query_privilege(ctx, visits)
+    };
     let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, session_zone.clone())
         .with_subquery_evaluator(&evaluator)
+        .with_sub_query_privilege_check(&privilege_check)
         .with_default_evaluator(&defaults);
     // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
     builder.init_session_vars();

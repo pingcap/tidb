@@ -162,6 +162,10 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::with_plan_privilege_check(self, ctx, stmt)
     }
 
+    fn with_sub_query_privilege_check(&self, ctx: tidb_sessionctx::StmtContext) -> tidb_sessionctx::StmtContext {
+        Session::with_sub_query_privilege_check(self, ctx)
+    }
+
     fn bind_explained_statement(&mut self, stmt: &Stmt) -> Option<tidb_planner::optimize::SqlBinding> {
         tidb_planner::optimize::bind_sql_binding(self, stmt, |_| false)
     }

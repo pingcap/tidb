@@ -1054,40 +1054,29 @@ fn unknown_column(clause: &str) -> (u16, String) {
     (1054, format!("Unknown column 'nosuch' in '{clause}'"))
 }
 
-fn subquery_more_than_one_row() -> (u16, String) {
-    (1242, "Subquery returns more than 1 row".to_owned())
-}
-
 /// Go `planner.optimize` checks the `visitInfo` of the `PlanBuilder` that
 /// built the statement once `buildLogicalPlan` returned: a statement whose
-/// build fails reports the build's error, an uncorrelated scalar subquery the
-/// build evaluated reports its own (`EvalSubqueryFirstRow`), and only a
-/// statement that builds is refused for its privileges. Captured from a Go
-/// testkit probe (user without any privilege on `secret`).
+/// build fails reports the build's error, and only a statement that builds is
+/// refused for its privileges. Captured from a Go testkit probe (user without
+/// any privilege on `secret`).
 #[test]
 fn a_statement_that_cannot_be_built_reports_the_build_error_before_its_privileges() {
     let (_boot, mut bob) = plan_order_scoped();
     for (sql, expected) in [
         ("SELECT nosuch FROM secret", unknown_column("field list")),
-        ("SELECT (SELECT a FROM secret) FROM t", subquery_more_than_one_row()),
-        ("SELECT * FROM t WHERE a = (SELECT a FROM secret)", subquery_more_than_one_row()),
         ("EXPLAIN SELECT nosuch FROM secret", unknown_column("field list")),
-        ("EXPLAIN SELECT (SELECT a FROM secret) FROM t", subquery_more_than_one_row()),
         ("UPDATE t2 SET b = nosuch", unknown_column("field list")),
         ("UPDATE t2 SET b = 1 WHERE nosuch = 1", unknown_column("where clause")),
-        ("UPDATE t2 SET b = (SELECT a FROM secret)", subquery_more_than_one_row()),
         ("UPDATE secret SET b = nosuch WHERE a = 1", unknown_column("field list")),
         ("UPDATE t2, t SET t2.b = nosuch WHERE t2.a = t.a", unknown_column("field list")),
         ("EXPLAIN UPDATE t2 SET b = nosuch", unknown_column("field list")),
         ("DELETE FROM t2 WHERE nosuch = 1", unknown_column("where clause")),
-        ("DELETE FROM t2 WHERE a = (SELECT a FROM secret)", subquery_more_than_one_row()),
         ("DELETE FROM secret WHERE nosuch = 1", unknown_column("where clause")),
         (
             "DELETE t2 FROM t2, t WHERE t2.a = t.a AND nosuch = 1",
             unknown_column("where clause"),
         ),
         ("EXPLAIN DELETE FROM t2 WHERE nosuch = 1", unknown_column("where clause")),
-        ("INSERT INTO t3 VALUES ((SELECT a FROM secret), 1)", subquery_more_than_one_row()),
         ("INSERT INTO t2 VALUES (nosuch, 1)", unknown_column("field list")),
         ("INSERT INTO t3 SELECT nosuch FROM secret", unknown_column("field list")),
         (
@@ -1096,6 +1085,33 @@ fn a_statement_that_cannot_be_built_reports_the_build_error_before_its_privilege
         ),
     ] {
         assert_eq!(denied(&mut bob, sql), expected, "{sql}");
+    }
+}
+
+/// Go `checkSubQueryPrivilege` (7ebd126223): an uncorrelated subquery that
+/// would run while the statement is built is refused first, so its own error
+/// (here 1242, more than one row) never shows. Go testkit probe.
+#[test]
+fn a_subquery_is_refused_before_the_build_runs_it() {
+    let (_boot, mut bob) = plan_order_scoped();
+    for sql in [
+        "SELECT (SELECT a FROM secret) FROM t",
+        "SELECT * FROM t WHERE a = (SELECT a FROM secret)",
+        "EXPLAIN SELECT (SELECT a FROM secret) FROM t",
+        "UPDATE t2 SET b = (SELECT a FROM secret)",
+        "DELETE FROM t2 WHERE a = (SELECT a FROM secret)",
+        "INSERT INTO t3 VALUES ((SELECT a FROM secret), 1)",
+        "PREPARE s FROM 'SELECT (SELECT a FROM secret) FROM t'",
+        "PREPARE s FROM 'UPDATE t2 SET b = (SELECT a FROM secret)'",
+        "PREPARE s FROM 'INSERT INTO t3 VALUES ((SELECT a FROM secret), 1)'",
+        "PREPARE s FROM 'SELECT a FROM secret'",
+        "PREPARE s FROM 'UPDATE secret SET b = 1'",
+        "SET @a = (SELECT a FROM secret)",
+        "PREPARE s FROM 'SET @a = (SELECT a FROM secret)'",
+        "DO (SELECT a FROM secret)",
+        "SELECT (SELECT max(a) FROM t), (SELECT a FROM secret) FROM t",
+    ] {
+        assert_eq!(denied(&mut bob, sql), table_denied("SELECT", "secret"), "{sql}");
     }
 }
 

@@ -109,3 +109,66 @@ fn configured_sem_v2_policy_child() {
             == "the HASH_AGG() optimizer hint is restricted under the current security policy and is ignored"
     }));
 }
+
+/// Go `TestSubqueryPreEvaluationSEMSysVar` (7ebd126223): a hidden variable
+/// is refused before a subquery that reads it runs.
+#[test]
+fn subquery_pre_evaluation_reads_no_hidden_variable() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--ignored", "--exact", "tests_sem_v2::subquery_pre_evaluation_reads_no_hidden_variable_child"])
+        .output()
+        .expect("run the isolated SEM v2 test");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+#[ignore = "subprocess helper"]
+fn subquery_pre_evaluation_reads_no_hidden_variable_child() {
+    tidb_sem::disable();
+    tidb_sem_v2::disable();
+    tidb_sem_v2::install_variable_registry();
+    let privileges = tidb_privilege::PrivilegeRegistry::default();
+    let mut root = bootstrap_session(&privileges);
+    for sql in [
+        "create user sem_low, sem_admin",
+        "grant super, restricted_variables_admin on *.* to sem_admin",
+        "create database sem_view_db",
+        "create sql security invoker view sem_view_db.v_inv_cluster as select (select count(*) from information_schema.cluster_info) as x",
+        "grant select on sem_view_db.v_inv_cluster to sem_low",
+    ] {
+        root.run(sql).unwrap();
+    }
+    tidb_sem_v2::enable_by(&tidb_sem_v2::Config {
+        version: "1.0".to_owned(),
+        tidb_version: tidb_sem_v2::tidb_release_version(),
+        restricted_variables: vec![tidb_sem_v2::VariableRestriction {
+            name: "tidb_columnar_storage_enabled".to_owned(),
+            hidden: true,
+            readonly: true,
+            value: String::new(),
+        }],
+        ..tidb_sem_v2::Config::default()
+    })
+    .unwrap();
+    let mut admin = session_as(&privileges, root.shared_catalog(), "sem_admin", "%");
+    admin.run("SET GLOBAL tidb_columnar_storage_enabled = 'ON'").unwrap();
+    let mut low = session_as(&privileges, root.shared_catalog(), "sem_low", "%");
+    for sql in [
+        "SELECT @@GLOBAL.tidb_columnar_storage_enabled",
+        "SELECT (SELECT IF(@@GLOBAL.tidb_columnar_storage_enabled = 1, UUID_TO_BIN('x'), 0))",
+    ] {
+        crate::tests_support::assert_go_error(
+            low.run(sql),
+            &tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED,
+            &["RESTRICTED_VARIABLES_ADMIN".into()],
+        );
+    }
+    // A denial while an INVOKER view's body is built keeps its own error.
+    let error = low.run("SELECT * FROM sem_view_db.v_inv_cluster").unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 1227, "{}", error.message);
+}

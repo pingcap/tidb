@@ -525,6 +525,7 @@ impl Session {
         if in_prepare_stmt {
             ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         }
+        let ctx = self.with_sub_query_privilege_check(ctx);
         let requests = self.collect_table_privileges_in(stmt, &ctx)?;
         if matches!(stmt, tidb_ast::Stmt::Dml(_)) {
             self.drain_eval_warnings(&ctx);
@@ -664,9 +665,13 @@ impl Session {
         // `PlanBuilder.Build` alone: the statement was preprocessed by the
         // `Compile` that called it ([`Self::preprocess_and_build`], or the
         // statement funnel's compile phase).
-        let ctx = self.statement_context_for_stmt(stmt, false);
-        let (plan, visits) = self.with_planning_catalog(|catalog| {
-            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, &ctx, self)
+        // Go's builder reaches the session's privilege manager itself
+        // (`checkSubQueryPrivilege`, before a subquery runs while planning).
+        let ctx = self.with_sub_query_privilege_check(self.statement_context_for_stmt(stmt, false));
+        let (plan, visits) = Self::retrieving_memory_tables_of(self, &ctx, |session| {
+            session.with_planning_catalog(|catalog| {
+                tidb_executor::driver::plan_statement(stmt, catalog, &session.vars.current_db, &ctx, *session)
+            })
         })?;
         let visits = tidb_planner::plan_builder::stmt_build::visit_info_4_priv_check(
             stmt,
@@ -1139,9 +1144,19 @@ impl Session {
         ctx: tidb_sessionctx::StmtContext,
         stmt: &Stmt,
     ) -> Result<tidb_sessionctx::StmtContext, DriverError> {
-        Ok(ctx
-            .with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
+        Ok(self
+            .with_sub_query_privilege_check(ctx)
             .with_protected_table_mode(self.protected_table_mode(stmt)?))
+    }
+
+    /// `ctx` for a build that is not itself checked (Go's PREPARE, a SET or a
+    /// DDL statement): the session's privilege manager, which Go
+    /// `checkSubQueryPrivilege` asks before a subquery runs.
+    pub(crate) fn with_sub_query_privilege_check(
+        &self,
+        ctx: tidb_sessionctx::StmtContext,
+    ) -> tidb_sessionctx::StmtContext {
+        ctx.with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
     }
 
     /// [`Self::plan_privilege_check`] as the statement context stores it,

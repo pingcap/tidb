@@ -1089,7 +1089,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let current_db = self.session_vars().current_db.clone();
         let ctx = self.statement_context(false);
         let or_replace = create.or_replace;
-        let (database, name, view) = self.with_catalog_mut(|catalog| {
+        let (database, name, view) = self.with_catalog_retrieving(&ctx, |catalog| {
             crate::resolve_view_definition(&create, catalog, &current_db, &ctx)
         })?;
         Ok(Some((database, name, or_replace, view)))
@@ -2766,6 +2766,14 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
         &mut self,
         body: impl FnOnce(&mut crate::SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError>;
+    /// Runs `attempt` over the statement's catalog, answering the memory
+    /// tables it asks for (Go's `MemTableReaderExec` retrievers) and
+    /// retrying.
+    fn with_catalog_retrieving<T>(
+        &mut self,
+        ctx: &crate::StmtContext,
+        attempt: impl FnMut(&mut crate::SessionExtendedInfoSchema) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError>;
     /// Session primitive.
     fn statement_txn_mode(&self) -> tidb_vardef::txn_mode::SessionTxnMode;
     /// Whether the open transaction is a stale read (Go `TxnCtx.IsStaleness`).
@@ -2790,11 +2798,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `StmtCtx.ExecDetails` of the running statement, `None` outside a
     /// recorded one.
     fn statement_exec_details(&self) -> Option<Arc<tidb_execdetails::exec_details::SyncExecDetails>>;
-    /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
-    /// unspecified.
-    fn choose_mpp_version(&self) -> tidb_kv::MppVersion {
-        choose_mpp_version_live(self.session_vars())
-    }
 
     /// Go `ChooseMppExchangeCompressionMode()` when `ChooseMppVersion()` is
     /// at least `MppVersionV1` (an unspecified version is the newest), the

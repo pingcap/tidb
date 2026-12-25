@@ -846,7 +846,7 @@ impl Session {
     /// so the executor states what it needs and the session retrieves it.
     /// Returns how many scans were answered.
     pub(crate) fn retrieve_memory_tables(
-        &mut self,
+        &self,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<usize, DriverError> {
         let reads = ctx.mem_table_retrieval().take_pending();
@@ -938,16 +938,26 @@ impl Session {
         ctx: &tidb_sessionctx::StmtContext,
         mut run: impl FnMut(&mut Self) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
+        Self::retrieving_memory_tables_of(self, ctx, |session| run(session))
+    }
+
+    /// [`Self::retrieving_memory_tables`] for a session held either way: a
+    /// statement's plan is built from a shared one.
+    pub(crate) fn retrieving_memory_tables_of<S: std::borrow::Borrow<Self>, T>(
+        mut session: S,
+        ctx: &tidb_sessionctx::StmtContext,
+        mut run: impl FnMut(&mut S) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
         let warnings_start = ctx.warning_count();
         let mut retriever_warnings = Vec::new();
         loop {
-            let result = run(self);
+            let result = run(&mut session);
             if !matches!(result, Err(DriverError::MemTableRetrievalNeeded)) {
                 ctx.extend_warnings(retriever_warnings);
                 return result;
             }
             ctx.truncate_warnings(warnings_start);
-            if self.retrieve_memory_tables(ctx)? == 0 {
+            if session.borrow().retrieve_memory_tables(ctx)? == 0 {
                 return result;
             }
             retriever_warnings.extend(ctx.split_off_warnings(warnings_start));
