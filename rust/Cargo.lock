@@ -5048,9 +5048,11 @@ dependencies = [
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-naming",
  "tidb-resourcegroup-ruv2",
  "tidb-tikvutil",
+ "tidb-tracing",
  "tikv-client",
  "toml",
 ]
@@ -7993,7 +7995,9 @@ dependencies = [
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
  "tidb-mysql",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -10353,8 +10357,10 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
+ "tidb-logutil",
  "tidb-mysql",
  "tidb-terror",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -16129,6 +16135,7 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-sqlkiller",
+ "tidb-stringutil",
  "tidb-table",
  "tidb-tablecodec",
  "tidb-tblctx",
@@ -16471,7 +16478,9 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
+ "tidb-logutil",
  "tidb-terror",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -17424,6 +17433,7 @@ dependencies = [
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-keyspace",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",

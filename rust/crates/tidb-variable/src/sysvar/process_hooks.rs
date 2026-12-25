@@ -671,7 +671,7 @@ get_global! {
     get_tidb_stmt_summary_file_max_days => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_days.to_string();
     get_tidb_stmt_summary_file_max_size => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_size.to_string();
     get_tidb_stmt_summary_file_max_backups => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_backups.to_string();
-    get_tidb_log_file_max_days => tidb_config::config_tree::config::get_global_config().log.file.max_days.to_string();
+    get_tidb_log_file_max_days => tidb_vardef::GLOBAL_LOG_MAX_DAYS.load(SeqCst).to_string();
 }
 
 set_global! {
@@ -711,10 +711,18 @@ set_global! {
         let value = crate::varsutil::tidb_opt_int64(s, 0) as u32;
         tidb_config::config_tree::config::update_global(|c| c.instance.max_connections = value);
     };
-    // Go also replaces the logger with the new file retention.
-    set_tidb_log_file_max_days => |s| if let Ok(max_age) = s.parse::<i32>() {
-        tidb_config::config_tree::config::update_global(|c| c.log.file.max_days = max_age as _);
-    };
+}
+
+/// Go `tidb_log_file_max_days`'s `SetGlobal`: the running loggers are
+/// replaced by ones with the new file retention; the configuration keeps the
+/// value the server started with.
+pub(super) fn set_tidb_log_file_max_days(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
+    let max_age = tidb_go_strconv::parse_int(val, 10, 32).map_err(|(_, error)| VarError::unknown(error.to_string()))?;
+    tidb_vardef::GLOBAL_LOG_MAX_DAYS.store(max_age as i32, SeqCst);
+    let mut cfg = tidb_config::config_tree::config::get_global_config().log.to_log_config();
+    cfg.config.file.max_days = max_age;
+    let core_fields = Vec::from_iter(tidb_keyspace::keyspace_name_log_field());
+    tidb_logutil::replace_logger(&cfg, &core_fields).map_err(VarError::unknown)
 }
 
 /// Go `tidb_enable_ddl`'s `SetGlobal`: a change starts or ends this

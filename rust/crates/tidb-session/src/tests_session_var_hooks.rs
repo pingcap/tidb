@@ -157,6 +157,24 @@ fn instance_scoped_getters_read_live_config_defaults() {
     assert!(config.contains("instance"));
 }
 
+/// Go `tidb_log_file_max_days`'s `SetGlobal`: the value reaches the running
+/// logger (`ReplaceLogger`) and leaves `@@tidb_config` alone, as the Go
+/// server (e237fcccf7) answers.
+#[test]
+fn log_file_max_days_replaces_the_logger() {
+    let file = std::env::temp_dir().join(format!("tidb-log-max-days-{}.log", std::process::id()));
+    let name = file.to_str().unwrap().to_owned();
+    let _config = crate::testkit::update_global_config(|c| c.log.file.filename = name);
+    let mut session = Session::new();
+    session.run("set global tidb_log_file_max_days = 3").unwrap();
+    assert_eq!(one(&mut session, "select @@global.tidb_log_file_max_days"), "3");
+    assert_eq!(one(&mut session, "select json_extract(@@tidb_config, '$.log.file.\"max-days\"')"), "0");
+    let written = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    assert!(written.contains("replaced global logger with config"), "{written}");
+    assert!(written.contains("max-days\\\":3"), "{written}");
+}
+
 /// Go `TestLcTimeNamesReadOnly`, `TestLcMessages`, and
 /// `TestDefaultCharsetAndCollation`: locale and charset compatibility
 /// variables expose their captured defaults, `lc_messages` remains mutable,

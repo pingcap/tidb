@@ -222,51 +222,10 @@ fn setup_extensions() -> Result<(), RunConfiguredNodeError> {
 /// The log level, file and slow-query file already carry the `-L`,
 /// `--log-file` and `--log-slow-query` overrides (`overrideConfig`).
 fn setup_log() -> Result<(), RunConfiguredNodeError> {
-    let log = tidb_config::config_tree::config::get_global_config()
-        .log
-        .to_log_config();
-    let file = tidb_logutil::FileLogConfig {
-        filename: log.file.filename,
-        max_size: log.file.max_size,
-        max_days: log.file.max_days,
-        max_backups: log.file.max_backups,
-        compression: log.file.compression,
-        is_buffered: log.file.is_buffered,
-        buffer_size: log.file.buffer_size,
-        buffer_flush_interval: log.file.buffer_flush_interval,
-    };
-    let mut log_config = tidb_logutil::new_log_config(
-        &log.level,
-        &log.format,
-        &log.slow_query_file,
-        &log.general_log_file,
-        file,
-        log.disable_timestamp,
-    );
-    log_config.config.disable_error_verbose = log.disable_error_verbose;
-    log_config.config.timeout = log.timeout;
-    log_config.config.timeout_action = log.timeout_action.clone();
-    // `keyspace.WrapZapcoreWithKeyspace`: entries carry `keyspaceName` only
-    // when a keyspace is configured.
-    let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();
-    let core_fields = if tidb_keyspace::is_keyspace_name_empty(&keyspace_name) {
-        Vec::new()
-    } else {
-        vec![tidb_log::Field::new(
-            "keyspaceName",
-            tidb_log::Value::Str(keyspace_name),
-        )]
-    };
-    tidb_logutil::init_logger_with_core_fields(&log_config, &core_fields)
-        .map_err(RunConfiguredNodeError::Log)
+    let log = tidb_config::config_tree::config::get_global_config().log.to_log_config();
+    let core_fields = Vec::from_iter(tidb_keyspace::keyspace_name_log_field());
+    tidb_logutil::init_logger_with_core_fields(&log, &core_fields).map_err(RunConfiguredNodeError::Log)
 }
-
-
-
-
-
-
-
 
 /// Go `printInfo`: the TiDB info is always printed, whatever the level.
 fn print_info() {

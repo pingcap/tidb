@@ -679,6 +679,10 @@ pub static ANALYZE_COLUMN_OPTIONS: tidb_goruntime::sync::RwLock<String> = tidb_g
 pub static ADVANCER_CHECK_POINT_LAG_LIMIT: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_ADVANCER_CHECK_POINT_LAG_LIMIT);
 
+/// Go `vardef.GlobalLogMaxDays` (`tidb_log_file_max_days`), which the server
+/// starts at `log.file.max-days`.
+pub static GLOBAL_LOG_MAX_DAYS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// Go `vardef.EnableLocalTxn`.
 pub static ENABLE_LOCAL_TXN: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_LOCAL_TXN);
 

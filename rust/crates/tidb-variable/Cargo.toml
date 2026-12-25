@@ -9,6 +9,7 @@ description = "Go pkg/sessionctx/variable for the TiDB Rust rewrite."
 
 [dependencies]
 tidb-go-strconv = { path = "../tidb-go-strconv" }
+tidb-keyspace = { path = "../tidb-keyspace" }
 foldhash.workspace = true
 memchr = "2"
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }

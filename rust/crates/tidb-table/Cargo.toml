@@ -25,6 +25,7 @@ tidb-errno = { path = "../tidb-errno" }
 tidb-errctx = { path = "../tidb-errctx" }
 tidb-plannererrors = { path = "../tidb-plannererrors" }
 tidb-terror = { path = "../tidb-terror" }
+tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-rowcodec = { path = "../tidb-rowcodec" }
 tidb-parser-format = { path = "../tidb-parser-format" }
 tidb-context = { path = "../tidb-context" }

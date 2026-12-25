@@ -186,6 +186,8 @@ pub fn set_global_vars(config: &NodeConfig, globals: &GlobalSysvars) {
     // client that asked that it had no limit at all. Connection poolers and
     // monitoring read this variable to size themselves.
     globals.set_sys_var("max_connections", config.max_connections.to_string());
+    // Go `vardef.GlobalLogMaxDays.Store(int32(cfg.Log.File.MaxDays))`.
+    tidb_vardef::GLOBAL_LOG_MAX_DAYS.store(source.log.file.max_days as i32, std::sync::atomic::Ordering::SeqCst);
     // `vardef.MemoryUsageAlarmRatio.Store(cfg.Instance.MemoryUsageAlarmRatio)`.
     // Keep this after the startup registry writes: publishing a registry
     // value refreshes the typed process globals, while Go's direct atomic

@@ -17,38 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// File log config (Go `logutil.FileLogConfig`, wrapping `pingcap/log`'s
-/// `FileLogConfig`). Defined here rather than reused from `tidb-log` to
-/// keep `tidb-config` a leaf crate (`tidb-log` depends on `tidb-config`
-/// for its duration formatter). Same shape as `tidb_log::FileLogConfig`.
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FileLogConfig {
-    /// Log filename; empty disables file log.
-    #[serde(rename = "filename")]
-    pub filename: String,
-    /// Max size for a single file, in MB.
-    #[serde(rename = "max-size")]
-    pub max_size: i64,
-    /// Max log keep days; default never deletes.
-    #[serde(rename = "max-days")]
-    pub max_days: i64,
-    /// Maximum number of old log files to retain.
-    #[serde(rename = "max-backups")]
-    pub max_backups: i64,
-    /// Compression for rotated files: `gzip` or empty (disabled).
-    #[serde(rename = "compression")]
-    pub compression: String,
-    /// Whether to use a buffered logger.
-    #[serde(rename = "is-buffered")]
-    pub is_buffered: bool,
-    /// Buffer size when buffered.
-    #[serde(rename = "buffer-size")]
-    pub buffer_size: i64,
-    /// Buffer flush interval (nanoseconds, Go `time.Duration`).
-    #[serde(rename = "buffer-flush-interval")]
-    pub buffer_flush_interval: i64,
-}
+use tidb_logutil::{FileLogConfig, LogConfig};
 
 use super::marshal::{AtomicBool, NullableBool, NB_UNSET};
 
@@ -114,29 +83,6 @@ pub struct Log {
     pub timeout_action: String,
 }
 
-/// Runtime log configuration produced by Go `Log.ToLogConfig`.
-#[derive(Clone, PartialEq, Debug)]
-pub struct RuntimeLogConfig {
-    /// Log level.
-    pub level: String,
-    /// Log encoding format.
-    pub format: String,
-    /// Slow-query log filename.
-    pub slow_query_file: String,
-    /// General log filename.
-    pub general_log_file: String,
-    /// File logger settings.
-    pub file: FileLogConfig,
-    /// Whether timestamps are disabled.
-    pub disable_timestamp: bool,
-    /// Whether verbose error stacks are disabled.
-    pub disable_error_verbose: bool,
-    /// Fatal log-write timeout in seconds.
-    pub timeout: i64,
-    /// The log write/sync timeout action (`panic` or `discard`).
-    pub timeout_action: String,
-}
-
 impl Default for Log {
     // From Go `defaultConf.Log`.
     fn default() -> Self {
@@ -193,18 +139,19 @@ impl Log {
     }
 
     /// Go `Log.ToLogConfig`.
-    pub fn to_log_config(&self) -> RuntimeLogConfig {
-        RuntimeLogConfig {
-            level: self.level.clone(),
-            format: self.format.clone(),
-            slow_query_file: self.slow_query_file.clone(),
-            general_log_file: self.general_log_file.clone(),
-            file: self.file.clone(),
-            disable_timestamp: self.get_disable_timestamp(),
-            disable_error_verbose: self.get_disable_error_stack(),
-            timeout: self.timeout,
-            timeout_action: self.timeout_action.clone(),
-        }
+    pub fn to_log_config(&self) -> LogConfig {
+        let mut log = tidb_logutil::new_log_config(
+            &self.level,
+            &self.format,
+            &self.slow_query_file,
+            &self.general_log_file,
+            self.file.clone(),
+            self.get_disable_timestamp(),
+        );
+        log.config.disable_error_verbose = self.get_disable_error_stack();
+        log.config.timeout = self.timeout;
+        log.config.timeout_action = self.timeout_action.clone();
+        log
     }
 }
 
@@ -380,12 +327,12 @@ mod tests {
         // Both timestamp options unset -> disable-timestamp false.
         assert!(!l.get_disable_timestamp());
         let runtime = l.to_log_config();
-        assert_eq!(runtime.level, "info");
-        assert_eq!(runtime.format, "text");
+        assert_eq!(runtime.config.level, "info");
+        assert_eq!(runtime.config.format, "text");
         assert_eq!(runtime.slow_query_file, "tidb-slow.log");
-        assert!(!runtime.disable_timestamp);
-        assert!(runtime.disable_error_verbose);
-        assert_eq!(runtime.timeout, 0);
+        assert!(!runtime.config.disable_timestamp);
+        assert!(runtime.config.disable_error_verbose);
+        assert_eq!(runtime.config.timeout, 0);
     }
 
     #[test]

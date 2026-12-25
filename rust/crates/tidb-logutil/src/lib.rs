@@ -451,9 +451,10 @@ pub fn init_logger_with_core_fields(cfg: &LogConfig, core_fields: &[Field]) -> R
     Ok(())
 }
 
-/// Replaces the global loggers (Go `ReplaceLogger`).
-pub fn replace_logger(cfg: &LogConfig) -> Result<(), String> {
-    let (global_sink, _, _) = init_global(cfg, &[])?;
+/// Replaces the global loggers (Go `ReplaceLogger`); as Go's options do,
+/// `core_fields` reach the global logger only.
+pub fn replace_logger(cfg: &LogConfig, core_fields: &[Field]) -> Result<(), String> {
+    let (global_sink, _, _) = init_global(cfg, core_fields)?;
 
     // Go ReplaceLogger calls both dedicated constructors unconditionally.
     // Each constructor initializes its own write syncer, even when an empty
@@ -1124,7 +1125,7 @@ mod tests {
         let mut conf = new_log_config("info", DEFAULT_LOG_FORMAT, "", "", file_cfg, false);
         init_logger(&conf).unwrap();
         conf.config.file.max_days = 14;
-        replace_logger(&conf).unwrap();
+        replace_logger(&conf, &[]).unwrap();
 
         // Go ReplaceLogger always recreates the slow-query and general
         // loggers through their dedicated constructors, even when their
