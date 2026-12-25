@@ -997,6 +997,9 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     Ok(false) => {}
                     Err(error) => self.failure.record(error),
                 }
+                if let LogicalPlan::Join(join) = node {
+                    node = join.semi_join_rewrite(self.ctx);
+                }
                 (node, ret)
             }
             PendingPredicates::UnionScan(_) if matches!(node.children(), [LogicalPlan::TableDual(_)]) => {

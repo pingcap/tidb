@@ -115,7 +115,7 @@ use tidb_exprctx::Columns;
 use tidb_infoschema::table_source::TableSource;
 use super::marker::{self, MarkerKind, PlanMarker};
 use super::{
-    find_field_name, hide_rewrite_columns, snapshot_schema_and_names, PlanBuilder, ProjectionField,
+    field_name_ambiguity, find_field_name, hide_rewrite_columns, snapshot_schema_and_names, PlanBuilder, ProjectionField,
 };
 use crate::expression_rewriter::ClauseCode;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
@@ -800,6 +800,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     return true;
                 }
                 let Some(index) = index else {
+                    // Go keeps `FindFieldName`'s error when the select list
+                    // does not name the column either.
+                    if let Some(name) = field_name_ambiguity(names, path) {
+                        error = Some(PlanError::from(
+                            tidb_plannererrors::ERR_AMBIGUOUS
+                                .gen_with_stack_by_args(&[tidb_mysql::to_lowercase(&name).into(), "field list".into()]),
+                        ));
+                    }
                     return true;
                 };
                 let field = &fields[index];

@@ -51,7 +51,9 @@ use tidb_expr::expression::{is_null_rejected, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_columns, extract_cor_columns};
 
+use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_util::join_hint_flags::REWRITE_SEMI_JOIN;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use crate::schema_producer;
 use crate::selection::SELECTION_FACTOR;
@@ -1333,6 +1335,166 @@ impl LogicalJoin {
         let index = *self.redundant_cols_to_output_idx.get(&col.unique_id)?;
         let column = self_schema.columns.get(index)?;
         Some((column, output_names.get(index)))
+    }
+
+    /// Go `LogicalJoin.SemiJoinRewrite`: a semi join from EXISTS, IN or
+    /// INTERSECT becomes an inner join with the distinct inner keys, when
+    /// `SEMI_JOIN_REWRITE()` or `tidb_opt_enable_semi_join_rewrite` asks for it.
+    #[must_use]
+    pub fn semi_join_rewrite(self, context: &super::plan_context::RuleContext<'_>) -> LogicalPlan {
+        let mut join = self;
+        if !matches!(
+            join.join_type,
+            LogicalJoinType::Semi | LogicalJoinType::LeftOuterSemi
+        ) || (join.prefer_join_type & REWRITE_SEMI_JOIN == 0
+            && !context.enable_semi_join_rewrite)
+        {
+            return LogicalPlan::Join(Box::new(join));
+        }
+
+        // The hint bit is consumed here even when a later applicability
+        // check refuses the rewrite.
+        join.prefer_join_type &= !REWRITE_SEMI_JOIN;
+        if join.join_type == LogicalJoinType::LeftOuterSemi {
+            if let Some(sink) = context.hint_warning_sink {
+                sink.set_hint_warning("SEMI_JOIN_REWRITE() is inapplicable for LeftOuterSemiJoin.");
+            }
+            return LogicalPlan::Join(Box::new(join));
+        }
+        if !join.left_conditions.is_empty() || !join.other_conditions.is_empty() {
+            if let Some(sink) = context.hint_warning_sink {
+                sink.set_hint_warning(
+                    "SEMI_JOIN_REWRITE() is inapplicable for SemiJoin with left conditions or other conditions.",
+                );
+            }
+            return LogicalPlan::Join(Box::new(join));
+        }
+
+        // Go's implementation indexes the right argument as a column below. Keep
+        // the original join intact if an independently-constructed Rust plan does
+        // not satisfy that planner invariant.
+        let Some(inner_columns) = join
+            .equal_conditions
+            .iter()
+            .map(|condition| match condition.get_args().get(1) {
+                Some(Expression::Column(column)) => Some(column.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return LogicalPlan::Join(Box::new(join));
+        };
+
+        let mut children = join.base.take_children();
+        if children.len() != 2 {
+            join.base.set_children(children);
+            return LogicalPlan::Join(Box::new(join));
+        }
+        let right = children.pop().expect("two join children");
+        let left = children.pop().expect("two join children");
+        // Go `p.Children()[0].Schema().Clone()` nil-derefs on a schema-less child.
+        let left_schema = left
+            .schema()
+            .cloned()
+            .expect("semi join rewrite requires the outer child schema");
+        let right_offset = right.query_block_offset();
+
+        let right = if join.right_conditions.is_empty() {
+            right
+        } else {
+            let mut selection = crate::LogicalSelection::new(
+                BaseLogicalPlan::new(context.allocator, crate::LogicalSelection::TYPE, right_offset),
+                join.right_conditions.clone(),
+            );
+            selection.base.set_children(vec![right]);
+            LogicalPlan::Selection(Box::new(selection))
+        };
+
+        let mut agg_funcs = Vec::with_capacity(join.equal_conditions.len());
+        let mut group_by_items = Vec::with_capacity(join.equal_conditions.len());
+        let mut output_columns = Vec::with_capacity(join.equal_conditions.len());
+        for inner_column in inner_columns {
+            let expression = Expression::Column(inner_column.clone());
+            let ret_type = inner_column.ret_type.clone().unwrap_or_else(|| {
+                tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Unspecified))
+            });
+            agg_funcs.push(AggFuncDesc {
+                base: BaseFuncDesc::from_parts(
+                    crate::aggregation::AGG_FUNC_FIRST_ROW.to_owned(),
+                    vec![expression.clone()],
+                    ret_type.into_inner(),
+                ),
+                mode: AggFunctionMode::Complete,
+                has_distinct: false,
+                order_by_items: Vec::new(),
+                grouping_id: 0,
+            });
+            group_by_items.push(expression);
+            output_columns.push(inner_column);
+        }
+
+        let mut aggregation = crate::LogicalAggregation::new(
+            BaseLogicalPlan::new(context.allocator, crate::LogicalAggregation::TYPE, right_offset),
+            agg_funcs,
+            group_by_items,
+        );
+        aggregation.base.set_children(vec![right]);
+        let mut aggregation_schema = Schema::new(output_columns);
+        aggregation.build_self_key_info(&mut aggregation_schema);
+        aggregation
+            .base
+            .base
+            .set_schema(Some(aggregation_schema.clone()));
+
+        let query_block_offset = join.base.base.query_block_offset();
+        let mut inner_join = LogicalJoin::new(
+            BaseLogicalPlan::new(
+                context.allocator,
+                LogicalJoin::TYPE,
+                query_block_offset,
+            ),
+            LogicalJoinType::Inner,
+        );
+        inner_join.hint_info = join.hint_info;
+        inner_join.internal_hint_info = join.internal_hint_info;
+        inner_join.prefer_join_type = join.prefer_join_type;
+        inner_join.prefer_join_order = join.prefer_join_order;
+        inner_join.internal_prefer_join_order = join.internal_prefer_join_order;
+        inner_join
+            .base
+            .set_children(vec![left, LogicalPlan::Aggregation(Box::new(aggregation))]);
+        let merged = tidb_expr::schema::merge_schema(Some(&left_schema), Some(&aggregation_schema)).unwrap_or_default();
+        inner_join.base.base.set_schema(Some(merged));
+        inner_join.attach_on_conds(
+            &join
+                .equal_conditions
+                .into_iter()
+                .map(Expression::from)
+                .collect::<Vec<_>>(),
+            &left_schema,
+            &aggregation_schema,
+            &SubstituteOptions::new(context.builder),
+        );
+
+        let projection_exprs = left_schema
+            .columns
+            .iter()
+            .cloned()
+            .map(Expression::Column)
+            .collect();
+        let mut projection = crate::LogicalProjection::new(
+            BaseLogicalPlan::new(
+                context.allocator,
+                crate::LogicalProjection::TYPE,
+                query_block_offset,
+            ),
+            projection_exprs,
+        );
+        projection
+            .base
+            .set_children(vec![LogicalPlan::Join(Box::new(inner_join))]);
+        projection.base.base.set_schema(Some(left_schema));
+        LogicalPlan::Projection(Box::new(projection))
     }
 
     /// Go `LogicalJoin.RegisterRedundantColumnMapping(redundantCol,

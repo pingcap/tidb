@@ -376,10 +376,20 @@ pub(super) fn map_arguments_in_order(
         .get_static_type()
         .expect("builtin return type")
         .eval_type();
+    // Go's signature names each argument's `VecEval*`. A pushed-down NULL has
+    // no type of its own: in the result's column it is one of the result's.
+    let argument_domain = |i: usize| {
+        let field = function.args[i].static_type().expect("cast argument type");
+        if reuse == Some(i) && field.code() == FieldTypeCode::Null {
+            domain
+        } else {
+            field.eval_type()
+        }
+    };
     let mut buffers = vec![Column::default(); function.args.len()];
     for &i in order {
         let arg = &function.args[i];
-        let target = arg.static_type().expect("cast argument type").eval_type();
+        let target = argument_domain(i);
         let mut buffer = Column::default();
         eval_into(
             arg,
@@ -411,7 +421,7 @@ pub(super) fn map_arguments_in_order(
                         &buffers[j]
                     },
                     i,
-                    field.eval_type(),
+                    argument_domain(j),
                     Some(field),
                 )
             })

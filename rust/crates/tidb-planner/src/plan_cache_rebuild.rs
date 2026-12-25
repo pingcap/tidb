@@ -367,6 +367,9 @@ pub enum PlanCacheRebuildError {
         /// The failure `rebuildRange` returned.
         error: Box<PlanCacheRebuildError>,
     },
+    /// Go's Batch_Point_Get check: the previous execution read fewer distinct
+    /// handles than the statement has parameters for.
+    HandlesLengthDiff,
     /// A point or batch-point rebuild changed the number of point keys.
     RangeCountChanged {
         /// The point plan whose key count changed.
@@ -395,6 +398,7 @@ impl fmt::Display for PlanCacheRebuildError {
             ),
             // Go `buildRangeForTableScan` / `buildRangeForIndexScan`.
             Self::UnsafeRange { .. } => formatter.write_str("rebuild to get an unsafe range"),
+            Self::HandlesLengthDiff => formatter.write_str("rebuild to get an unsafe range, Handles length diff"),
             Self::InvalidMetadata { plan_id, detail } => {
                 write!(
                     formatter,
@@ -828,8 +832,11 @@ fn rebuild_point_ranges(
     rebuilt_range_info: &mut Option<String>,
 ) -> Result<(), PlanCacheRebuildError> {
     if let PointRangeRebuild::Constants(constants) = rebuild {
-        // A batch may read fewer distinct keys than it planned; Go keeps the
-        // repeats in the plan and its executor reads each key once.
+        // Go `PrunePartitionsAndValues` keeps only the distinct handles in the
+        // plan, so a plan last run with a repeated handle is not reused.
+        if constants.handle_batch && ranges.len() != constants.rows.len() {
+            return Err(PlanCacheRebuildError::HandlesLengthDiff);
+        }
         return rebuild_point_constants_into(constants, plan_id, context, ranges);
     }
     let original = ranges.clone();

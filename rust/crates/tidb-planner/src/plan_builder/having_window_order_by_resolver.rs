@@ -28,8 +28,8 @@
 //! | `windowAggMap[agg]` | [`MarkerKind::Column`] | the projection |
 //!
 //! A column inside an aggregate is no field of its own: the aggregate is
-//! built over the source, so the name becomes the source column's, or the
-//! expression of the select field it means.
+//! built over the source, so the name becomes the expression of the select
+//! field it means, or the source column's.
 
 use tidb_ast::{Expr, WindowDef, WindowOver};
 use tidb_datatype::FieldName;
@@ -216,7 +216,14 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
             // could resolve successfully when considering select fields."
             match self.source_name(&path) {
                 Ok(Some(name)) if self.in_agg => {
-                    *node = source_column(name);
+                    // Go `resolveFromPlan` takes the select field that names
+                    // the column before a hidden one: `a` of the select list
+                    // stands for the `t2.a` a USING join merged away.
+                    *node = self
+                        .fields
+                        .iter()
+                        .find(|field| field_is_column(field, name))
+                        .map_or_else(|| source_column(name), |field| field.expr.clone());
                     return Ok(());
                 }
                 Ok(Some(name)) => Some(self.source_field(name)),

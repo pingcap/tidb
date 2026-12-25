@@ -299,6 +299,27 @@ pub fn find_join_full_schema(plan: &LogicalPlan) -> Option<(&Schema, &[FieldName
     join_full_schema(plan)
 }
 
+/// The `FullSchema`/`FullNames` pair Go `findFieldNameFromNaturalUsingJoin(p,
+/// v)` searches: the USING/NATURAL join's under the operators that keep their
+/// child's columns. An apply without a `FullSchema` is one of them: its outer
+/// child may be that join.
+#[must_use]
+pub fn natural_using_join_full_schema(plan: &LogicalPlan) -> Option<(&Schema, &[FieldName])> {
+    let mut plan = plan;
+    loop {
+        match plan {
+            LogicalPlan::Limit(_)
+            | LogicalPlan::Selection(_)
+            | LogicalPlan::TopN(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::MaxOneRow(_) => {}
+            LogicalPlan::Apply(apply) if apply.join.full_schema.is_none() => {}
+            _ => return join_full_schema(plan),
+        }
+        plan = plan.children().first()?;
+    }
+}
+
 /// Go `findColFromNaturalUsingJoin(p, col)`: the name of a column that only a
 /// USING/NATURAL join's `FullSchema` holds.
 pub(super) fn find_col_from_natural_using_join<'p>(plan: &'p LogicalPlan, column: &Column) -> Option<&'p FieldName> {
@@ -1333,8 +1354,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         Expression::Column(lc.clone()),
                         Expression::Column(rc.clone()),
                     ],
-                )
-                .map_err(|error| PlanError::internal(format!("{error:?}")))?;
+                )?;
             conditions.push(condition);
             if let Some(full_schema) = p.full_schema.as_ref() {
                 // "since FullSchema is derived from left and right schema in

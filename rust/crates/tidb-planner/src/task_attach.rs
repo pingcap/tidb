@@ -174,7 +174,10 @@ fn attach_hash_agg_to_mpp(
     let enable_3_stage_multi_distinct_agg = hash_agg.enable_3_stage_multi_distinct_agg;
     let tiflash_pre_agg_mode = hash_agg.tiflash_pre_agg_mode.clone();
     let expr_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
-    let multi_distinct_grouping_sets = if mode == tidb_planner_core_operator_physicalop::AggMppRunMode::MppScalar {
+    let contains_max_min_count = tidb_planner_core_operator_physicalop::final_mode_agg::contains_max_min_count_agg(&hash_agg.agg_funcs);
+    let multi_distinct_grouping_sets = if mode == tidb_planner_core_operator_physicalop::AggMppRunMode::MppScalar
+        && !contains_max_min_count
+    {
         let PhysicalPlan::HashAgg(hash_agg) = &mut plan else {
             unreachable!("MPP scalar aggregate is a HashAgg");
         };
@@ -342,12 +345,20 @@ fn attach_hash_agg_to_mpp(
                 mpp_partition_tp: MppPartitionType::SinglePartition,
                 ..tidb_planner_property::PhysicalProperty::default()
             };
-            if !tidb_planner_property::need_enforce_exchanger(
+            let need_enforce_exchanger = tidb_planner_property::need_enforce_exchanger(
                 mpp.partition_type(),
                 mpp.hash_cols(),
                 &required,
                 None,
-            ) {
+            );
+            // MAX_COUNT and MIN_COUNT have no partial form: one phase, above
+            // a single partition.
+            if contains_max_min_count || !need_enforce_exchanger {
+                let mpp = if need_enforce_exchanger {
+                    mpp.enforce_exchanger(&required, allocator, session, None)?
+                } else {
+                    mpp
+                };
                 let task = attach_plan_2_task(plan, Task::Mpp(mpp));
                 if let Some(projection) = avg_projection.take() {
                     return Ok(attach_plan_2_task(

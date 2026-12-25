@@ -760,6 +760,18 @@ impl From<EvalError> for PlanError {
     }
 }
 
+/// A function the planner builds fails with the error the builder raised, as
+/// Go's `NewFunction` callers return it.
+impl From<tidb_expr::expr_util::FunctionBuildError> for PlanError {
+    #[cold]
+    fn from(error: tidb_expr::expr_util::FunctionBuildError) -> Self {
+        match error.error {
+            Some(error) => error.into(),
+            None => Self::internal(error.to_string()),
+        }
+    }
+}
+
 /// Go `base.MemTablePredicateExtractor`: the extractor a memory table owns,
 /// which `LogicalMemTable.PredicatePushDown` hands its predicates to, with
 /// Go's optional `MemTableRowLimitHintSetter` / `MemTableDescHintSetter`

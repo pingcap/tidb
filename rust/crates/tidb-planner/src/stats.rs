@@ -389,7 +389,7 @@ fn get_general_attributes_from_paths<'p>(
 }
 
 /// Go `AccessPath.OnlyPointRange`.
-fn only_point_range(path: &tidb_planner_util::path::AccessPath) -> bool {
+pub(crate) fn only_point_range(path: &tidb_planner_util::path::AccessPath) -> bool {
     if path.is_int_handle_path {
         return path.ranges.iter().all(tidb_ranger::Range::is_point_nullable);
     }

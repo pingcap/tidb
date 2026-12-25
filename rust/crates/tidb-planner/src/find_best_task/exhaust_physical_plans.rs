@@ -291,7 +291,7 @@ fn probe_selectivity(ds: &DataSource, ctx: &DispatchContext<'_>, filters: &[Expr
         ds.table_stats.as_ref().and_then(|stats| stats.hist_coll()).map(std::convert::AsRef::as_ref),
         filters,
         &ctx.access_path_derivation_context(),
-        None,
+        Some(&ds.possible_filled_paths()),
         Some(&record_used_item),
     )
     .filter(|selectivity| *selectivity > 0.0)

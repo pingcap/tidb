@@ -1583,7 +1583,7 @@ fn new_partial_aggregate_with_mode(
 }
 
 /// Go `containsMaxMinCountAgg` (`base_physical_agg.go:525`).
-pub(crate) fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
+pub fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
     agg_funcs
         .iter()
         .any(|agg_func| tidb_expression_aggregation::is_max_min_count(agg_func.name()))

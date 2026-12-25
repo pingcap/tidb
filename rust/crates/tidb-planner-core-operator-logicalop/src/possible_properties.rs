@@ -16,95 +16,31 @@
 //! fills each logical operator's order inventory before physical enumeration.
 
 use tidb_expr::column::Column;
-use tidb_expr::expression::Expression;
 
 use tidb_planner_core_base::PossiblePropertiesInfo;
 
 use super::fold::{fold_owned, Descend, OwnedRewrite};
 use super::LogicalPlan;
 
-fn equality_fixed_columns(expressions: &[Expression]) -> Vec<i64> {
-    expressions
-        .iter()
-        .filter_map(|expression| {
-            let Expression::ScalarFunction(function) = expression else {
-                return None;
-            };
-            if function.func_name.lowercase() != "eq" || function.get_args().len() != 2 {
-                return None;
-            }
-            match function.get_args() {
-                [Expression::Column(column), Expression::Constant(_)]
-                | [Expression::Constant(_), Expression::Column(column)] => Some(column.unique_id),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-fn data_source_orders(source: &super::DataSource, inherited_fixed: &[i64]) -> Vec<Vec<Column>> {
-    if source.base.base.schema().is_none() {
-        return Vec::new();
-    }
-    let mut fixed = equality_fixed_columns(&source.pushed_down_conds);
-    fixed.extend_from_slice(inherited_fixed);
-    fixed.sort_unstable();
-    fixed.dedup();
-    let mut orders = Vec::new();
-    let index_orders = |index: &tidb_model::GoShared<tidb_model::IndexInfo>| {
-        // Go `IndexInfo2PrefixCols`: the index columns up to the first one
-        // the schema lacks, a prefix-length column included.
-        let mut order: Vec<Column> = index
-            .read().columns
-            .iter_deref()
-            .map_while(|column| source.schema_column_for_index_column(&column.read()).cloned())
-            .collect();
-        // Go `fillIndexPath`: a secondary (non-unique, non-primary) index
-        // whose columns are all resolved also orders by the signed integer
-        // primary-key handle it carries.
-        if !index.read().unique && !index.read().primary && order.len() == index.read().columns.len() {
-            if let Some(handle) = source.handle_cols.first().filter(|_| source.pk_is_handle()) {
-                let unsigned = handle
-                    .ret_type
-                    .as_deref()
-                    .is_some_and(|field_type| {
-                        field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
-                    });
-                let already = order.iter().any(|column| {
-                    column.id == tidb_model::column::EXTRA_HANDLE_ID
-                        || column.unique_id == handle.unique_id
-                });
-                if !unsigned && !already {
-                    order.push(handle.clone());
-                }
-            }
-        }
-        if order.is_empty() {
-            return Vec::new();
-        }
-        let mut index_orders = vec![order.clone()];
-        for fixed_prefix in 1..order.len() {
-            if !order[..fixed_prefix]
-                .iter()
-                .all(|column| fixed.contains(&column.unique_id))
-            {
-                break;
-            }
-            index_orders.push(order[fixed_prefix..].to_vec());
-        }
-        index_orders
-    };
+/// Go `DataSource.PreparePossibleProperties`' `Orders`: an int-handle path
+/// orders by the handle, any other by its `IdxCols` -- the clustered key
+/// `fillIndexPath` appends included -- and by what follows each equality
+/// prefix of them.
+fn data_source_orders(source: &super::DataSource) -> Vec<Vec<Column>> {
+    let mut orders = Vec::with_capacity(source.all_possible_access_paths.len());
     for path in &source.all_possible_access_paths {
-        if path.is_tiflash_path() {
+        if path.is_int_handle_path {
+            let handle = source.base.base.schema().and_then(|schema| source.get_pk_is_handle_col(schema));
+            orders.extend(handle.map(|column| vec![column.clone()]));
             continue;
         }
-        if path.is_int_handle_path {
-            if let Some(column) = source.handle_cols.first() {
-                orders.push(vec![column.clone()]);
-            }
-        } else if let Some(index) = &path.index {
-            orders.extend(index_orders(index));
-        }
+        let columns = &path.idx_cols;
+        let prefixes = path.eq_cond_count.min(columns.len().saturating_sub(1));
+        orders.extend(
+            (0..=prefixes)
+                .filter(|_| !columns.is_empty())
+                .map(|first| columns[first..].iter().map(|(column, _)| column.clone()).collect()),
+        );
     }
     orders
 }
@@ -117,16 +53,16 @@ struct Prepare {
 }
 
 impl OwnedRewrite for Prepare {
-    type Down = Vec<i64>;
+    type Down = ();
     type Up = PossiblePropertiesInfo;
 
     fn descend(
         &mut self,
         node: &mut LogicalPlan,
-        mut fixed: Self::Down,
+        (): Self::Down,
     ) -> Descend<Self::Down, Self::Up> {
         if let LogicalPlan::DataSource(source) = node {
-            let orders = data_source_orders(source, &fixed);
+            let orders = data_source_orders(source);
             return Descend::Stop(source.prepare_possible_properties(
                 orders,
                 self.tiflash_in_isolation_read,
@@ -151,31 +87,7 @@ impl OwnedRewrite for Prepare {
                 }
             }
         }
-        if let LogicalPlan::Selection(selection) = node {
-            fixed.extend(equality_fixed_columns(&selection.conditions));
-            fixed.sort_unstable();
-            fixed.dedup();
-        } else if let LogicalPlan::Projection(projection) = node {
-            let output_schema = projection.base.base.schema();
-            fixed = fixed
-                .into_iter()
-                .filter_map(|fixed_id| {
-                    let position = output_schema?
-                        .columns
-                        .iter()
-                        .position(|column| column.unique_id == fixed_id)?;
-                    match projection.exprs.get(position)? {
-                        Expression::Column(input) => Some(input.unique_id),
-                        _ => None,
-                    }
-                })
-                .collect();
-        } else if matches!(node, LogicalPlan::Aggregation(_)) {
-            // A predicate above an aggregation addresses aggregate outputs;
-            // it cannot fix a column in the input namespace.
-            fixed.clear();
-        }
-        Descend::Children(crate::fold::Downs::from_elem(fixed, node.children().len()))
+        Descend::Children(crate::fold::Downs::from_elem((), node.children().len()))
     }
 
     fn ascend(
@@ -193,7 +105,7 @@ impl OwnedRewrite for Prepare {
                 _ => PossiblePropertiesInfo::default(),
             },
             LogicalPlan::DataSource(operator) => {
-                let orders = data_source_orders(operator, &[]);
+                let orders = data_source_orders(operator);
                 operator.prepare_possible_properties(orders, self.tiflash_in_isolation_read, self.mpp_allowed)
             }
             LogicalPlan::Sort(operator) => operator.prepare_possible_properties(first),
@@ -249,6 +161,6 @@ pub fn prepare_possible_properties(
             mpp_allowed,
         },
         plan,
-        Vec::new(),
+        (),
     )
 }

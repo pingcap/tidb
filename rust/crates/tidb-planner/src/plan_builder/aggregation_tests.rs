@@ -32,7 +32,7 @@ use tidb_infoschema::table_source::SourceColumn;
 use super::marker::{MarkerKind, PlanMarker};
 use super::{PlanBuilder, ProjectionField};
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_logicalop::{prepare_possible_properties, LogicalPlan};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanIdAllocator;
 
 // ***** the catalogue *****
@@ -237,48 +237,6 @@ fn find<'a>(plan: &'a LogicalPlan, tp: &str) -> Option<&'a LogicalPlan> {
         return Some(plan);
     }
     plan.children().iter().find_map(|child| find(child, tp))
-}
-
-#[test]
-fn possible_properties_use_equalities_above_the_data_source() {
-    let mut harness = Harness::new();
-    { let mut indexes = harness.catalog.tables[0].table_indices(); indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
-        id: 2,
-        name: tidb_ast::CiString::new("idx_bc"),
-        columns: vec![
-            tidb_model::IndexColumn {
-                name: tidb_ast::CiString::new("b"),
-                offset: 1,
-                length: -1,
-                ..tidb_model::IndexColumn::default()
-            },
-            tidb_model::IndexColumn {
-                name: tidb_ast::CiString::new("c"),
-                offset: 2,
-                length: -1,
-                ..tidb_model::IndexColumn::default()
-            },
-        ].into(),
-        state: tidb_model::SchemaState::PUBLIC,
-        ..tidb_model::IndexInfo::default()
-    })); harness.catalog.tables[0].set_table_indices(indexes); }
-    let mut builder = harness.builder();
-    let (plan, _) = builder
-        .build_select(&parse_select(
-            "SELECT c, COUNT(*) FROM t WHERE b = 1 GROUP BY c",
-        ))
-        .expect("the grouped select builds");
-    let (plan, _) = prepare_possible_properties(plan, false, false);
-    let LogicalPlan::Aggregation(aggregation) =
-        find(&plan, "Aggregation").expect("the plan contains an aggregation")
-    else {
-        panic!("the located operator is not an aggregation");
-    };
-    assert!(aggregation
-        .possible_properties
-        .orders
-        .iter()
-        .any(|order| { order.len() == 1 && order[0].id == 3 }));
 }
 
 // ***** GROUP BY + aggregate builds a LogicalAggregation *****

@@ -55,8 +55,8 @@ fn decode_key_from_string(ctx: &dyn Columns, is_ver: &dyn MetaOnlyInfoSchema, in
     };
     match is.codec.decode(input, &ctx.time_zone()) {
         Ok(decoded) => decoded,
-        Err(message) => {
-            ctx.append_warning(1105, &message);
+        Err(error) => {
+            ctx.append_warning(error.code, &error.message);
             input.to_vec()
         }
     }
@@ -75,7 +75,11 @@ fn encode_key_from_row(
     };
     let (entry, physical_id) = find_common_or_partitioned_table(checker, &is.codec, args.db, args.table)?;
     let TableEntry::Kv(tbl) = &*entry else {
-        unreachable!("only a stored table is found")
+        // A view or a sequence: no index and no common handle.
+        return match (args.index, args.values.first()) {
+            (Some(_), _) => Err(raw("index not found")),
+            (None, handle) => Ok(record_key(physical_id, &TableHandle::Int(eval_int(ctx, handle)?))),
+        };
     };
     let tbl: &TableCommon = tbl;
     let Some(idx_name) = args.index else {
@@ -117,9 +121,7 @@ fn encode_key_from_row(
 
 /// Go `findCommonOrPartitionedTable`: the table (or the partition
 /// `table(partition)` names) and its physical ID, after Go's any-privilege
-/// check on the table. Only a stored table has keys; Go's `TableByName`
-/// also returns a view or a sequence, whose `TableInfo` no Rust catalog
-/// entry carries, so this answers those as missing.
+/// check on the table. A view or a sequence is found too, by its own ID.
 fn find_common_or_partitioned_table(
     checker: &dyn PrivilegeChecker,
     is: &crate::TidbDecodeKeySnapshot,
@@ -127,21 +129,29 @@ fn find_common_or_partitioned_table(
     tbl_name: &str,
 ) -> Result<(std::sync::Arc<TableEntry>, i64), EncodeKeyError> {
     let (tbl_name, part_name) = extract_table_partition(tbl_name);
-    let entry = match is.table_by_name(db_name, tbl_name) {
-        Some(entry) if matches!(&*entry, TableEntry::Kv(_)) => entry,
-        _ => {
-            return Err(EncodeKeyError::Eval(EvalError::Conversion(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[db_name.to_owned().into(), tbl_name.to_owned().into()]),
-            )))
-        }
+    let Some(entry) = is.table_by_name(db_name, tbl_name) else {
+        return Err(EncodeKeyError::Eval(EvalError::Conversion(
+            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                .gen_with_stack_by_args(&[db_name.to_owned().into(), tbl_name.to_owned().into()]),
+        )));
     };
     if !checker.request_verification(db_name, tbl_name, "", tidb_mysql::AllPrivMask) {
         // The arguments will be filled by caller.
         return Err(EncodeKeyError::SpecificAccessDenied);
     }
-    let TableEntry::Kv(tbl) = &*entry else {
-        unreachable!("matched above")
+    let tbl = match &*entry {
+        TableEntry::Kv(tbl) => tbl,
+        TableEntry::View(_) | TableEntry::Sequence(_) if !part_name.is_empty() => {
+            return Err(raw("not a partitioned table"));
+        }
+        TableEntry::View(view) => {
+            let id = view.id;
+            return Ok((entry, id));
+        }
+        TableEntry::Sequence(sequence) => {
+            let id = sequence.id;
+            return Ok((entry, id));
+        }
     };
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
@@ -176,6 +186,35 @@ fn extract_table_partition(s: &str) -> (&str, &str) {
     }
 }
 
+/// Go `Constant.EvalInt` of the handle argument, 0 for NULL: a string or a bit
+/// converts, and any other value that is not an integer gives its datum's
+/// unset integer field.
+fn eval_int(ctx: &dyn Columns, arg: Option<&Datum>) -> Result<i64, EncodeKeyError> {
+    let Some(arg) = arg else {
+        return Err(raw("pk column count mismatch, expected 1, got 0"));
+    };
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
+    let zone = ctx.time_zone();
+    let context = tidb_datatype::ConversionContext::new(
+        ctx.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(&zone),
+        &warnings,
+    );
+    match arg {
+        Datum::Int(value) => Ok(*value),
+        Datum::UInt(value) => Ok(*value as i64),
+        Datum::Real(value) => Ok(value.to_bits() as i64),
+        Datum::BinaryLiteral(value) | Datum::Bit(value) => match value.to_int_with_context(&context) {
+            (integer, None) => Ok(integer as i64),
+            (_, Some(error)) => Err(EncodeKeyError::Eval(EvalError::Conversion(error))),
+        },
+        Datum::String(_) | Datum::Bytes(_) | Datum::Enum(..) | Datum::Set(..) => {
+            convert_to(ctx, arg.clone(), &FieldType::new(tidb_datatype::FieldTypeCode::LongLong)).map(|value| value.get_int64())
+        }
+        _ => Ok(0),
+    }
+}
+
 /// Go `buildHandle`: the `_tidb_rowid` (or integer primary key), or the
 /// clustered primary key's values converted to its columns' types.
 fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Result<TableHandle, EncodeKeyError> {
@@ -185,9 +224,7 @@ fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Resu
         let Some(arg) = pk_args.first() else {
             return Err(raw("pk column count mismatch, expected 1, got 0"));
         };
-        // Go `EvalInt`.
-        let handle = convert_to(ctx, arg.clone(), &FieldType::new(tidb_datatype::FieldTypeCode::LongLong))?;
-        return Ok(TableHandle::Int(handle.get_int64()));
+        return Ok(TableHandle::Int(eval_int(ctx, Some(arg))?));
     }
     let offsets = tbl.common_handle_offsets();
     if offsets.len() != pk_args.len() {
@@ -212,11 +249,12 @@ fn record_key(physical_id: i64, handle: &TableHandle) -> Vec<u8> {
 
 /// Go `Datum.ConvertTo(ctx.TypeCtx(), ft)`.
 fn convert_to(ctx: &dyn Columns, value: Datum, target: &FieldType) -> Result<Datum, EncodeKeyError> {
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
         ctx.type_flags(),
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
-        &tidb_context::IGNORE_CONVERSION_WARNINGS,
+        &warnings,
     );
     let converted = value.convert_to_in_context(target, &context, &zone).map_err(|error| raw(error.to_string()))?;
     match converted.error {

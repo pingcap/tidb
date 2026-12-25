@@ -886,13 +886,26 @@ impl DataSource {
     /// its full-length leading columns (Go master 781f73cb132).
     #[must_use]
     pub fn derive_stats_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
-        self.all_possible_access_paths
-            .iter()
+        Self::filled_paths(self.all_possible_access_paths.iter().map(|path| &**path), true)
+    }
+
+    /// Go `ds.PossibleAccessPaths` as the `filledPaths` of an estimate made
+    /// after `deriveStats`, when table paths are filled too.
+    #[must_use]
+    pub fn possible_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
+        Self::filled_paths(self.possible_paths_or_all_iter(), false)
+    }
+
+    fn filled_paths<'a>(
+        paths: impl Iterator<Item = &'a tidb_planner_util::path::AccessPath>,
+        table_paths_unfilled: bool,
+    ) -> tidb_planner_cardinality::selectivity::FilledPaths<'a> {
+        paths
             .filter_map(|path| {
                 // Go `Selectivity` keys every path with an `Index` (`selectivity.go:145`).
                 let index = path.index.as_ref()?;
                 let idx_cols: &[(tidb_expr::column::Column, i64)] =
-                    if path.is_table_path() { &[] } else { &path.idx_cols };
+                    if table_paths_unfilled && path.is_table_path() { &[] } else { &path.idx_cols };
                 Some((
                     index.read().id,
                     tidb_planner_cardinality::selectivity::CachedPath {

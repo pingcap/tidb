@@ -651,12 +651,10 @@ impl ResolveIndicesItself for PhysicalPlan {
                     }
                 }
             }
-            Self::CTE(op) => {
-                op.seed_plan.resolve_indices()?;
-                if let Some(plan) = &mut op.recur_plan {
-                    plan.resolve_indices()?;
-                }
-            }
+            // Go's `PhysicalCTE` has no `ResolveIndices`: its parts were bound
+            // when the CTE class was optimized, before their projections were
+            // eliminated, and are not bound a second time.
+            Self::CTE(_) => {}
             Self::IndexMergeReader(op) => { let op = &mut **op;
                 let input =
                     op.base.base.schema().ok_or_else(|| {

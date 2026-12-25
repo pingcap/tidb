@@ -327,8 +327,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             &tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx),
                             Expression::Column(src_col.clone()),
                             dst_type.into_inner(),
-                        )
-                        .map_err(|error| PlanError::internal(format!("{error:?}")))?,
+                        )?,
                     );
                 }
             }
@@ -470,8 +469,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         Expression::Column(left_col.clone()),
                         Expression::Column(right_col.clone()),
                     ],
-                )
-                .map_err(|error| PlanError::internal(format!("{error:?}")))?;
+                )?;
             let Expression::ScalarFunction(sf) = eq_cond else {
                 // Go asserts the result IS a `*ScalarFunction`. A folded
                 // result cannot be a join KEY, so it goes to the general

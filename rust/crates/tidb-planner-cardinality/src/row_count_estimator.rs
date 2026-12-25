@@ -3126,8 +3126,9 @@ fn pin_shared<T>(pins: &mut Vec<std::sync::Arc<T>>, shared: std::sync::Arc<T>) -
 impl IndexEstimationPins {
     /// Pins one index estimation over Go's current `Idx2ColUniqueIDs`
     /// mapping (path preparation may extend the declared prefix with the
-    /// handle). `valid_columns` overrides the estimation-valid column list
-    /// (`idxCols`) by planner unique ID. Returns the estimation's handle.
+    /// handle). `valid_columns` is Go's `idxCols` by planner unique ID, whose
+    /// statistics stand in for an index without usable ones. Returns the
+    /// estimation's handle.
     pub fn pin(
         &mut self,
         coll: &tidb_planner_property::stats_info::HistColl,
@@ -3135,7 +3136,11 @@ impl IndexEstimationPins {
         valid_columns: Option<&[i64]>,
     ) -> usize {
         let declared = coll.index_columns(index_id);
-        let valid_ids: &[i64] = valid_columns.unwrap_or(declared);
+        let index = coll.index_histogram(index_id);
+        // Go's `expBackoffEstimation` reads `Idx2ColUniqueIDs`, whatever
+        // `idxCols` holds: a range can bound more columns than those.
+        let index_is_usable = index.as_ref().is_some_and(|index| index.total_row_count() != 0.0);
+        let valid_ids: &[i64] = valid_columns.filter(|_| !index_is_usable).unwrap_or(declared);
         let valid_columns = valid_ids
             .iter()
             .map(|id| {
@@ -3147,9 +3152,7 @@ impl IndexEstimationPins {
             .iter()
             .map(|id| coll.histogram(*id).map(|column| pin_shared(&mut self.columns, column)))
             .collect();
-        let index = coll
-            .index_histogram(index_id)
-            .map(|index| pin_shared(&mut self.indexes, index));
+        let index = index.map(|index| pin_shared(&mut self.indexes, index));
         let unique_columns = coll.index_info(index_id).and_then(|info| {
             let info = info.read();
             info.unique.then_some(info.columns.len())

@@ -806,6 +806,23 @@ fn format_max_fsp_datetime(instant: DateTime<Utc>, tz: &SessionTimeZone) -> Stri
     Time::new(core, TimeType::DateTime, 6).map_or_else(|_| String::new(), |time| time.to_string())
 }
 
+/// Go `types.MinDatetime.GoTime(time.UTC)`.
+fn min_datetime() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc()
+}
+
+/// Go `types.MaxDatetime.GoTime(time.UTC)`.
+fn max_datetime() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().and_hms_micro_opt(23, 59, 59, 999_999).unwrap().and_utc()
+}
+
+/// Go `formatStatementsSummaryTime`: an open bound prints as itself, any other
+/// instant in the session's time zone.
+fn format_statements_summary_time(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
+    let open_bound = instant == min_datetime() || instant == max_datetime();
+    format_max_fsp_datetime(instant, if open_bound { SessionTimeZone::utc_ref() } else { tz })
+}
+
 fn millis_to_instant(millis: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(millis).unwrap_or_default()
 }
@@ -1656,20 +1673,8 @@ impl SlowQueryExtractor {
         if start == 0 && end == 0 {
             return;
         }
-        let start_time = if start == 0 {
-            Utc.with_ymd_and_hms(1, 1, 1, 0, 0, 0)
-                .single()
-                .unwrap_or_default()
-        } else {
-            ExtractHelper::convert_to_time(start)
-        };
-        let end_time = if end == 0 {
-            Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59)
-                .single()
-                .unwrap_or_default()
-        } else {
-            ExtractHelper::convert_to_time(end)
-        };
+        let start_time = if start == 0 { min_datetime() } else { ExtractHelper::convert_to_time(start) };
+        let end_time = if end == 0 { max_datetime() } else { ExtractHelper::convert_to_time(end) };
         self.time_ranges.push(TimeRange {
             start_time,
             end_time,
@@ -1902,21 +1907,8 @@ impl StatementsSummaryExtractor {
         if start == 0 && end == 0 {
             return None;
         }
-        let mut start_time = DateTime::<Utc>::default();
-        let mut end_time = DateTime::<Utc>::default();
-        if start != 0 {
-            start_time = ExtractHelper::convert_to_time(start);
-        }
-        if end != 0 {
-            end_time = ExtractHelper::convert_to_time(end);
-        }
-        // Go master (8d826c0273a): an open end is MinDatetime / MaxDatetime.
-        if start == 0 {
-            start_time = NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc();
-        }
-        if end == 0 {
-            end_time = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().and_hms_micro_opt(23, 59, 59, 999_999).unwrap().and_utc();
-        }
+        let start_time = if start == 0 { min_datetime() } else { ExtractHelper::convert_to_time(start) };
+        let end_time = if end == 0 { max_datetime() } else { ExtractHelper::convert_to_time(end) };
         Some(TimeRange {
             start_time,
             end_time,
@@ -1938,8 +1930,8 @@ impl StatementsSummaryExtractor {
             let tz = env.time_zone();
             parts.push(format!(
                 "start_time: {}, end_time: {}",
-                format_max_fsp_datetime(range.start_time, &tz),
-                format_max_fsp_datetime(range.end_time, &tz)
+                format_statements_summary_time(range.start_time, &tz),
+                format_statements_summary_time(range.end_time, &tz)
             ));
         }
         trim_explain(&parts)

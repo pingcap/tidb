@@ -101,16 +101,9 @@ pub(crate) fn is_mv_index_path(path: &AccessPath) -> bool {
 /// comes first, then the one whose largest path reads fewer rows.
 pub(crate) fn cmp_alternatives(left: &[SharedAccessPath], right: &[SharedAccessPath]) -> std::cmp::Ordering {
     let all_point_or_empty_range = |paths: &[SharedAccessPath]| {
-        paths.iter().all(|path| match path.index_info() {
-            None => path.ranges.iter().all(|range| range.is_point_nullable()),
-            Some(index) => {
-                let index = index.read();
-                path.ranges.is_empty()
-                    || (index.unique
-                        && path.ranges.iter().all(|range| {
-                            range.is_point_non_nullable() && range.high_val.len() == index.columns.len()
-                        }))
-            }
+        paths.iter().all(|path| {
+            path.ranges.is_empty()
+                || (path.index_info().is_none_or(|index| index.read().unique) && crate::stats::only_point_range(path))
         })
     };
     let max_row_count = |paths: &[SharedAccessPath]| {
