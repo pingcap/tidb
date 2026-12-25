@@ -294,7 +294,9 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 	}
 
 	// Dump config
-	if err = dumpConfig(zw); err != nil {
+	if !hasPrivilege(sctx, "", "", mysql.ConfigPriv) {
+		skipped = append(skipped, "skipped the configuration, which requires the CONFIG privilege")
+	} else if err = dumpConfig(zw); err != nil {
 		return err
 	}
 
@@ -617,6 +619,10 @@ func dumpVariables(sctx sessionctx.Context, sessionVars *variable.SessionVars, z
 			continue
 		}
 		if infoschema.SysVarHiddenForSem(sctx, v.Name) {
+			continue
+		}
+		// tidb_config contains the configuration too.
+		if v.Name == vardef.TiDBConfig && !hasPrivilege(sctx, "", "", mysql.ConfigPriv) {
 			continue
 		}
 		value, err := sessionVars.GetSessionOrGlobalSystemVar(context.Background(), v.Name)

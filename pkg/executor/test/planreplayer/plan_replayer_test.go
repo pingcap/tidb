@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/replayer"
 	"github.com/stretchr/testify/require"
@@ -356,6 +357,7 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "dump_user", Hostname: "%"}, nil, nil, nil))
 	res = tk.MustQuery("plan replayer dump explain insert into t_dump_single values (1)")
 	tk.MustQuery("show warnings").Check(testkit.Rows(
+		"Warning 1105 plan replayer: skipped the configuration, which requires the CONFIG privilege",
 		"Warning 1105 plan replayer: skipped the statistics of `test`.`t_dump_single`, which require the SELECT privilege"))
 	content, err = os.ReadFile(filepath.Join(tempDir, replayer.GetPlanReplayerDirName(), requirePlanReplayerFileToken(t, res.Rows())))
 	require.NoError(t, err)
@@ -363,6 +365,11 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	require.NoError(t, err)
 	_, err = reader.Open("stats/test.t_dump_single.json")
 	require.ErrorIs(t, err, fs.ErrNotExist)
+	_, err = reader.Open("config.toml")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	variables, err := fs.ReadFile(reader, "variables.toml")
+	require.NoError(t, err)
+	require.NotContains(t, string(variables), vardef.TiDBConfig)
 }
 
 func TestExplainExploreReplayer(t *testing.T) {
