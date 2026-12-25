@@ -510,6 +510,29 @@ func LowerOneString(str []byte) {
 	}
 }
 
+// EqualFoldASCII reports whether a and b are equal under ASCII case-folding.
+func EqualFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if IsUpperASCII(ca) {
+			ca = toLowerIfAlphaASCII(ca)
+		}
+		if IsUpperASCII(cb) {
+			cb = toLowerIfAlphaASCII(cb)
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 // IsNumericASCII judges if a byte is numeric
 func IsNumericASCII(c byte) bool {
 	return (c >= '0' && c <= '9')

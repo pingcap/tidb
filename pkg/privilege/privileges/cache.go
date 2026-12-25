@@ -419,14 +419,17 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 
 // FindRole is used to detect whether there is edges between users and roles.
 func (p *MySQLPrivilege) FindRole(user string, host string, role *auth.RoleIdentity) bool {
-	rec := p.matchUser(user, host)
-	r := p.matchUser(role.Username, role.Hostname)
+	rec := p.matchExactUser(user, host)
+	r := p.matchExactUser(role.Username, role.Hostname)
+	if r == nil && role.Hostname == "" {
+		r = p.matchExactUser(role.Username, "%")
+	}
 	if rec != nil && r != nil {
 		key := auth.RoleIdentity{
 			Username: rec.User,
 			Hostname: rec.Host,
 		}
-		return p.roleGraph[key].Find(role.Username, role.Hostname)
+		return p.roleGraph[key].Find(r.User, r.Host)
 	}
 	return false
 }
@@ -1413,6 +1416,40 @@ func (record *baseRecord) fullyMatch(user, host string) bool {
 	return record.User == user && record.Host == host
 }
 
+// exactMatch compares user and host exactly (host is ASCII case-insensitive).
+//
+// MySQL 8.x behavior and drawbacks:
+//   - Per-account tables such as mysql.global_grants, mysql.default_roles, and
+//     INFORMATION_SCHEMA.USER_PRIVILEGES match the authenticated (user, host)
+//     strictly; pattern matching on sparse or full-scan tables lets a specific
+//     account (e.g. 'u'@'127.0.0.1') match rows belonging to a wildcard sibling
+//     (e.g. 'u'@'%').
+//   - In Stage-2 request verification (mysql.db, mysql.tables_priv,
+//     mysql.columns_priv), MySQL 8.x still uses legacy host-pattern matching
+//     (acl_get) when no role is active. This has drawbacks: a specific account
+//     can exercise DB/table/column grants from a wildcard sibling even when
+//     SHOW GRANTS shows only USAGE, wildcard patterns can cross-match literal
+//     wildcards (e.g. '10.0._' matching '10.0.%'), and the behavior silently
+//     switches to strict per-account matching (Acl_map) once any role is active.
+//
+// Our choice:
+//   - Take a conservative, MySQL-compatible approach for now: apply exactMatch
+//     to mysql.user (for session, *WithUser, dynamic SUPER fallback, DBIsVisible,
+//     and USER_ATTRIBUTES lookups), global_grants, default_roles, FindRole,
+//     USER_PRIVILEGES, and USER_ATTRIBUTES, while leaving exported
+//     MySQLPrivilege.DBIsVisible and baseRecord.match
+//     (mysql.db/tables_priv/columns_priv) unchanged so existing MySQL-style
+//     setups (e.g. shared mysql.db grants on 'app'@'%' with per-IP accounts for
+//     password/TLS overrides) keep working.
+//
+// TODO: After carefully evaluating upgrade compatibility and MySQL divergence
+// trade-offs (including Stage-2 db/table/column host matching, exported
+// MySQLPrivilege helper semantics, and host case handling in showGrants and
+// roleGraph), consider moving toward a stricter exact-account matching mode.
+func (record *baseRecord) exactMatch(user, host string) bool {
+	return record.User == user && stringutil.EqualFoldASCII(record.Host, host)
+}
+
 func (record *dbRecord) match(user, host, db string) bool {
 	return record.baseRecord.match(user, host) &&
 		patternMatch(strings.ToUpper(db), record.dbPatChars, record.dbPatTypes)
@@ -1510,6 +1547,18 @@ func (p *MySQLPrivilege) matchGlobalPriv(user, host string) *globalPrivRecord {
 	return nil
 }
 
+func (p *MySQLPrivilege) matchExactUser(user, host string) *UserRecord {
+	if item, exists := p.user.Get(itemUser{username: user}); exists {
+		for i := range item.data {
+			record := &item.data[i]
+			if record.exactMatch(user, host) {
+				return record
+			}
+		}
+	}
+	return nil
+}
+
 func (p *MySQLPrivilege) matchUser(user, host string) *UserRecord {
 	item, exists := p.user.Get(itemUser{username: user})
 	if exists {
@@ -1580,7 +1629,7 @@ func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*aut
 		item, exists := p.dynamicPriv.Get(itemDynamicPriv{username: u})
 		if exists {
 			for _, record := range item.data {
-				if record.match(u, h) {
+				if record.exactMatch(u, h) {
 					if withGrant && !record.GrantOption {
 						continue
 					}
@@ -1610,15 +1659,15 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 	// This may be changed in future, but will require a bootstrap task to assign all dynamic privileges
 	// to users with SUPER, otherwise tasks such as BACKUP and ROLE_ADMIN will start to fail.
 	// The visitInfo system will also need modification to support OR conditions.
-	if withGrant && !p.RequestVerification(activeRoles, user, host, "", "", "", mysql.GrantPriv) {
+	if withGrant && !p.requestVerification(activeRoles, user, host, "", "", "", mysql.GrantPriv) {
 		return false
 	}
-	return p.RequestVerification(activeRoles, user, host, "", "", "", mysql.SuperPriv)
+	return p.requestVerification(activeRoles, user, host, "", "", "", mysql.SuperPriv)
 }
 
-// RequestVerification checks whether the user have sufficient privileges to do the operation.
+// requestVerification checks whether the exact account has sufficient privileges to do the operation.
 // `column == "*"` means it matches ANY column in the table.
-func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
 	if priv == mysql.UsagePriv {
 		return true
 	}
@@ -1628,7 +1677,7 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 
 	var userPriv, dbPriv, tablePriv, columnPriv mysql.PrivilegeType
 	for _, r := range roleList {
-		userRecord := p.matchUser(r.Username, r.Hostname)
+		userRecord := p.matchExactUser(r.Username, r.Hostname)
 		if userRecord != nil {
 			userPriv |= userRecord.Privileges
 		}
@@ -1674,7 +1723,17 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 
 // DBIsVisible checks whether the user can see the db.
 func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
-	if record := p.matchUser(user, host); record != nil {
+	return p.dbIsVisible(user, host, db, false)
+}
+
+func (p *MySQLPrivilege) dbIsVisible(user, host, db string, exactAccount bool) bool {
+	var record *UserRecord
+	if exactAccount {
+		record = p.matchExactUser(user, host)
+	} else {
+		record = p.matchUser(user, host)
+	}
+	if record != nil {
 		if record.Privileges&globalDBVisible > 0 {
 			return true
 		}
@@ -2209,11 +2268,11 @@ func (p *MySQLPrivilege) UserPrivilegesTable(activeRoles []*auth.RoleIdentity, u
 	// Seeing all users requires SELECT ON * FROM mysql.*
 	// The SUPER privilege (or any other dynamic privilege) doesn't help here.
 	// This is verified against MySQL.
-	showOtherUsers := p.RequestVerification(activeRoles, user, host, mysql.SystemDB, "", "", mysql.SelectPriv)
+	showOtherUsers := p.requestVerification(activeRoles, user, host, mysql.SystemDB, "", "", mysql.SelectPriv)
 	var rows [][]types.Datum
 	p.user.Ascend(func(itm itemUser) bool {
 		for _, u := range itm.data {
-			if showOtherUsers || u.match(user, host) {
+			if showOtherUsers || u.exactMatch(user, host) {
 				rows = appendUserPrivilegesTableRow(rows, u)
 			}
 		}
@@ -2221,7 +2280,7 @@ func (p *MySQLPrivilege) UserPrivilegesTable(activeRoles []*auth.RoleIdentity, u
 	})
 	p.dynamicPriv.Ascend(func(itm itemDynamicPriv) bool {
 		for _, dynamicPriv := range itm.data {
-			if showOtherUsers || dynamicPriv.match(user, host) {
+			if showOtherUsers || dynamicPriv.exactMatch(user, host) {
 				rows = appendDynamicPrivRecord(rows, dynamicPriv)
 			}
 		}
@@ -2272,7 +2331,7 @@ func (p *MySQLPrivilege) getDefaultRoles(user, host string) []*auth.RoleIdentity
 	ret := make([]*auth.RoleIdentity, 0)
 	if item, exists := p.defaultRoles.Get(itemDefaultRole{username: user}); exists {
 		for _, r := range item.data {
-			if r.match(user, host) {
+			if r.exactMatch(user, host) {
 				ret = append(ret, &auth.RoleIdentity{Username: r.DefaultRoleUser, Hostname: r.DefaultRoleHost})
 			}
 		}
