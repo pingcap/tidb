@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, PoisonError};
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tidb_cpuprofile::labels::LabelSet;
 use tidb_model::ActionType;
@@ -46,10 +46,8 @@ pub(crate) struct ReorgContext {
     pub(crate) cloud_storage_uri: String,
     /// Go `analyzeDone`: the running ANALYZE's report, an error or none.
     pub(crate) analyze_done: Option<mpsc::Receiver<Option<String>>>,
-    /// Go `analyzeStartTime`.
-    pub(crate) analyze_start_time: Option<Instant>,
-    /// Go `analyzeCumulativeTimeout`.
-    pub(crate) analyze_cumulative_timeout: Option<Duration>,
+    /// Go `analyzeCancel`: ends the running ANALYZE.
+    pub(crate) analyze_cancel: Option<tidb_gocontext::CancelFunc>,
 }
 
 impl ReorgContext {
@@ -212,12 +210,16 @@ pub(crate) fn get_resource_group_tagger_for_top_sql(
         .and_then(ReorgContext::get_resource_group_tagger_for_top_sql)
 }
 
-/// Go `removeJobCtx`: the job is done with its context.
+/// Go `removeJobCtx`: the job is done with its context, and an ANALYZE it
+/// still runs ends.
 pub(crate) fn remove_job_ctx(job_id: i64) {
-    JOB_CTX_MAP
+    let removed = JOB_CTX_MAP
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&job_id);
+    if let Some(cancel) = removed.and_then(|ctx| ctx.analyze_cancel) {
+        cancel.cancel();
+    }
 }
 
 #[cfg(test)]

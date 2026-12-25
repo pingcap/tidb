@@ -43,6 +43,10 @@ pub trait DdlSessionContext: Send + Sync {
     fn ddl_query(&self) -> &str;
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`.
     fn set_ddl_job_in_queue(&self, _in_queue: bool) {}
+    /// Go `SessionVars.SQLKiller`; `None` outside a session.
+    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
+        None
+    }
     /// The complete `SessionVars.SQLMode` the job records.
     fn ddl_sql_mode(&self) -> i64;
     /// The lexer's view of the SQL mode (`ANSI_QUOTES` and friends).
@@ -237,6 +241,10 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
 
     fn set_ddl_job_in_queue(&self, in_queue: bool) {
         (**self).set_ddl_job_in_queue(in_queue);
+    }
+
+    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
+        (**self).sql_killer()
     }
 
     fn ddl_sql_mode(&self) -> i64 {

@@ -26,11 +26,16 @@ use tidb_terror::MysqlError;
 ///
 /// # Errors
 ///
-/// `tidb_mview_enable` is off.
+/// `tidb_mview_enable` or the metadata lock is off.
 pub(crate) fn check_materialized_view_enabled(context: &dyn DdlSessionContext) -> Result<(), MysqlError> {
     if !context.enable_mview() {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
             "Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
+        )));
+    }
+    if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
+            "Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
         )));
     }
     Ok(())

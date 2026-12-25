@@ -84,8 +84,9 @@ where
     }
 }
 
-/// Go `ddl.SwitchMDL`: refused while a DDL job is queued; otherwise the
-/// process flag flips and the meta key follows.
+/// Go `ddl.SwitchMDL`: refused while a DDL job is queued, and to turn the lock
+/// off while a materialized view or its log exists; otherwise the process flag
+/// flips and the meta key follows.
 fn switch_mdl<S: StoreClient>(
     opener: &TikvStorage<S>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
@@ -100,17 +101,9 @@ fn switch_mdl<S: StoreClient>(
         .sess_pool()
         .ok_or_else(|| "the DDL session pool has no sessions".to_owned())?;
     let sess_ctx = pool.get().map_err(|error| error.to_string())?;
-    let rows = tidb_ddl_session::Session::new(Arc::clone(&sess_ctx)).execute(
-        &tidb_sqlexec::BackgroundContext,
-        "select 1 from mysql.tidb_ddl_job",
-        "check job",
-        &[],
-    );
+    let checked = check_mdl_switchable(&tidb_ddl_session::Session::new(Arc::clone(&sess_ctx)), enable);
     pool.put(sess_ctx);
-    let rows = rows.map_err(|error| error.to_string())?;
-    if rows.is_some_and(|rows| !rows.is_empty()) {
-        return Err("please wait for all jobs done".to_owned());
-    }
+    checked?;
     tidb_vardef::set_enable_mdl(enable);
     let mut storage = MetaTxnStorage::new(opener, timeout);
     let context = tidb_kv::RunInNewTxnContext {
@@ -142,6 +135,31 @@ fn switch_mdl<S: StoreClient>(
         "switch metadata lock feature",
         &[tidb_log::Field::new("enable", tidb_log::Value::Bool(enable))],
     );
+    Ok(())
+}
+
+/// Go `SwitchMDL`'s queries on its pooled session.
+fn check_mdl_switchable(se: &tidb_ddl_session::DdlSession, enable: bool) -> Result<(), String> {
+    let has_rows = |query: &str, label: &str| {
+        se.execute(&tidb_sqlexec::BackgroundContext, query, label, &[])
+            .map(|rows| rows.is_some_and(|rows| !rows.is_empty()))
+            .map_err(|error| error.to_string())
+    };
+    if has_rows("select 1 from mysql.tidb_ddl_job", "check job")? {
+        return Err("please wait for all jobs done".to_owned());
+    }
+    if !enable {
+        for query in [
+            "SELECT 1 FROM mysql.tidb_mview_refresh_info LIMIT 1",
+            "SELECT 1 FROM mysql.tidb_mlog_purge_info LIMIT 1",
+        ] {
+            if has_rows(query, "check materialized view metadata lock")? {
+                return Err("cannot disable tidb_enable_metadata_lock while materialized views or \
+                            materialized view logs exist"
+                    .to_owned());
+            }
+        }
+    }
     Ok(())
 }
 

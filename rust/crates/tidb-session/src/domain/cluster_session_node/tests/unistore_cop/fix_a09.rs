@@ -1,0 +1,238 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Statements about DDL whose answers differed from Go's
+//! (`testdata/fix_a09_go.txt`, each section run on Go master).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::sql_kit::*;
+use super::*;
+
+go_answers! { "fix_a09_go.txt":
+    ttl_interval_errors,
+    add_column_current_timestamp_text,
+    add_primary_key_generated_column,
+    alter_sequence_restart,
+    renamed_sequence_keeps_its_name,
+    timestamp_default_current_date,
+    partition_by_key_without_columns,
+    partition_expression_text,
+    foreign_key_child_index,
+    auto_random_allocation_note,
+    interval_partition_messages,
+    cut_decimal_default_warnings,
+    materialized_view_needs_metadata_lock,
+}
+
+/// Go `DoDDLJobWrapper`'s wait: KILL QUERY of a statement that waits for its
+/// job cancels the job, and the statement answers the job's error.
+#[test]
+fn killing_a_ddl_statement_cancels_its_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1001);
+    exec_all(&mut tk, &["create table kt(a int)", "insert into kt values(1)"]);
+    let killer = tk.sql_killer();
+    let observer = tidb_goruntime::sync::Mutex::new(session(&stack, 1002));
+    let killed = AtomicBool::new(false);
+    let hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |_| {
+            if killed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+            // The waiting statement notices the kill at its next check.
+            let mut observer = observer.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < deadline
+                && answer(&mut observer, "select state from information_schema.ddl_jobs where table_name = 'kt' and job_type = 'add column'")
+                    != "cancelling"
+            {
+                tidb_goruntime::proc::sleep(Duration::from_millis(20));
+            }
+        },
+    );
+    let failed = error(&mut tk, "alter table kt add column c int");
+    drop(hook);
+    assert_eq!((failed.code, failed.message.as_str()), (8214, "Cancelled DDL job"));
+    let mut tk = session(&stack, 1003);
+    assert_eq!(q(&mut tk, "select column_name from information_schema.columns where table_name = 'kt'"), [["a"]]);
+}
+
+/// Go `infoschema.SessionExtendedInfoSchema.TableByID`: a transaction that
+/// uses the table of its start keeps finding the partitions that table has
+/// after a DDL replaced them. The answers are Go master's.
+#[test]
+fn a_transaction_keeps_the_partitions_a_ddl_replaced() {
+    let (stack, _users) = cop_backed_stack();
+    let (mut a, mut b) = (session(&stack, 1001), session(&stack, 1002));
+    exec_all(
+        &mut b,
+        &[
+            "create table s(a int)",
+            "create table t (id int primary key,a int) partition by range(id) (partition p0 values less than (100), partition p1 values less than (200))",
+            "insert into t values (59,1),(60,2),(150,3)",
+            "create table u (id int primary key,a int)",
+            "insert into u values (59,1),(60,2)",
+            "create table v like t",
+            "insert into v select * from t",
+        ],
+    );
+    exec_all(&mut a, &["begin pessimistic", "select * from s"]);
+    exec_all(
+        &mut b,
+        &[
+            "alter table t reorganize partition p0 into (partition p00 values less than (50), partition p0 values less than (100))",
+            "alter table u partition by hash(id) partitions 3",
+            "alter table v truncate partition p0",
+        ],
+    );
+    for sql in [
+        "select * from t where id=59",
+        "select * from t where id in (59,60)",
+        "update t set a=10 where id=59",
+        "delete from t where id=60",
+        "select * from u where id=59",
+        "update u set a=11 where id=59",
+        "select * from v where id=59",
+        "insert into v values (59,9)",
+        "select * from v where id=59 for update",
+        "commit",
+        "admin check table t",
+    ] {
+        let answer = answer(&mut a, sql);
+        assert!(!answer.starts_with("ERR"), "{sql}: {answer}");
+    }
+    assert_eq!(q(&mut a, "select * from t order by id"), [["59", "10"], ["150", "3"]]);
+    assert_eq!(q(&mut a, "select * from u order by id"), [["59", "11"], ["60", "2"]]);
+    assert_eq!(q(&mut a, "select * from v order by id"), [["59", "9"], ["150", "3"]]);
+}
+
+/// The metadata a finished job keeps (Go `initJobReorgMetaFromVariables`,
+/// `runReorgJob`, `checkAndBuildIndexInfo`): RENAME COLUMN asks for no
+/// distributed reorganization, a partition job that cleans a global index
+/// records the default reorganization settings, and an added index names no
+/// table.
+#[test]
+fn a_finished_job_keeps_the_metadata_go_stores() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1001);
+    let last = |tk: &mut Session, path: &str| {
+        answer(
+            tk,
+            &format!("select json_extract(cast(job_meta as char), '{path}') from mysql.tidb_ddl_history order by job_id desc limit 1"),
+        )
+    };
+    exec_all(&mut tk, &["create table c1 (a int, b varchar(20))", "alter table c1 rename column b to bb"]);
+    assert_eq!(last(&mut tk, "$.reorg_meta.is_dist_reorg"), "false");
+    assert_eq!(last(&mut tk, "$.reorg_meta.is_fast_reorg"), "false");
+    assert_eq!(last(&mut tk, "$.reorg_meta.max_node_count"), "0");
+    exec_all(&mut tk, &["alter table c1 add index ib(bb)"]);
+    assert_eq!(last(&mut tk, "$.binlog.TableInfo.index_info[0].tbl_name.O"), "\"\"");
+    exec_all(
+        &mut tk,
+        &[
+            "create table g (a int, b int, unique key(b) global) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))",
+            "insert into g values (1,1),(11,2)",
+        ],
+    );
+    for sql in ["alter table g truncate partition p1", "alter table g drop partition p0"] {
+        exec_all(&mut tk, &[sql]);
+        assert_eq!(last(&mut tk, "$.reorg_meta.version"), "1", "{sql}");
+        assert_eq!(last(&mut tk, "$.reorg_meta.location.name"), "\"UTC\"", "{sql}");
+    }
+}
+
+/// Go `runReorgJob`'s recovered `reorgFn`: a panic cancels the job with a
+/// message that names what ran.
+#[test]
+fn a_reorganization_panic_names_its_index_or_column() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1001);
+    exec_all(&mut tk, &["create table t (a int, b int)", "insert into t values (1,1)"]);
+    for (sql, message) in [
+        ("alter table t add index i(a)", "add table `t` index `i` panic"),
+        ("alter table t modify column b varchar(10)", "modify table `t` column `b` panic"),
+    ] {
+        let hook = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeWritePhysicalTableRecord",
+            |_| panic!("mock panic"),
+        );
+        let failed = error(&mut tk, sql);
+        drop(hook);
+        assert_eq!((failed.code, failed.message.as_str()), (8214, message), "{sql}");
+    }
+}
+
+/// Go `checkTempIndexKey` -> `ExtractKeyExistsErrFromIndex`: a duplicate the
+/// temporary index's merge finds is reported with the key's values as the
+/// table's columns read them. The texts are Go's.
+#[test]
+fn a_duplicate_found_by_the_merge_reads_as_the_column_does() {
+    for (parts, text) in [
+        ("d", "2000-01-01 16:39:59"),
+        ("s", "Name59999"),
+        ("d,s,e", "2000-01-01 16:39:59-Name59999-y"),
+    ] {
+        let (stack, _users) = cop_backed_stack();
+        let mut tk = session(&stack, 1001);
+        exec_all(
+            &mut tk,
+            &[
+                "create table t (id int primary key, d datetime, s varchar(40) collate utf8mb4_general_ci, e enum('x','y','z'))",
+                "insert into t values (1,'2000-01-01 16:39:59','Name59999','y')",
+            ],
+        );
+        let other = tidb_goruntime::sync::Mutex::new(session(&stack, 1002));
+        let inserted = AtomicBool::new(false);
+        // After the backfill took its snapshot and before the merge.
+        let hook = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().expect("the step's job");
+                if job.snapshot_version != 0 && !inserted.swap(true, Ordering::SeqCst) {
+                    exec_all(&mut other.lock().unwrap(), &["insert into t values (2,'2000-01-01 16:39:59','Name59999','y')"]);
+                }
+            },
+        );
+        let failed = error(&mut tk, &format!("alter table t add unique index u({parts})"));
+        drop(hook);
+        let message = format!("Duplicate entry '{text}' for key 't.u'");
+        assert_eq!((failed.code, failed.message), (1062, message), "{parts}");
+    }
+}
+
+/// Go `buildColumnsAndConstraints`: every integer column with a length warns
+/// 1681 under `deprecate-integer-display-length`, also one the statement did
+/// not write itself. The counts are Go's.
+#[test]
+fn an_integer_display_width_warns_where_go_does() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1001);
+    let warnings = |tk: &mut Session| q(tk, "show warnings").into_iter().filter(|row| row[1] == "1681").count();
+    exec_all(&mut tk, &["set global tidb_mview_enable=on", "set tidb_mview_enable=on"]);
+    tidb_datatype::set_strict_integer_display_width(false);
+    exec_all(&mut tk, &["create table plain (a int(11))"]);
+    assert_eq!(warnings(&mut tk), 0);
+    tidb_datatype::set_strict_integer_display_width(true);
+    exec_all(&mut tk, &["create table mt (id int primary key, a int, b int)"]);
+    assert_eq!(warnings(&mut tk), 0);
+    exec_all(&mut tk, &["create table wide (a int(11), b tinyint(1), c tinyint(4))"]);
+    assert_eq!(warnings(&mut tk), 2);
+    exec_all(&mut tk, &["create materialized view log on mt (a,b)"]);
+    assert_eq!(warnings(&mut tk), 3);
+    exec_all(&mut tk, &["create materialized view mv1 (a, c) as select a, count(*) from mt group by a"]);
+    assert_eq!(warnings(&mut tk), 2);
+}

@@ -1922,6 +1922,25 @@ impl SessionExtendedInfoSchema {
         })
     }
 
+    /// The pinned table that has the partition `id`: a plan over it reads
+    /// the partitions of its own definition (Go's executors take them from
+    /// the plan's `TblInfo`), which the snapshot need not have.
+    fn mdl_table_by_partition_id(&self, id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
+        self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
+            TableEntry::Kv(table)
+                if table.meta().read().get_partition_info().is_some_and(|partitioning| {
+                    partitioning
+                        .read()
+                        .definitions
+                        .with_visible(|definitions| definitions.iter().any(|definition| definition.id == id))
+                }) =>
+            {
+                Some((key.database.as_str(), table))
+            }
+            _ => None,
+        })
+    }
+
     /// Go `SessionExtendedInfoSchema.SetMaskingPolicySchema`: "records that
     /// the table in MdlTables with ID tableID was taken from src, while
     /// InfoSchema has it under oldID".
@@ -2617,7 +2636,8 @@ impl SessionExtendedInfoSchema {
             }
             _ => None,
         });
-        local.or_else(|| self.mdl_table_by_id(physical_id)).or_else(|| {
+        let pinned = || self.mdl_table_by_id(physical_id).or_else(|| self.mdl_table_by_partition_id(physical_id));
+        local.or_else(pinned).or_else(|| {
             if let Some(v2) = self.v2() {
                 if let Some((key, table)) = self.v2_pins.get_entry_by_id(v2, physical_id).ok()? {
                     return match self.stored_table_or(key, &table.table) {

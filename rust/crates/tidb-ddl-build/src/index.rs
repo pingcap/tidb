@@ -1413,6 +1413,9 @@ pub fn build_index_info(
     crate::table_info_build::check_too_many_columns(public_columns + hidden_columns)?;
     let (columns, offsets, prefix_lengths) =
         resolve_index_columns(info, &mut added, Some(&context.metabuild_context()))?;
+    if added.primary {
+        check_pk_columns(info, &added)?;
+    }
     let indexed = columns
         .iter()
         .map(|column| IndexedTableColumn {
@@ -1470,6 +1473,20 @@ pub fn build_index_info(
     .map_err(admission)?;
     crate::table_info_build::build_index_condition(info, &mut added, condition, &context.metabuild_context())?;
     Ok(added)
+}
+
+/// Go `CheckPKOnGeneratedColumn` over the key parts of `index`.
+///
+/// # Errors
+///
+/// A part names no public column, or a VIRTUAL generated one.
+pub fn check_pk_columns(info: &TableInfo, index: &IndexInfo) -> Result<(), DdlAdmissionError> {
+    let parts: Vec<String> = index
+        .columns
+        .iter_deref()
+        .map(|part| part.read().name.original().to_owned())
+        .collect();
+    crate::table_info_build::check_pk_on_generated_column(info, parts.iter().map(String::as_str))
 }
 
 /// Go `BuildIndexInfo`'s `buildIndexColumns` over the table's columns, the new

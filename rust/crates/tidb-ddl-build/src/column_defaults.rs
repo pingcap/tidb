@@ -171,8 +171,20 @@ pub fn settle_column_default(
     })
 }
 
+/// The DDL context's warnings as a conversion's sink; none without one.
+struct ContextWarnings<'a>(Option<&'a tidb_metabuild::Context>);
+
+impl tidb_context::ConversionWarningAppender for ContextWarnings<'_> {
+    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
+        if let Some(ctx) = self.0 {
+            ctx.append_warning(tidb_context::WarnErr::Terror(warning));
+        }
+    }
+}
+
 /// Go `checkDefaultValue`: validate the persisted spelling against the
 /// column's final flags and return the typed value an omitted row receives.
+/// `ctx` takes the conversion's warnings.
 pub fn check_default_value(
     stored: &Datum,
     field_type: &FieldType,
@@ -180,6 +192,7 @@ pub fn check_default_value(
     column_info_version: u64,
     flags: tidb_datatype::ConversionFlags,
     zone: &tidb_datatype::SessionTimeZone,
+    ctx: Option<&tidb_metabuild::Context>,
 ) -> Result<Datum, MysqlError> {
     let invalid = || {
         tidb_terror::MysqlError::from_terror(
@@ -210,7 +223,7 @@ pub fn check_default_value(
         &tidb_datatype::ConversionContext::new(
             flags,
             tidb_datatype::ConversionLocation::from_time_zone(zone),
-            &tidb_context::IGNORE_CONVERSION_WARNINGS,
+            &ContextWarnings(ctx),
         ),
         zone,
     )
@@ -383,8 +396,8 @@ pub fn convert_timestamp_default_val_to_utc(
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ), zone)
         .map_err(|_| invalid())?;
-    if converted.error.is_some() {
-        return Err(invalid());
+    if let Some(error) = converted.error {
+        return Err(MysqlError::from_terror(&error));
     }
     let Datum::Time(mut time) = converted.value else {
         return Err(invalid());
@@ -602,6 +615,7 @@ pub fn normalize_column_default(
         tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
         tidb_datatype::STRICT_FLAGS,
         zone,
+        None,
     )
 }
 

@@ -187,7 +187,7 @@ pub fn restore_node_to_canonical_sql(expr: &Expr) -> String {
     )
 }
 
-fn simple_expr_mysql_error(error: &tidb_expr::simple_expr::SimpleExprError) -> MysqlError {
+pub(crate) fn simple_expr_mysql_error(error: &tidb_expr::simple_expr::SimpleExprError) -> MysqlError {
     match error {
         tidb_expr::simple_expr::SimpleExprError::Build(error) => tidb_expr::EvalErrorSql::to_mysql_error(error),
         _ => MysqlError::unknown(error.to_string()),

@@ -1985,9 +1985,6 @@ fn end_step_session(slot: &crate::job_txn::StepSqlSlot) {
     drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
 }
 
-/// Go `errno.ErrWriteConflict`, which a lost optimistic prewrite reports.
-const WRITE_CONFLICT_CODE: u16 = 9007;
-
 /// Restores the DDL-domain identity after [`SessionTransaction`] has rendered
 /// a terminal commit outcome as a SQL error.
 #[must_use]
@@ -2000,10 +1997,16 @@ pub fn classify_session_ddl_commit_error(
             "the session transaction returned no commit verdict".to_owned(),
         );
     }
-    // Every catalog change writes `SchemaVersionKey` from a value it read, so
-    // TiKV's 9007 here means the same thing it means on the meta-only path:
-    // something else committed over this transaction's snapshot.
-    if error.code == WRITE_CONFLICT_CODE {
+    // Go `kv.IsTxnRetryableError`. Every catalog change writes
+    // `SchemaVersionKey` from a value it read, so a write conflict here means
+    // the same thing it means on the meta-only path: something else committed
+    // over this transaction's snapshot.
+    let retryable = [
+        &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
+        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT,
+        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB,
+    ];
+    if retryable.iter().any(|retryable| error.identity == Some(retryable.identity())) {
         ClusterDdlError::ConcurrentSchemaChange {
             planned_version,
             detail: error.message,
@@ -2125,6 +2128,15 @@ mod tests {
                 ..
             }
         ));
+
+        // Go `kv.IsTxnRetryableError`: not only a write conflict.
+        for proto in [&tidb_kv::kv_errors::ERR_TXN_RETRYABLE, &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB] {
+            let retryable = LockSqlError::from(tidb_terror::MysqlError::from_terror(&proto.gen_with_stack("retry")));
+            assert!(matches!(
+                classify_session_ddl_commit_error(61, retryable),
+                ClusterDdlError::ConcurrentSchemaChange { planned_version: 61, .. }
+            ));
+        }
 
         let ordinary = LockSqlError::from(tidb_terror::MysqlError::unknown(
             "prewrite transport failed definitively",

@@ -210,7 +210,12 @@ pub fn build_fk_info(
 /// and `addIndexForForeignKey` (`create_table.go:1740`). `schema` is the
 /// child's schema, which Go's preprocessor fills into an unqualified
 /// `REFERENCES` (`preprocess.go:2097`).
-pub fn build_fk_infos(create: &CreateTableStmt, schema: &str, table: &mut TableInfo) -> Refusal<()> {
+pub fn build_fk_infos(
+    create: &CreateTableStmt,
+    schema: &str,
+    table: &mut TableInfo,
+    ctx: &tidb_metabuild::Context,
+) -> Refusal<()> {
     let mut foreign_key_id = table.max_foreign_key_id;
     for constraint in &create.table_constraints {
         let TableConstraint::ForeignKey(definition) = constraint else {
@@ -238,19 +243,19 @@ pub fn build_fk_infos(create: &CreateTableStmt, schema: &str, table: &mut TableI
         let fk = build_fk_info(&fk_name, &definition.parts, &definition.reference, &ref_schema, table)?;
         table.foreign_keys.push_go(fk);
     }
-    add_index_for_foreign_key(table)
+    add_index_for_foreign_key(ctx, table)
 }
 
 /// Go `addIndexForForeignKey` (`create_table.go:1740`).
 #[inline]
-pub fn add_index_for_foreign_key(table: &mut TableInfo) -> Refusal<()> {
+pub fn add_index_for_foreign_key(ctx: &tidb_metabuild::Context, table: &mut TableInfo) -> Refusal<()> {
     if table.foreign_keys.is_empty() {
         return Ok(());
     }
-    add_missing_foreign_key_indexes(table)
+    add_missing_foreign_key_indexes(ctx, table)
 }
 
-fn add_missing_foreign_key_indexes(table: &mut TableInfo) -> Refusal<()> {
+fn add_missing_foreign_key_indexes(ctx: &tidb_metabuild::Context, table: &mut TableInfo) -> Refusal<()> {
     use std::ops::ControlFlow;
 
     let handle = if table.pk_is_handle {
@@ -288,22 +293,22 @@ fn add_missing_foreign_key_indexes(table: &mut TableInfo) -> Refusal<()> {
                 format!("duplicate key name {}", name.original()),
             ));
         }
-        let mut columns = Vec::with_capacity(cols.len());
-        for name in &cols {
-            let column = find_column_info(&table.columns, name.original()).ok_or_else(|| {
-                coded(
-                    &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS,
-                    format!("column does not exist: {}", name.original()),
-                )
-            })?;
-            let column = column.read();
-            columns.push(IndexColumn {
-                name: column.name.clone(),
-                offset: column.offset,
+        let keys = cols
+            .iter()
+            .map(|name| crate::index::IndexPartSpecification {
+                column: name.original(),
                 length: tidb_datatype::UNSPECIFIED_LENGTH,
-                ..IndexColumn::default()
-            });
-        }
+            })
+            .collect::<Vec<_>>();
+        // Go `BuildIndexInfo`, whose `buildIndexColumns` checks each column
+        // as an index key.
+        let (columns, _) = crate::index::build_index_columns(
+            Some(ctx),
+            &table.columns.iter_deref().map(|column| column.read().clone_like_go()).collect::<Vec<_>>(),
+            &keys,
+            tidb_model::index::ColumnarIndexType::NA,
+        )
+        .map_err(refusal)?;
         table.max_index_id += 1;
         table.indices.push_go(IndexInfo {
             id: table.max_index_id,
@@ -416,7 +421,7 @@ mod tests {
             columns: GoSharedPointerSlice::from_nullable(vec![None]),
             ..Default::default()
         };
-        add_index_for_foreign_key(&mut table).unwrap();
+        add_index_for_foreign_key(&tidb_metabuild::Context::new([]), &mut table).unwrap();
         assert!(table.indices.is_empty());
     }
 
@@ -432,7 +437,7 @@ mod tests {
             foreign_keys: GoSharedPointerSlice::from_nullable(vec![Some(fk), None]),
             ..Default::default()
         };
-        let error = add_index_for_foreign_key(&mut table).unwrap_err();
+        let error = add_index_for_foreign_key(&tidb_metabuild::Context::new([]), &mut table).unwrap_err();
         assert_eq!(error.code, 1072);
         assert_eq!(error.reason, "column does not exist: Absent");
         assert_eq!(table.max_index_id, 0);

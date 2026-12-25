@@ -42,6 +42,12 @@ pub trait ActiveQueryCancellation: Send + Sync {
         let _ = signal;
         self.cancel();
     }
+
+    /// Fires it because the server closed the connection (Go
+    /// `KillAllConnections`).
+    fn shutdown(&self) {
+        self.cancel();
+    }
 }
 
 impl ActiveQueryCancellation for tidb_variable::mem_quota::CommandCancellation {
@@ -52,11 +58,17 @@ impl ActiveQueryCancellation for tidb_variable::mem_quota::CommandCancellation {
     fn cancel_with(&self, signal: tidb_sqlkiller::KillSignal) {
         tidb_variable::mem_quota::CommandCancellation::cancel_with(self, signal);
     }
+
+    fn shutdown(&self) {
+        tidb_variable::mem_quota::CommandCancellation::shutdown(self);
+    }
 }
 
 #[derive(Default)]
 struct ConnectionCancellationState {
     requested: bool,
+    /// Go `connStatusShutdown`: the server closed the connection.
+    shutdown: bool,
     generation: u64,
     active: Option<Arc<dyn ActiveQueryCancellation>>,
 }
@@ -81,7 +93,7 @@ impl ConnectionCancellation {
         &self,
         cancellation: Arc<dyn ActiveQueryCancellation>,
     ) -> QueryCancellationLease {
-        let (generation, requested) = {
+        let (generation, requested, shutdown) = {
             let mut state = self
                 .state
                 .lock()
@@ -90,9 +102,11 @@ impl ConnectionCancellation {
             let generation = state.generation;
             let requested = state.requested;
             state.active = Some(Arc::clone(&cancellation));
-            (generation, requested)
+            (generation, requested, state.shutdown)
         };
-        if requested {
+        if shutdown {
+            cancellation.shutdown();
+        } else if requested {
             cancellation.cancel();
         }
         QueryCancellationLease {
@@ -101,19 +115,31 @@ impl ConnectionCancellation {
         }
     }
 
-    /// Cancels the connection's running statement (Go `KILL QUERY`).
+    /// Go `KillAllConnections` for this connection: the server closes it and
+    /// interrupts its running statement.
     pub fn cancel(&self) {
-        let cancellation = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.requested = true;
-            state.active.clone()
-        };
-        if let Some(cancellation) = cancellation {
-            cancellation.cancel();
+        if let Some(active) = self.request_cancel(true) {
+            active.shutdown();
         }
+    }
+
+    /// Go `Server.kill` of the connection: a client's `KILL` ends it.
+    fn kill(&self) {
+        if let Some(active) = self.request_cancel(false) {
+            active.cancel();
+        }
+    }
+
+    /// Latches the request for the connection's later statements; the
+    /// statement running now is returned to be interrupted.
+    fn request_cancel(&self, shutdown: bool) -> Option<Arc<dyn ActiveQueryCancellation>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.requested = true;
+        state.shutdown |= shutdown;
+        state.active.clone()
     }
 
     /// Cancels only the statement running right now, leaving the connection
@@ -240,12 +266,12 @@ impl ProcessKillTarget for ConnectionKillTarget {
     }
 
     fn kill_connection(&self) {
-        self.cancellation.cancel();
+        self.cancellation.kill();
         self.close.request();
     }
 
     fn kill_connection_with_normal_close_msg(&self, normal_close_msg: &str) {
-        self.cancellation.cancel();
+        self.cancellation.kill();
         self.close.request_with_normal_close_msg(normal_close_msg);
     }
 }

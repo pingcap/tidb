@@ -860,19 +860,37 @@ where
                 &warnings,
             )
         };
-        if reorg.partition_phase.is_none() {
-            return reorg_fn();
-        }
-        // Go `doPartitionReorgWork`'s `reorgFn` recovers a panic as
-        // `ErrCancelledDDLJob`, which rolls the job back.
+        // Go's `reorgFn` of `runReorgJobAndHandleErr`, `doReorgWorkForModifyColumn`,
+        // `onDropTablePartition` and `doPartitionReorgWork` recovers a panic as `ErrCancelledDDLJob`,
+        // which rolls the job back.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(reorg_fn)).unwrap_or_else(|_| {
-            let error = tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(format!(
-                "reorganize partition for table `{}` panic",
-                reorg.table.name.original()
-            )));
+            let error = tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(reorg_panic_message(&reorg)),
+            );
             Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)))
         })
     })
+}
+
+/// The message of a recovered reorganization panic: Go's `reorgFn` of each
+/// kind of job.
+fn reorg_panic_message(reorg: &AddIndexReorg) -> String {
+    let table = &reorg.table;
+    let name = table.name.original();
+    if reorg.clean_up_global_index {
+        return "drop partition panic".to_owned();
+    }
+    if reorg.partition_phase.is_some() {
+        return format!("reorganize partition for table `{name}` panic");
+    }
+    if let Some(column) = &reorg.column {
+        let old_column = table.columns.iter_deref().find(|stored| stored.read().id == column.old_column_id);
+        let old_name = old_column.map(|stored| stored.read().name.original().to_owned()).unwrap_or_default();
+        return format!("modify table `{name}` column `{old_name}` panic");
+    }
+    let index = table.indices.iter_deref().find(|stored| reorg.index_ids.first() == Some(&stored.read().id));
+    let index_name = index.map(|stored| stored.read().name.original().to_owned()).unwrap_or_default();
+    format!("add table `{name}` index `{index_name}` panic")
 }
 
 /// Go `TestReorgGoroutineRunning` (`ddl/column.go`): only used in test to

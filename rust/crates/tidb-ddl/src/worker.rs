@@ -2124,13 +2124,43 @@ where
         // statement ends, after `toErr` read it.
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", &mut ());
         job_context.set_ddl_job_in_queue(true);
-        let result = self.wait_persisted_job_done(ddl_job_id, action);
+        let result = self.wait_persisted_job_done(job_context, ddl_job_id, action);
         self.scheduler.ddl_job_done_ch_map.delete(ddl_job_id);
         result
     }
 
+    /// The cancel Go `DoDDLJobWrapper` sends for a killed statement's job.
+    /// Whether it is to be tried again.
+    fn cancel_killed_job(&self, ddl_job_id: i64) -> bool {
+        use crate::job_control::{cancel_job_by_system, JobCommandError};
+        let error_field =
+            |error: String| [tidb_log::Field::new("error", tidb_log::Value::Str(error))];
+        let sess = match self.scheduler.session_pool.open_sql_session() {
+            Ok(sess) => sess,
+            Err(error) => {
+                tidb_ddl_logutil::ddl_logger()
+                    .error("get session failed, check again", &error_field(error.to_string()));
+                return true;
+            }
+        };
+        match cancel_job_by_system(&sess, ddl_job_id) {
+            Ok(()) => false,
+            Err(error) => {
+                tidb_ddl_logutil::ddl_logger()
+                    .warn("error canceling DDL job", &error_field(error.to_string()));
+                match &error {
+                    JobCommandError::Terror(error) => {
+                        tidb_ddl_build::ddl_executor::is_retryable_ddl_cancel_err(error)
+                    }
+                    JobCommandError::Sql(_) => true,
+                }
+            }
+        }
+    }
+
     fn wait_persisted_job_done(
         &self,
+        job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         ddl_job_id: i64,
         action: tidb_model::ActionType,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -2140,6 +2170,10 @@ where
         let mut next_tick = std::time::Instant::now() + tick;
         let mut checks = 0;
         let mut notify = self.scheduler.ddl_job_done_ch_map.load(ddl_job_id);
+        let sql_killer = job_context.sql_killer();
+        // Go `StmtCtx.DDLJobID != 0`: the job is still to be cancelled when
+        // the statement is killed.
+        let mut cancellable = true;
         loop {
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/storeCloseInLoop", &mut ());
             match notify.as_ref() {
@@ -2174,10 +2208,35 @@ where
                 tidb_ddl_logutil::ddl_logger().info("DoDDLJob will quit because context done", &[]);
                 return Err(SqlQueryError::unknown("context canceled"));
             }
-            if let Some(job) =
-                load_history_persisted_ddl_job(Arc::clone(&self.opener), ddl_job_id)
-                    .map_err(cluster_ddl_error)?
-            {
+            // If the connection being killed, we need to CANCEL the DDL job.
+            if let Some(killer) = sql_killer.as_ref().filter(|killer| {
+                killer.handle_signal().is_some_and(|error| {
+                    tidb_exeerrors::ERR_QUERY_INTERRUPTED.equal(Some(&error))
+                })
+            }) {
+                if killer.is_connection_shutdown() {
+                    tidb_ddl_logutil::ddl_logger().info("DoDDLJob will quit because context done", &[]);
+                    return Err(SqlQueryError::unknown("context canceled"));
+                }
+                if cancellable {
+                    if self.cancel_killed_job(ddl_job_id) {
+                        continue;
+                    }
+                    // The wait goes on until the job is in history.
+                    cancellable = false;
+                }
+            }
+            let history = match load_history_persisted_ddl_job(Arc::clone(&self.opener), ddl_job_id) {
+                Ok(history) => history,
+                Err(error) => {
+                    tidb_ddl_logutil::ddl_logger().error(
+                        "get history DDL job failed, check again",
+                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    );
+                    continue;
+                }
+            };
+            if let Some(job) = history {
                 // Go `DoDDLJob`: a synced history job succeeded whatever
                 // error a step recorded on it (a non-revertible sub-job that
                 // failed and cancelled itself); only a rolled-back or

@@ -151,7 +151,7 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
         &stored,
         reorg_store,
         true,
-        true,
+        need_reorg,
         false,
     )?));
     // Go `ModifyColumn` / `ChangeColumn`, right before `DoDDLJobWrapper`.
@@ -212,10 +212,6 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
             vars.enable_ddl_analyze.clone().into(),
         ),
         (
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
-            vars.analyze_version.clone().into(),
-        ),
-        (
             tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
             vars.dist_sql_scan_concurrency.to_string().into(),
         ),
@@ -227,7 +223,7 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
         &stored,
         reorg_store,
         true,
-        true,
+        need_reorg,
         false,
     )?));
     Ok(Some(AddIndexSubmission::Job(

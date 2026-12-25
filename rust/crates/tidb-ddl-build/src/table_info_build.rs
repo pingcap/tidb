@@ -497,6 +497,10 @@ fn build_table_info_with_column_types(
     let mut columns = Vec::with_capacity(create.columns.len());
     let mut inline_slots = Vec::new();
     for (offset, column) in create.columns.iter().enumerate() {
+        if let Some(types) = field_types {
+            let built = &types[offset];
+            warn_deprecated_integer_display_width(built.code(), (built.flen() != -1).then(|| built.flen()), context);
+        }
         let (info, inline) = build_column(
             offset,
             column,
@@ -591,7 +595,7 @@ fn build_table_info_with_column_types(
     // Go `buildTableInfo`: FOREIGN KEY -> FKInfo (plus its auto index) runs
     // inside the constraint loop, before `BuildTableInfo` appends the check
     // constraints that read `tbInfo.ForeignKeys`.
-    crate::foreign_key::build_fk_infos(create, schema, &mut table)?;
+    crate::foreign_key::build_fk_infos(create, schema, &mut table, context)?;
     append_check_constraints(
         &mut table,
         &check_constraints,
@@ -634,6 +638,10 @@ fn build_table_info_with_column_types(
     {
         table.auto_random_bits = spec.shard_bits;
         table.auto_random_range_bits = spec.range_bits;
+        context.append_note(WarnErr::Message(format!(
+            "Available implicit allocation times: {}",
+            spec.incremental_mask()
+        )));
     }
     // Go `buildTableInfoWithCheck` validates the table comment right after
     // `handleTableOptions`, under the statement's SQL mode.
@@ -1181,7 +1189,7 @@ pub fn check_ttl_info_valid(
         &ttl.interval_expr_str,
         tidb_ttl::TimeUnitType::from_i64(ttl.interval_time_unit),
     )
-    .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    .map_err(|error| crate::materialized_view::simple_expr_mysql_error(&error))?;
     crate::check_ttl_job_interval(&ttl.job_interval)?;
     if table.is_common_handle {
         if let Some(primary) = table
@@ -1468,13 +1476,16 @@ struct KeyPart {
 /// Go `CheckPKOnGeneratedColumn`: every key part names a public column, and
 /// none is a VIRTUAL generated column -- a hidden one is an expression index
 /// (3756), any other is 3106.
-fn check_pk_on_generated_column(table: &TableInfo, constraint: &Constraint) -> Refusal<()> {
-    for part in &constraint.parts {
-        let Some(column) = table.find_public_column_by_name(&tidb_hack::go_to_lower(&part.name))
+pub fn check_pk_on_generated_column<'a>(
+    table: &TableInfo,
+    key_parts: impl IntoIterator<Item = &'a str>,
+) -> Refusal<()> {
+    for part in key_parts {
+        let Some(column) = table.find_public_column_by_name(&tidb_hack::go_to_lower(part))
         else {
             return Err(DdlAdmissionError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS
-                    .gen_with_stack_by_args(&[part.name.clone().into()]),
+                    .gen_with_stack_by_args(&[part.to_owned().into()]),
             ));
         };
         let column = column.read();
@@ -2848,7 +2859,17 @@ fn stamp_origin_default(
                 ))
             }
         };
-        if text.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
+        // The word itself is the origin default of any other type.
+        let stamped = if text == "CURRENT_TIMESTAMP" {
+            match info.field_type.code() {
+                FieldTypeCode::Timestamp => Some(tidb_datatype::TimeType::Timestamp),
+                FieldTypeCode::Datetime => Some(tidb_datatype::TimeType::DateTime),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(time_type) = stamped {
             // Go `generateOriginDefaultValue` stamps the statement's
             // timestamp once, at DDL time (`GetStmtTimestamp`, so a session
             // `@@timestamp` applies): existing rows report the moment the
@@ -2856,22 +2877,12 @@ fn stamp_origin_default(
             // CURRENT_TIMESTAMP for every later INSERT to evaluate. TIMESTAMP
             // stores the UTC wall clock, DATETIME the session zone's, at the
             // column's fsp (`types.NewTime(FromGoTime(t), tp, decimal)`).
-            let time_type = match info.field_type.code() {
-                FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
-                FieldTypeCode::Datetime => tidb_datatype::TimeType::DateTime,
-                other => {
-                    return Err(DdlAdmissionError::unsupported(format!(
-                        "a CURRENT_TIMESTAMP default on a {other:?} column is not a shape \
-                         Go's DDL stamps"
-                    )))
-                }
-            };
             Some(statement_instant_text(
                 context,
                 time_type,
                 info.field_type.decimal(),
             ))
-        } else if info.default_is_expr {
+        } else if info.default_is_expr && text != "CURRENT_TIMESTAMP" {
             Some(expression_default_origin(
                 info,
                 &text,
@@ -3042,31 +3053,37 @@ fn build_column_field_type(
             tidb_dbterror::ERR_AUTO_CONVERT.generate(warning),
         ));
     }
-    // go deprecates an EXPLICIT integer display width
-    // (`ErrIntegerDisplayWidthDeprecated`, 1681), warned even when the width
-    // equals the type's default (`int(11)`); the `tinyint(1)` boolean
-    // convention is the one exemption.
-    if matches!(
-        field_type.code(),
-        FieldTypeCode::Tiny
-            | FieldTypeCode::Short
-            | FieldTypeCode::Int24
-            | FieldTypeCode::Long
-            | FieldTypeCode::LongLong
-    ) {
-        let declared_width = match column.ty.args.as_slice() {
-            [tidb_ast::ColumnTypeArg::Text(text)] => text.parse::<i64>().ok(),
-            _ => None,
-        };
-        let boolean_convention =
-            field_type.code() == FieldTypeCode::Tiny && declared_width == Some(1);
-        if declared_width.is_some() && !boolean_convention {
-            context.append_warning(WarnErr::Terror(
-                tidb_dbterror::ERR_WARN_DEPRECATED_INTEGER_DISPLAY_WIDTH.clone(),
-            ));
-        }
-    }
+    let declared_width = match column.ty.args.as_slice() {
+        [tidb_ast::ColumnTypeArg::Text(text)] => text.parse::<i64>().ok(),
+        _ => None,
+    };
+    warn_deprecated_integer_display_width(field_type.code(), declared_width, context);
     Ok(field_type)
+}
+
+/// Go `buildColumnsAndConstraints` deprecates an integer display width
+/// (`ErrWarnDeprecatedIntegerDisplayWidth`, 1681), warned even when the width
+/// equals the type's default (`int(11)`); the `tinyint(1)` boolean convention
+/// is the one exemption.
+fn warn_deprecated_integer_display_width(
+    code: FieldTypeCode,
+    width: Option<i64>,
+    context: &tidb_metabuild::Context,
+) {
+    // Go `types.TiDBStrictIntegerDisplayWidth`.
+    if !tidb_datatype::strict_integer_display_width() {
+        return;
+    }
+    let deprecated = match code {
+        FieldTypeCode::Tiny => width.is_some_and(|width| width != 1),
+        FieldTypeCode::Short | FieldTypeCode::Int24 | FieldTypeCode::Long | FieldTypeCode::LongLong => width.is_some(),
+        _ => false,
+    };
+    if deprecated {
+        context.append_warning(WarnErr::Terror(
+            tidb_dbterror::ERR_WARN_DEPRECATED_INTEGER_DISPLAY_WIDTH.clone(),
+        ));
+    }
 }
 
 /// Go `checkColumnAttributes`, which ADD COLUMN and MODIFY COLUMN run on the
@@ -3580,6 +3597,7 @@ pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()>
         info.version,
         tidb_datatype::DEFAULT_STATEMENT_FLAGS,
         &zone,
+        None,
     )
     .map_err(default_admission_error)?;
     Ok(())
@@ -3737,7 +3755,10 @@ fn build_table(
 
     for constraint in &constraints {
         if constraint.kind == ConstraintKind::PrimaryKey {
-            check_pk_on_generated_column(&table, constraint)?;
+            check_pk_on_generated_column(
+                &table,
+                constraint.parts.iter().map(|part| part.name.as_str()),
+            )?;
             // Go `buildTableInfo` blocks every partial primary key.
             if constraint.condition.is_some() {
                 return Err(DdlAdmissionError::from_terror(
@@ -4034,6 +4055,19 @@ fn stage_column_default(
                 // byte that is not UTF-8 as U+FFFD.
                 return Ok(StagedColumnDefault::Computed(go_json_text(&computed.text)));
             }
+            // Go `convertTimestampDefaultValToUTC` parses every other word: a
+            // TIMESTAMP takes no CURRENT_DATE.
+            if !computed.text.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
+                let eval_ctx = context.get_expr_ctx().get_eval_ctx();
+                crate::column_defaults::convert_timestamp_default_val_to_utc(
+                    tidb_datatype::Datum::new_string_datum(computed.text.as_str()),
+                    field_type,
+                    name,
+                    eval_ctx.type_ctx_flags(),
+                    &eval_ctx.time_zone(),
+                )
+                .map_err(default_admission_error)?;
+            }
             Ok(StagedColumnDefault::TemporalMarker(go_json_text(
                 &computed.text,
             )))
@@ -4114,6 +4148,7 @@ fn persist_column_default(
                 info.version,
                 context.get_expr_ctx().get_eval_ctx().type_ctx_flags(),
                 &zone,
+                Some(context),
             )
             .map_err(default_admission_error)?;
             let stored = if settled.stored.is_null() {

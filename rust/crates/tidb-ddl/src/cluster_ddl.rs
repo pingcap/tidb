@@ -6483,14 +6483,13 @@ fn build_index_info(
     Ok(added)
 }
 
-/// Gives a planned index its id and table, as Go's `checkAndBuildIndexInfo`
+/// Gives a planned index its id, as Go's `checkAndBuildIndexInfo`
 /// does (`AllocateIndexID`) with `setGlobalIndexVersion`. The key columns'
 /// flags wait for the public state (Go `AddIndexColumnFlag` and, for a
 /// primary key, `UpdateColsNull2NotNull`).
 fn allocate_added_index(info: &mut TableInfo, added: &mut IndexInfo) {
     info.max_index_id += 1;
     added.id = info.max_index_id;
-    added.table = info.name.clone();
     set_global_index_version(info, added);
 }
 

@@ -139,6 +139,8 @@ impl CheckpointManager {
             Some(cp) if cp.physical_id == physical_id => {
                 state.persisted.global_sync_key = cp.global_sync_key;
                 state.persisted.global_key_count = cp.global_key_count;
+                state.persisted.local_sync_key = state.persisted.global_sync_key.clone();
+                state.persisted.local_key_count = cp.global_key_count;
                 state.persisted.ts = cp.ts;
                 let not_empty = std::fs::read_dir(local_store_dir)
                     .ok()
@@ -475,7 +477,7 @@ mod tests {
             .unwrap();
         assert!(m.is_key_processed(b"19"));
         assert!(!m.is_key_processed(b"29"));
-        assert_eq!(m.total_key_count(), 0);
+        assert_eq!(m.total_key_count(), 200);
         assert_eq!(m.next_start_key(), b"19");
         assert_eq!(m.get_import_ts(), 123456);
         std::fs::write(dir.path().join("test-file"), "").unwrap();
@@ -485,6 +487,29 @@ mod tests {
         assert_eq!(m2.total_key_count(), 100);
         assert_eq!(m2.next_start_key(), b"29");
         assert_eq!(m2.get_import_ts(), 123456);
+    }
+
+    /// Go `resumeOrInitCheckpoint`: without local files the local key and
+    /// count start from the imported ones, so an update before the first
+    /// flush keeps the stored progress.
+    #[test]
+    fn local_progress_starts_from_the_imported_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage(Mutex::new(Some(ReorgCheckpoint {
+            local_sync_key: b"29".to_vec(),
+            local_key_count: 300,
+            global_sync_key: b"19".to_vec(),
+            global_key_count: 200,
+            physical_id: 1,
+            instance_addr: "node".into(),
+            version: 1,
+            ts: 123456,
+        }))));
+        let m = CheckpointManager::new(storage.clone(), 1, dir.path(), "node".into(), oracle()).unwrap();
+        m.close();
+        let cp = storage.load_checkpoint().unwrap().unwrap();
+        assert_eq!((cp.local_sync_key, cp.local_key_count), (b"19".to_vec(), 200));
+        assert_eq!((cp.global_sync_key, cp.global_key_count), (b"19".to_vec(), 200));
     }
 
     /// Go `NewCheckpointManagerForDistTask`: a subtask restarts from the

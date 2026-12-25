@@ -293,6 +293,13 @@ impl CommandCancellation {
         self.cancel_with(KillSignal::QueryInterrupted);
     }
 
+    /// Go `KillAllConnections` for one connection: marks it closed by the
+    /// server, then interrupts the command.
+    pub fn shutdown(&self) {
+        self.statement.set_connection_shutdown();
+        self.cancel();
+    }
+
     /// [`Self::cancel`] with the signal the statement answers.
     pub fn cancel_with(&self, signal: KillSignal) {
         self.statement.kill_query(signal, || {

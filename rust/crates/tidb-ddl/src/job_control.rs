@@ -215,6 +215,18 @@ pub fn process_jobs(
     Err(last_error.expect("three failed attempts"))
 }
 
+/// Go `CancelJobsBySystem` for one job.
+///
+/// # Errors
+///
+/// The job's command error or the transaction's.
+pub fn cancel_job_by_system(
+    sess: &DdlSession,
+    job_id: i64,
+) -> Result<(), JobCommandError> {
+    one_job(process_jobs(cancel_running_job, sess, &[job_id], AdminCommandOperator::BY_SYSTEM))
+}
+
 /// Go `PauseJobsBySystem` for one job, its error included (Go's
 /// `errs[0]` or `err`).
 ///

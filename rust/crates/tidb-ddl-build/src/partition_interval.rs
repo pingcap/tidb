@@ -578,17 +578,12 @@ pub fn get_partition_interval_from_table(
         } else {
             (step / (30 * DAY), "MONTH")
         };
-        let quoted = |text: &str| {
-            parse(&format!(
-                "'{}'",
-                text.replace('\\', "\\\\").replace('\'', "''")
-            ))
-        };
         (
             parse(&step.to_string()).ok()?,
             Some(unit),
-            quoted(&first).ok()?,
-            quoted(&last).ok()?,
+            // Go `ast.NewValueExpr(text, "", "")`: a string with no charset.
+            Expr::RawString(first.to_string()),
+            Expr::RawString(last.to_string()),
         )
     };
     let found = TableInterval {

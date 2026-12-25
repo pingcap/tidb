@@ -118,9 +118,10 @@ where
         // Go builds a new table object -- and with it an empty sequence
         // cache -- for every published `TableInfo`: an `ALTER SEQUENCE` that
         // changes the options or `RESTART`s the counter must not keep issuing
-        // from the batch reserved before it.
+        // from the batch reserved before it, and a renamed sequence answers
+        // under its new name.
         if let Some((update_ts, held)) = sequences.get(&table.id) {
-            if *update_ts == table.update_ts {
+            if *update_ts == table.update_ts && held.name == table.name.original() {
                 return held.clone();
             }
         }

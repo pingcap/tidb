@@ -20,7 +20,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use tidb_goruntime::chan as mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tidb_ddl_build::session_pool::DdlSessionPool;
 use tidb_log::{Field, Value};
@@ -31,37 +31,14 @@ use tidb_model::table_info::TableInfo;
 
 use crate::job_txn::JobTxn;
 
-/// Go `DefaultCumulativeTimeout`, in milliseconds.
-pub static DEFAULT_CUMULATIVE_TIMEOUT_MILLIS: AtomicU64 = AtomicU64::new(60_000);
 /// Go `DefaultAnalyzeCheckInterval`, in milliseconds.
 pub static DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS: AtomicU64 = AtomicU64::new(10_000);
-
-fn default_cumulative_timeout() -> Duration {
-    Duration::from_millis(DEFAULT_CUMULATIVE_TIMEOUT_MILLIS.load(Ordering::Acquire))
-}
 
 fn default_analyze_check_interval() -> Duration {
     Duration::from_millis(DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS.load(Ordering::Acquire))
 }
 
 use crate::job_ctx::with_job_ctx;
-
-fn get_analyze_start_time(job_id: i64) -> Option<Instant> {
-    with_job_ctx(job_id, |ctx| ctx.analyze_start_time)
-}
-
-fn set_analyze_start_time(job_id: i64, t: Instant) {
-    with_job_ctx(job_id, |ctx| ctx.analyze_start_time = Some(t));
-}
-
-fn clear_analyze_start_time(job_id: i64) {
-    with_job_ctx(job_id, |ctx| ctx.analyze_start_time = None);
-}
-
-fn clear_analyze_cumulative_timeout(job_id: i64) {
-    with_job_ctx(job_id, |ctx| ctx.analyze_cumulative_timeout = None);
-}
-
 
 /// Go `checkNeedAnalyze` check if the job need analyze.
 pub(crate) fn check_need_analyze(job: &Job, tbl_info: &TableInfo) -> bool {
@@ -139,22 +116,17 @@ pub(crate) fn do_analyze_without_reorg(txn: &JobTxn<'_>, job: &Job, tbl_info: &T
 
 /// Go `startAnalyzeAndWait`.
 pub(crate) fn start_analyze_and_wait(txn: &JobTxn<'_>, job: &Job, tbl_info: &TableInfo) {
-    let (done, timed_out, failed) = analyze_table_inner(txn, job, tbl_info, &job.schema_name.to_string());
+    let (done, failed) = analyze_table_inner(txn, job, tbl_info, &job.schema_name.to_string());
+    if done {
+        set_analyze_state(job, analyze_state::DONE);
+    }
+    if failed {
+        set_analyze_state(job, analyze_state::FAILED);
+    }
     tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AnalyzeTableDone>(
         "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone",
         |f| f(job),
     );
-    if done || timed_out || failed {
-        if done {
-            set_analyze_state(job, analyze_state::DONE);
-        }
-        if timed_out {
-            set_analyze_state(job, analyze_state::TIMEOUT);
-        }
-        if failed {
-            set_analyze_state(job, analyze_state::FAILED);
-        }
-    }
 }
 
 /// Go `analyzeStatus`.
@@ -166,33 +138,17 @@ enum AnalyzeStatus {
     Failed,
 }
 
-/// Go `analyzeTableInner` analyzes the table after creating index/modify column.
+/// Go `analyzeTableInner` analyzes the table after creating index/modify
+/// column: `(done, failed)`. The wait has no time limit, so that the new
+/// index has statistics when it becomes public.
 fn analyze_table_inner(
     txn: &JobTxn<'_>,
     job: &Job,
     tbl_info: &TableInfo,
     db_name: &str,
-) -> (bool, bool, bool) {
+) -> (bool, bool) {
     let pool = txn.session().pool;
     let tbl_name = tbl_info.name.lowercase().to_owned();
-    let mut cumulative_timeout =
-        match with_job_ctx(job.id, |ctx| ctx.analyze_cumulative_timeout) {
-            Some(timeout) => timeout,
-            None => {
-                let mut timeout = default_cumulative_timeout();
-                if job.real_start_ts != 0 {
-                    let add_start_millis = (job.real_start_ts >> 18) as i64;
-                    let elapsed = Duration::from_millis(
-                        (chrono::Utc::now().timestamp_millis() - add_start_millis).max(0) as u64,
-                    );
-                    if elapsed * 2 > timeout {
-                        timeout = elapsed * 2;
-                    }
-                }
-                with_job_ctx(job.id, |ctx| ctx.analyze_cumulative_timeout = Some(timeout));
-                timeout
-            }
-        };
 
     let has_done_ch = with_job_ctx(job.id, |ctx| ctx.analyze_done.is_some());
     if !has_done_ch {
@@ -210,24 +166,19 @@ fn analyze_table_inner(
             }
         };
 
-        let (done, timed_out, failed, proceed) =
-            analyze_status_decision(job, db_name, &tbl_name, status, cumulative_timeout);
-        if done || timed_out || failed {
-            return (done, timed_out, failed);
+        let (done, failed, proceed) = analyze_status_decision(job, db_name, &tbl_name, status);
+        if done || failed {
+            return (done, failed);
         }
         if !proceed {
             // We decided not to proceed to start ANALYZE locally (i.e. it's running and we waited),
             // so simply return and retry later.
-            return (false, false, false);
-        }
-
-        if get_analyze_start_time(job.id).is_none() {
-            set_analyze_start_time(job.id, Instant::now());
+            return (false, false);
         }
 
         // A channel the analyze thread can always report an error into
-        // even after the caller has timed out and moved on; a thread that
-        // reports nothing closes it.
+        // also after its job finished, for example after a cancel; a thread
+        // that reports nothing closes it.
         let (done_tx, done_rx) = mpsc::unbounded();
         // Jobs from earlier versions do not record the scan concurrency.
         let scan_concurrency = job
@@ -238,6 +189,11 @@ fn analyze_table_inner(
             "%n.%n",
             &[tidb_sqlescape::SqlArg::from(db_name), tidb_sqlescape::SqlArg::from(tbl_name.as_str())],
         );
+        // `remove_job_ctx` cancels the context if the job finishes first, so
+        // that the ANALYZE does not scan the whole table for nothing.
+        let (analyze_ctx, cancel_analyze) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let analyze_ctx = tidb_kv::with_internal_source_type(&analyze_ctx, tidb_kv::INTERNAL_TXN_DDL);
         let job_id = job.id;
         let db = db_name.to_owned();
         let table = tbl_name.clone();
@@ -252,10 +208,7 @@ fn analyze_table_inner(
                 sess_ctx
                     .get_restricted_sql_executor()
                     .exec_restricted_sql(
-                        &tikv_client::util::with_internal_source_type(
-                            &tikv_client::trace::TraceContext::new(),
-                            tidb_kv::INTERNAL_TXN_DDL,
-                        ),
+                        &analyze_ctx,
                         &[
                             std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session),
                             std::sync::Arc::new(tidb_sqlexec::exec_option_enable_ddl_analyze),
@@ -282,7 +235,10 @@ fn analyze_table_inner(
                 let _ = done_tx.send(Some(error.message));
             }
         }));
-        with_job_ctx(job.id, |ctx| ctx.analyze_done = Some(done_rx));
+        with_job_ctx(job.id, |ctx| {
+            ctx.analyze_done = Some(done_rx);
+            ctx.analyze_cancel = Some(cancel_analyze);
+        });
     }
     let done_ch = with_job_ctx(job.id, |ctx| ctx.analyze_done.take())
         .expect("the analyze done channel is set");
@@ -290,56 +246,18 @@ fn analyze_table_inner(
         Ok(error) => {
             tidb_ddl_logutil::ddl_logger()
                 .info("analyze table after create index done", &[Field::new("jobID", Value::I64(job.id))]);
-            clear_analyze_start_time(job.id);
-            clear_analyze_cumulative_timeout(job.id);
-            (true, false, error.is_some())
+            (true, error.is_some())
         }
         // Go reads nil from the closed channel.
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             tidb_ddl_logutil::ddl_logger()
                 .info("analyze table after create index done", &[Field::new("jobID", Value::I64(job.id))]);
-            clear_analyze_start_time(job.id);
-            clear_analyze_cumulative_timeout(job.id);
-            (true, false, false)
+            (true, false)
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             with_job_ctx(job.id, |ctx| ctx.analyze_done = Some(done_ch));
-            if let Some(timeout) = mock_analyze_timeout() {
-                cumulative_timeout = timeout;
-            }
-            if let Some(start) = get_analyze_start_time(job.id) {
-                if start.elapsed() > cumulative_timeout {
-                    tidb_ddl_logutil::ddl_logger().warn(
-                        "analyze table after create index exceed cumulative timeout, proceeding to finish DDL",
-                        &[
-                            Field::new("jobID", Value::I64(job.id)),
-                            Field::new("elapsed", Value::Duration(start.elapsed().as_nanos() as i64)),
-                        ],
-                    );
-                    // Do not persist job here. Let the caller mark AnalyzeStateTimeout and persist.
-                    clear_analyze_start_time(job.id);
-                    clear_analyze_cumulative_timeout(job.id);
-                    return (false, true, false);
-                }
-            } else {
-                set_analyze_start_time(job.id, Instant::now());
-            }
-            (false, false, false)
+            (false, false)
         }
-    }
-}
-
-/// Go failpoint `mockAnalyzeTimeout`: the cumulative timeout in
-/// milliseconds.
-fn mock_analyze_timeout() -> Option<Duration> {
-    #[cfg(feature = "failpoints")]
-    {
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockAnalyzeTimeout")
-            .map(|val| Duration::from_millis(u64::try_from(val.int()).unwrap_or(0)))
-    }
-    #[cfg(not(feature = "failpoints"))]
-    {
-        None
     }
 }
 
@@ -399,14 +317,13 @@ fn query_analyze_status_since(
     Ok(AnalyzeStatus::Unknown)
 }
 
-/// Go `analyzeStatusDecision`: `(done, timedOut, failed, proceed)`.
+/// Go `analyzeStatusDecision`: `(done, failed, proceed)`.
 fn analyze_status_decision(
     job: &Job,
     db_name: &str,
     tbl_name: &str,
     status: AnalyzeStatus,
-    cumulative_timeout: Duration,
-) -> (bool, bool, bool, bool) {
+) -> (bool, bool, bool) {
     let logger = tidb_ddl_logutil::ddl_logger();
     let table_fields = || {
         [
@@ -418,43 +335,25 @@ fn analyze_status_decision(
     match status {
         AnalyzeStatus::Finished => {
             logger.info("analyze already finished by other owner", &table_fields());
-            clear_analyze_start_time(job.id);
-            clear_analyze_cumulative_timeout(job.id);
-            (true, false, false, false)
+            (true, false, false)
         }
         AnalyzeStatus::Failed => {
             logger.warn(
                 "analyze previously failed on another owner, continue finishing DDL",
                 &table_fields(),
             );
-            clear_analyze_start_time(job.id);
-            clear_analyze_cumulative_timeout(job.id);
-            (true, false, true, false)
+            (true, true, false)
         }
         AnalyzeStatus::Running => {
-            // If analyze is running, respect cumulative timeout. If expired, return timeout to let caller proceed.
-            if let Some(start) = get_analyze_start_time(job.id) {
-                if start.elapsed() > cumulative_timeout {
-                    logger.warn(
-                        "analyze table is running but exceeded cumulative timeout, proceeding to finish DDL",
-                        &[
-                            Field::new("jobID", Value::I64(job.id)),
-                            Field::new("elapsed", Value::Duration(start.elapsed().as_nanos() as i64)),
-                        ],
-                    );
-                    clear_analyze_start_time(job.id);
-                    clear_analyze_cumulative_timeout(job.id);
-                    return (false, true, false, false);
-                }
-            } else {
-                set_analyze_start_time(job.id, Instant::now());
-            }
+            // Wait with no time limit, as `analyze_table_inner` does. If the
+            // TiDB instance that runs this ANALYZE is gone, the stats owner
+            // marks its row failed after 10 minutes, which ends the wait.
             tidb_goruntime::proc::sleep(default_analyze_check_interval());
-            (false, false, false, false)
+            (false, false, false)
         }
         AnalyzeStatus::Unknown => {
             // analyzeUnknown: caller should proceed to start ANALYZE locally.
-            (false, false, false, true)
+            (false, false, true)
         }
     }
 }

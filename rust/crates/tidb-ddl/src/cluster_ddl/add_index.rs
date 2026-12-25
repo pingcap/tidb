@@ -1381,6 +1381,9 @@ fn check_and_build_index_info(
         };
         build_index_info(info, &template, condition.as_ref(), arg.index_name.original())?
     };
+    if is_pk {
+        tidb_ddl_build::index::check_pk_columns(info, &added).map_err(DdlPlanError::Admission)?;
+    }
     // Go `checkTooManyIndexes(tblInfo.Indices)` once the new index is
     // appended, counted before the table is touched.
     tidb_ddl_build::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(|error| {
@@ -2567,16 +2570,22 @@ pub(super) fn rollingback_add_index(
     })
 }
 
-/// Go `getDDLReorgHandle`: the job's `mysql.tidb_ddl_reorg` row, selected on
-/// the step's session.
+/// Go `getReorgInfo`'s `rh.GetDDLReorgHandle`: the job's
+/// `mysql.tidb_ddl_reorg` row, selected on the step's session. A job without
+/// one takes a new snapshot in its next step.
 pub(super) fn get_ddl_reorg_handle(
     txn: &mut JobTxn<'_>,
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<ReorgHandle, DdlPlanError> {
-    find_ddl_reorg_handle(txn, active)?.ok_or_else(|| {
-        // Go `meta.ErrDDLReorgElementNotExist`.
-        DdlPlanError::Encode(format!("DDL job {} has no reorg handle", active.job.id))
-    })
+    if let Some(handle) = find_ddl_reorg_handle(txn, active)? {
+        return Ok(handle);
+    }
+    active.job.snapshot_version = 0;
+    tidb_ddl_logutil::ddl_logger().warn(
+        "get reorg info, the element does not exist",
+        &[tidb_log::Field::new("job", tidb_log::Value::Str(active.job.to_string()))],
+    );
+    Err(DdlPlanError::Source(tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.gen_with_stack_by_args(&[])))
 }
 
 /// Go `GetDDLReorgHandle` with `meta.ErrDDLReorgElementNotExist` as `None`.

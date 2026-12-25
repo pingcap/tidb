@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 
 use tidb_kv::Key;
+use tidb_store_driver_txn::txn_error::extract_key_exists_err_from_index;
 
 use tidb_table::tables::index_entries::convert_handle;
 use tidb_table::tables::row_decoder::RowDecoder;
@@ -155,10 +156,6 @@ pub trait KvTableBackfill {
 
     /// Go `tablecodec.EncodeRecordKey` of `handle` under `physical_id`.
     fn record_key_of(&self, physical_id: i64, handle: &TableHandle) -> Vec<u8>;
-
-    /// Go `ExtractKeyExistsErrFromIndex`'s value text: the index key's
-    /// values.
-    fn duplicate_text_of_key(&self, index: &Index, key: &[u8]) -> String;
 
     /// Go `updateColumnWorker.BackfillData`: one batch of a MODIFY COLUMN's
     /// row rewrite over `[start, end)`. Each row not yet carrying the
@@ -634,17 +631,16 @@ impl KvTableBackfill for TableCommon {
                         // Go `checkTempIndexKey`.
                         if !record.delete {
                             if record.distinct && original != record.value {
+                                let duplicate = extract_key_exists_err_from_index(
+                                    &record.origin_key,
+                                    &original,
+                                    &self.meta().read(),
+                                    index.read().id,
+                                );
                                 return Err(KvTableError::Mysql(
                                     tidb_terror::MysqlError::from_terror(
                                         &tidb_kv::kv_errors::ERR_KEY_EXISTS
-                                            .fast_gen_by_args(&[
-                                                (self.duplicate_text_of_key(
-                                                    &index,
-                                                    &record.origin_key,
-                                                ))
-                                                .into(),
-                                                (self.qualified_key(index.read().name.original())).into(),
-                                            ]),
+                                            .fast_gen_by_args(&[duplicate.value.into(), duplicate.key.into()]),
                                     ),
                                 ));
                             }
@@ -714,23 +710,6 @@ impl KvTableBackfill for TableCommon {
             }
         };
         tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
-    }
-
-    fn duplicate_text_of_key(&self, index: &Index, key: &[u8]) -> String {
-        tidb_tablecodec::cut_index_key(key, index.column_offsets.len())
-            .ok()
-            .map(|(values, _)| {
-                values
-                    .iter()
-                    .map(|encoded| {
-                        tidb_codec::decode_one(encoded)
-                            .map(|(_, datum)| tidb_table::tables::datum_text(&datum))
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("-")
-            })
-            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -120,13 +120,15 @@ fn sequence_options_are_valid(info: &SequenceInfo) -> bool {
     if info.cache && info.cache_value <= 0 {
         return false;
     }
-    let max_increment = info.increment.unsigned_abs() as i64;
+    // Go `mathutil.Abs`, and its wrapping subtraction: the smallest increment
+    // stays negative and leaves room for no cache value.
+    let max_increment = info.increment.wrapping_abs();
     info.max_value >= info.start
         && info.max_value > info.min_value
         && info.start >= info.min_value
         && info.max_value != i64::MAX
         && info.min_value != i64::MIN
-        && info.cache_value < (i64::MAX - max_increment) / max_increment
+        && info.cache_value < i64::MAX.wrapping_sub(max_increment) / max_increment
 }
 
 /// The options a `CREATE SEQUENCE` describes, or 4136 when they conflict.
@@ -286,11 +288,15 @@ pub fn alter_sequence_options(
             ]),
         ));
     }
-    let restart = options.iter().find_map(|option| match option {
-        SequenceOption::RestartWith(value) => Some(*value),
-        SequenceOption::Restart => Some(info.start),
-        _ => None,
-    });
+    // The last `RESTART WITH` wins over any bare `RESTART`.
+    let restart = options
+        .iter()
+        .rev()
+        .find_map(|option| match option {
+            SequenceOption::RestartWith(value) => Some(*value),
+            _ => None,
+        })
+        .or_else(|| options.contains(&SequenceOption::Restart).then_some(info.start));
     Ok((info, restart))
 }
 

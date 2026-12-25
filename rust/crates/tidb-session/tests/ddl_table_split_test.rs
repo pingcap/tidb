@@ -88,7 +88,7 @@ fn test_table_split() {
     }
 }
 
-/// Go `onTruncateTable` and `onAddTablePartition` pre-split the new table /
+/// Go `onTruncateTable`, `onAddTablePartition` and `onTruncateTablePartition` pre-split the new table /
 /// partitions (`preSplitAndScatterTable`, `preSplitAndScatter`): explicit
 /// split options give the truncated table and an added partition their
 /// regions again, captured from Go master as 4 each.
@@ -114,5 +114,9 @@ fn truncate_and_add_partition_pre_split_like_go() {
     tk.must_exec("create table t_add (a bigint) shard_row_id_bits = 2 pre_split_regions = 2 partition by range(a) (partition p0 values less than (10))");
     tk.must_exec("alter table t_add add partition (partition p1 values less than (20))");
     let result = tk.must_query("show table t_add partition (p1) regions");
+    assert_eq!(result.rows().len(), 4, "{:?}", result.rows());
+    // Go `onTruncateTablePartition`: so does a truncated partition.
+    tk.must_exec("alter table t_add truncate partition p0");
+    let result = tk.must_query("show table t_add partition (p0) regions");
     assert_eq!(result.rows().len(), 4, "{:?}", result.rows());
 }

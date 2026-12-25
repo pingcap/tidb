@@ -117,6 +117,9 @@ pub struct SqlKiller {
     pub conn_id: AtomicU64,
     /// Whether the query is currently writing its result set.
     pub in_write_result_set: AtomicBool,
+    /// Go `SessionVars.ConnectionStatus == ConnStatusShutdown`: the server
+    /// closed the connection.
+    connection_shutdown: AtomicBool,
     kill_event: Arc<KillEventShared>,
     finish: Mutex<Option<FinishFn>>,
     /// Whether [`Self::is_connection_alive`] holds a probe: a statement with
@@ -290,6 +293,13 @@ impl SqlKiller {
             ),
             _ => return None,
         })
+    }
+
+    /// Whether the server closed the connection (Go
+    /// `SessionVars.ConnectionStatus == ConnStatusShutdown`).
+    #[must_use]
+    pub fn is_connection_shutdown(&self) -> bool {
+        self.connection_shutdown.load(SeqCst)
     }
 
     /// Closes the result set to release resources when a killed query is
@@ -528,6 +538,12 @@ impl StatementCancellation {
             }
             self.killer.reset();
         }
+    }
+
+    /// Go `conn.setStatus(connStatusShutdown)`: marks the command's
+    /// connection closed by the server. It stays closed.
+    pub fn set_connection_shutdown(&self) {
+        self.killer.connection_shutdown.store(true, SeqCst);
     }
 
     /// Interrupts the command that owns this handle.

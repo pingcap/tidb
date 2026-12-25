@@ -519,7 +519,13 @@ pub(super) fn on_drop_placement_policy(
     // Go `checkPlacementPolicyNotInUse`: the schema, then the ranges.
     check_policy_not_in_use(catalog, &policy.name)
         .and_then(|()| check_placement_policy_not_in_use_from_range(&policy.name))
-        .map_err(|error| cancel_ddl_job(active, error))?;
+        .map_err(|error| {
+            if error.identity() == Some(tidb_dbterror::ERR_PLACEMENT_POLICY_IN_USE.identity()) {
+                cancel_ddl_job(active, error)
+            } else {
+                error
+            }
+        })?;
     let finished = policy.state == SchemaState::DELETE_ONLY;
     let drop = match policy.state {
         SchemaState::PUBLIC | SchemaState::WRITE_ONLY => {

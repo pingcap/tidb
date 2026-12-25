@@ -136,7 +136,7 @@ pub fn build_table_partitioning(
         .partitioning
         .as_ref()
         .map(|partitioning| {
-            build_table_partition_info(
+            let (spec, info) = build_table_partition_info(
                 partitioning,
                 create.name.last().map(|part| part.as_str()),
                 None,
@@ -146,7 +146,13 @@ pub fn build_table_partitioning(
                 handle_offsets,
                 allocate_id,
                 ctx,
-            )
+            )?;
+            // Go `extractPartitionExprColumns`, from the partition expression
+            // `checkTableInfoValid` builds.
+            if matches!(spec.kind, PartitionKind::Key) && spec.dependencies.is_empty() {
+                return Err(MysqlError::unknown("expression should not be an empty string"));
+            }
+            Ok((spec, info))
         })
         .transpose()
 }
@@ -563,8 +569,8 @@ pub fn apply_update_indexes(
 }
 
 /// Resolve Go `PARTITION BY KEY` columns.  An empty list means the table's
-/// primary key; a heap table therefore hashes the empty byte stream, exactly
-/// as Go's `ForKeyPruning` does when `PartitionInfo.Columns` remains empty.
+/// primary key; the list stays empty for a table without one, which the
+/// callers refuse.
 ///
 /// This is Go's PHASE ONE only -- the column resolution at
 /// `buildTablePartitionInfo` (`ddl/partition.go:627-643`) and the type gate
@@ -575,8 +581,8 @@ pub fn apply_update_indexes(
 ///
 /// The returned flag is Go's `getPartitionColSlices` failure, deferred:
 /// `checkPartitioningKeysConstraints` returns early for a table with no
-/// indexes and no handle (`partition.go:4710`), so a bare heap table keeps
-/// its empty list and legally hashes the empty stream.
+/// indexes and no handle (`partition.go:4710`), so a bare heap table fails
+/// later, where the partition expression is built.
 fn build_key_partition_columns(
     columns: &[tidb_ast::NamePath],
     names: &[String],
@@ -672,8 +678,8 @@ fn index_key_parts(index: &IndexInfo, names: &[String]) -> (Vec<usize>, Vec<i64>
 ///
 /// The EXPLICIT primary key wins as soon as it is met, whether or not it is
 /// clustered. Otherwise the first UNIQUE key whose every column carries NOT
-/// NULL becomes the implicit primary key. A table with neither keeps an empty
-/// list, which is a legal heap table: Go hashes the empty stream for it too.
+/// NULL becomes the implicit primary key. A table with neither has an empty
+/// list.
 fn primary_or_implicit_key_columns(
     indexes: &[IndexInfo],
     names: &[String],
@@ -767,10 +773,6 @@ pub fn partition_restore_flags() -> tidb_parser_format::RestoreFlags {
         | tidb_parser_format::RestoreFlags::BRACKET_AROUND_BINARY_OPERATION
         | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
         | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
-        // go's partition-bound restore prints string/DATE bounds WITHOUT the
-        // charset introducer (`SHOW CREATE TABLE pf`: '2021-06-01', not
-        // _UTF8MB4'2021-06-01').
-        | tidb_parser_format::RestoreFlags::STRING_WITHOUT_CHARSET
 }
 
 /// Go `checkPartitionFuncValid` plus the expression build: the restored text
@@ -1268,7 +1270,7 @@ fn check_partition_expr_args(
             let borrowed: Vec<&Expr> = args.iter().collect();
             check_partition_call_args(&name.to_ascii_lowercase(), None, &borrowed, names, types)
         }
-        Expr::Extract { unit, value } => check_partition_call_args(
+        Expr::Extract { unit, value, .. } => check_partition_call_args(
             "extract",
             Some(unit.as_str()),
             &[value.as_ref()],

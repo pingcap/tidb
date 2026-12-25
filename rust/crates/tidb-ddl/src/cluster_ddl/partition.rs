@@ -557,6 +557,13 @@ fn clean_global_index_entries_from_dropped_partitions(
         }
         None | Some(ReorgResult::Interrupted) => {
             let handle = get_ddl_reorg_handle(snapshot, active)?;
+            // Go `runReorgJob`: a job submitted without reorg settings runs
+            // under the default ones.
+            active.job.reorg_meta.get_or_insert_with(|| {
+                let mut meta = tidb_model::DDLReorgMeta::new(0, tidb_model::TimeZoneLocation::new("UTC", 0), "");
+                meta.use_new_collate = None;
+                GoShared::new(meta)
+            });
             let reorg = request(active, ReorgStageRequest::Run(handle));
             Ok(Some(reorg_step(&active.job, reorg)))
         }
@@ -845,22 +852,7 @@ pub(super) fn on_add_table_partition(
                 partition.adding_definitions = Vec::new().into();
                 adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
             };
-            // Go `preSplitAndScatter(..., addingDefinitions, scatterScope)`.
-            if let Some(store) = txn.region_store() {
-                let scatter_scope = active
-                    .job
-                    .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
-                    .map(|scope| scope.to_utf8_lossy_go())
-                    .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter_parts(
-                    store.as_ref(),
-                    &info,
-                    &adding_ids,
-                    &scatter_scope,
-                    &tidb_timeutil::system_location().into(),
-                    crate::pre_split::SPLIT_REGION_TIMEOUT,
-                );
-            }
+            pre_split_and_scatter(txn, active, &info, &adding_ids);
             {
                 let mut partition = partition.write();
                 partition.ddl_state = SchemaState::NONE;
@@ -886,6 +878,32 @@ pub(super) fn on_add_table_partition(
         }
         state => Err(invalid_partition_state(state)),
     }
+}
+
+/// Go `preSplitAndScatter(w.sess.Context, jobCtx.store, tblInfo, parts,
+/// scatterScope)`, the scope read from the job.
+fn pre_split_and_scatter(
+    txn: &JobTxn<'_>,
+    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &TableInfo,
+    partition_ids: &[i64],
+) {
+    let Some(store) = txn.region_store() else {
+        return;
+    };
+    let scatter_scope = active
+        .job
+        .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+        .map(|scope| scope.to_utf8_lossy_go())
+        .unwrap_or_default();
+    crate::pre_split::pre_split_and_scatter_parts(
+        store.as_ref(),
+        info,
+        partition_ids,
+        &scatter_scope,
+        &tidb_timeutil::system_location().into(),
+        crate::pre_split::SPLIT_REGION_TIMEOUT,
+    );
 }
 
 /// Go `rollbackLikeDropPartition`, for an ADD PARTITION and a partition
@@ -1350,6 +1368,7 @@ pub(super) fn on_truncate_table_partition(
                     &info,
                     label_rules::PartitionLabelJob::Truncate,
                 )?;
+                pre_split_and_scatter(txn, active, &info, &get_partition_ids_from_definitions(&new_definitions));
             }
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail1").is_some_and(|val| val.bool()) {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;

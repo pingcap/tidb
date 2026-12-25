@@ -54,6 +54,10 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::set_ddl_job_in_queue(self, in_queue);
     }
 
+    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
+        Some(std::sync::Arc::clone(self.statement_memory().sql_killer()))
+    }
+
     fn enable_row_level_checksum(&self) -> bool {
         self.ddl_enable_row_level_checksum()
     }

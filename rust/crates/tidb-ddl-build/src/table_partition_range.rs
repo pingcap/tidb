@@ -85,7 +85,9 @@ pub fn build_range_bounds(
                         // Go `getRangeValue` over the bound's text.
                         MysqlError::from_terror(
                             &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION.gen_with_stack_by_args(&[expr
-                                .restore_with_flags(super::table_partition::partition_restore_flags())
+                                .restore_with_flags(super::table_partition::partition_restore_flags()
+                                    // Go prints a bound without its charset introducer.
+                                    | tidb_parser_format::RestoreFlags::STRING_WITHOUT_CHARSET)
                                 .into()]),
                         )
                     })
