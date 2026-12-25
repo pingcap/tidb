@@ -23,6 +23,27 @@ import (
 )
 
 func TestActionSpecsComplete(t *testing.T) {
+	mscSupported := map[model.ActionType]bool{
+		model.ActionAddColumn:                       true,
+		model.ActionAddForeignKey:                   true,
+		model.ActionAddIndex:                        true,
+		model.ActionAddPrimaryKey:                   true,
+		model.ActionModifyColumn:                    true,
+		model.ActionDropColumn:                      true,
+		model.ActionDropForeignKey:                  true,
+		model.ActionDropIndex:                       true,
+		model.ActionDropPrimaryKey:                  true,
+		model.ActionRenameIndex:                     true,
+		model.ActionAlterIndexVisibility:            true,
+		model.ActionSetDefaultValue:                 true,
+		model.ActionRebaseAutoID:                    true,
+		model.ActionModifyTableComment:              true,
+		model.ActionModifyTableCharsetAndCollate:    true,
+		model.ActionModifyEngineAttribute:           true,
+		model.ActionAlterMaterializedViewRefresh:    true,
+		model.ActionAlterMaterializedViewLogPurge:   true,
+		model.ActionAlterMaterializedViewAttributes: true,
+	}
 	specs := getActionSpecs()
 	activeCount := 0
 	for i := range specs {
@@ -38,8 +59,30 @@ func TestActionSpecsComplete(t *testing.T) {
 			require.Nilf(t, spec.cancelStep, "non-active ActionType %s (%d) must not declare cancelStep", tp, tp)
 			require.Nilf(t, spec.needGC, "non-active ActionType %s (%d) must not declare needGC", tp, tp)
 		}
+		if mscSupported[tp] {
+			require.NotNil(t, spec.mscStep, tp.String())
+		} else {
+			require.Nil(t, spec.mscStep, tp.String())
+		}
 	}
 	require.Positive(t, activeCount)
+
+	t.Run("reject a standalone action", func(t *testing.T) {
+		job := &model.Job{Type: model.ActionDropTable, State: model.JobStateRunning, MultiSchemaInfo: &model.MultiSchemaInfo{Revertible: true}}
+		_, err := stageMultiSchemaSubJob(nil, nil, job)
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err))
+		require.True(t, job.IsCancelled())
+	})
+	t.Run("resume before publication", func(t *testing.T) {
+		for _, tp := range []model.ActionType{model.ActionAddForeignKey, model.ActionAddColumn} {
+			job := &model.Job{Type: tp, State: model.JobStateRunning, SchemaState: model.StateWriteReorganization, MultiSchemaInfo: &model.MultiSchemaInfo{Revertible: true}}
+			ver, err := stageMultiSchemaSubJob(nil, nil, job)
+			require.NoError(t, err)
+			require.Zero(t, ver)
+			require.False(t, job.MultiSchemaInfo.Revertible)
+			require.Equal(t, model.StateWriteReorganization, job.SchemaState)
+		}
+	})
 }
 
 func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {

@@ -336,7 +336,6 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 		originalWait := ddl.GetWaitTimeWhenErrorOccurred()
 		ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
 		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
-		t.Cleanup(func() { _ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr") })
 
 		var injected, rolledBack, capturedDirty, capturedPersisted atomic.Bool
 		var mu sync.Mutex
@@ -344,7 +343,7 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 		var dirtySubRevertible bool
 		var beforeSubJobs []*model.SubJob
 		var persistedBytes, jobWBytes []byte
-		var fpErr, queryErr error
+		var queryErr error
 
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
 			job := jobW.Job
@@ -363,18 +362,22 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 				return
 			}
 			subs := job.MultiSchemaInfo.SubJobs
-			if !subs[0].Revertible && subs[1].Revertible && !injected.Swap(true) {
-				err := failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "1*return(1)")
+			if !subs[0].Revertible && subs[1].Revertible {
 				mu.Lock()
 				beforeSchemaState = job.SchemaState
 				beforeSubJobs = []*model.SubJob{subs[0].Clone(), subs[1].Clone()}
-				fpErr = err
 				mu.Unlock()
+			}
+		})
+		// The precheck changes only proxy state. Fail after the mark to exercise
+		// savepoint restoration without requiring a table metadata write.
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterMultiSchemaPrecheck", func(job *model.Job, err *error) {
+			if job.Query == sql && job.Type == model.ActionDropColumn && !injected.Swap(true) {
+				*err = errors.New("injected DROP COLUMN precheck failure")
 			}
 		})
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
 			if job.Query == sql && injected.Load() && !capturedDirty.Swap(true) {
-				_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr")
 				mu.Lock()
 				dirtySubRevertible = job.MultiSchemaInfo.SubJobs[1].Revertible
 				dirtySubSchemaState = job.MultiSchemaInfo.SubJobs[1].SchemaState
@@ -398,7 +401,6 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 
 		mu.Lock()
 		defer mu.Unlock()
-		require.NoError(t, fpErr)
 		require.False(t, dirtySubRevertible, "step must dirty SubJob.Revertible before sess.Reset()")
 		require.Equal(t, model.StatePublic, dirtySubSchemaState, "step must dirty SubJob.SchemaState before sess.Reset()")
 		require.NoError(t, queryErr)
@@ -2275,4 +2277,62 @@ func TestMultiSchemaChangeMergeBeforeRename(t *testing.T) {
 	tk.MustExec("alter table tt add index ta(a), add column c int, add unique index tb(b), add column d int")
 	tk.MustQuery("select job_type from information_schema.ddl_jobs limit 4").Check(testkit.Rows(
 		"alter table multi-schema change", "add column /* subjob */", "add column /* subjob */", "add index /* subjob */"))
+}
+
+func TestMultiSchemaAllActionsRollbackMatrix(t *testing.T) {
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) { conf.EnableStorageClass = true })
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table parent(id int primary key)")
+	tk.MustExec("insert into parent values (1),(2)")
+	for _, clause := range []string{
+		"add column c int", "drop column b", "alter column b set default 7",
+		"modify column b varchar(20)", "modify column b int comment 'changed'",
+		"add index ib(b)", "drop index ib", "rename index ib to ib2", "alter index ib invisible",
+		"add primary key(id) nonclustered", "drop primary key",
+		"add constraint fk foreign key(pid) references parent(id)", "drop foreign key fk",
+		"auto_increment = 100000", "comment = 'changed'", "default character set utf8mb4",
+		`engine_attribute = '{"storage_class":[{"tier":"IA"}]}'`,
+	} {
+		t.Run(clause, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			idDef := "id int not null"
+			if clause == "auto_increment = 100000" {
+				idDef = "id int not null auto_increment unique"
+			}
+			tk.MustExec("create table t(" + idDef + ", pid int, b int, v int, key ip(pid)) default charset utf8")
+			tk.MustExec("insert into t values(1,1,10,42),(2,2,20,42)")
+			switch clause {
+			case "drop index ib", "rename index ib to ib2", "alter index ib invisible":
+				tk.MustExec("alter table t add index ib(b)")
+			case "drop primary key":
+				tk.MustExec("alter table t add primary key(id) nonclustered")
+			case "drop foreign key fk":
+				tk.MustExec("alter table t add constraint fk foreign key(pid) references parent(id)")
+			}
+			rows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t'").Rows()
+			id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+			require.NoError(t, err)
+			before := testGetTable(t, dom, id).Meta().Clone()
+			tk.MustGetErrCode("alter table t "+clause+", add unique index dup(v)", errno.ErrDupEntry)
+			after := testGetTable(t, dom, id).Meta()
+			require.Equal(t, before.Columns, after.Columns)
+			require.Equal(t, before.Indices, after.Indices)
+			if len(before.ForeignKeys) == 0 {
+				require.Empty(t, after.ForeignKeys)
+			} else {
+				require.Equal(t, before.ForeignKeys, after.ForeignKeys)
+			}
+			require.Equal(t, before.Comment, after.Comment)
+			require.Equal(t, before.Charset, after.Charset)
+			require.Equal(t, before.Collate, after.Collate)
+			require.Equal(t, before.AutoIncID, after.AutoIncID)
+			require.Equal(t, before.EngineAttribute, after.EngineAttribute)
+			tk.MustExec("admin check table t")
+		})
+	}
 }

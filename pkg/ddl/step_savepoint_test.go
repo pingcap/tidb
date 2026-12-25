@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/owner"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -754,6 +755,46 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 			finish: stepFinishUpdateJob,
 		})
 		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("drop precheck preserves warnings and discards validation failures", func(t *testing.T) {
+		ctx := context.Background()
+		w, _ := newSavepointTestWorker(ctx, t, store, nil, nil)
+		require.NoError(t, w.sess.Begin(ctx))
+		txn, err := w.sess.Txn()
+		require.NoError(t, err)
+		m := meta.NewMutator(txn)
+		require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 1, Name: ast.NewCIStr("test")}))
+		require.NoError(t, m.CreateTableOrView(1, &model.TableInfo{ID: 2, Name: ast.NewCIStr("t"), State: model.StatePublic}))
+		for _, ifExists := range []bool{true, false} {
+			sub := &model.SubJob{Type: model.ActionDropColumn, Revertible: true, JobArgs: &model.TableColumnArgs{Col: &model.ColumnInfo{Name: ast.NewCIStr("missing")}, IgnoreExistenceErr: ifExists}}
+			job := &model.Job{ID: 3, SchemaID: 1, TableID: 2, Version: model.GetJobVerInUse(), Type: model.ActionMultiSchemaChange, State: model.JobStateRunning,
+				MultiSchemaInfo: &model.MultiSchemaInfo{Revertible: true, SubJobs: []*model.SubJob{sub}}}
+			sub.FillArgs(job.Version)
+			encoded, err := job.Encode(true)
+			require.NoError(t, err)
+			restored := new(model.Job)
+			require.NoError(t, restored.Decode(encoded))
+			jobCtx := &jobContext{ctx: ctx, logger: zap.NewNop(), metaMut: m}
+			ver, err := onMultiSchemaChange(w, jobCtx, restored)
+			require.Zero(t, ver)
+			require.NotNil(t, jobCtx.stepOutcome)
+			got := restored.MultiSchemaInfo.SubJobs[0]
+			require.Equal(t, sub.RawArgs, got.RawArgs)
+			if ifExists {
+				require.NoError(t, err)
+				require.True(t, restored.IsRunning())
+				require.Nil(t, restored.Error)
+				require.Equal(t, model.JobStateDone, got.State)
+				require.True(t, dbterror.ErrCantDropFieldOrKey.Equal(got.Warning))
+				require.False(t, jobCtx.stepOutcome.discardWrites)
+			} else {
+				require.True(t, dbterror.ErrCantDropFieldOrKey.Equal(err))
+				require.True(t, restored.IsRollingback())
+				require.True(t, dbterror.ErrCantDropFieldOrKey.Equal(restored.Error))
+				require.True(t, jobCtx.stepOutcome.discardWrites)
+			}
+		}
 	})
 
 	t.Run("revertible cancelled sub-job with error discards writes", func(t *testing.T) {

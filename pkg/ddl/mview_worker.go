@@ -1376,10 +1376,6 @@ func onAlterMaterializedViewRefresh(jobCtx *jobContext, job *model.Job, se *sess
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrWrongObject.GenWithStackByArgs(job.SchemaName, job.TableName, "MATERIALIZED VIEW")
 	}
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
 	oldTblInfo := tblInfo.Clone()
 	tblInfo.MaterializedView.RefreshMethod = args.RefreshMethod
 	tblInfo.MaterializedView.RefreshStartWith = args.RefreshStartWith
@@ -1412,10 +1408,6 @@ func onAlterMaterializedViewAttributes(jobCtx *jobContext, job *model.Job, se *s
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrWrongObject.GenWithStackByArgs(job.SchemaName, job.TableName, "MATERIALIZED VIEW")
 	}
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
 	oldTblInfo := tblInfo.Clone()
 	tblInfo.MaterializedView.AlertWarningSec = args.AlertWarningSec
 	tblInfo.MaterializedView.AlertOverdueSec = args.AlertOverdueSec
@@ -1444,10 +1436,6 @@ func onAlterMaterializedViewLogPurge(jobCtx *jobContext, job *model.Job, se *ses
 	if tblInfo.MaterializedViewLog == nil {
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrWrongObject.GenWithStackByArgs(job.SchemaName, job.TableName, "MATERIALIZED VIEW LOG")
-	}
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
 	}
 	oldTblInfo := tblInfo.Clone()
 	tblInfo.MaterializedViewLog.PurgeMethod = args.PurgeMethod
