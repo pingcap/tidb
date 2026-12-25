@@ -10,6 +10,7 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/util/context",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "@com_github_pingcap_errors//:errors",
     ],
@@ -22,6 +23,7 @@ go_test(
     embed = [":context"],
     flaky = True,
     deps = [
+        "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "@com_github_pingcap_errors//:errors",
         "@com_github_stretchr_testify//require",

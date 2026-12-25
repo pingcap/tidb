@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/stretchr/testify/require"
 )
@@ -58,6 +59,18 @@ func TestSQLWarn(t *testing.T) {
 	for i, warn := range warns {
 		require.Equal(t, warn.Level, newWarns[i].Level, i)
 		require.EqualError(t, newWarns[i].Err, warn.Err.Error(), i)
+	}
+}
+
+func TestSQLWarnSignalError(t *testing.T) {
+	cond := &mysql.SignalError{SQLError: mysql.SQLError{Code: 1000, State: "01234", Message: "my warning"}}
+	for _, err := range []error{cond, errors.Trace(cond)} {
+		d, jsonErr := json.Marshal([]SQLWarn{{Level: WarnLevelWarning, Err: err}})
+		require.NoError(t, jsonErr)
+
+		var warns []SQLWarn
+		require.NoError(t, json.Unmarshal(d, &warns))
+		require.Equal(t, []SQLWarn{{Level: WarnLevelWarning, Err: cond}}, warns)
 	}
 }
 

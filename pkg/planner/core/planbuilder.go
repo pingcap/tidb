@@ -796,7 +796,7 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 		*ast.GrantRoleStmt, *ast.RevokeRoleStmt, *ast.SetRoleStmt, *ast.SetDefaultRoleStmt, *ast.ShutdownStmt,
 		*ast.RenameUserStmt, *ast.NonTransactionalDMLStmt, *ast.SetSessionStatesStmt, *ast.SetResourceGroupStmt, *ast.CancelDistributionJobStmt,
 		*ast.ImportIntoActionStmt, *ast.CalibrateResourceStmt, *ast.AddQueryWatchStmt, *ast.DropQueryWatchStmt, *ast.DropProcedureStmt,
-		*ast.RepairAffinityTableGroupStmt:
+		*ast.RepairAffinityTableGroupStmt, *ast.SignalStmt:
 		return b.buildSimple(ctx, node.Node.(ast.StmtNode))
 	case ast.DDLNode:
 		if b.ctx.IsCrossKS() {

@@ -727,6 +727,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	share                      "SHARE"
 	shared                     "SHARED"
 	shutdown                   "SHUTDOWN"
+	signal                     "SIGNAL"
 	signed                     "SIGNED"
 	simple                     "SIMPLE"
 	skip                       "SKIP"
@@ -1089,6 +1090,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	StringLiteral                   "text literal"
 	ExpressionOpt                   "Optional expression"
 	SignedLiteral                   "Literal or NumLiteral with sign"
+	SignalValue                     "SIGNAL condition information item value"
 	DefaultValueExpr                "DefaultValueExpr(Now or Signed Literal)"
 	NowSymOptionFraction            "NowSym with optional fraction part"
 	NowSymOptionFractionParentheses "NowSym with optional fraction part within potential parentheses"
@@ -1220,6 +1222,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	SetOprStmtWoutLimitOrderBy    "Union/Except/Intersect select statement without limit and order by"
 	UseStmt                       "USE statement"
 	ShutdownStmt                  "SHUTDOWN statement"
+	SignalStmt                    "SIGNAL statement"
 	RestartStmt                   "RESTART statement"
 	RecommendIndexStmt            "RECOMMEND INDEX statement"
 	CreateViewSelectOpt           "Select/Union/Except/Intersect statement in CREATE VIEW ... AS SELECT"
@@ -1523,6 +1526,9 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	SetOpr                                 "Set operator contain UNION, EXCEPT and INTERSECT"
 	SetOprClause                           "Union/Except/Intersect select clause"
 	SetOprClauseList                       "Union/Except/Intersect select clause list"
+	SignalItem                             "SIGNAL condition information item"
+	SignalItems                            "SIGNAL condition information item list"
+	SignalItemsOpt                         "Optional SIGNAL condition information item list"
 	ShowTargetFilterable                   "Show target that can be filtered by WHERE or LIKE"
 	ShowTableAliasOpt                      "Show table alias option"
 	ShowLikeOrWhereOpt                     "Show like or where clause option"
@@ -6384,6 +6390,70 @@ RefreshCompleteMode:
 	}
 
 /******************************************************************
+ * Signal statement
+ * See https://dev.mysql.com/doc/refman/8.0/en/signal.html
+ ******************************************************************/
+SignalStmt:
+	"SIGNAL" "SQLSTATE" optValue stringLit SignalItemsOpt
+	{
+		if !isValidSignalSQLState($4) {
+			yylex.AppendError(ErrBadSQLState.GenWithStackByArgs($4))
+			return 1
+		}
+		$$ = &ast.SignalStmt{SQLState: $4, Items: $5.([]*ast.SignalItem)}
+	}
+|	"SIGNAL" Identifier SignalItemsOpt
+	{
+		$$ = &ast.SignalStmt{ConditionName: $2, Items: $3.([]*ast.SignalItem)}
+	}
+
+SignalItemsOpt:
+	/* empty */
+	{
+		$$ = []*ast.SignalItem(nil)
+	}
+|	"SET" SignalItems
+	{
+		$$ = $2
+	}
+
+SignalItems:
+	SignalItem
+	{
+		$$ = []*ast.SignalItem{$1.(*ast.SignalItem)}
+	}
+|	SignalItems ',' SignalItem
+	{
+		items := $1.([]*ast.SignalItem)
+		item := $3.(*ast.SignalItem)
+		for _, prev := range items {
+			if prev.Name == item.Name {
+				yylex.AppendError(ErrDupSignalSet.GenWithStackByArgs(item.Name))
+				return 1
+			}
+		}
+		$$ = append(items, item)
+	}
+
+SignalItem:
+	Identifier "=" SignalValue
+	{
+		name := strings.ToUpper($1)
+		if !ast.IsSignalConditionItem(name) {
+			yylex.AppendError(yylex.Errorf("unknown SIGNAL condition information item %s", $1))
+			return 1
+		}
+		$$ = &ast.SignalItem{Name: name, Value: $3}
+	}
+
+SignalValue:
+	Literal
+	{
+		$$ = ast.NewValueExpr($1, parser.charset, parser.collation)
+	}
+|	Variable
+
+/******************************************************************
  * Do statement
  * See https://dev.mysql.com/doc/refman/5.7/en/do.html
  ******************************************************************/
@@ -8309,6 +8379,7 @@ UnReservedKeyword:
 |	"SIGNED"
 |	"SHARD_ROW_ID_BITS"
 |	"SHUTDOWN"
+|	"SIGNAL"
 |	"SNAPSHOT"
 |	"START"
 |	"STATUS"
@@ -8863,6 +8934,7 @@ ProcedureCall:
 ProcedureIdentifier:
 	identifier
 |	builtinFTSMatchWord
+|	"SIGNAL"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"
@@ -9705,6 +9777,7 @@ FunctionNameConflict:
 |	"RIGHT"
 |	"ROW_COUNT"
 |	"SECOND"
+|	"SIGNAL"
 |	"TIME"
 |	"TIMESTAMP"
 |	"TRUNCATE"
@@ -12856,6 +12929,7 @@ AuthString:
 RoleNameString:
 	stringLit
 |	identifier
+|	"SIGNAL"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"
@@ -14281,6 +14355,7 @@ Statement:
 |	UnlockTablesStmt
 |	LockTablesStmt
 |	ShutdownStmt
+|	SignalStmt
 |	RestartStmt
 |	RecommendIndexStmt
 |	HelpStmt
@@ -16729,6 +16804,7 @@ ExtendedPriv:
 
 ExtendedPrivName:
 	identifier
+|	"SIGNAL"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"

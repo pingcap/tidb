@@ -239,6 +239,7 @@ var defaultExpectedReceivers = []string{
 	"SetStmt",
 	"ShowStmt",
 	"ShutdownStmt",
+	"SignalStmt",
 	"SimpleCaseStmt",
 	"SimpleWhenThenStmt",
 	"SplitIndexOption",

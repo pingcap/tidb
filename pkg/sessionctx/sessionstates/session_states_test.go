@@ -968,6 +968,16 @@ func TestStatementCtx(t *testing.T) {
 				tk.MustQuery("select @@warning_count, @@error_count").Check(testkit.Rows("2 0"))
 			},
 		},
+		{
+			// check the condition of SIGNAL
+			setFunc: func(tk *testkit.TestKit) any {
+				tk.MustExec("signal sqlstate '01234' set message_text = 'my warning', mysql_errno = 1000")
+				return nil
+			},
+			checkFunc: func(tk *testkit.TestKit, param any) {
+				tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1000 my warning"))
+			},
+		},
 	}
 
 	for _, tt := range tests {

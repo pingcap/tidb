@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 )
 
@@ -41,7 +42,9 @@ type SQLWarn struct {
 type jsonSQLWarn struct {
 	Level  string        `json:"level"`
 	SQLErr *terror.Error `json:"err,omitempty"`
-	Msg    string        `json:"msg,omitempty"`
+	// SignalErr is a condition raised by the SIGNAL statement.
+	SignalErr *mysql.SignalError `json:"signal_err,omitempty"`
+	Msg       string             `json:"msg,omitempty"`
 }
 
 // MarshalJSON implements the Marshaler.MarshalJSON interface.
@@ -54,6 +57,10 @@ func (warn *SQLWarn) MarshalJSON() ([]byte, error) {
 	case *terror.Error:
 		// Omit outter errors because only the most inner error matters.
 		w.SQLErr = x
+	case *mysql.SignalError:
+		w.SignalErr = x
+		// Versions that do not know SignalErr read Msg.
+		w.Msg = x.Error()
 	default:
 		w.Msg = e.Error()
 	}
@@ -67,9 +74,12 @@ func (warn *SQLWarn) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	warn.Level = w.Level
-	if w.SQLErr != nil {
+	switch {
+	case w.SQLErr != nil:
 		warn.Err = w.SQLErr
-	} else {
+	case w.SignalErr != nil:
+		warn.Err = w.SignalErr
+	default:
 		warn.Err = errors.New(w.Msg)
 	}
 	return nil
