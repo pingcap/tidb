@@ -4141,11 +4141,63 @@ func (e *memtableRetriever) setDataFromClusterIndexUsage(ctx context.Context, sc
 	return nil
 }
 
+<<<<<<< HEAD
 func (e *memtableRetriever) setDataFromColumnPrivileges(sctx sessionctx.Context) error {
 	user := sctx.GetSessionVars().User
 	pm := privilege.GetPrivilegeManager(sctx)
 	if pm == nil {
 		return nil
+=======
+func (e *memtableRetriever) setDataFromPlanCache(_ context.Context, sctx sessionctx.Context, cluster bool) (err error) {
+	values := domain.GetDomain(sctx).GetInstancePlanCache().All()
+	rows := make([][]types.Datum, 0, len(values))
+	loginUser := sctx.GetSessionVars().User
+	hasProcessPriv := hasPriv(sctx, mysql.ProcessPriv)
+	userName, userHost := "", ""
+	if loginUser != nil {
+		userName = loginUser.AuthUsername
+		if userName == "" {
+			userName = loginUser.Username
+		}
+		userHost = loginUser.AuthHostname
+		if userHost == "" {
+			userHost = loginUser.Hostname
+		}
+	}
+	for _, v := range values {
+		pcv := v.(*plannercore.PlanCacheValue)
+		// A plan cache entry may contain the SQL text and parameter values of
+		// another user. Users without PROCESS should only see their own entries.
+		if !hasProcessPriv && loginUser != nil {
+			if pcv.ParseUser != userName || pcv.ParseHost != userHost {
+				continue
+			}
+		}
+
+		row := make([]types.Datum, 0, 16)
+		row = append(row, types.NewStringDatum(pcv.SQLDigest))
+		row = append(row, types.NewStringDatum(pcv.SQLText))
+		row = append(row, types.NewStringDatum(pcv.StmtType))
+		row = append(row, types.NewStringDatum(pcv.ParseUser))
+		row = append(row, types.NewStringDatum(pcv.PlanDigest))
+		row = append(row, types.NewStringDatum(pcv.BinaryPlan))
+		row = append(row, types.NewStringDatum(pcv.Binding))
+		row = append(row, types.NewStringDatum(pcv.OptimizerEnvHash))
+		row = append(row, types.NewStringDatum(pcv.ParseValues))
+		row = append(row, types.NewIntDatum(pcv.Memory))
+		exec, procKeys, totKeys, sumLat, lastTime := pcv.RuntimeInfo()
+		row = append(row, types.NewIntDatum(exec))
+		row = append(row, types.NewIntDatum(procKeys))
+		row = append(row, types.NewIntDatum(totKeys))
+		row = append(row, types.NewIntDatum(sumLat))
+		row = append(row, types.NewTimeDatum(
+			types.NewTime(types.FromGoTime(pcv.LoadTime), mysql.TypeTimestamp, types.DefaultFsp)))
+		row = append(row, types.NewTimeDatum(
+			types.NewTime(types.FromGoTime(lastTime), mysql.TypeTimestamp, types.DefaultFsp)))
+
+		rows = append(rows, row)
+		e.recordMemoryConsume(row)
+>>>>>>> 32960ca2063 (test: stabilize flaky TestPlanCacheViewPrivilege (#75254))
 	}
 	rows, err := pm.FetchColumnPrivileges(sctx, user)
 	if err != nil {

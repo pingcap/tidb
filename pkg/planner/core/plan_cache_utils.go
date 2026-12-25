@@ -445,6 +445,7 @@ func bool2Byte(flag bool) byte {
 
 // PlanCacheValue stores the cached Statement and StmtNode.
 type PlanCacheValue struct {
+<<<<<<< HEAD
 	Plan                base.Plan                    // not-read-only, session might update it before reusing
 	OutputColumns       types.NameSlice              // read-only
 	memoryUsage         int64                        // read-only
@@ -453,6 +454,26 @@ type PlanCacheValue struct {
 	stmtHints           *hint.StmtHints              // read-only, hints which set session variables
 	maskingPolicyChecks []stmtctx.MaskingPolicyCheck // immutable source-column authorization checks
 }
+=======
+	maskingPolicyChecks []stmtctx.MaskingPolicyCheck
+	// Meta Info, all are READ-ONLY once initialized.
+	SQLDigest        string
+	SQLText          string
+	StmtType         string             // select, update, insert, delete, etc.
+	ParseUser        string             // the user who parses/compiles this plan.
+	ParseHost        string             // the host of the user who parses/compiles this plan.
+	Binding          string             // the binding of this plan.
+	OptimizerEnvHash string             // other environment information that might affect the plan like "time_zone", "sql_mode".
+	ParseValues      string             // the actual values used when parsing/compiling this plan.
+	PlanDigest       string             // digest of the plan, used to identify the plan in the cache.
+	BinaryPlan       string             // binary of this Plan, use tidb_decode_binary_plan to decode this.
+	Memory           int64              // the memory usage of this plan, in bytes.
+	LoadTime         time.Time          // the time when this plan is loaded into the cache.
+	Plan             base.Plan          // READ-ONLY for Instance Cache, READ-WRITE for Session Cache.
+	OutputColumns    types.NameSlice    // output column names of this plan
+	ParamTypes       []*types.FieldType // all parameters' types, different parameters may share same plan
+	StmtHints        *hint.StmtHints    // related hints of this plan, like 'max_execution_time'.
+>>>>>>> 32960ca2063 (test: stabilize flaky TestPlanCacheViewPrivilege (#75254))
 
 // CloneForInstancePlanCache clones a PlanCacheValue for instance plan cache.
 // Since PlanCacheValue.Plan is not read-only, to solve the concurrency problem when sharing the same PlanCacheValue
@@ -510,7 +531,17 @@ func (v *PlanCacheValue) MemoryUsage() (sum int64) {
 	for _, name := range v.OutputColumns {
 		sum += name.MemoryUsage()
 	}
+<<<<<<< HEAD
 	v.memoryUsage = sum
+=======
+	sum += int64(len(v.SQLDigest)) + int64(len(v.SQLText)) + int64(len(v.StmtType)) + int64(len(v.BinaryPlan)) +
+		int64(len(v.ParseUser)) + int64(len(v.ParseHost)) + int64(len(v.Binding)) + int64(len(v.OptimizerEnvHash)) + int64(len(v.ParseValues))
+
+	// Runtime Info Size
+	sum += size.SizeOfFloat64 * 7
+
+	v.Memory = sum
+>>>>>>> 32960ca2063 (test: stabilize flaky TestPlanCacheViewPrivilege (#75254))
 	return
 }
 
@@ -521,12 +552,61 @@ func NewPlanCacheValue(plan base.Plan, names []*types.FieldName,
 	for i, tp := range paramTypes {
 		userParamTypes[i] = tp.Clone()
 	}
+<<<<<<< HEAD
 	return &PlanCacheValue{
 		Plan:          plan,
 		OutputColumns: names,
 		paramTypes:    userParamTypes,
 		stmtHints:     stmtHints.Clone(),
 	}
+=======
+	var userName, hostName string
+	if sctx.GetSessionVars().User != nil { // might be nil if in test
+		userName = sctx.GetSessionVars().User.AuthUsername
+		hostName = sctx.GetSessionVars().User.AuthHostname
+	}
+
+	flat := FlattenPhysicalPlan(plan, false)
+	binaryPlan := BinaryPlanStrFromFlatPlan(sctx.GetPlanCtx(), flat, false)
+
+	// calculate opt env hash using cacheKey and paramTypes
+	// (cacheKey, paramTypes) contains all factors that can affect the plan
+	// use the same hash algo with SQLDigest: sha256 + hex
+	hasher := planCacheHasherPool.Get().(hash.Hash)
+	hasher.Write(hack.Slice(cacheKey))
+	for _, tp := range paramTypes {
+		hasher.Write(hack.Slice(tp.String()))
+	}
+	optEnvHash := hex.EncodeToString(hasher.Sum(nil))
+	hasher.Reset()
+	planCacheHasherPool.Put(hasher)
+
+	pcv := &PlanCacheValue{
+		SQLDigest:        stmt.SQLDigest.String(),
+		SQLText:          stmt.StmtText,
+		StmtType:         stmt.PreparedAst.StmtType,
+		ParseUser:        userName,
+		ParseHost:        hostName,
+		Binding:          binding,
+		OptimizerEnvHash: optEnvHash,
+		ParseValues:      types.DatumsToStrNoErr(sctx.GetSessionVars().PlanCacheParams.AllParamValues()),
+		PlanDigest:       stmt.PlanDigest.String(),
+		BinaryPlan:       binaryPlan,
+
+		LoadTime:                 time.Now(),
+		Plan:                     plan,
+		OutputColumns:            names,
+		ParamTypes:               userParamTypes,
+		StmtHints:                stmtHints.Clone(),
+		exactDecimalParamOffsets: slices.Clone(stmt.exactDecimalParamOffsets),
+		maskingPolicyChecks:      slices.Clone(sctx.GetSessionVars().StmtCtx.MaskingPolicyChecks),
+	}
+	if lockTableIDs := sctx.GetSessionVars().StmtCtx.LockTableIDs; len(lockTableIDs) > 0 {
+		pcv.lockTableIDs = maps.Clone(lockTableIDs)
+	}
+	pcv.MemoryUsage() // initialize the memory usage field
+	return pcv
+>>>>>>> 32960ca2063 (test: stabilize flaky TestPlanCacheViewPrivilege (#75254))
 }
 
 // planCacheStmtProcessor records all query features which may affect plan selection.
