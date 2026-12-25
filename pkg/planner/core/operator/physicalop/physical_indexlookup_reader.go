@@ -92,6 +92,10 @@ type IndexLookUpHelper struct {
 	SortCols    []*expression.Column
 	SortDesc    []bool
 	SortColIdxs []int
+	// Fallback says whether the executor may stop the ordered scan and look the helper's
+	// handles up instead. That is only correct when every condition the ordered index applies
+	// is also applied to those rows, by the helper index range or by the table side.
+	Fallback bool
 	// ExpectedCnt is the number of rows the parent needs, IndexRows the estimated number of
 	// entries in the ordered index range.
 	ExpectedCnt float64
@@ -100,6 +104,21 @@ type IndexLookUpHelper struct {
 	// scan is started; 0 starts it with the walk. A walk that ends as estimated never
 	// starts one, so it adds no load to a plan whose estimates hold.
 	StartAfter float64
+}
+
+// MemoryUsage returns the memory usage of the helper, which the plan cache counts as part of
+// the reader's plan.
+func (h *IndexLookUpHelper) MemoryUsage() (sum int64) {
+	if h == nil {
+		return
+	}
+	sum = size.SizeOfInterface + size.SizeOfString + int64(len(h.IndexName)) + size.SizeOfBool + size.SizeOfFloat64*3 +
+		size.SizeOfSlice*3 + int64(cap(h.SortCols))*size.SizeOfPointer + int64(cap(h.SortDesc))*size.SizeOfBool +
+		int64(cap(h.SortColIdxs))*size.SizeOfInt
+	if h.Plan != nil {
+		sum += h.Plan.MemoryUsage()
+	}
+	return
 }
 
 // cloneForPlanCache clones the helper for a plan taken from the plan cache. The helper plan
@@ -202,6 +221,7 @@ func (p *PhysicalIndexLookUpReader) MemoryUsage() (sum int64) {
 	if p.PushedLimit != nil {
 		sum += p.PushedLimit.MemoryUsage()
 	}
+	sum += p.Helper.MemoryUsage()
 
 	// since IndexPlans and TablePlans are the flats of indexPlan and tablePlan, so we don't count it
 	for _, col := range p.CommonHandleCols {

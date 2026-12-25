@@ -3580,9 +3580,17 @@ func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalPro
 			return nil
 		}
 	}
-	for _, p := range slices.Concat(ds.PossibleAccessPaths, ds.HintPrunedPaths) {
+	for i, p := range slices.Concat(ds.PossibleAccessPaths, ds.HintPrunedPaths) {
 		if p.IsTablePath() || p.Index == nil || p.Index.ID == path.Index.ID || p.Index.MVIndex || p.Index.Global ||
 			p.StoreType != kv.TiKV || len(p.PartialIndexPaths) > 0 || len(p.AccessConds) == 0 || len(p.Ranges) == 0 {
+			continue
+		}
+		// A partial index holds only the rows of its condition, so it can only be the helper
+		// when the statement implies that condition. That was checked for the possible paths
+		// and not for those a hint left out. A path that passed the check only for the
+		// current parameters is not cacheable, and the helper plan is not seen by the
+		// cacheability check.
+		if p.Index.HasCondition() && (i >= len(ds.PossibleAccessPaths) || p.NoncacheableReason != "") {
 			continue
 		}
 		// Its handles must remove rows the ordered scan does not: some access condition has to be
@@ -3620,6 +3628,7 @@ func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalPro
 		IndexName:   helperPath.Index.Name.O,
 		ExpectedCnt: prop.ExpectedCnt,
 		IndexRows:   path.CountAfterAccess,
+		Fallback:    indexLookUpHelperFallbackOK(ds, path, helperPath),
 	}
 	// When the helper is estimated to read no more entries than the walk, it starts with the
 	// walk. Otherwise the plan expects the walk to end first, and a helper would only add
@@ -3633,6 +3642,28 @@ func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalPro
 		helper.SortDesc = append(helper.SortDesc, item.Desc)
 	}
 	return helper
+}
+
+// indexLookUpHelperFallbackOK reports whether looking the helper's handles up through the table
+// plan returns only rows the ordered scan would return. The table plan applies the ordered
+// path's table filters. The conditions that only the ordered index applies, its access
+// conditions and index filters, are not applied to a row found through the helper index,
+// unless the helper index range applies them exactly: such a condition is an access
+// condition of the helper path that it does not also keep as a filter.
+func indexLookUpHelperFallbackOK(ds *logicalop.DataSource, path, helperPath *util.AccessPath) bool {
+	ectx := ds.SCtx().GetExprCtx().GetEvalCtx()
+	for _, cond := range slices.Concat(path.AccessConds, path.IndexFilters) {
+		if expression.Contains(ectx, path.TableFilters, cond) {
+			continue
+		}
+		if expression.Contains(ectx, helperPath.AccessConds, cond) &&
+			!expression.Contains(ectx, helperPath.IndexFilters, cond) &&
+			!expression.Contains(ectx, helperPath.TableFilters, cond) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // addPushedDownSelection is to add pushdown selection

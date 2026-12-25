@@ -452,6 +452,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	hashLen += 6
 	// Skip Scan enablement.
 	hashLen++
+	// Adaptive plan enablement.
+	hashLen++
 
 	hash := make([]byte, 0, hashLen)
 	// hashInitCap is not used, just for test purposes
@@ -578,6 +580,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = append(hash, bool2Byte(vars.StmtCtx.ForShareLockEnabledByNoop))
 	hash = append(hash, bool2Byte(vars.SharedLockPromotion))
 	hash = append(hash, bool2Byte(vars.GetEnableSkipScan()))
+	// A plan built with the variable on can carry a helper scan; one built with it off never does.
+	hash = append(hash, bool2Byte(vars.EnableAdaptivePlan))
 
 	if intest.InTest {
 		if cap(hash) != hashInitCap {

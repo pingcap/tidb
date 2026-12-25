@@ -5175,9 +5175,14 @@ func buildNoRangeIndexLookUpReader(b *executorBuilder, v *physicalop.PhysicalInd
 		if b.err != nil {
 			return nil, b.err
 		}
+		sortColIdxs := h.SortColIdxs
+		if !h.Fallback {
+			// Without the sort columns the executor never switches to the fallback.
+			sortColIdxs = nil
+		}
 		e.helper = &indexLookUpHelper{
 			reader:      reader,
-			sortColIdxs: h.SortColIdxs,
+			sortColIdxs: sortColIdxs,
 			sortDesc:    h.SortDesc,
 			expectedCnt: h.ExpectedCnt,
 			indexRows:   h.IndexRows,

@@ -118,7 +118,12 @@ func TestIndexLookUpHelperBudget(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	h.observeScan(1, 0, false)
-	require.True(t, <-waiting)
+	select {
+	case ok := <-waiting:
+		require.True(t, ok)
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "the walk's progress did not wake the helper")
+	}
 
 	// A helper is given up when the index worker has read the whole ordered range, whether
 	// it is waiting or not.
@@ -134,4 +139,37 @@ func TestIndexLookUpHelperBudget(t *testing.T) {
 	go func() { waiting <- h.waitForBudget(cancelCtx, indexLookUpHelperFreeEntries) }()
 	cancel()
 	require.False(t, <-waiting)
+}
+
+func TestIndexLookUpHelperFilteredBudget(t *testing.T) {
+	ctx := context.Background()
+	finished := make(chan struct{})
+	budgetOf := func(h *indexLookUpHelper) int {
+		result := make(chan int, 1)
+		go func() {
+			n, ok := h.filteredBudget(ctx, finished)
+			if !ok {
+				n = -1
+			}
+			result <- n
+		}()
+		select {
+		case n := <-result:
+			return n
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "the index worker waits for a task that was never dispatched")
+			return 0
+		}
+	}
+	// The parent of an ordered scan can expect less than one row, for example a merge join
+	// under LIMIT 1 whose output is estimated at twice its child's rows. The first handle
+	// must still be dispatched: nothing is in flight that could wake the index worker.
+	h := &indexLookUpHelper{expectedCnt: 0.5, progress: make(chan struct{}, 1)}
+	require.Equal(t, 1, budgetOf(h))
+	h = &indexLookUpHelper{expectedCnt: 100, progress: make(chan struct{}, 1)}
+	require.Equal(t, 100, budgetOf(h))
+	// Everything needed is in flight: wait, until the scan is told to stop.
+	h.filteredDispatched.Store(100)
+	close(finished)
+	require.Equal(t, -1, budgetOf(h))
 }

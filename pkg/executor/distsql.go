@@ -1330,11 +1330,19 @@ func (e *IndexLookUpExecutor) Close() error {
 		return nil
 	}
 
+	if e.helper != nil {
+		// A Next that is switching to the fallback replaces cancelFunc and finished.
+		e.helper.lifecycle.Lock()
+		e.helper.closed = true
+	}
 	if e.cancelFunc != nil {
 		e.cancelFunc()
 		e.cancelFunc = nil
 	}
 	close(e.finished)
+	if e.helper != nil {
+		e.helper.lifecycle.Unlock()
+	}
 	// Drain the resultCh and discard the result, in case that Next() doesn't fully
 	// consume the data, background worker still writing to resultCh and block forever.
 	channel.Clear(e.resultCh)
@@ -1342,9 +1350,12 @@ func (e *IndexLookUpExecutor) Close() error {
 	e.tblWorkerWg.Wait()
 	if e.helper != nil {
 		e.helper.wg.Wait()
+		e.helper.fallbackWg.Wait()
+		e.helper.lifecycle.Lock()
 		e.helper.handles.Store(nil)
 		e.helper.fallbackRows = nil
 		e.helper.resetMemTracker(nil)
+		e.helper.lifecycle.Unlock()
 	}
 	e.finished = nil
 	e.workerStarted = false
@@ -2413,7 +2424,11 @@ func (e *IndexLookUpRunTimeStats) String() string {
 		if buf.Len() > 0 {
 			buf.WriteString(", ")
 		}
-		fmt.Fprintf(&buf, "helper:{given up:%s}", indexLookUpHelperGaveUpReasons[reason])
+		fmt.Fprintf(&buf, "helper:{given up:%s", indexLookUpHelperGaveUpReasons[reason])
+		if wait := atomic.LoadInt64(&e.helperWait); wait > 0 {
+			fmt.Fprintf(&buf, ", wait:%s", execdetails.FormatDuration(time.Duration(wait)))
+		}
+		buf.WriteString("}")
 	}
 	if e.adaptiveLimitSnapshot != nil {
 		separator := ""

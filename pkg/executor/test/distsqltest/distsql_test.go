@@ -241,6 +241,12 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 		fpNever = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperNever"
 		fpError = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperError"
 	)
+	// A failed check must not leave a failpoint on for the tests that follow.
+	t.Cleanup(func() {
+		for _, fp := range []string{fpFirst, fpNever, fpError} {
+			_ = failpoint.Disable(fp)
+		}
+	})
 	query := func(tbl string, x int, order string, limit string) string {
 		return fmt.Sprintf("select id, created, v from %s where grp = 1 and v < %d order by %s limit %s", tbl, x, order, limit)
 	}
@@ -378,18 +384,30 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 	tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action = '%s'", oomAction))
 	require.NoError(t, failpoint.Disable(fpFirst))
 
-	// A statement in a transaction that changed the table gets no helper at run time.
+	// A statement in a transaction that changed the table gets no helper at run time. The
+	// helper reads committed data, where row 4001 has v = 1 and is not in its range. The
+	// result alone does not show whether a helper ran, because the changed rows are merged
+	// in above the reader, so the runtime statistics are checked too.
 	tk.MustExec("begin")
-	tk.MustExec("update t set v = 0 where id = 4000")
-	tk.MustQuery(query("t", 1, "created, id", "100")).Check(func() [][]any {
+	tk.MustExec("update t set v = 0 where id = 4001")
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	rows := tk.MustQuery(query("t", 1, "created, id", "100"))
+	analyze = planText("explain analyze " + query("t", 1, "created, id", "100"))
+	require.NoError(t, failpoint.Disable(fpFirst))
+	require.Contains(t, analyze, "helper:idx_v", analyze)
+	require.NotContains(t, analyze, "helper:{", analyze)
+	rows.Check(func() [][]any {
 		tk2 := testkit.NewTestKit(t, store)
 		tk2.MustExec("use test")
-		rows := tk2.MustQuery("select id, created, v from t where grp = 1 and (v < 1 or id = 4000) order by created, id limit 100").Rows()
+		rows := tk2.MustQuery("select id, created, v from t where grp = 1 and (v < 1 or id = 4001) order by created, id limit 100").Rows()
+		changed := false
 		for _, r := range rows {
-			if r[0] == "4000" {
+			if r[0] == "4001" {
 				r[2] = "0"
+				changed = true
 			}
 		}
+		require.True(t, changed)
 		return rows
 	}())
 	tk.MustExec("rollback")
@@ -502,4 +520,89 @@ func TestIndexLookUpHelperConcurrency(t *testing.T) {
 	readerWg.Wait()
 	close(stop)
 	wg.Wait()
+}
+
+func TestIndexLookUpHelperWalkedConditions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	prepareIndexLookUpHelperTables(tk)
+	tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+	tk.MustExec("set tidb_enable_adaptive_plan = 1")
+	const fpFirst = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperFirst"
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	defer func() { require.NoError(t, failpoint.Disable(fpFirst)) }()
+
+	// The ordered index applies conditions that the helper index and the table side do not:
+	// a range on created, and an index filter on id. The helper's handles include rows that
+	// fail them, so looking the helper's handles up must not return those rows.
+	for _, tbl := range []string{"t", "tc"} {
+		for _, cond := range []string{"created > 4000", "created between 1000 and 3000", "created > 100 and id like '%7%'"} {
+			for _, limit := range []string{"10", "100"} {
+				sql := fmt.Sprintf("select id, created, v from %s where grp = 1 and v < 10 and %s order by created, id limit %s", tbl, cond, limit)
+				plan := tk.MustQuery("explain " + sql).String()
+				require.Contains(t, plan, "helper:idx_v", plan)
+				expected := tk.MustQuery(strings.Replace(sql, "select", "select /*+ set_var(tidb_enable_adaptive_plan=0) */", 1)).Rows()
+				tk.MustQuery(sql).Check(expected)
+			}
+		}
+	}
+}
+
+func TestIndexLookUpHelperPartialIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tp (id int primary key, a int, b int, key ia (a), key ib (b) where b > 10)")
+	tk.MustExec("set @@cte_max_recursion_depth = 10000")
+	tk.MustExec("insert into tp with recursive r(n) as (select 1 union all select n + 1 from r where n < 4000) select n, (n * 7919) % 4001, n % 40 from r")
+	tk.MustExec("analyze table tp")
+	tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+	tk.MustExec("set tidb_enable_adaptive_plan = 1")
+	const fpFirst = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperFirst"
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	defer func() { require.NoError(t, failpoint.Disable(fpFirst)) }()
+	expect := func(b int) [][]any {
+		return tk.MustQuery(fmt.Sprintf("select /*+ set_var(tidb_enable_adaptive_plan=0) */ id, a, b from tp ignore index (ib) where b = %d order by a limit 200", b)).Rows()
+	}
+
+	// A partial index holds only the rows of its condition. It may be the helper when the
+	// statement implies the condition, and never otherwise: also not when an index hint took
+	// it out of the candidates, and not through a cached plan built for other parameters.
+	for _, hint := range []string{"", "use index (ia)"} {
+		for _, b := range []int{20, 5} {
+			tk.MustQuery(fmt.Sprintf("select id, a, b from tp %s where b = %d order by a limit 200", hint, b)).Check(expect(b))
+		}
+	}
+	tk.MustExec("prepare st from 'select id, a, b from tp where b = ? order by a limit 200'")
+	for _, b := range []int{20, 5, 30, 10} {
+		tk.MustExec(fmt.Sprintf("set @b = %d", b))
+		tk.MustQuery("execute st using @b").Check(expect(b))
+	}
+}
+
+func TestIndexLookUpHelperPlanCacheVariable(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	prepareIndexLookUpHelperTables(tk)
+	tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+	tk.MustExec("prepare st from 'select id, created, v from t where grp = ? and v < ? order by created, id limit 100'")
+	tk.MustExec("set @g = 1, @x = 10")
+	lastPlan := func() string {
+		tkProcess := tk.Session().ShowProcess()
+		tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{tkProcess}})
+		return tk.MustQuery(fmt.Sprintf("explain for connection %d", tkProcess.ID)).String()
+	}
+	// A plan cached under one setting of the variable is not used under the other.
+	for _, on := range []bool{true, false, true, false} {
+		tk.MustExec(fmt.Sprintf("set tidb_enable_adaptive_plan = %v", on))
+		for i := range 2 {
+			tk.MustQuery("execute st using @g, @x")
+			fromCache := tk.Session().GetSessionVars().FoundInPlanCache
+			plan := lastPlan()
+			require.Equal(t, on, strings.Contains(plan, "helper:idx_v"), "adaptive plan %v, from cache %v\n%s", on, fromCache, plan)
+			if i == 1 {
+				require.True(t, fromCache)
+			}
+		}
+	}
 }

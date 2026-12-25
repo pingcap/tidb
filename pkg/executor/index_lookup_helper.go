@@ -146,12 +146,23 @@ type indexLookUpHelper struct {
 	fallbackActive bool
 	fallbackRows   []chunk.Row
 	fallbackCursor int
+
+	// Close may run while Next is switching to the fallback. lifecycle makes the two take
+	// turns at stopping the workers and replacing the context and the finished channel;
+	// closed tells the fallback that Close has been there; fallbackWg lets Close wait for
+	// the fallback's lookups.
+	lifecycle  sync.Mutex
+	closed     bool
+	fallbackWg sync.WaitGroup
 }
 
 // startHelper resets the helper state for a new run of the walk. The helper scan itself is
 // started here or, when the plan expects the walk to end first, by taskConsumed.
 func (e *IndexLookUpExecutor) startHelper(ctx context.Context) {
 	h := e.helper
+	h.lifecycle.Lock()
+	h.closed = false
+	h.lifecycle.Unlock()
 	h.ready = make(chan struct{})
 	h.woken = false
 	h.handles.Store(nil)
@@ -226,6 +237,7 @@ func (h *indexLookUpHelper) waitForBudget(ctx context.Context, read int64) bool 
 func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 	h := e.helper
 	defer h.wg.Done()
+	var waited time.Duration
 	giveUp := func(reason int64, err error) {
 		if ctx.Err() != nil {
 			// The statement is ending, or the fallback or Close stopped the walk.
@@ -233,6 +245,7 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 		}
 		if e.stats != nil {
 			atomic.StoreInt64(&e.stats.helperGaveUp, reason)
+			atomic.StoreInt64(&e.stats.helperWait, int64(waited))
 		}
 		if err != nil {
 			logutil.Logger(ctx).Warn("IndexLookUp helper scan failed, the ordered scan continues without it", zap.Error(err))
@@ -275,7 +288,6 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 	handles := kv.NewHandleMap()
 	chk := exec.NewFirstChunk(h.reader)
 	var read int64
-	var waited time.Duration
 	for {
 		if ctx.Err() != nil {
 			return
@@ -372,7 +384,10 @@ func (h *indexLookUpHelper) filteredBudget(ctx context.Context, finished <-chan 
 		consumed := float64(h.filteredConsumed.Load())
 		yield := min((float64(h.filteredReturned.Load())+1)/(consumed+1), 1)
 		budget := need/yield - (float64(h.filteredDispatched.Load()) - consumed)
-		if budget >= 1 {
+		// The rows needed can be a fraction (the estimate of a parent that is not the limit
+		// itself). Any positive budget dispatches a handle: with nothing in flight there is
+		// no consumed task that would wake this worker again.
+		if budget > 0 {
 			return int(min(math.Ceil(budget), math.MaxInt32)), true
 		}
 		select {
@@ -492,6 +507,14 @@ func (e *IndexLookUpExecutor) tryFallback(ctx context.Context) (bool, error) {
 	if h.sortColIdxs == nil {
 		return false, nil
 	}
+	select {
+	case <-h.scanDone:
+		// The index worker has read the whole ordered range, so every handle is with the
+		// table workers already. A fallback would throw their results away to look the same
+		// rows up again.
+		return false, nil
+	default:
+	}
 	handles := h.handles.Load()
 	if handles == nil || !h.shouldFallback(handles.Len()) {
 		return false, nil
@@ -506,6 +529,11 @@ func (e *IndexLookUpExecutor) switchToFallback(ctx context.Context, helperHandle
 	start := time.Now()
 	// Stop the walk the same way Close does, then set up a fresh context for the lookups so
 	// that Close keeps working afterwards.
+	h.lifecycle.Lock()
+	if h.closed {
+		h.lifecycle.Unlock()
+		return context.Canceled
+	}
 	e.cancelFunc()
 	close(e.finished)
 	channel.Clear(e.resultCh)
@@ -541,14 +569,17 @@ func (e *IndexLookUpExecutor) switchToFallback(ctx context.Context, helperHandle
 		})
 	}
 	var (
-		wg       sync.WaitGroup
 		next     atomic.Int64
 		firstErr atomic.Pointer[error]
 	)
-	for range min(max(e.indexLookupConcurrency, 1), len(tasks)) {
-		wg.Add(1)
+	workers := min(max(e.indexLookupConcurrency, 1), len(tasks))
+	// Registered before Close can get in, so that it waits for these lookups.
+	h.fallbackWg.Add(workers)
+	workerCtx, finished := e.workerCtx, e.finished
+	h.lifecycle.Unlock()
+	for range workers {
 		go func() {
-			defer wg.Done()
+			defer h.fallbackWg.Done()
 			defer func() {
 				if r := recover(); r != nil {
 					err := util.GetRecoverError(r)
@@ -562,14 +593,20 @@ func (e *IndexLookUpExecutor) switchToFallback(ctx context.Context, helperHandle
 				}
 				tracker := memory.NewTracker(tasks[i].id, -1)
 				tracker.AttachTo(e.memTracker)
-				w := &tableWorker{idxLookup: e, finished: e.finished, handleIdx: e.handleIdx, memTracker: tracker}
-				if err := w.executeTask(e.workerCtx, tasks[i]); err != nil {
+				w := &tableWorker{idxLookup: e, finished: finished, handleIdx: e.handleIdx, memTracker: tracker}
+				if err := w.executeTask(workerCtx, tasks[i]); err != nil {
 					firstErr.CompareAndSwap(nil, &err)
 				}
 			}
 		}()
 	}
-	wg.Wait()
+	h.fallbackWg.Wait()
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if h.closed {
+		// Close has released the helper state.
+		return context.Canceled
+	}
 	if errp := firstErr.Load(); errp != nil {
 		return *errp
 	}
