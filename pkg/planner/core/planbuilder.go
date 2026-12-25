@@ -6501,6 +6501,7 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		defer sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(false)
 	}
 	if explain.Stmt != nil && !explain.Explore {
+		origVisitInfo := b.visitInfo
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
 		switch {
 		case b.hasUnboundParams:
@@ -6514,6 +6515,12 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 			targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
 		}
 		if err != nil {
+			if !explain.Analyze && !stmtCtx.InExplainAnalyzeStmt && terror.ErrorEqual(err, plannererrors.ErrViewNoExplain) {
+				b.visitInfo = origVisitInfo
+				if privErr := b.checkExplainViewSelectPrivilege(ctx, explain.Stmt); privErr != nil {
+					return nil, privErr
+				}
+			}
 			return nil, err
 		}
 	}
@@ -6531,6 +6538,163 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	}
 	e.relevantOptVarsRecorded = true
 	return e, nil
+}
+
+type explainTopLevelViewCollector struct {
+	tables     []*ast.TableName
+	cteStack   []map[string]struct{}
+	skipTables map[*ast.TableName]struct{}
+}
+
+func (c *explainTopLevelViewCollector) isCTE(tn *ast.TableName) bool {
+	if tn.Schema.L != "" {
+		return false
+	}
+	for i := len(c.cteStack) - 1; i >= 0; i-- {
+		if _, ok := c.cteStack[i][tn.Name.L]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *explainTopLevelViewCollector) addCTE(name string) {
+	if len(c.cteStack) == 0 {
+		return
+	}
+	c.cteStack[len(c.cteStack)-1][name] = struct{}{}
+}
+
+func hasWithClause(n ast.Node) bool {
+	switch x := n.(type) {
+	case *ast.SelectStmt:
+		return x.With != nil
+	case *ast.SetOprStmt:
+		return x.With != nil
+	case *ast.SetOprSelectList:
+		return x.With != nil
+	case *ast.DeleteStmt:
+		return x.With != nil
+	case *ast.UpdateStmt:
+		return x.With != nil
+	default:
+		return false
+	}
+}
+
+func (c *explainTopLevelViewCollector) Enter(n ast.Node) (ast.Node, bool) {
+	if hasWithClause(n) {
+		c.cteStack = append(c.cteStack, make(map[string]struct{}))
+	}
+	switch x := n.(type) {
+	case *ast.SelectStmt:
+		if x.LockInfo != nil {
+			if c.skipTables == nil {
+				c.skipTables = make(map[*ast.TableName]struct{}, len(x.LockInfo.Tables))
+			}
+			for _, t := range x.LockInfo.Tables {
+				c.skipTables[t] = struct{}{}
+			}
+		}
+	case *ast.CommonTableExpression:
+		if x.IsRecursive {
+			c.addCTE(x.Name.L)
+		}
+	case *ast.InsertStmt:
+		if x.Select != nil {
+			x.Select.Accept(c)
+		}
+		for _, list := range x.Lists {
+			for _, expr := range list {
+				expr.Accept(c)
+			}
+		}
+		for _, assign := range x.OnDuplicate {
+			assign.Accept(c)
+		}
+		for _, field := range x.Returning {
+			field.Accept(c)
+		}
+		return n, true
+	case *ast.DeleteTableList:
+		return n, true
+	case *ast.TableName:
+		if _, skip := c.skipTables[x]; skip {
+			return n, true
+		}
+		if !c.isCTE(x) {
+			c.tables = append(c.tables, x)
+		}
+		return n, true
+	}
+	return n, false
+}
+
+func (c *explainTopLevelViewCollector) Leave(n ast.Node) (ast.Node, bool) {
+	if cte, ok := n.(*ast.CommonTableExpression); ok && !cte.IsRecursive {
+		c.addCTE(cte.Name.L)
+	}
+	if hasWithClause(n) && len(c.cteStack) > 0 {
+		c.cteStack = c.cteStack[:len(c.cteStack)-1]
+	}
+	return n, true
+}
+
+func (b *PlanBuilder) checkExplainViewSelectPrivilege(ctx context.Context, stmt ast.StmtNode) error {
+	pm := privilege.GetPrivilegeManager(b.ctx)
+	if pm == nil {
+		return nil
+	}
+	sessionVars := b.ctx.GetSessionVars()
+	var selectVisitInfo []visitInfo
+	for _, v := range b.visitInfo {
+		if v.privilege == mysql.SelectPriv {
+			selectVisitInfo = append(selectVisitInfo, v)
+		}
+	}
+	if err := CheckPrivilege(sessionVars.ActiveRoles, pm, selectVisitInfo); err != nil {
+		return err
+	}
+
+	var collector explainTopLevelViewCollector
+	stmt.Accept(&collector)
+
+	type tableKey struct {
+		db    string
+		table string
+	}
+	seen := make(map[tableKey]struct{}, len(collector.tables))
+	for _, tn := range collector.tables {
+		dbName := tn.Schema
+		if dbName.L == "" {
+			dbName = ast.NewCIStr(sessionVars.CurrentDB)
+		}
+		if dbName.L == "" {
+			continue
+		}
+		key := tableKey{db: dbName.L, table: tn.Name.L}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		tbl, err := b.is.TableByName(ctx, dbName, tn.Name)
+		if err != nil {
+			continue
+		}
+		tableInfo := tbl.Meta()
+		if !tableInfo.IsView() {
+			continue
+		}
+		var authErr error
+		if sessionVars.User != nil {
+			authErr = plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", sessionVars.User.AuthUsername, sessionVars.User.AuthHostname, tableInfo.Name.L)
+		}
+		if err := CheckPrivilege(sessionVars.ActiveRoles, pm, appendVisitInfo(nil, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) (base.Plan, error) {
