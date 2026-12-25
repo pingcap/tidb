@@ -1229,4 +1229,7 @@ var MySQLErrName = map[uint16]*mysql.ErrMessage{
 	ErrInvalidAffinityTableGroup:      mysql.Message("Invalid affinity table group: %s", nil),
 	ErrAffinityTableGroupIDBudget:     mysql.Message("Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and it cannot exceed %s = %d after the reservation", nil),
 	ErrAffinityTableGroupInconsistent: mysql.Message("Affinity table group conflicts with PD: %s", nil),
+	ErrAffinityTableGroupInUse:        mysql.Message("Affinity table group '%-.192s' still has member tables", nil),
+	ErrAffinityTableGroupSlotsUsedUp:  mysql.Message("All %d member slots of affinity table group '%-.192s' are used up; create a new group for more tables", nil),
+	ErrAffinityTableGroupMember:       mysql.Message("Invalid operation or definition for a member table of an affinity table group: %s", nil),
 }

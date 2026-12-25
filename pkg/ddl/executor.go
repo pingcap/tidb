@@ -1256,6 +1256,12 @@ func (e *executor) createTableWithInfoJob(
 		}
 	}
 
+	// The general checks reject some of the definitions with less specific errors.
+	if tbInfo.IsAffinityTableGroupMember() {
+		if err := e.prepareAffinityTableGroupMember(ctx, schema, tbInfo, cfg.IDAllocated); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkTableInfoValidExtra(ctx.GetSessionVars().StmtCtx.ErrCtx(), ctx.GetStore(), dbName, tbInfo); err != nil {
 		return nil, err
 	}
@@ -1323,6 +1329,12 @@ func getSharedInvolvingSchemaInfo(info *model.TableInfo) []model.InvolvingSchema
 			Mode:   model.SharedInvolving,
 		})
 	}
+	if info.IsAffinityTableGroupMember() {
+		ret = append(ret, model.InvolvingSchemaInfo{
+			AffinityTableGroup: strings.ToLower(info.Affinity.GroupName),
+			Mode:               model.SharedInvolving,
+		})
+	}
 	return ret
 }
 
@@ -1375,6 +1387,9 @@ func (e *executor) createTableWithInfoPost(
 			return errors.Trace(err)
 		}
 		return nil
+	}
+	if tbInfo.IsAffinityTableGroupMember() {
+		e.warnFewAffinityTableGroupSlots(ctx, tbInfo)
 	}
 	preSplitAndScatterTable(ctx, e.store, tbInfo, scatterScope)
 	return nil
@@ -1536,7 +1551,8 @@ func (e *executor) CreatePlacementPolicyWithInfo(ctx sessionctx.Context, policy 
 // If `pi` is not nil, will only split region for `pi`, this is used when add partition.
 func preSplitAndScatter(ctx sessionctx.Context, store kv.Storage, tbInfo *model.TableInfo, parts []model.PartitionDefinition, scatterScope string) {
 	failpoint.InjectCall("preSplitAndScatter", scatterScope)
-	if tbInfo.TempTableType != model.TempTableNone {
+	// PD keeps the partitions of a group that have the same ordinal in one Region.
+	if tbInfo.TempTableType != model.TempTableNone || tbInfo.IsAffinityTableGroupMember() {
 		return
 	}
 	sp, ok := store.(kv.SplittableStore)
@@ -3377,6 +3393,9 @@ func (e *executor) TruncateTablePartition(ctx sessionctx.Context, ident ast.Iden
 	if meta.GetPartitionInfo() == nil {
 		return errors.Trace(dbterror.ErrPartitionMgmtOnNonpartitioned)
 	}
+	if err := checkNotAffinityTableGroupMember(meta, "TRUNCATE PARTITION"); err != nil {
+		return err
+	}
 
 	getTruncatedParts := func(pi *model.PartitionInfo) (*model.PartitionInfo, error) {
 		if spec.OnAllPartitions {
@@ -4566,6 +4585,9 @@ func (e *executor) AlterTableAffinity(ctx sessionctx.Context, ident ast.Ident, a
 	}
 
 	tblInfo := tb.Meta()
+	if err = checkNotAffinityTableGroupMember(tblInfo, "ALTER TABLE ... AFFINITY"); err != nil {
+		return err
+	}
 	if err = validateTableAffinity(tblInfo, affinity); err != nil {
 		return err
 	}
@@ -5361,6 +5383,9 @@ func (e *executor) TruncateTable(ctx sessionctx.Context, ti ast.Ident) error {
 	tblInfo := tb.Meta()
 	if tblInfo.IsView() || tblInfo.IsSequence() {
 		return infoschema.ErrTableNotExists.GenWithStackByArgs(schema.Name.O, tblInfo.Name.O)
+	}
+	if err := checkNotAffinityTableGroupMember(tblInfo, "TRUNCATE TABLE"); err != nil {
+		return err
 	}
 	if err := checkTableMaterializedViewConstraints(ctx.GetSessionVars(), tblInfo, "TRUNCATE TABLE"); err != nil {
 		return errors.Trace(err)
@@ -6664,6 +6689,8 @@ func validateTableAffinity(tblInfo *model.TableInfo, affinity *model.TableAffini
 	isPartitionTable := tblInfo.Partition != nil
 
 	switch affinity.Level {
+	case ast.TableAffinityLevelPartitionGroup:
+		// prepareAffinityTableGroupMember checks the definition against the group.
 	case ast.TableAffinityLevelTable:
 		if isPartitionTable {
 			return dbterror.ErrCannotSetAffinityOnTable.FastGenByArgs(

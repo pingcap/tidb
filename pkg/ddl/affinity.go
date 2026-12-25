@@ -130,8 +130,9 @@ func buildAffinityGroupIDRange(codec tikv.Codec, startID, endID int64) pdhttp.Af
 // It generates affinity group IDs in two different formats depending on the affinity level.
 // In NextGen, the keyspace ID is included with an explicit marker to keep IDs
 // unique when different keyspaces allocate the same table ID.
+// A member of an affinity table group has none, as the group owns them.
 func buildAffinityGroupDefinitions(codec tikv.Codec, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) (map[string][]pdhttp.AffinityGroupKeyRange, error) {
-	if tblInfo == nil || tblInfo.Affinity == nil {
+	if tblInfo == nil || tblInfo.Affinity == nil || tblInfo.IsAffinityTableGroupMember() {
 		return nil, nil
 	}
 
@@ -269,6 +270,9 @@ func affinityPolicySourcesOfTruncatePartition(codec tikv.Codec, tblInfo *model.T
 func affinityPolicyGroupIDs(codec tikv.Codec, tblInfo *model.TableInfo, partitionNames []ast.CIStr) ([]string, error) {
 	if tblInfo.Affinity == nil {
 		return nil, dbterror.ErrCannotSetAffinityOnTable.FastGenByArgs("AFFINITY_POLICY", "table without AFFINITY")
+	}
+	if err := checkNotAffinityTableGroupMember(tblInfo, "AFFINITY_POLICY"); err != nil {
+		return nil, err
 	}
 	if len(partitionNames) == 0 {
 		groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)

@@ -26,9 +26,12 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/metabuild"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -104,6 +107,9 @@ func (e *executor) DropAffinityTableGroup(ctx sessionctx.Context, stmt *ast.Drop
 	err := infoschema.ErrAffinityTableGroupNotExists.GenWithStackByArgs(stmt.GroupName.O)
 	if ok {
 		if err := infosync.CheckAffinityTableGroupSupported(e.ctx); err != nil {
+			return err
+		}
+		if err := checkAffinityTableGroupNotInUseFromInfoSchema(e.infoCache.GetLatest(), group); err != nil {
 			return err
 		}
 		err = e.doDDLJob2(ctx, &model.Job{
@@ -387,6 +393,12 @@ func onDropAffinityTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			}
 			return ver, errors.Trace(err)
 		}
+		if err := checkAffinityTableGroupNotInUse(jobCtx, group); err != nil {
+			if dbterror.ErrAffinityTableGroupInUse.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
 		group.State = model.StateDeleteOnly
 		if err := jobCtx.metaMut.UpdateAffinityTableGroup(group); err != nil {
 			return ver, errors.Trace(err)
@@ -420,4 +432,220 @@ func onDropAffinityTableGroup(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	default:
 		return ver, dbterror.ErrInvalidDDLState.GenWithStackByArgs("affinity table group", group.State)
 	}
+}
+
+func checkAffinityTableGroupNotInUse(jobCtx *jobContext, group *model.AffinityTableGroupInfo) error {
+	currVer, err := jobCtx.metaMut.GetSchemaVersion()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if is := jobCtx.infoCache.GetLatest(); is != nil && is.SchemaMetaVersion() == currVer {
+		return checkAffinityTableGroupNotInUseFromInfoSchema(is, group)
+	}
+	return jobCtx.metaMut.IterDatabases(func(dbInfo *model.DBInfo) error {
+		return jobCtx.metaMut.IterTables(dbInfo.ID, func(tblInfo *model.TableInfo) error {
+			return checkAffinityTableGroupNotUsedByTable(tblInfo, group)
+		})
+	})
+}
+
+func checkAffinityTableGroupNotInUseFromInfoSchema(is infoschema.InfoSchema, group *model.AffinityTableGroupInfo) error {
+	for _, tables := range is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute) {
+		for _, tblInfo := range tables.TableInfos {
+			if err := checkAffinityTableGroupNotUsedByTable(tblInfo, group); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkAffinityTableGroupNotUsedByTable(tblInfo *model.TableInfo, group *model.AffinityTableGroupInfo) error {
+	if tblInfo.IsAffinityTableGroupMember() && tblInfo.Affinity.GroupID == group.ID {
+		return dbterror.ErrAffinityTableGroupInUse.GenWithStackByArgs(group.Name.O)
+	}
+	return nil
+}
+
+func checkNotAffinityTableGroupMember(tblInfo *model.TableInfo, op string) error {
+	if tblInfo.IsAffinityTableGroupMember() {
+		return dbterror.ErrAffinityTableGroupMember.GenWithStackByArgs(op + " is not supported")
+	}
+	return nil
+}
+
+// handleAffinityTableGroupOption marks the table as a member if the statement
+// has the AFFINITY TABLE GROUP option. It checks what is only visible in the
+// statement, and prepareAffinityTableGroupMember checks the rest.
+func handleAffinityTableGroupOption(ctx *metabuild.Context, s *ast.CreateTableStmt, tbInfo *model.TableInfo) error {
+	var groupOption *ast.TableOption
+	conflict := ""
+	for _, op := range s.Options {
+		switch op.Tp {
+		case ast.TableOptionAffinityTableGroup:
+			groupOption = op
+		case ast.TableOptionAffinity:
+			conflict = "the AFFINITY option"
+		case ast.TableOptionPreSplitRegion:
+			conflict = "PRE_SPLIT_REGIONS"
+		}
+	}
+	if groupOption == nil {
+		return nil
+	}
+	if tbInfo.TempTableType != model.TempTableNone {
+		return dbterror.ErrOptOnTemporaryTable.GenWithStackByArgs("AFFINITY TABLE GROUP")
+	}
+	if conflict != "" {
+		return dbterror.ErrAffinityTableGroupMember.GenWithStackByArgs(conflict + " is not supported")
+	}
+	if tbInfo.PreSplitRegions > 0 {
+		tbInfo.PreSplitRegions = 0
+		ctx.AppendWarning(errors.NewNoStackErrorf("%s is ignored for a member table of an affinity table group", vardef.TiDBPreSplitRegions))
+	}
+	tbInfo.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelPartitionGroup, GroupName: groupOption.StrValue}
+	return nil
+}
+
+// prepareAffinityTableGroupMember checks a new member table against its group
+// before the job is submitted, and sets the group ID.
+func (e *executor) prepareAffinityTableGroupMember(ctx sessionctx.Context, dbInfo *model.DBInfo, tbInfo *model.TableInfo, idAllocated bool) error {
+	if idAllocated {
+		return dbterror.ErrAffinityTableGroupMember.GenWithStackByArgs("creation with preallocated IDs is not supported")
+	}
+	if !vardef.EnableAffinityTableGroup.Load() {
+		return dbterror.ErrAffinityTableGroupUnavailable.GenWithStackByArgs(vardef.TiDBEnableAffinityTableGroup + " is OFF")
+	}
+	group, ok := e.infoCache.GetLatest().AffinityTableGroupByName(ast.NewCIStr(tbInfo.Affinity.GroupName))
+	if !ok || group.State != model.StatePublic {
+		return infoschema.ErrAffinityTableGroupNotExists.GenWithStackByArgs(tbInfo.Affinity.GroupName)
+	}
+	if err := infosync.CheckAffinityTableGroupSupported(e.ctx); err != nil {
+		return err
+	}
+	if err := checkAffinityTableGroupMemberDefinition(ctx, dbInfo, tbInfo, group); err != nil {
+		return err
+	}
+	if err := jobsubmit.CheckAffinityTableGroupSlots(meta.NewReader(e.store.GetSnapshot(kv.MaxVersion)), group); err != nil {
+		return err
+	}
+	tbInfo.Affinity.GroupID, tbInfo.Affinity.GroupName = group.ID, group.Name.O
+	return nil
+}
+
+// checkAffinityTableGroupMemberDefinition rejects definitions that would route
+// rows differently from the other members of the group, or that would keep the
+// partitions with the same ordinal out of one Region.
+func checkAffinityTableGroupMemberDefinition(ctx sessionctx.Context, dbInfo *model.DBInfo, tbInfo *model.TableInfo, group *model.AffinityTableGroupInfo) error {
+	invalid := func(format string, args ...any) error {
+		return dbterror.ErrAffinityTableGroupMember.GenWithStackByArgs(fmt.Sprintf(format, args...))
+	}
+
+	pi := tbInfo.GetPartitionInfo()
+	if pi == nil || pi.Type != ast.PartitionTypeHash {
+		return invalid("the table must be partitioned by HASH")
+	}
+	if int64(len(pi.Definitions)) != group.Partitions {
+		return invalid("the table has %d partitions, but the group has %d", len(pi.Definitions), group.Partitions)
+	}
+	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), pi.Expr, expression.WithTableInfo("", tbInfo))
+	if err != nil {
+		return errors.Trace(err)
+	}
+	var partCol *model.ColumnInfo
+	if col, ok := expr.(*expression.Column); ok {
+		partCol = model.FindColumnInfoByID(tbInfo.Columns, col.ID)
+	}
+	if partCol == nil || !isIntCol(partCol) {
+		return invalid("the partitioning expression must be an integer column")
+	}
+	if partCol.IsVirtualGenerated() {
+		return invalid("the partitioning column must not be a virtual generated column")
+	}
+
+	if len(tbInfo.ForeignKeys) > 0 {
+		// The general check skips foreign keys whose parent table does not exist.
+		return infoschema.ErrForeignKeyOnPartitioned
+	}
+	for _, idx := range tbInfo.Indices {
+		if idx.Global {
+			return invalid("global index '%s' is not supported", idx.Name.O)
+		}
+		if idx.IsColumnarIndex() {
+			return invalid("columnar, vector or full-text index '%s' is not supported", idx.Name.O)
+		}
+	}
+	if ref := tbInfo.PlacementPolicyRef; ref != nil {
+		if dbInfo.PlacementPolicyRef != nil && dbInfo.PlacementPolicyRef.ID == ref.ID {
+			return invalid("placement policy '%s' inherited from database '%s' is not supported; add PLACEMENT POLICY = DEFAULT to the table", ref.Name.O, dbInfo.Name.O)
+		}
+		return invalid("placement policy '%s' is not supported", ref.Name.O)
+	}
+	for _, def := range pi.Definitions {
+		if def.PlacementPolicyRef != nil {
+			return invalid("placement policy '%s' of partition '%s' is not supported", def.PlacementPolicyRef.Name.O, def.Name.O)
+		}
+	}
+	if hasExplicitRegionSplitConfig(tbInfo) {
+		return invalid("a SPLIT clause is not supported")
+	}
+	if has, err := hasStorageClass(tbInfo.EngineAttribute, tbInfo); err != nil {
+		return err
+	} else if has {
+		return invalid("storage class is not supported")
+	}
+	return nil
+}
+
+// warnFewAffinityTableGroupSlots warns if the slot that the new member took
+// leaves less than 10% of the slots of the group.
+func (e *executor) warnFewAffinityTableGroupSlots(ctx sessionctx.Context, tbInfo *model.TableInfo) {
+	group, ok := e.infoCache.GetLatest().AffinityTableGroupByName(ast.NewCIStr(tbInfo.Affinity.GroupName))
+	if !ok || group.ID != tbInfo.Affinity.GroupID {
+		return
+	}
+	left := group.StartID + group.MemberSlots - 1 - tbInfo.Partition.Definitions[0].ID
+	if left*10 < group.MemberSlots {
+		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
+			"affinity table group '%s' has %d of %d member slots left", group.Name.O, left, group.MemberSlots))
+	}
+}
+
+// checkAffinityTableGroupMemberInOwner checks the group and the physical IDs
+// again, because the group may have been dropped after the submission.
+func checkAffinityTableGroupMemberInOwner(jobCtx *jobContext, job *model.Job, tbInfo *model.TableInfo) error {
+	if err := infosync.CheckAffinityTableGroupSupported(affinityTableGroupStepCtx(jobCtx)); err != nil {
+		if dbterror.ErrAffinityTableGroupUnavailable.Equal(err) {
+			job.State = model.JobStateCancelled
+		}
+		return err
+	}
+	group, err := jobCtx.metaMut.GetAffinityTableGroup(tbInfo.Affinity.GroupID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if group == nil || group.State != model.StatePublic {
+		job.State = model.JobStateCancelled
+		return infoschema.ErrAffinityTableGroupNotExists.GenWithStackByArgs(tbInfo.Affinity.GroupName)
+	}
+	nextSlot, err := jobCtx.metaMut.GetAffinityTableGroupNextSlot(group.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	var defs []model.PartitionDefinition
+	if pi := tbInfo.GetPartitionInfo(); pi != nil {
+		defs = pi.Definitions
+	}
+	valid := int64(len(defs)) == group.Partitions
+	for i := range defs {
+		start, _ := group.OrdinalRange(int64(i))
+		slot := defs[i].ID - start
+		valid = valid && slot >= 0 && slot < nextSlot && slot == defs[0].ID-group.StartID
+	}
+	if !valid {
+		job.State = model.JobStateCancelled
+		return dbterror.ErrInvalidDDLJob.GenWithStack(
+			"Invalid DDL job: the partition IDs are not those of an allocated slot of affinity table group %d", group.ID)
+	}
+	return nil
 }
