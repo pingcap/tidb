@@ -589,9 +589,10 @@ func TestIssue75436IndexJoinInnerAggEstRows(t *testing.T) {
 	coveringEst := parseEstRows(coveringPlan.Rows())
 	require.Len(t, coveringEst["IndexRangeScan"], 1)
 	require.Greater(t, coveringEst["IndexRangeScan"][0], 50000.0)
-	require.GreaterOrEqual(t, len(coveringEst["StreamAgg"]), 1)
+	// Require both the partial and final StreamAgg so that losing partial pushdown fails the test.
+	require.Len(t, coveringEst["StreamAgg"], 2)
+	require.InDelta(t, coveringEst["StreamAgg"][0], coveringEst["StreamAgg"][1], 0.01)
 	for _, est := range coveringEst["StreamAgg"] {
-		require.InDelta(t, coveringEst["StreamAgg"][0], est, 0.01)
 		require.Less(t, est, 1000.0)
 		require.Greater(t, est, 1.0)
 	}
