@@ -600,7 +600,7 @@ func TestSelectForUpdateNoWait(t *testing.T) {
 
 	// point get with no autocommit
 	tk.MustExec("begin pessimistic")
-	tk.MustExec("select * from tk where c1 = 2 for update") // lock succ
+	tk.MustQuery("select * from tk where c1 = 2 for update").Check(testkit.Rows("2 2"))
 
 	tk2.MustExec("begin pessimistic")
 	_, err := tk2.Exec("select * from tk where c1 = 2 for update nowait")
@@ -2967,7 +2967,7 @@ func TestRCPointWriteLockIfExists(t *testing.T) {
 	// cluster index, need projection, lock wait
 	tk.MustExec("begin pessimistic")
 	tk2.MustExec("begin pessimistic")
-	tk.MustQuery("select id1+id2, id3*id3 from t1 where id1 = 1 for update")
+	tk.MustQuery("select id1+id2, id3*id3 from t1 where id1 = 1 for update").Check(testkit.Rows("2 40000"))
 	txnCtx = tk.Session().GetSessionVars().TxnCtx
 	_, ok = txnCtx.GetKeyInPessimisticLockCache(key1)
 	require.True(t, ok)

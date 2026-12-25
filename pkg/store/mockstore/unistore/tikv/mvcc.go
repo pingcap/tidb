@@ -256,6 +256,7 @@ func (store *MVCCStore) pessimisticLockInner(reqCtx *requestCtx, req *kvrpcpb.Pe
 	}
 	batch := store.dbWriter.NewWriteBatch(startTS, 0, reqCtx.rpcCtx)
 	var dup bool
+	var conflictTS uint64 // Force Lock only supports one key.
 	for _, m := range mutations {
 		lock, err := store.checkConflictInLockStore(reqCtx, m, startTS)
 		if err != nil {
@@ -270,7 +271,10 @@ func (store *MVCCStore) pessimisticLockInner(reqCtx *requestCtx, req *kvrpcpb.Pe
 				return nil, errors.New("lock type not match")
 			}
 			if lock.ForUpdateTS >= req.ForUpdateTs {
-				// It's a duplicate command, we can simply return values.
+				// A retry must report the conflict that advanced the lock timestamp.
+				if lock.ForUpdateTS > req.ForUpdateTs {
+					conflictTS = lock.ForUpdateTS
+				}
 				dup = true
 				break
 			}
@@ -287,21 +291,20 @@ func (store *MVCCStore) pessimisticLockInner(reqCtx *requestCtx, req *kvrpcpb.Pe
 		}
 	}
 	items, err := store.getDBItems(reqCtx, mutations)
-	lockedWithConflictTSList := make([]uint64, 0, len(mutations))
 	if err != nil {
 		return nil, err
 	}
 	if !dup {
 		for i, m := range mutations {
 			latestExtraMeta := store.getLatestExtraMetaForKey(reqCtx, m)
-			lock, lockedWithConflictTS, err1 := store.buildPessimisticLock(m, items[i], latestExtraMeta, req)
-			lockedWithConflictTSList = append(lockedWithConflictTSList, lockedWithConflictTS)
+			lock, ts, err1 := store.buildPessimisticLock(m, items[i], latestExtraMeta, req)
 			if err1 != nil {
 				return nil, err1
 			}
 			if lock == nil {
 				continue
 			}
+			conflictTS = ts
 			batch.PessimisticLock(m.Key, lock)
 		}
 		err = store.dbWriter.Write(batch)
@@ -322,6 +325,13 @@ func (store *MVCCStore) pessimisticLockInner(reqCtx *requestCtx, req *kvrpcpb.Pe
 	if req.GetWakeUpMode() == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal {
 		if req.ReturnValues || req.CheckExistence {
 			for _, item := range items {
+				if req.ReturnValues && req.ReturnValueCommitTs {
+					var commitTS uint64
+					if item != nil && !item.IsEmpty() {
+						commitTS = item.Version()
+					}
+					resp.ValueCommitTs = append(resp.ValueCommitTs, commitTS)
+				}
 				if item == nil {
 					if req.ReturnValues {
 						resp.Values = append(resp.Values, nil)
@@ -340,47 +350,26 @@ func (store *MVCCStore) pessimisticLockInner(reqCtx *requestCtx, req *kvrpcpb.Pe
 			}
 		}
 	} else if req.GetWakeUpMode() == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock {
-		for i, item := range items {
-			res := &kvrpcpb.PessimisticLockKeyResult{
-				Type:                 kvrpcpb.PessimisticLockKeyResultType_LockResultNormal,
-				Value:                nil,
-				Existence:            false,
-				LockedWithConflictTs: 0,
-			}
-
-			if lockedWithConflictTSList[i] != 0 {
+		for _, item := range items {
+			res := &kvrpcpb.PessimisticLockKeyResult{Type: kvrpcpb.PessimisticLockKeyResultType_LockResultNormal}
+			if conflictTS != 0 {
 				res.Type = kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict
-				res.LockedWithConflictTs = lockedWithConflictTSList[i]
-				if item == nil {
-					res.Value = nil
-					res.Existence = false
-				} else {
-					val, err1 := item.ValueCopy(nil)
-					if err1 != nil {
-						return nil, err1
-					}
-					res.Value = val
-					res.Existence = len(val) != 0
+				res.LockedWithConflictTs = conflictTS
+			}
+			needValue := req.ReturnValues || conflictTS != 0
+			if item != nil && (needValue || req.CheckExistence) {
+				val, err := item.ValueCopy(nil)
+				if err != nil {
+					return nil, err
 				}
-			} else if req.ReturnValues {
-				if item != nil {
-					val, err1 := item.ValueCopy(nil)
-					if err1 != nil {
-						return nil, err1
-					}
+				res.Existence = len(val) != 0
+				if needValue {
 					res.Value = val
-					res.Existence = len(val) != 0
-				}
-			} else if req.CheckExistence {
-				if item != nil {
-					val, err1 := item.ValueCopy(nil)
-					if err1 != nil {
-						return nil, err1
+					if req.ReturnValueCommitTs && res.Existence {
+						res.ValueCommitTs = item.Version()
 					}
-					res.Existence = len(val) != 0
 				}
 			}
-
 			resp.Results = append(resp.Results, res)
 		}
 	} else {

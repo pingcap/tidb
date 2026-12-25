@@ -44,10 +44,24 @@ import (
 	"go.uber.org/zap"
 )
 
+// RowVersions reports conflicts detected during SQL execution in the same
+// format as conflicts returned by TiKV during locking or prewrite.
+type RowVersions struct {
+	transaction.RowVersions
+	// ReadInput returns the pending input for the current statement attempt.
+	ReadInput func() kv.RowInputBuffer
+}
+
+// Observe records the committed version of a row consumed by SQL.
+func (v *RowVersions) Observe(key []byte, commitTS uint64) error {
+	return extractKeyErr(v.RowVersions.Observe(key, commitTS))
+}
+
 type tikvTxn struct {
 	*tikv.KVTxn
 	idxNameCache        map[int64]*model.TableInfo
 	snapshotInterceptor kv.SnapshotInterceptor
+	rowVersions         *RowVersions
 	// columnMapsCache is a cache used for the mutation checker
 	columnMapsCache    any
 	isCommitterWorking atomic.Bool
@@ -64,7 +78,7 @@ func NewTiKVTxn(txn *tikv.KVTxn) kv.Transaction {
 	txn.GetUnionStore().SetEntrySizeLimit(entryLimit, totalLimit)
 
 	return &tikvTxn{
-		txn, make(map[int64]*model.TableInfo), nil, nil,
+		txn, make(map[int64]*model.TableInfo), nil, nil, nil,
 		atomic.Bool{},
 		newMemBuffer(txn.GetMemBuffer(), txn.IsPipelined()),
 	}
@@ -87,22 +101,26 @@ func (txn *tikvTxn) CacheTableInfo(id int64, info *model.TableInfo) {
 }
 
 func (txn *tikvTxn) LockKeys(ctx context.Context, lockCtx *kv.LockCtx, keysInput ...kv.Key) error {
-	if intest.InTest {
-		txn.isCommitterWorking.Store(true)
-		defer txn.isCommitterWorking.Store(false)
-	}
-	keys := toTiKVKeys(keysInput)
-	err := txn.KVTxn.LockKeys(ctx, lockCtx, keys...)
-	if err != nil {
-		return txn.extractKeyErr(err)
-	}
-	return txn.generateWriteConflictForLockedWithConflict(lockCtx)
+	return txn.LockKeysFunc(ctx, lockCtx, nil, keysInput...)
 }
 
 func (txn *tikvTxn) LockKeysFunc(ctx context.Context, lockCtx *kv.LockCtx, fn func(), keysInput ...kv.Key) error {
 	if intest.InTest {
 		txn.isCommitterWorking.Store(true)
 		defer txn.isCommitterWorking.Store(false)
+	}
+	if v := txn.rowVersions; v != nil {
+		for _, key := range keysInput {
+			if tablecodec.IsRecordKey(key) {
+				if err := v.TakeReadVersion(key); err != nil {
+					// Complete the caller's lock bookkeeping even before entering client-go.
+					if fn != nil {
+						fn()
+					}
+					return err
+				}
+			}
+		}
 	}
 	keys := toTiKVKeys(keysInput)
 	err := txn.KVTxn.LockKeysFunc(ctx, lockCtx, fn, keys...)
@@ -227,6 +245,9 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 		txn.assertCommitterNotWorking()
 	}
 	switch opt {
+	case kv.ExpectedRowVersions:
+		txn.rowVersions = val.(*RowVersions)
+		txn.SetRowVersions(&txn.rowVersions.RowVersions, tablecodec.IsRecordKey)
 	case kv.SchemaChecker:
 		txn.SetSchemaLeaseChecker(val.(tikv.SchemaLeaseChecker))
 	case kv.IsolationLevel:
@@ -327,6 +348,11 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 
 func (txn *tikvTxn) GetOption(opt int) any {
 	switch opt {
+	case kv.ExpectedRowVersions:
+		if txn.rowVersions == nil {
+			return nil
+		}
+		return txn.rowVersions
 	case kv.GuaranteeLinearizability:
 		return !txn.KVTxn.IsCasualConsistency()
 	case kv.TxnScope:
@@ -487,4 +513,12 @@ func (f TiDBKVFilter) IsUnnecessaryKeyValue(key, value []byte, flags tikvstore.K
 			kv.Key(key).String(), kv.Key(value).String(), flags)
 	}
 	return isUntouchedValue, nil
+}
+
+// TakeReadVersion binds a table mutation to the version read by SQL.
+func (v *RowVersions) TakeReadVersion(key []byte) error {
+	if input := v.ReadInput(); input != nil {
+		return input.Take(key)
+	}
+	return nil
 }

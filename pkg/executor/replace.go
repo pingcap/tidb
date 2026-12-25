@@ -83,7 +83,7 @@ func (e *ReplaceExec) replaceRow(ctx context.Context, r toBeCheckedRow, dupKeyCh
 			return err
 		}
 
-		if _, err := txn.Get(ctx, r.handleKey.newKey); err == nil {
+		if _, err := tables.GetInputRow(ctx, txn, r.t, r.handleKey.newKey); err == nil {
 			rowUnchanged, err := e.removeRow(ctx, txn, handle, r, true)
 			if err != nil {
 				return err

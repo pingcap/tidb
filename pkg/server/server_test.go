@@ -30,6 +30,8 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
@@ -43,6 +45,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	promtestutils "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	uatomic "go.uber.org/atomic"
 )
@@ -391,6 +394,17 @@ func TestInitTiDBListenerIsIdempotent(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestReportRowVersionConfig(t *testing.T) {
+	gauge := metrics.ConfigStatus.WithLabelValues("expected-row-version")
+	gauge.Set(-1)
+	NewTestServer(util.NewTestConfig()).reportConfig()
+	if kv.EnableExpectedRowVersion {
+		require.Equal(t, 1.0, promtestutils.ToFloat64(gauge))
+	} else {
+		require.Zero(t, promtestutils.ToFloat64(gauge))
+	}
 }
 
 func TestServerShutdownFlags(t *testing.T) {

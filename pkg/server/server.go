@@ -62,6 +62,7 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -534,6 +535,11 @@ func setSSLVariable(ca, key, cert string) {
 func (s *Server) reportConfig() {
 	metrics.ConfigStatus.WithLabelValues("token-limit").Set(float64(s.cfg.TokenLimit))
 	metrics.ConfigStatus.WithLabelValues("max_connections").Set(float64(s.cfg.Instance.MaxConnections))
+	var enabled float64
+	if kv.EnableExpectedRowVersion {
+		enabled = 1
+	}
+	metrics.ConfigStatus.WithLabelValues("expected-row-version").Set(enabled)
 }
 
 // Run runs the server.

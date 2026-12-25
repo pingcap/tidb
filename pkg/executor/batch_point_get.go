@@ -48,6 +48,7 @@ import (
 
 // BatchPointGetExec executes a bunch of point select queries.
 type BatchPointGetExec struct {
+	recordVersion func([]byte, uint64) error
 	exec.BaseExecutor
 	indexUsageReporter *exec.IndexUsageReporter
 
@@ -115,7 +116,7 @@ func (e *BatchPointGetExec) Open(context.Context) error {
 		lock := e.tblInfo.Lock
 		if e.lock {
 			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), &PessimisticLockCacheGetter{txnCtx: txnCtx}, e.snapshot)
-		} else if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) && e.Ctx().GetSessionVars().EnablePointGetCache {
+		} else if e.recordVersion == nil && lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) && e.Ctx().GetSessionVars().EnablePointGetCache {
 			batchGetter = newCacheBatchGetter(e.Ctx(), e.tblInfo.ID, e.snapshot)
 		} else {
 			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, e.snapshot)
@@ -460,8 +461,13 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 			return err
 		}
 	}
-	// Fetch all values.
-	values, err = batchGetter.BatchGet(ctx, keys)
+	// RC reads before locking, so the expected version comes from this BatchGet.
+	// In RR, doLockKeys records the version before caching the value.
+	var options []kv.BatchGetOption
+	if e.recordVersion != nil {
+		options = append(options, kv.WithReturnCommitTS())
+	}
+	values, err = batchGetter.BatchGet(ctx, keys, options...)
 	if err != nil {
 		return err
 	}
@@ -474,6 +480,13 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 	for i, key := range keys {
 		val := values[string(key)]
 		if val.IsValueEmpty() {
+			// RR also prewrites locks on missing keys. A tombstone from our own
+			// transaction retains its original input version.
+			if e.recordVersion != nil && e.lock && !rc {
+				if err := observeStoredRow(ctx, e.txn.GetMemBuffer(), e.recordVersion, key, 0); err != nil {
+					return err
+				}
+			}
 			if e.idxInfo != nil && (!e.tblInfo.IsCommonHandle || !e.idxInfo.Primary) &&
 				!e.Ctx().GetSessionVars().StmtCtx.WeakConsistency {
 				return (&consistency.Reporter{
@@ -495,6 +508,11 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 				)
 			}
 			continue
+		}
+		if e.recordVersion != nil && val.CommitTS != 0 {
+			if err := e.recordVersion(key, val.CommitTS); err != nil {
+				return err
+			}
 		}
 		e.values = append(e.values, val.Value)
 		handles = append(handles, e.handles[i])
@@ -559,16 +577,8 @@ type PessimisticLockCacheGetter struct {
 
 // Get implements the kv.Getter interface.
 func (getter *PessimisticLockCacheGetter) Get(_ context.Context, key kv.Key, options ...kv.GetOption) (kv.ValueEntry, error) {
-	if len(options) > 0 {
-		var opt tikv.GetOptions
-		opt.Apply(options)
-		if opt.ReturnCommitTS() {
-			return kv.ValueEntry{}, errors.New("WithReturnCommitTS option is not supported for pessimistic lock cacheBatchGetter.Get")
-		}
-	}
-
-	val, ok := getter.txnCtx.GetKeyInPessimisticLockCache(key)
-	if ok {
+	// Lock values were observed before entering the cache.
+	if val, ok := getter.txnCtx.GetKeyInPessimisticLockCache(key); ok {
 		return kv.NewValueEntry(val, 0), nil
 	}
 	return kv.ValueEntry{}, kv.ErrNotExist

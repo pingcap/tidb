@@ -95,13 +95,14 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 	e.SetInitCap(1)
 	e.SetMaxChunkSize(1)
 	e.Init(p)
+	e.recordVersion = pointVersionRecorder(&e.BaseExecutor, p.TblInfo, e.lock, b.inputs)
 
 	snapshotTS, err := b.getSnapshotTS()
 	if err != nil {
 		b.err = err
 		return nil
 	}
-	if p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+	if e.recordVersion == nil && p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(p.Schema()); err != nil {
 			b.err = err
 			return nil
@@ -121,6 +122,7 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 // PointGetExecutor executes point select query.
 type PointGetExecutor struct {
 	exec.BaseExecutor
+	recordVersion      func([]byte, uint64) error
 	indexUsageReporter *exec.IndexUsageReporter
 
 	tblInfo          *model.TableInfo
@@ -197,6 +199,7 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
 
 	e.Init(p)
+	e.recordVersion = pointVersionRecorder(&e.BaseExecutor, p.TblInfo, e.lock, nil)
 	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
 }
 
@@ -628,6 +631,9 @@ func fillRowChecksum(
 	return nil
 }
 
+// getAndLock uses the value returned by the lock request in RC, which locks only existing keys.
+// RR locks before reading, including missing keys. The subsequent get can
+// reuse the cached value. Its version was recorded when the lock succeeded.
 func (e *PointGetExecutor) getAndLock(ctx context.Context, key kv.Key) (val []byte, err error) {
 	if e.Ctx().GetSessionVars().IsPessimisticReadConsistency() {
 		// Only Lock the existing keys in RC isolation.
@@ -745,8 +751,7 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 	return nil, nil
 }
 
-// get will first try to get from txn buffer, then check the pessimistic lock cache,
-// then the store. Kv.ErrNotExist will be returned if key is not found
+// get checks the transaction buffer before the lock cache and snapshot.
 func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) {
 	if len(key) == 0 {
 		return nil, kv.ErrNotExist
@@ -778,9 +783,10 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		// fallthrough to snapshot get.
 	}
 
+	track := e.recordVersion != nil && tablecodec.IsRecordKey(key)
 	lock := e.tblInfo.Lock
 	if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
-		if e.Ctx().GetSessionVars().EnablePointGetCache {
+		if !track && e.Ctx().GetSessionVars().EnablePointGetCache {
 			cacheDB := e.Ctx().GetStore().GetMemCache()
 			val, err = cacheDB.UnionGet(ctx, e.tblInfo.ID, e.snapshot, key)
 			if err != nil {
@@ -793,11 +799,18 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 	maxExecutionTime := e.Ctx().GetSessionVars().GetMaxExecutionTime()
 	if maxExecutionTime > 0 {
 		// if the query has max execution time set, we need to set the context deadline for the get request
-		ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Duration(maxExecutionTime)*time.Millisecond)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(maxExecutionTime)*time.Millisecond)
 		defer cancel()
-		return kv.GetValue(ctxWithTimeout, e.snapshot, key)
 	}
-	return kv.GetValue(ctx, e.snapshot, key)
+	if !track {
+		return kv.GetValue(ctx, e.snapshot, key)
+	}
+	entry, err := e.snapshot.Get(ctx, key, kv.WithReturnCommitTS())
+	if err != nil && !(e.lock && kv.IsErrNotFound(err)) {
+		return nil, err
+	}
+	return entry.Value, e.recordVersion(key, entry.CommitTS)
 }
 
 func (e *PointGetExecutor) verifyTxnScope() error {

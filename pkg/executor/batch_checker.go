@@ -288,13 +288,13 @@ func dataToStrings(data []types.Datum) ([]string, error) {
 // t could be a normal table or a partition, but it must not be a PartitionedTable.
 func getOldRow(ctx context.Context, sctx sessionctx.Context, txn kv.Transaction, t table.Table, handle kv.Handle,
 	genExprs []expression.Expression) ([]types.Datum, error) {
-	oldValue, err := kv.GetValue(ctx, txn, tablecodec.EncodeRecordKey(t.RecordPrefix(), handle))
+	entry, _, err := tables.ProbeInputRow(ctx, txn, t, tablecodec.EncodeRecordKey(t.RecordPrefix(), handle), true)
 	if err != nil {
 		return nil, err
 	}
 
 	cols := t.WritableCols()
-	oldRow, oldRowMap, err := tables.DecodeRawRowData(sctx.GetExprCtx(), t, handle, cols, oldValue)
+	oldRow, oldRowMap, err := tables.DecodeRawRowData(sctx.GetExprCtx(), t, handle, cols, entry.Value)
 	if err != nil {
 		return nil, err
 	}

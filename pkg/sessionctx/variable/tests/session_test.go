@@ -577,6 +577,7 @@ func TestTransactionContextSavepoint(t *testing.T) {
 
 	tc.RollbackToSavepoint("s1")
 	require.Equal(t, 1, len(tc.Savepoints))
+	require.Zero(t, tc.Savepoints[:2][1])
 	require.Equal(t, 1, len(tc.Savepoints[0].TxnCtxSavepoint.TableDeltaMap))
 	require.Equal(t, "s1", tc.Savepoints[0].Name)
 	val, ok := tc.GetKeyInPessimisticLockCache([]byte{'a'})
@@ -586,9 +587,9 @@ func TestTransactionContextSavepoint(t *testing.T) {
 	require.False(t, ok)
 	require.Nil(t, val)
 
-	succ = tc.DeleteSavepoint("s1")
-	require.True(t, succ)
+	require.True(t, tc.ReleaseSavepoint("s1"))
 	require.Equal(t, 0, len(tc.Savepoints))
+	require.Zero(t, tc.Savepoints[:1][0])
 }
 
 func TestNonPreparedPlanCacheStmt(t *testing.T) {

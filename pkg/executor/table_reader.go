@@ -137,6 +137,7 @@ func newTableReaderExecutorContext(sctx sessionctx.Context) tableReaderExecutorC
 
 // TableReaderExecutor sends DAG request and reads table data from kv layer.
 type TableReaderExecutor struct {
+	versions *inputVersions
 	tableReaderExecutorContext
 	exec.BaseExecutorV2
 	indexUsageReporter *exec.IndexUsageReporter
@@ -181,6 +182,8 @@ type TableReaderExecutor struct {
 	memTracker       *memory.Tracker
 	selectResultHook // for testing
 
+	// If the parent consumes each batch immediately, the next batch can drop unused versions.
+	immediate bool
 	keepOrder bool
 	desc      bool
 	// byItems only for partition table with orderBy + pushedLimit
@@ -283,6 +286,15 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 	}
 
 	e.resultHandler = &tableResultHandler{}
+	if e.versions != nil {
+		// All ranges, including separately sorted partitions, must use the same
+		// output layout. A correlated reader rebuilds the template on the next Open.
+		template := e.dagPB
+		if v := e.versions.prepareScan(e, e.table, template); v != nil {
+			e.resultHandler.versions, e.dagPB = v, v.dag
+			defer func() { e.dagPB = template }()
+		}
+	}
 
 	// To make the code more clean, we use a unified `groupedRanges` to represent the ranges to be read, no matter
 	// whether they are from `e.ranges` or `e.groupedRanges`.
@@ -470,9 +482,13 @@ func (e *TableReaderExecutor) buildRespForGroupedRanges(ctx context.Context, gro
 		kvReqs = append(kvReqs, kvReq)
 	}
 	e.kvRanges = sortAndGetKVRangesFromReqs(kvReqs)
+	tps := exec.RetTypes(e)
+	if v := e.resultHandler.versions; v != nil {
+		tps = v.types
+	}
 	results := make([]distsql.SelectResult, 0, len(kvReqs))
 	for _, kvReq := range kvReqs {
-		result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
+		result, err := e.SelectResult(ctx, e.dctx, kvReq, tps, getPhysicalPlanIDs(e.plans), e.ID())
 		if err != nil {
 			return nil, err
 		}
@@ -672,6 +688,7 @@ func buildVirtualColumnInfo(schema *expression.Schema, columns []*model.ColumnIn
 }
 
 type tableResultHandler struct {
+	versions *rowVersionScan
 	// If the pk is unsigned and we have KeepOrder=true and want ascending order,
 	// `optionalResult` will handles the request whose range is in signed int range, and
 	// `result` will handle the request whose range is exceed signed int range.
@@ -685,6 +702,12 @@ type tableResultHandler struct {
 }
 
 func (tr *tableResultHandler) open(optionalResult, result distsql.SelectResult) {
+	if v := tr.versions; v != nil {
+		if optionalResult != nil {
+			optionalResult = &versionedSelectResult{SelectResult: optionalResult, rowVersionScan: v}
+		}
+		result = &versionedSelectResult{SelectResult: result, rowVersionScan: v}
+	}
 	if optionalResult == nil {
 		tr.optionalFinished = true
 		tr.result = result

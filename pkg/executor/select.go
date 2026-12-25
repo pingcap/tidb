@@ -412,6 +412,13 @@ func doLockKeys(ctx context.Context, se sessionctx.Context, lockCtx *tikvstore.L
 	if lockKeyStats != nil {
 		sctx.MergeLockKeysExecDetails(lockKeyStats)
 	}
+	if versions := sessVars.TxnCtx.RowVersions; err == nil && versions != nil && lockCtx.ReturnValues {
+		// RC batch reads already observed the snapshot before locking.
+		// Only RC point reads consume the LockOnlyIfExists response.
+		if lockCtx.LockOnlyIfExists || !sessVars.IsPessimisticReadConsistency() {
+			return observeLockValues(ctx, txn, versions, lockCtx, keys)
+		}
+	}
 	return err
 }
 

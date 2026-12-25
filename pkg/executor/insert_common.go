@@ -1454,8 +1454,7 @@ func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transactio
 	return e.removeRow(ctx, txn, handle, r, true)
 }
 
-// batchCheckAndInsert checks rows with duplicate errors.
-// All duplicate rows will be ignored and appended as duplicate warnings.
+// batchCheckAndInsert handles duplicates for INSERT IGNORE and LOAD DATA with IGNORE or REPLACE.
 func (e *InsertValues) batchCheckAndInsert(
 	ctx context.Context, rows [][]types.Datum,
 	addRecord func(ctx context.Context, row []types.Datum, dupKeyCheck table.DupKeyCheckMode) error,
@@ -1473,8 +1472,9 @@ func (e *InsertValues) batchCheckAndInsert(
 	if err != nil {
 		return err
 	}
-	setOptionForTopSQL(e.Ctx().GetSessionVars().StmtCtx, txn)
-	sc := e.Ctx().GetSessionVars().StmtCtx
+	vars := e.Ctx().GetSessionVars()
+	sc := vars.StmtCtx
+	setOptionForTopSQL(sc, txn)
 	for _, fkc := range e.fkChecks {
 		err = fkc.checkRows(ctx, sc, txn, toBeCheckedRows)
 		if err != nil {
@@ -1495,20 +1495,23 @@ func (e *InsertValues) batchCheckAndInsert(
 		e.stats.Prefetch += time.Since(prefetchStart)
 	}
 
-	// append warnings and get no duplicated error rows
+	lockDuplicates := vars.TxnCtx.IsPessimistic && vars.LockUnchangedKeys
 	for i, r := range toBeCheckedRows {
 		if r.ignored {
 			continue
 		}
+		// A unique index or check constraint can still cause this row to be skipped.
+		// Record a missing handle only after addRecord succeeds.
+		var onInsert kv.RowVersions
 		if r.handleKey != nil {
-			_, err := txn.Get(ctx, r.handleKey.newKey)
+			// IGNORE needs the existing row's version only when it locks the duplicate.
+			// REPLACE records it when removeRow calls getOldRow.
+			_, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, !replace && lockDuplicates)
 			if err == nil {
 				if !replace {
-					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(r.handleKey.dupErr)
-					if txnCtx := e.Ctx().GetSessionVars().TxnCtx; txnCtx.IsPessimistic &&
-						e.Ctx().GetSessionVars().LockUnchangedKeys {
-						// lock duplicated row key on insert-ignore
-						txnCtx.AddUnchangedKeyForLock(r.handleKey.newKey, false)
+					sc.AppendWarning(r.handleKey.dupErr)
+					if lockDuplicates {
+						vars.TxnCtx.AddUnchangedKeyForLock(r.handleKey.newKey, false)
 					}
 					continue
 				}
@@ -1584,6 +1587,11 @@ func (e *InsertValues) batchCheckAndInsert(
 				continue
 			}
 			return err
+		}
+		if onInsert != nil {
+			if err := onInsert.Observe(r.handleKey.newKey, 0); err != nil {
+				return err
+			}
 		}
 	}
 	if e.stats != nil {

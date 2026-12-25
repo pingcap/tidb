@@ -514,6 +514,10 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 	}
 
 	key := t.RecordKey(h)
+	if err := bindReadInput(txn, key); err != nil {
+		return err
+	}
+
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
 	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
 	err = encodeRowBuffer.WriteMemBufferEncoded(sctx.GetRowEncodingConfig(), tc.Location(), ec, memBuffer, key, h)
@@ -731,6 +735,47 @@ func checkTempTableSize(tmpTable tblctx.TemporaryTableHandler, sizeLimit int64) 
 	return nil
 }
 
+// GetInputRow records the snapshot version used by a duplicate-key check.
+func GetInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key) (kv.ValueEntry, error) {
+	entry, missing, err := ProbeInputRow(ctx, txn, t, key, true)
+	if missing != nil {
+		if recordErr := missing.Observe(key, 0); recordErr != nil {
+			return kv.ValueEntry{}, recordErr
+		}
+	}
+	return entry, err
+}
+
+// ProbeInputRow records a snapshot hit when observeHit is set. With tracking
+// enabled, a snapshot miss returns both ErrNotExist and a tracker so the caller
+// can record absence if it writes the key. A local deletion returns no tracker.
+func ProbeInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key, observeHit bool) (kv.ValueEntry, kv.RowVersions, error) {
+	var versions any
+	if kv.EnableExpectedRowVersion && t.Meta().TempTableType == model.TempTableNone {
+		versions = txn.GetOption(kv.ExpectedRowVersions)
+	}
+	if versions == nil {
+		entry, err := txn.Get(ctx, key)
+		return entry, nil, err
+	}
+	entry, err := txn.GetMemBuffer().Get(ctx, key)
+	if !kv.IsErrNotFound(err) {
+		// A buffered deletion must preserve the version read before the delete.
+		if err == nil && entry.IsValueEmpty() {
+			return kv.ValueEntry{}, nil, kv.ErrNotExist
+		}
+		return entry, nil, err
+	}
+	entry, err = txn.GetSnapshot().Get(ctx, key, kv.WithReturnCommitTS())
+	if kv.IsErrNotFound(err) {
+		return entry, versions.(kv.RowVersions), err
+	}
+	if err == nil && observeHit && entry.CommitTS != 0 {
+		err = versions.(kv.RowVersions).Observe(key, entry.CommitTS)
+	}
+	return entry, nil, err
+}
+
 // AddRecord implements table.Table AddRecord interface.
 func (t *TableCommon) AddRecord(sctx table.MutateContext, txn kv.Transaction, r []types.Datum, opts ...table.AddRecordOption) (recordID kv.Handle, err error) {
 	// TODO: optimize the allocation (and calculation) of opt.
@@ -901,7 +946,7 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 				err = kv.ErrNotExist
 			}
 		} else {
-			_, err = txn.Get(ctx, key)
+			_, err = GetInputRow(ctx, txn, t, key)
 		}
 		if err == nil {
 			// If Global Index and reorganization truncate/drop partition, old partition,
@@ -1245,6 +1290,10 @@ func (t *TableCommon) removeRecord(ctx table.MutateContext, txn kv.Transaction, 
 func (t *TableCommon) removeRowData(ctx table.MutateContext, txn kv.Transaction, h kv.Handle) (err error) {
 	// Remove row data.
 	key := t.RecordKey(h)
+	if err := bindReadInput(txn, key); err != nil {
+		return err
+	}
+
 	failpoint.Inject("removeRecordForceAssertNotExist", func() {
 		// Assert the key doesn't exist while it actually exists. This is helpful to test if assertion takes effect.
 		// Since only the first assertion takes effect, set the injected assertion before setting the correct one to
@@ -1968,4 +2017,13 @@ func (t *TemporaryTable) SetSize(v int64) {
 // GetMeta gets the table meta.
 func (t *TemporaryTable) GetMeta() *model.TableInfo {
 	return t.meta
+}
+
+func bindReadInput(txn kv.Transaction, key kv.Key) error {
+	if kv.EnableExpectedRowVersion {
+		if v := txn.GetOption(kv.ExpectedRowVersions); v != nil {
+			return v.(kv.RowVersions).TakeReadVersion(key)
+		}
+	}
+	return nil
 }

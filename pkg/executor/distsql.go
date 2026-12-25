@@ -596,6 +596,7 @@ type IndexLookUpExecutor struct {
 
 	// Whether to push down the index lookup to TiKV
 	indexLookUpPushDown bool
+	rowVersions         *rowVersionScan
 }
 
 type kvRangesWithPhysicalTblID struct {
@@ -892,6 +893,12 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	tblScanIdxForRewritePartitionID := -1
 	if e.indexLookUpPushDown {
 		tps = e.RetFieldTypes()
+		if e.inputs != nil {
+			e.rowVersions = e.inputs.prepareScan(e, e.table, e.dagPB)
+			if e.rowVersions != nil {
+				tps = e.rowVersions.types
+			}
+		}
 		if e.partitionTableMode {
 			for idx, executor := range e.dagPB.Executors {
 				if executor.Tp == tipb.ExecType_TypeTableScan {
@@ -1127,10 +1134,14 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	indexScanConcurrency int,
 	sharedCoprRequestLimiter *kv.CoprRequestLimiter,
 ) (distsql.SelectResult, error) {
+	dag := e.dagPB
+	if e.rowVersions != nil {
+		dag = e.rowVersions.dag
+	}
 	if tblScanIdxForRewritePartitionID >= 0 {
 		// We should set the TblScan's TableID to the partition physical ID to make sure
 		// the push-down index lookup can encode the table handle key correctly.
-		e.dagPB.Executors[tblScanIdxForRewritePartitionID].TblScan.TableId = e.prunedPartitions[rangeIdx].GetPhysicalID()
+		dag.Executors[tblScanIdxForRewritePartitionID].TblScan.TableId = e.prunedPartitions[rangeIdx].GetPhysicalID()
 	}
 
 	var builder distsql.RequestBuilder
@@ -1139,7 +1150,7 @@ func (e *IndexLookUpExecutor) buildIndexSelectResultForRange(
 	if indexScanConcurrency > 0 {
 		builder.SetConcurrency(indexScanConcurrency)
 	}
-	builder.SetDAGRequest(e.dagPB).
+	builder.SetDAGRequest(dag).
 		SetStartTS(e.startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
@@ -1734,6 +1745,15 @@ func (w *indexWorker) extractLookupTaskData(
 	}
 	if w.idxLookup.indexLookUpPushDown {
 		data.completedRows, data.handles, data.exhausted, err = w.extractLookUpPushDownRowsOrHandles(ctx, rowIter, handleOffsets)
+		// Only completed rows bypass the table reader. For the remaining
+		// handles, the table reader collects versions as it fetches the rows.
+		if v := w.idxLookup.rowVersions; err == nil && v != nil {
+			for _, row := range data.completedRows {
+				if err = v.stage(row); err != nil {
+					break
+				}
+			}
+		}
 	} else {
 		data.handles, data.retChunk, err = w.extractTaskHandles(ctx, chk, result, handleOffsets)
 		data.exhausted = len(data.handles) == 0

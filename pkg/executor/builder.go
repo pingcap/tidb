@@ -104,6 +104,8 @@ import (
 // executorBuilder builds an Executor from a Plan.
 // The InfoSchema must not change during execution.
 type executorBuilder struct {
+	// Readers built under the same write or locking read share these input versions.
+	inputs *inputVersions
 	// ctx is the statement-scoped context.Context for executor build steps that
 	// can block before Executor.Open/Next receives the execution context.
 	ctx     context.Context
@@ -835,16 +837,15 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		return nil
 	}
 
-	src := b.build(v.Children()[0])
+	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
+		// A standalone autocommit SELECT FOR UPDATE takes no row locks.
+		// Build its readers without requesting versions for the ignored lock.
+		// See https://dev.mysql.com/doc/refman/5.7/en/innodb-locking-reads.html
+		return b.build(v.Children()[0])
+	}
+	src := b.buildInput(v.Children()[0], v.TblID2Handle, nil, false)
 	if b.err != nil {
 		return nil
-	}
-	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
-		// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
-		// is disabled (either by beginning transaction with START TRANSACTION or by setting
-		// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
-		// See https://dev.mysql.com/doc/refman/5.7/en/innodb-locking-reads.html
-		return src
 	}
 	// If the `PhysicalLock` is not ignored by the above logic, set the `hasLock` flag.
 	b.hasLock = true
@@ -1976,6 +1977,9 @@ type bypassDataSourceExecutor interface {
 func (us *UnionScanExec) handleCachedTable(b *executorBuilder, x bypassDataSourceExecutor, vars *variable.SessionVars, startTS uint64) {
 	tbl := x.Table()
 	if tbl.Meta().TableCacheStatusType == model.TableCacheStatusEnable {
+		if kv.EnableExpectedRowVersion && (b.inUpdateStmt || b.inDeleteStmt || b.inSelectLockStmt) {
+			return
+		}
 		if err := validateCachedTableSchema(us.Schema()); err != nil {
 			b.err = err
 			return
@@ -3388,7 +3392,7 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 		return nil
 	}
 
-	selExec := b.build(v.SelectPlan)
+	selExec := b.buildInput(v.SelectPlan, nil, v.TblColPosInfos, !v.IsMultiTable)
 	if b.err != nil {
 		return nil
 	}
@@ -3467,7 +3471,7 @@ func (b *executorBuilder) buildDelete(v *physicalop.Delete) exec.Executor {
 		return nil
 	}
 
-	selExec := b.build(v.SelectPlan)
+	selExec := b.buildInput(v.SelectPlan, nil, v.TblColPosInfos, !v.IsMultiTable)
 	if b.err != nil {
 		return nil
 	}
@@ -4378,6 +4382,9 @@ func buildNoRangeTableReader(b *executorBuilder, v *physicalop.PhysicalTableRead
 
 	for i := range v.Schema().Columns {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
+	}
+	if v.StoreType == kv.TiKV {
+		e.versions = b.inputs
 	}
 
 	if e.table.Meta().TempTableType != model.TempTableNone {
@@ -5793,8 +5800,16 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 	if err != nil {
 		return nil, err
 	}
+	e.resultHandler = &tableResultHandler{}
+	dag, tps := e.dagPB, exec.RetTypes(e)
+	if builder.inputs != nil {
+		if v := builder.inputs.prepareScan(e, e.table, e.dagPB); v != nil {
+			e.resultHandler.versions = v
+			dag, tps = v.dag, v.types
+		}
+	}
 	kvReq, err := reqBuilderWithRange.
-		SetDAGRequest(e.dagPB).
+		SetDAGRequest(dag).
 		SetStartTS(startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
@@ -5811,8 +5826,7 @@ func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *T
 		return nil, err
 	}
 	e.kvRanges = kvReq.KeyRanges.AppendSelfTo(e.kvRanges)
-	e.resultHandler = &tableResultHandler{}
-	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
+	result, err := builder.SelectResult(ctx, builder.sctx.GetDistSQLCtx(), kvReq, tps, getPhysicalPlanIDs(e.plans), e.ID())
 	if err != nil {
 		return nil, err
 	}
@@ -6362,7 +6376,8 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		b.err = err
 		return nil
 	}
-	if plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+	e.recordVersion = pointVersionRecorder(&e.BaseExecutor, plan.TblInfo, e.lock, b.inputs)
+	if e.recordVersion == nil && plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(plan.Schema()); err != nil {
 			b.err = err
 			return nil

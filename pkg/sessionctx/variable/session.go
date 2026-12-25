@@ -185,6 +185,7 @@ type TransactionContext struct {
 
 // TxnCtxNeedToRestore stores transaction variables which need to be restored when rolling back to a savepoint.
 type TxnCtxNeedToRestore struct {
+	rowVersionPos int
 	// TableDeltaMap is used in the schema validator for DDL changes in one table not to block others.
 	// It's also used in the statistics updating.
 	// Note: for the partitioned table, it stores all the partition IDs.
@@ -203,6 +204,7 @@ type TxnCtxNeedToRestore struct {
 
 // TxnCtxNoNeedToRestore stores transaction variables which do not need to restored when rolling back to a savepoint.
 type TxnCtxNoNeedToRestore struct {
+	RowVersions kv.RowVersions
 	forUpdateTS uint64
 	Binlog      any
 	InfoSchema  any
@@ -402,6 +404,11 @@ func (tc *TransactionContext) UpdateDeltaForTable(
 	tc.TableDeltaMap[physicalTableID] = item
 }
 
+// ObserveRowVersion uses the current transaction even when a batch replaces it mid-scan.
+func (s *SessionVars) ObserveRowVersion(key []byte, ts uint64) error {
+	return s.TxnCtx.RowVersions.Observe(key, ts)
+}
+
 // GetKeyInPessimisticLockCache gets a key in pessimistic lock cache.
 func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val []byte, ok bool) {
 	if tc.pessimisticLockCache == nil && tc.CurrentStmtPessimisticLockCache == nil {
@@ -447,6 +454,9 @@ func (tc *TransactionContext) Cleanup() {
 	tc.pessimisticLockCache = nil
 	tc.CurrentStmtPessimisticLockCache = nil
 	tc.IsStaleness = false
+	// Background work in client-go may still use the transaction's versions.
+	// Release the session's reference without mutating the shared state.
+	tc.RowVersions = nil
 	tc.Savepoints = nil
 	tc.EnableMDL = false
 }
@@ -489,7 +499,12 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 	for k, v := range tc.TableDeltaMap {
 		tableDeltaMap[k] = v.Clone()
 	}
+	var rowVersionPos int
+	if tc.RowVersions != nil {
+		rowVersionPos = tc.RowVersions.Savepoint()
+	}
 	return TxnCtxNeedToRestore{
+		rowVersionPos:        rowVersionPos,
 		TableDeltaMap:        tableDeltaMap,
 		pessimisticLockCache: maps.Clone(tc.pessimisticLockCache),
 		CachedTables:         maps.Clone(tc.CachedTables),
@@ -499,8 +514,12 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 
 // RestoreBySavepoint restores TransactionContext to the specify savepoint.
 func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) {
+	if tc.RowVersions != nil {
+		tc.RowVersions.Restore(savepoint.rowVersionPos)
+	}
 	tc.TableDeltaMap = savepoint.TableDeltaMap
-	tc.pessimisticLockCache = savepoint.pessimisticLockCache
+	// ROLLBACK TO keeps the savepoint. Later locks must not change its cached values.
+	tc.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
 	tc.CachedTables = savepoint.CachedTables
 	tc.InsertTTLRowsCount = savepoint.InsertTTLRowsCount
 }
@@ -518,12 +537,19 @@ func (tc *TransactionContext) AddSavepoint(name string, memdbCheckpoint *tikv.Me
 	tc.Savepoints = append(tc.Savepoints, record)
 }
 
+func (tc *TransactionContext) removeSavepoints(start, end int) {
+	tc.Savepoints = slices.Delete(tc.Savepoints, start, end)
+	if len(tc.Savepoints) == 0 && tc.RowVersions != nil {
+		tc.RowVersions.ReleaseSavepoints()
+	}
+}
+
 // DeleteSavepoint deletes the savepoint, return false indicate the savepoint name doesn't exists.
 func (tc *TransactionContext) DeleteSavepoint(name string) bool {
 	name = strings.ToLower(name)
 	for i, sp := range tc.Savepoints {
 		if sp.Name == name {
-			tc.Savepoints = slices.Delete(tc.Savepoints, i, i+1)
+			tc.removeSavepoints(i, i+1)
 			return true
 		}
 	}
@@ -535,7 +561,7 @@ func (tc *TransactionContext) ReleaseSavepoint(name string) bool {
 	name = strings.ToLower(name)
 	for i, sp := range tc.Savepoints {
 		if sp.Name == name {
-			tc.Savepoints = tc.Savepoints[:i]
+			tc.removeSavepoints(i, len(tc.Savepoints))
 			return true
 		}
 	}
@@ -548,7 +574,7 @@ func (tc *TransactionContext) RollbackToSavepoint(name string) *SavepointRecord 
 	for idx, sp := range tc.Savepoints {
 		if name == sp.Name {
 			tc.RestoreBySavepoint(sp.TxnCtxSavepoint)
-			tc.Savepoints = tc.Savepoints[:idx+1]
+			tc.Savepoints = slices.Delete(tc.Savepoints, idx+1, len(tc.Savepoints))
 			return &tc.Savepoints[idx]
 		}
 	}

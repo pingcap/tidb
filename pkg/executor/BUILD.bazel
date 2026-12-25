@@ -76,6 +76,7 @@ go_library(
         "reload_expr_pushdown_blacklist.go",
         "replace.go",
         "revoke.go",
+        "row_version.go",
         "sample.go",
         "schema_read_only.go",
         "select.go",

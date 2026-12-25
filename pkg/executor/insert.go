@@ -130,12 +130,13 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 	r, ctx := tracing.StartRegionEx(ctx, "prefetchUniqueIndices")
 	defer r.End()
 
-	nKeys := 0
+	nKeys, hasRows := 0, false
 	for _, r := range rows {
 		if r.ignored {
 			continue
 		}
 		if r.handleKey != nil {
+			hasRows = true
 			nKeys++
 		}
 		nKeys += len(r.uniqueKeys)
@@ -152,7 +153,19 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 			batchKeys = append(batchKeys, k.newKey)
 		}
 	}
-	return txn.BatchGet(ctx, batchKeys)
+	if !hasRows {
+		return txn.BatchGet(ctx, batchKeys)
+	}
+	return prefetchRowInputs(ctx, txn, batchKeys)
+}
+
+// Populate the snapshot cache with versions so getOldRow can consume the
+// same row without fetching it again.
+func prefetchRowInputs(ctx context.Context, txn kv.Transaction, keys []kv.Key) (map[string]kv.ValueEntry, error) {
+	if kv.EnableExpectedRowVersion {
+		return txn.BatchGet(ctx, keys, kv.WithReturnCommitTS())
+	}
+	return txn.BatchGet(ctx, keys)
 }
 
 func prefetchConflictedOldRows(ctx context.Context, txn kv.Transaction, rows []toBeCheckedRow, values map[string]kv.ValueEntry) error {
@@ -177,7 +190,7 @@ func prefetchConflictedOldRows(ctx context.Context, txn kv.Transaction, rows []t
 			}
 		}
 	}
-	_, err := txn.BatchGet(ctx, batchKeys)
+	_, err := prefetchRowInputs(ctx, txn, batchKeys)
 	return err
 }
 
@@ -266,13 +279,21 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 	}
 
 	for i, r := range toBeCheckedRows {
+		var onInsert kv.RowVersions
 		if r.handleKey != nil {
 			handle, err := tablecodec.DecodeRowKey(r.handleKey.newKey)
 			if err != nil {
 				return err
 			}
 
-			err = e.updateDupRow(ctx, i, txn, r, handle, e.OnDuplicate, updateDupKeyCheck, autoColIdx)
+			if kv.EnableExpectedRowVersion {
+				// A unique index can redirect the update to another row. updateDupRow
+				// records that row's version. Keep a miss here only if we write this handle.
+				_, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, false)
+			}
+			if err == nil {
+				err = e.updateDupRow(ctx, i, txn, r, handle, e.OnDuplicate, updateDupKeyCheck, autoColIdx)
+			}
 			if err == nil {
 				continue
 			}
@@ -306,13 +327,20 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 			break
 		}
 
-		// If row was checked with no duplicate keys,
-		// we should do insert the row,
-		// and key-values should be filled back to dupOldRowValues for the further row check,
-		// due to there may be duplicate keys inside the insert statement.
 		if newRows[i] != nil {
-			err := e.addRecord(ctx, newRows[i], addRecordDupKeyCheck)
-			if err != nil {
+			if err := e.addRecord(ctx, newRows[i], addRecordDupKeyCheck); err != nil {
+				return err
+			}
+		} else if onInsert != nil {
+			// A unique-key conflict can move the old row to the proposed handle.
+			if _, err := txn.GetMemBuffer().GetLocal(ctx, r.handleKey.newKey); kv.IsErrNotFound(err) {
+				continue
+			} else if err != nil {
+				return err
+			}
+		}
+		if onInsert != nil {
+			if err := onInsert.Observe(r.handleKey.newKey, 0); err != nil {
 				return err
 			}
 		}

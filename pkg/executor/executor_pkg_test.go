@@ -60,6 +60,17 @@ var (
 	InspectionRules        = inspectionRules
 )
 
+func TestPointVersionRecorder(t *testing.T) {
+	col := &expression.Column{UniqueID: 1}
+	e := exec.NewBaseExecutor(mock.NewContext(), expression.NewSchema(col), 1)
+	inputs := &inputVersions{targets: map[int64][]plannerutil.HandleCols{1: {plannerutil.NewIntHandleCols(col)}}}
+	tbl := &model.TableInfo{ID: 1}
+	require.Equal(t, kv.EnableExpectedRowVersion, pointVersionRecorder(&e, tbl, false, inputs) != nil)
+	require.Nil(t, pointVersionRecorder(&e, &model.TableInfo{ID: 2}, false, inputs))
+	e = exec.NewBaseExecutor(e.Ctx(), expression.NewSchema(&expression.Column{UniqueID: 2}), 2)
+	require.Nil(t, pointVersionRecorder(&e, tbl, false, inputs))
+}
+
 func TestDecodeOldRowValToChunkWithExtraCommitTS(t *testing.T) {
 	sctx := mock.NewContext()
 	col := &model.ColumnInfo{ID: 1, FieldType: *types.NewFieldType(mysql.TypeLonglong)}

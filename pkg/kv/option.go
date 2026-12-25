@@ -16,12 +16,19 @@ package kv
 
 import (
 	"context"
+	"os"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/util"
 )
+
+// EnableExpectedRowVersion enables row version validation for this Classic
+// TiDB instance at startup. Enable it only after every TiKV supports the
+// protocol: a successful lock request may stand in for a prewrite check.
+var EnableExpectedRowVersion = kerneltype.IsClassic() && os.Getenv("TIDB_EXPECTED_ROW_VERSION") == "1"
 
 // Transaction options
 const (
@@ -124,7 +131,19 @@ const (
 	WriteResourceContext
 	// WriteCommitAdmission installs a buffered transaction's pre-commit policy.
 	WriteCommitAdmission
+	// ExpectedRowVersions binds the SQL row version observer to the transaction.
+	ExpectedRowVersions
 )
+
+// RowVersions tracks committed row inputs across statements and savepoints.
+type RowVersions interface {
+	TakeReadVersion(key []byte) error
+	Observe(key []byte, commitTS uint64) error
+	FinishStatement(commit bool, participates func([]byte) bool)
+	Savepoint() int
+	Restore(int)
+	ReleaseSavepoints()
+}
 
 // TxnSizeLimits is the argument type for `SizeLimits` option
 type TxnSizeLimits struct {
@@ -318,4 +337,11 @@ type WriteRunawayPolicy interface {
 	CommitContext(context.Context) (context.Context, func())
 	NeedsCommitEstimate() bool
 	BeforeCommit(transaction.CommitCost) error
+}
+
+// RowInputBuffer is scoped to a statement attempt. It is never consulted by
+// prewrite, which uses only the versions already accepted by SQL.
+type RowInputBuffer interface {
+	Take(key []byte) error
+	Release()
 }

@@ -1487,6 +1487,23 @@ func TestPessimisticLockForce(t *testing.T) {
 	MustCommit(k, 1, 11, store)
 	MustUnLocked(k, store)
 	MustGetVal(k, v2, 13, store)
+
+	lock := func(forUpdateTS uint64) *kvrpcpb.PessimisticLockKeyResult {
+		var resp kvrpcpb.PessimisticLockResponse
+		_, err := store.MvccStore.PessimisticLock(store.newReqCtx(), &kvrpcpb.PessimisticLockRequest{
+			Mutations:   []*kvrpcpb.Mutation{newMutation(kvrpcpb.Op_PessimisticLock, k, nil)},
+			PrimaryLock: k, StartVersion: 8, ForUpdateTs: forUpdateTS,
+			WakeUpMode:          kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock,
+			ReturnValueCommitTs: true,
+		}, &resp)
+		require.NoError(t, err)
+		return resp.Results[0]
+	}
+	first := lock(10)
+	require.Equal(t, kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict, first.Type)
+	require.Equal(t, uint64(11), first.LockedWithConflictTs)
+	require.Equal(t, first, lock(10))
+	require.Equal(t, kvrpcpb.PessimisticLockKeyResultType_LockResultNormal, lock(11).Type)
 }
 
 func TestScanSampleStep(t *testing.T) {
