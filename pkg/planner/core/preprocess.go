@@ -185,9 +185,6 @@ const (
 	parentIsJoin
 	// inRepairTable is set when visiting a repair table statement.
 	inRepairTable
-	// inSequenceFunction is set when visiting a sequence function.
-	// This flag indicates the tableName in these function should be checked as sequence object.
-	inSequenceFunction
 	// initTxnContextProvider is set when we should init txn context in preprocess
 	initTxnContextProvider
 	// inImportInto is set when visiting an import into statement.
@@ -249,6 +246,9 @@ type preprocessor struct {
 	flag   preprocessorFlag
 	stmtTp byte
 	showTp ast.ShowStmtType
+
+	// Only the sequence name itself bypasses CTE lookup, not tables in subquery arguments.
+	sequenceArg *ast.TableName
 
 	// tableAliasInJoin is a stack that keeps the table alias names for joins.
 	// len(tableAliasInJoin) may bigger than 1 because the left/right child of join may be subquery that contains `JOIN`
@@ -825,8 +825,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 			p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("spatial type casts")
 		}
 	case *ast.FuncCallExpr:
-		if node.FnName.L == ast.NextVal || node.FnName.L == ast.LastVal || node.FnName.L == ast.SetVal {
-			p.flag |= inSequenceFunction
+		if len(node.Args) > 0 && (node.FnName.L == ast.NextVal || node.FnName.L == ast.LastVal || node.FnName.L == ast.SetVal) {
+			if arg, ok := node.Args[0].(*ast.TableNameExpr); ok && arg != nil && arg.Name != nil {
+				p.sequenceArg = arg.Name
+			}
 		}
 		// not support procedure right now.
 		if node.Schema.L != "" {
@@ -1158,10 +1160,6 @@ func (p *preprocessor) Leave(in ast.Node) bool {
 			if len(x.Args) == 1 {
 				x.Args[0] = ast.NewValueExpr(0, "", "")
 			}
-		}
-
-		if x.FnName.L == ast.NextVal || x.FnName.L == ast.LastVal || x.FnName.L == ast.SetVal {
-			p.flag &= ^inSequenceFunction
 		}
 	case *ast.RepairTableStmt:
 		p.flag &= ^inRepairTable
@@ -2247,8 +2245,12 @@ func (p *preprocessor) stmtType() string {
 }
 
 func (p *preprocessor) handleTableName(tn *ast.TableName) {
+	isSequenceArg := tn == p.sequenceArg
+	if isSequenceArg {
+		p.sequenceArg = nil
+	}
 	if tn.Schema.L == "" {
-		if slices.Contains(p.preprocessWith.cteCanUsed, tn.Name.L) {
+		if !isSequenceArg && slices.Contains(p.preprocessWith.cteCanUsed, tn.Name.L) {
 			p.preprocessWith.UpdateCTEConsumerCount(tn.Name.L)
 			return
 		}
@@ -2306,12 +2308,9 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 
 	tableInfo := table.Meta()
 	dbInfo, _ := infoschema.SchemaByTable(p.ensureInfoSchema(), tableInfo)
-	// tableName should be checked as sequence object.
-	if p.flag&inSequenceFunction > 0 {
-		if !tableInfo.IsSequence() {
-			p.err = infoschema.ErrWrongObject.GenWithStackByArgs(dbInfo.Name.O, tableInfo.Name.O, "SEQUENCE")
-			return
-		}
+	if isSequenceArg && !tableInfo.IsSequence() {
+		p.err = infoschema.ErrWrongObject.GenWithStackByArgs(dbInfo.Name.O, tableInfo.Name.O, "SEQUENCE")
+		return
 	}
 	p.resolveCtx.AddTableName(&resolve.TableNameW{
 		TableName: tn,
