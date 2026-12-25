@@ -40,6 +40,14 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
 
+    fn reset_statement_related_table_ids(&self) {
+        self.statement_handles
+            .stmt_related_table_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn statement_related_table_ids(&self) -> Vec<i64> {
         self.statement_handles
             .stmt_related_table_ids

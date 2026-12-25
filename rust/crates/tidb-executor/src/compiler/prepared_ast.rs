@@ -310,6 +310,9 @@ pub trait PreparedAstCompile: super::CompilerSession {
         sql: &str,
         mut statement: Stmt,
     ) -> Result<PreparedAst, DriverError> {
+        // Go `PrepareExec.needReset`: the binary protocol's PREPARE resets
+        // the statement context itself.
+        self.reset_statement_related_table_ids();
         // Go `GeneratePlanCacheStmtWithAST`: DDL statements can not accept
         // parameters.
         if matches!(statement, Stmt::Ddl(_)) && crate::parsed_parameter_count(&statement) > 0 {

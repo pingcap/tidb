@@ -3759,3 +3759,26 @@ fn the_mdl_schema_check_looks_up_only_a_moved_schema() {
     let version = latest.0.schema_meta_version();
     assert_eq!(check(&mut own, &latest), (id, version, false));
 }
+
+/// Go's binary-protocol PREPARE begins with `ResetContextOfStmt`, so a
+/// statement is prepared over its own tables alone: neither what the
+/// transaction wrote elsewhere nor a temporary table another statement read
+/// says anything about its plan.
+#[test]
+fn a_prepared_statement_does_not_inherit_the_tables_of_the_ones_before_it() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE own_a (id int primary key, v int)").unwrap();
+    session.run("CREATE TABLE own_b (id int primary key, v int)").unwrap();
+    session.run("CREATE TEMPORARY TABLE own_tmp (id int primary key)").unwrap();
+    session.prepare_ast("SELECT id FROM own_tmp WHERE id = ?").unwrap();
+    session.prepare_ast("DELETE FROM own_a WHERE id = ?").unwrap();
+    let delete = session.prepare_ast("DELETE FROM own_b WHERE id = ?").unwrap();
+    let plan = delete.dml_plan().unwrap();
+    assert_eq!(plan.table_keys, [tidb_infoschema::CatalogTableKey::new("test", "own_b")]);
+
+    session.run("BEGIN").unwrap();
+    assert!(!session.bind_cached_prepared(&plan, &[Datum::Int(1)]).unwrap().cache_hit());
+    session.run("INSERT INTO own_a VALUES (1, 1)").unwrap();
+    assert!(session.bind_cached_prepared(&plan, &[Datum::Int(1)]).unwrap().cache_hit());
+    session.run("ROLLBACK").unwrap();
+}
