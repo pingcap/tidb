@@ -22,7 +22,7 @@
 //!   `GetCharsetAndCollateInTableOption` (`executor.go:1582`), the pair a
 //!   statement's table options settle to;
 //! * [`get_charset_and_collate_in_column_def`] and
-//!   [`overwrite_collation_with_binary_flag`] -- Go `pkg/ddl/add_column.go`'s
+//!   `binary_flag_collation` -- Go `pkg/ddl/add_column.go`'s
 //!   column-level halves;
 //! * [`get_default_collation`] -- Go `GetDefaultCollation`, which is where
 //!   `@@default_collation_for_utf8mb4` enters.
@@ -238,19 +238,7 @@ pub fn get_charset_and_collate_in_table_option_ref<'a>(
 /// # Errors
 ///
 /// 1115, 1273 or 1253.
-#[inline]
-pub fn get_charset_and_collate_in_column_def(
-    def: &ColumnDef,
-    default_utf8mb4_coll: &str,
-) -> Result<(String, String), MysqlError> {
-    if def.ty.charset.is_none() && def.options.is_empty() {
-        return Ok((String::new(), String::new()));
-    }
-    get_charset_and_collate_in_column_def_ref(def, default_utf8mb4_coll).map(into_owned)
-}
-
-/// Resolves column options for the subsequent table/column precedence check.
-pub fn get_charset_and_collate_in_column_def_ref<'a>(
+pub fn get_charset_and_collate_in_column_def<'a>(
     def: &ColumnDef,
     default_utf8mb4_coll: &'a str,
 ) -> Result<CharsetCollation<'a>, MysqlError> {
@@ -275,21 +263,11 @@ pub fn get_charset_and_collate_in_column_def_ref<'a>(
     Ok((chs, coll))
 }
 
-/// Go `OverwriteCollationWithBinaryFlag` (`pkg/ddl/add_column.go:372`): a
-/// string column written with the `BINARY` modifier takes its charset's
-/// default collation (`*_bin` for the charsets whose default is not), unless
-/// the column named both its charset and a collation.
-#[must_use]
-pub fn overwrite_collation_with_binary_flag(
-    col_def: &ColumnDef,
-    chs: String,
-    coll: String,
-    default_utf8mb4_coll: &str,
-) -> (String, String) {
-    let default = binary_flag_collation(col_def, &chs, default_utf8mb4_coll);
-    (chs, default.map_or(coll, Cow::into_owned))
-}
-
+/// The collation Go `OverwriteCollationWithBinaryFlag`
+/// (`pkg/ddl/add_column.go`) puts in place of the resolved one: a string
+/// column written with the `BINARY` modifier takes its charset's default
+/// (`*_bin` for the charsets whose default is not), unless the column named
+/// both its charset and a collation.
 pub(crate) fn binary_flag_collation<'a>(
     col_def: &ColumnDef,
     chs: &str,

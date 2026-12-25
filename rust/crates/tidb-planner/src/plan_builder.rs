@@ -2627,14 +2627,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             replica.available && replica.count != 0
         });
         let column = or_else(&name.original_column.lower, &name.column.lower);
-        // Go `tableHasPublicFTSIndexOnColumn`.
-        replicated
-            && info.indices.iter_deref().any(|index| {
-                let index = index.read();
-                index.full_text_info.is_some()
-                    && index.is_public()
-                    && index.find_column_by_name(&column).is_some()
-            })
+        replicated && crate::fulltext::table_has_public_fts_index_on_column(&info, &column)
     }
 
     fn rewrite_scalar_with_scope(

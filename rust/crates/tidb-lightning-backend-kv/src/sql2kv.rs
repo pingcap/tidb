@@ -81,12 +81,6 @@ impl TableKVEncoder {
         self.base.auto_id_fn.apply(id)
     }
 
-    /// Go `GetActualDatum`.
-    pub fn actual_datum(&mut self, column: usize, row_id: i64, input: Option<&Datum>) -> Result<Datum, EncodeError> {
-        let col = self.base.columns[column].clone();
-        self.base.get_actual_datum(&col, row_id, input, true)
-    }
-
     fn encode_row(&mut self, row: &[Datum], row_id: i64, perm: &[isize]) -> Result<Pairs, EncodeError> {
         let base = &mut self.base;
         let mut record = Vec::with_capacity(base.columns.len() + 1);

@@ -2001,7 +2001,7 @@ fn build_key_info_portal_runs_bottom_up_over_the_whole_tree() {
     )));
     limit.set_children(vec![source]);
 
-    let out = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(limit);
+    let out = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(limit, &tidb_planner_core_base::ColumnIdAllocator::new());
     assert!(
         out.max_one_row(),
         "Go's LogicalLimit.BuildKeyInfo marks `LIMIT 1` as at most one row"

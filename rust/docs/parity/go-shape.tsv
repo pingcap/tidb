@@ -131,7 +131,6 @@ long	tidb-planner::static_global_index_point_lookup	158
 long	tidb-planner::try_batch_point_get_stmt	237
 long	tidb-planner::try_point_get	184
 long	tidb-privilege::load_tables	215
-long	tidb-ranger::index_ranges_match_go	334
 long	tidb-server::authenticate	153
 long	tidb-server::cluster_session_stack	267
 long	tidb-server::handle_com_query	338

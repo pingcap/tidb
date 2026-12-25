@@ -840,7 +840,7 @@ fn push_down_over_join(
     // aggregations' own key info (their group-by columns are unique) is what
     // lets the join keep the other side's key, and with it the outer
     // aggregation's elimination below.
-    let mut join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
+    let mut join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(
         LogicalPlan::Join(Box::new(join)),
         ctx.column_allocator,
     );
@@ -883,7 +883,7 @@ fn push_down_over_join(
     join_plan.set_children(vec![new_l, new_r]);
     if changed {
         // Go: join.SetChildren(lChild, rChild); BuildKeyInfoPortal(join).
-        join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
+        join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(
             join_plan,
             ctx.column_allocator,
         );

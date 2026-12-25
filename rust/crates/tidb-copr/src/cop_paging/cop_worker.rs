@@ -191,7 +191,7 @@ fn owned_ranges(ranges: &[impl Borrow<KeyRange>]) -> Vec<KeyRange> {
 
 /// Go `ensureMonotonicKeyRanges`' repair of ranges that are not monotonic.
 #[cold]
-fn reorder_ranges(ranges: &[impl Borrow<KeyRange>]) -> Vec<KeyRange> {
+pub(crate) fn reorder_ranges(ranges: &[impl Borrow<KeyRange>]) -> Vec<KeyRange> {
     let mut owned = owned_ranges(ranges);
     for range in &owned {
         if !range.end_key.is_empty() && range.start_key > range.end_key {

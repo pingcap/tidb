@@ -1066,7 +1066,7 @@ pub(crate) fn correlated_index_range_rebuilder(
         // (including the suffix after a correlated TIMESTAMP equality); see
         // SplitCorColAccessCondFromFilters.
         let (ranges, _, _) =
-            tidb_ranger::detacher::detach_simple_cond_and_build_range_for_index_in(
+            tidb_ranger::detacher::detach_simple_cond_and_build_range_for_index(
                 &access,
                 &idx_cols,
                 &idx_col_lens,

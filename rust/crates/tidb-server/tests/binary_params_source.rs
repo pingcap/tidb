@@ -24,12 +24,31 @@
 
 #![allow(missing_docs)]
 
+use std::borrow::Cow;
 use tidb_param::BinaryParam;
-use tidb_server::binary_params::parse_binary_params;
-use tidb_server::binary_params::parse_binary_params_refs;
 use tidb_server::binary_params::BinaryParamError;
 use tidb_server::binary_params::TYPE_NULL;
 use tidb_server_internal_util::parse_length_encoded_int;
+
+/// Go `parseBinaryParams` with every value owned.
+fn parse_binary_params(
+    param_count: usize,
+    bound_params: &[Option<&[u8]>],
+    null_bitmap: &[u8],
+    param_types: &[u8],
+    param_values: &[u8],
+    input_charset: &str,
+) -> Result<Vec<BinaryParam>, BinaryParamError> {
+    tidb_server::binary_params::parse_binary_params(
+        param_count,
+        bound_params.iter().map(|bound| bound.map(Cow::Borrowed)),
+        null_bitmap,
+        param_types,
+        param_values,
+        input_charset,
+        Cow::into_owned,
+    )
+}
 
 fn param(tp: u8, is_unsigned: bool, is_null: bool, val: &[u8]) -> BinaryParam {
     BinaryParam {
@@ -163,13 +182,14 @@ fn a_send_long_data_bound_param_is_used_directly() {
 fn borrowed_binary_params_keep_packet_and_bound_storage() {
     let packet = b"\x03abc\x07";
     let bound = b"xyz";
-    let parsed = parse_binary_params_refs(
+    let parsed = tidb_server::binary_params::parse_binary_params(
         3,
-        &[None, Some(bound), None],
+        [None, Some(bound.as_slice()), None].map(|value| value.map(Cow::Borrowed)).into_iter(),
         &[0b010],
         &[0xfd, 0, 0xfc, 0, 1, 0],
         packet,
         "utf8mb4",
+        std::convert::identity,
     )
     .unwrap();
     assert!(std::ptr::eq(parsed[0].val.as_ref(), &packet[1..4]));

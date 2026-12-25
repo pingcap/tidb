@@ -623,34 +623,14 @@ pub fn check_illegal_fn_4_generated(
 /// Returns one entry per expression part, paired with that part's position in
 /// `parts` so the caller can put the hidden column's offset back in the right
 /// key slot.
-pub fn build_hidden_column_info(
-    table: &str,
-    index_name: &str,
-    parts: &[IndexPart],
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Result<Vec<(usize, HiddenIndexColumn)>, MysqlError> {
-    build_hidden_columns_with_like_default_escape(
-        table,
-        index_name,
-        parts,
-        names,
-        types,
-        zone,
-        b'\\',
-        tidb_mysql::DefaultCharset,
-        0,
-    )
-}
-
-/// Statement-aware form of [`build_hidden_column_info`]. `connection_charset` is
+///
+/// `connection_charset` is
 /// the DDL session's `character_set_connection`: Go's parser gave each plain
 /// string literal of the key part that charset, so the hidden column's
 /// stored expression writes it as the `_charset` introducer. `table` is the
 /// table of Go's `expression.WithTableInfo(CurrentDB, tblInfo)`: a key part's
 /// column qualified by another table is unknown.
-pub fn build_hidden_columns_with_like_default_escape(
+pub fn build_hidden_column_info(
     table: &str,
     index_name: &str,
     parts: &[IndexPart],

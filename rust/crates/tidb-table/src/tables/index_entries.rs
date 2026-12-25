@@ -943,7 +943,7 @@ impl TableCommon {
                 // trimmed, so the COUNT restores it and the string would be a
                 // second copy of the key.
                 if is_bin_collation(column.field_type.collation_name()) {
-                    return Some(Datum::Int(trailing_spaces(&value) as i64));
+                    return Some(Datum::Int(tidb_stringutil::get_tail_space_count(value.as_raw_bytes().unwrap_or_default())));
                 }
                 Some(value.into_owned())
             })
@@ -1799,15 +1799,6 @@ fn json_element_datum(element: &tidb_datatype::BinaryJSON) -> Result<Datum, KvTa
         // Go logs "unreachable JSON type" and files `NewDatum(nil)`.
         _ => Datum::Null,
     })
-}
-
-/// Go `stringutil.GetTailSpaceCount`: how many trailing spaces a bin
-/// collation's sort key dropped.
-fn trailing_spaces(value: &Datum) -> usize {
-    value
-        .as_raw_bytes()
-        .map(|bytes| bytes.iter().rev().take_while(|byte| **byte == b' ').count())
-        .unwrap_or(0)
 }
 
 /// The row handle an index entry names.

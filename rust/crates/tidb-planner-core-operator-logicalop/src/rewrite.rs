@@ -992,7 +992,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                         // `updateEQCond`; the inserted projections changed the
                         // schemas and key identities this join consumes.
                         node =
-                            build_key_info_portal_with_allocator(node, self.ctx.column_allocator);
+                            build_key_info_portal(node, self.ctx.column_allocator);
                     }
                     Ok(false) => {}
                     Err(error) => self.failure.record(error),
@@ -2046,7 +2046,7 @@ struct BuildKeyInfo<'a> {
     /// column for every computed expression while deriving key metadata.
     /// The identity is only a temporary matching placeholder, but the
     /// allocation is statement-visible and must advance Go's column stream.
-    column_allocator: Option<&'a ColumnIdAllocator>,
+    column_allocator: &'a ColumnIdAllocator,
 }
 
 impl OwnedRewrite for BuildKeyInfo<'_> {
@@ -2069,12 +2069,10 @@ impl OwnedRewrite for BuildKeyInfo<'_> {
         if had_schema {
             node.base_mut().base.set_schema_shared(Some(self_schema));
         }
-        if let (Some(allocator), LogicalPlan::Projection(projection)) =
-            (self.column_allocator, &node)
-        {
+        if let LogicalPlan::Projection(projection) = &node {
             for expression in &projection.exprs {
                 if !matches!(expression, Expression::Column(_)) {
-                    allocator.alloc();
+                    self.column_allocator.alloc();
                 }
             }
         }
@@ -2088,30 +2086,17 @@ impl OwnedRewrite for BuildKeyInfo<'_> {
 /// Go's `childSchemaSlicePool` is a `sync.Pool` reuse of the per-node child
 /// schema slice; it is an allocation optimization with no semantic content and
 /// is not modelled.
-#[must_use]
-pub fn build_key_info_portal(plan: LogicalPlan) -> LogicalPlan {
-    let (plan, ()) = fold_owned(
-        &mut BuildKeyInfo {
-            column_allocator: None,
-        },
-        plan,
-        (),
-    );
-    plan
-}
-
-/// Go `BuildKeyInfoPortal` with the statement's `AllocPlanColumnID` stream.
 ///
-/// Production optimizer calls use this form so `buildSchemaByExprs`'s
-/// temporary computed-column allocations remain visible to later rules.
+/// The statement's `AllocPlanColumnID` stream makes `buildSchemaByExprs`'s
+/// temporary computed-column allocations visible to later rules.
 #[must_use]
-pub fn build_key_info_portal_with_allocator(
+pub fn build_key_info_portal(
     plan: LogicalPlan,
     column_allocator: &ColumnIdAllocator,
 ) -> LogicalPlan {
     let (plan, ()) = fold_owned(
         &mut BuildKeyInfo {
-            column_allocator: Some(column_allocator),
+            column_allocator,
         },
         plan,
         (),

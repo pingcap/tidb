@@ -25,7 +25,6 @@
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_property::stats_info::PseudoColumn;
 
-use crate::derive_stats::StatsInfoScale;
 
 /// Source pseudo divisor for equality predicates and one value's average
 /// frequency.
@@ -557,32 +556,7 @@ pub fn hist_coll_pseudo_selectivity(
     )
 }
 
-/// Go `deriveStatsByFilter` (`core/stats.go`), the UNANALYZED-table slice:
-/// `Selectivity` over a collection with no column and no index statistics
-/// takes the `pseudoSelectivity` path unconditionally (`selectivity.go:69`),
-/// and the profile is `TableStats.Scale(selectivity)`.
-///
-/// Go's error fallback to `cost.SelectionFactor` is unreachable on this
-/// path — `pseudoSelectivity` cannot fail — and is therefore not modelled.
-/// The histogram-backed slice of `Selectivity` is the statistics handle's
-/// work and stays a named boundary at the caller.
-#[must_use]
-pub fn derive_stats_by_filter(
-    table_stats: &tidb_planner_property::stats_info::StatsInfo,
-    conds: &[tidb_expr::expression::Expression],
-    resolve: &dyn Fn(i64) -> Option<PseudoColumn>,
-    indexes: &[PseudoIndex],
-    selectivity_factor: f64,
-    scale_ndv_skew_ratio: f64,
-) -> tidb_planner_property::stats_info::StatsInfo {
-    table_stats.scale(
-        pseudo_filter_selectivity(table_stats, conds, resolve, indexes, selectivity_factor),
-        scale_ndv_skew_ratio,
-    )
-}
-
-/// The `Selectivity` half of [`derive_stats_by_filter`]: the unanalyzed
-/// table's `pseudoSelectivity` of `conds`.
+/// Go `Selectivity` of an unanalyzed table: `pseudoSelectivity` of `conds`.
 #[must_use]
 pub fn pseudo_filter_selectivity(
     table_stats: &tidb_planner_property::stats_info::StatsInfo,

@@ -1170,10 +1170,7 @@ pub(super) fn tidb_schema_cache_size(
     )))
 }
 
-/// Go's `ValidAnalyzeSkipColumnTypes` (`varsutil.go:501`): tokens are
-/// lowercased and trimmed, must each be one of the seven column
-/// types, and the joined lower-case list is stored; anything else is
-/// `ErrWrongValueForVar` (1231) carrying the original value.
+/// `tidb_analyze_skip_column_types`; a refusal is 1231 carrying the value.
 pub(super) fn tidb_analyze_skip_column_types(
     def: &SysVarDef,
     validated: String,
@@ -1181,27 +1178,7 @@ pub(super) fn tidb_analyze_skip_column_types(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    const ALLOWED: [&str; 7] = [
-        "json",
-        "text",
-        "mediumtext",
-        "longtext",
-        "blob",
-        "mediumblob",
-        "longblob",
-    ];
-    if validated.is_empty() {
-        return Ok(String::new());
-    }
-    let mut column_types: Vec<String> = Vec::new();
-    for item in validated.split(',') {
-        let column_type = item.trim().to_ascii_lowercase();
-        if !ALLOWED.contains(&column_type.as_str()) {
-            return Err(ValidationError::WrongValue);
-        }
-        column_types.push(column_type);
-    }
-    Ok(column_types.join(","))
+    crate::varsutil::valid_analyze_skip_column_types(&validated).map_err(|_| ValidationError::WrongValue)
 }
 
 /// Go's tidb_max_dist_task_nodes Validation (`sysvar.go`): zero is

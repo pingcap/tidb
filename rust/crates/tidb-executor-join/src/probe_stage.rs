@@ -28,7 +28,6 @@ use tidb_chunk::chunk::Chunk;
 
 use super::probe_worker::{ProbeWorkerEvent, ProbeWorkerV2};
 use super::HashJoinV2Exec;
-use crate::joiner::JoinType;
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::Executor;
 use tidb_executor_internal_exec::ExecutorMeta;
@@ -128,17 +127,10 @@ impl ProbeStage {
     {
         let concurrency = build.ctx.concurrency;
         assert!(concurrency > 0);
-        // Go canSkipProbeIfHashTableIsEmpty / shouldLimitProbeFetchSize.
-        let right_build = build.ctx.right_as_build_side;
         let skip_probe = !spilled
             && build.hash_table_context.hash_table.is_hash_table_empty()
-            && match build.ctx.join_type {
-                JoinType::Inner => true,
-                JoinType::LeftOuter => !right_build,
-                JoinType::RightOuter | JoinType::SemiJoin => right_build,
-                _ => false,
-            };
-        let limit_fetch_size = Self::should_limit_fetch_size(build.ctx.join_type, right_build);
+            && build.ctx.can_skip_probe_if_hash_table_is_empty();
+        let limit_fetch_size = build.ctx.should_limit_probe_fetch_size();
         let source_max_chunk_size = source
             .as_ref()
             .ok_or_else(|| ExecError::internal("probe source missing before stage start"))?
@@ -267,14 +259,6 @@ impl ProbeStage {
         tidb_goruntime::goroutine::go(move || fetcher.run(held))
             .map_err(|error| ExecError::internal(format!("hash join probe fetcher creation failure: {error}")))?;
         Ok(stage)
-    }
-
-    /// Go `shouldLimitProbeFetchSize`.
-    pub fn should_limit_fetch_size(join_type: JoinType, right_build: bool) -> bool {
-        matches!(
-            (join_type, right_build),
-            (JoinType::LeftOuter, true) | (JoinType::RightOuter, false)
-        )
     }
 
     fn finish_fetch(&mut self) {

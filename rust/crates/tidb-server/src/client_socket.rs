@@ -237,22 +237,11 @@ impl ClientSocket {
     }
 
     /// Go `linux.GetSockUID` + `user.LookupId(uid)`: the OS user of the
-    /// process on the other end of a Unix-domain socket (`SO_PEERCRED` on
-    /// Linux, `LOCAL_PEERCRED` elsewhere, as Go's `sys_linux.go` and
-    /// `sys_other.go`).
+    /// process on the other end of a Unix-domain socket.
     pub fn peer_os_user(&self) -> io::Result<String> {
         #[cfg(unix)]
         if let SocketKind::Unix(stream) = &self.shared.kind {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let uid =
-                nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
-                    .map_err(io::Error::from)?
-                    .uid();
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let uid =
-                nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerCred)
-                    .map_err(io::Error::from)?
-                    .uid();
+            let uid = tidb_sys_linux::get_sock_uid(stream)?;
             return nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
                 .map_err(io::Error::from)?
                 .map(|user| user.name)

@@ -218,7 +218,9 @@ idle	tidb-cgroup::in_container	5
 idle	tidb-charset::get_collation_by_id	8
 idle	tidb-charset::get_supported_collations	6
 idle	tidb-chunk::append_cell_from_raw_data	44
+idle	tidb-chunk::append_rows_by_col_idxs	19	TopN appends one held row at a time through append_row_by_col_idxs
 idle	tidb-chunk::shallow_copy_partial_row	14
+idle	tidb-chunk::swap_column	16	Rust cannot borrow one chunk twice: swap_column_with is the live two-chunk form
 idle	tidb-codec::decode_comparable_varint	27
 idle	tidb-codec::decode_one_to_chunk	9
 idle	tidb-codec::encode_bytes_ext	7

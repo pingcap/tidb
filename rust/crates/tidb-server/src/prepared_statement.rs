@@ -341,7 +341,7 @@ impl<'a> PreparedStatementExecutePacket<'a> {
             }
             &encoded_heap
         };
-        let values = crate::binary_params::split_binary_params(
+        let values = crate::binary_params::parse_binary_params(
             self.parameter_count,
             bound_params,
             self.null_bitmap,

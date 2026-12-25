@@ -17,7 +17,7 @@
 mod cop_config;
 mod cop_iterator;
 mod cop_request;
-mod cop_worker;
+pub(crate) mod cop_worker;
 pub(crate) mod log_fields;
 mod native_transport;
 #[cfg(test)]

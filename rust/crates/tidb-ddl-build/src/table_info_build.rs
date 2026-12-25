@@ -2294,7 +2294,7 @@ fn synthesize_expression_index_columns(
             ));
         }
         let hidden =
-            crate::expression_index::build_hidden_columns_with_like_default_escape(
+            crate::expression_index::build_hidden_column_info(
                 table,
                 &constraint.name,
                 &constraint.keys,
@@ -2527,17 +2527,10 @@ pub fn new_modified_column(
 /// Unlike CREATE's `columnDefToCol`, a key, a reference or a check is refused
 /// here, AUTO_INCREMENT only stamps its flag, and neither DEFAULT nor NULL
 /// drops `ON UPDATE`.
-pub fn process_modify_column_options(
-    info: &mut ColumnInfo,
-    column: &ColumnDef,
-    context: &tidb_metabuild::Context,
-) -> Refusal<()> {
-    process_modify_column_options_of(info, column, context, "")
-}
-
-/// Go `processModifyColumnOptions`: `original_expr` is the modified column's
+///
+/// `original_expr` is the modified column's
 /// stored generated expression (`GetModifiableColumnJob`), empty otherwise.
-pub fn process_modify_column_options_of(
+pub fn process_modify_column_options(
     info: &mut ColumnInfo,
     column: &ColumnDef,
     context: &tidb_metabuild::Context,
@@ -3073,7 +3066,7 @@ fn build_column_field_type(
     // `OverwriteCollationWithBinaryFlag`.
     let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
     let (chs, coll) =
-        crate::column_types::get_charset_and_collate_in_column_def_ref(column, default_utf8mb4_coll)
+        crate::column_types::get_charset_and_collate_in_column_def(column, default_utf8mb4_coll)
             .map_err(default_admission_error)?;
     let (charset, collate) = crate::column_types::resolve_charset_collation_ref(
         &[(&chs, &coll), (table_charset, table_collate)],

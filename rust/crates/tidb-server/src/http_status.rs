@@ -2289,6 +2289,12 @@ fn ddl_resign_owner_response(
     })
 }
 
+/// Go `zap.Any("labels", labels)`: the map as JSON, its keys sorted.
+fn labels_field(labels: &std::collections::HashMap<String, String>) -> tidb_log::Field {
+    let sorted: std::collections::BTreeMap<_, _> = labels.iter().collect();
+    tidb_log::Field::new("labels", tidb_log::Value::Reflect(serde_json::to_string(&sorted).unwrap_or_default()))
+}
+
 /// Go `LabelHandler.ServeHTTP` (`/labels`): a POSTed JSON object of labels
 /// is merged over the configured ones, republished through the server-info
 /// syncer (a failure is logged, as Go does) and stored in the global config;
@@ -2319,16 +2325,18 @@ fn labels_response(
             if let Err(error) = syncer.update_server_label(&labels) {
                 tidb_logutil::bg_logger().error(
                     "update etcd labels failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[labels_field(&config.labels), tidb_log::Field::new("error", tidb_log::Value::Str(error))],
                 );
             }
         }
         config.labels = labels;
+        let field = labels_field(&config.labels);
         tidb_config::config_tree::config::store_global_config(config);
+        tidb_logutil::bg_logger().info("update server labels", &[field]);
     }
     // Go `WriteData` of the map: its keys sorted.
-    let labels: std::collections::BTreeMap<_, _> =
-        tidb_config::config_tree::config::get_global_config().labels.clone().into_iter().collect();
+    let config = tidb_config::config_tree::config::get_global_config();
+    let labels: std::collections::BTreeMap<_, _> = config.labels.iter().collect();
     Some(serde_json::to_string(&labels).map_err(|error| error.to_string()))
 }
 

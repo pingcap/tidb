@@ -256,10 +256,7 @@ mod statement_read_shape_tests {
 }
 
 
-
-/// Go `rebuildIndexRanges` / `PhysicalTableScan.ResolveCorrelatedColumns`:
-/// recomputes a scan's ranges from access conditions over correlated columns
-/// each time an Apply reopens it for a new outer row.
+/// One column a handle read answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandleOutputColumn {
     /// One stored table-column offset.
@@ -273,9 +270,11 @@ pub enum HandleOutputColumn {
     RowChecksum,
 }
 
+/// Go `rebuildIndexRanges` / `PhysicalTableScan.ResolveCorrelatedColumns`:
+/// recomputes a scan's ranges from access conditions over correlated columns
+/// each time an Apply reopens it for a new outer row.
 pub(crate) type RangeRebuilder =
     std::sync::Arc<dyn Fn() -> Result<Vec<Range>, ExecError> + Send + Sync>;
-
 
 pub(crate) fn calculate_lookup_batch_size_with_cap(
     estimated_rows: Option<f64>,

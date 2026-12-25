@@ -204,7 +204,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
             ranges_to_go_string(&partition.ranges),
             format!("[[{value},+inf]]")
         );
-        let (simple, _, _) = super::detacher::detach_simple_cond_and_build_range_for_index_in(
+        let (simple, _, _) = super::detacher::detach_simple_cond_and_build_range_for_index(
             conditions,
             &cols,
             &lengths,
@@ -1635,7 +1635,7 @@ fn bin_collation_simple_detach_matches_go() {
     let cols = vec![table.columns[5].clone()];
     let lengths = vec![super::checker::UNSPECIFIED_LENGTH];
     let (ranges, access_conds, remained_conds) =
-        super::detacher::detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+        super::detacher::detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, super::detacher::RangerOptions::default())
             .expect("detaches");
     assert_eq!(
         stringify_conds(&access_conds, &column_name),

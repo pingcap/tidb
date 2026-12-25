@@ -346,7 +346,7 @@ fn get_modifiable_column_job(
         new_col.field_type.add_flags(FieldTypeFlags::NOT_NULL);
     }
 
-    tidb_ddl_build::table_info_build::process_modify_column_options_of(
+    tidb_ddl_build::table_info_build::process_modify_column_options(
         &mut new_col,
         column,
         &metabuild,

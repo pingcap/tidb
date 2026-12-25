@@ -47,7 +47,7 @@ fn col_def_str_to_col_info(def: &str) -> ColumnInfo {
     let context = tidb_metabuild::Context::default();
     let mut info = tidb_ddl_build::table_info_build::new_modified_column(column, "utf8mb4", "utf8mb4_bin", &context)
         .unwrap_or_else(|error| panic!("{def}: {error:?}"));
-    tidb_ddl_build::table_info_build::process_modify_column_options(&mut info, column, &context)
+    tidb_ddl_build::table_info_build::process_modify_column_options(&mut info, column, &context, "")
         .unwrap_or_else(|error| panic!("{def}: {error:?}"));
     info
 }

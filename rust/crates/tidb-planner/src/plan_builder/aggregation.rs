@@ -25,7 +25,7 @@
 //! | [`PlanBuilder::extract_agg_funcs_in_exprs`] | `extractAggFuncsInExprs` (:2982) |
 //! | [`PlanBuilder::extract_agg_funcs_in_select_fields`] | `extractAggFuncsInSelectFields` (:2996) |
 //! | [`PlanBuilder::extract_agg_funcs_in_by_items`] | `extractAggFuncsInByItems` (:3011) |
-//! | [`PlanBuilder::extract_correlated_agg_funcs`] | `extractCorrelatedAggFuncs` (:3021) |
+//! | `belongs_to_the_current_block` | `extractCorrelatedAggFuncs` (:3021) |
 //! | [`PlanBuilder::resolve_correlated_aggregates`] | `resolveCorrelatedAggregates` (:3306) + `correlatedAggregateResolver` (:3137-3305) |
 //! | [`resolve_from_select_fields`] | `resolveFromSelectFields` (:2607) |
 //! | [`DistinctFields::check_order_by`] | `checkOrderByInDistinct` |
@@ -93,7 +93,7 @@
 //!   (`extractCorrelatedAggFuncs`, `:3030`) needs the plan-carrying rewrite,
 //!   which is [`super::PlanBuilder::expression_rewriter`]'s seam and not
 //!   [`super::PlanBuilder::rewrite_scalar`]'s.
-//!   [`PlanBuilder::extract_correlated_agg_funcs`] therefore decides
+//!   `belongs_to_the_current_block` therefore decides
 //!   correlation SYNTACTICALLY: an aggregate every one of whose column
 //!   arguments fails to resolve in the current scope but resolves in an outer
 //!   one is correlated, which is Go's `len(corCols) > 0 && len(cols) == 0`
@@ -258,50 +258,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             item.expr = expr;
         }
         found
-    }
-
-    /// Go `extractCorrelatedAggFuncs(ctx, p, aggFuncs)`
-    /// (`logical_plan_builder.go:3021`): the aggregates whose arguments read
-    /// ONLY outer columns, which therefore belong to the outer query block.
-    ///
-    /// Go's test is `len(corCols) > 0 && len(cols) == 0` over the BUILT
-    /// arguments. See this module's narrowing for why the same test is made
-    /// against the two name scopes rather than against a built plan.
-    #[must_use]
-    pub fn extract_correlated_agg_funcs(
-        &self,
-        agg_funcs: &[Expr],
-        names: &[FieldName],
-    ) -> Vec<usize> {
-        // "If decorrelation is disabled, don't extract correlated aggregates"
-        // (`:3035`).
-        if self.no_decorrelate {
-            return Vec::new();
-        }
-        let mut outer = Vec::new();
-        for (position, agg) in agg_funcs.iter().enumerate() {
-            let mut has_inner = false;
-            let mut has_outer = false;
-            walk_exprs(agg, &mut |node| {
-                let Expr::Column(path) = node else {
-                    return false;
-                };
-                if name_ends_search(names, path) {
-                    has_inner = true;
-                } else if self
-                    .outer_names
-                    .iter()
-                    .any(|scope| name_ends_search(scope, path))
-                {
-                    has_outer = true;
-                }
-                true
-            });
-            if has_outer && !has_inner {
-                outer.push(position);
-            }
-        }
-        outer
     }
 
     /// Go `resolveCorrelatedAggregates(ctx, sel, p)`

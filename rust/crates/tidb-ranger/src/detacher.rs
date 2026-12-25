@@ -1249,27 +1249,9 @@ impl RangeDetacher<'_> {
 /// Go `DetachSimpleCondAndBuildRangeForIndex` (`detacher.go:1117`): the
 /// point-query-first detachment WITHOUT DNF consideration —
 /// `(ranges, access_conds, remained_conds)`.
+///
+/// `eval_expression` reads the current parameter and deferred values.
 pub fn detach_simple_cond_and_build_range_for_index(
-    conditions: &[Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    range_max_size: i64,
-) -> Result<
-    (super::types::Ranges, Vec<Expression>, Vec<Expression>),
-    super::points::PointBuilderError,
-> {
-    detach_simple_cond_and_build_range_for_index_in(
-        conditions,
-        cols,
-        lengths,
-        range_max_size,
-        &crate::points::evaluate_static,
-        RangerOptions::default(),
-    )
-}
-
-/// Simple index detachment with current parameter/deferred values.
-pub fn detach_simple_cond_and_build_range_for_index_in(
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
@@ -2673,7 +2655,7 @@ mod tests {
             func("gt", vec![Expression::Column(b.clone()), int_const(2)]),
         ];
         let (ranges, access, remained) =
-            detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+            detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, RangerOptions::default())
                 .expect("detaches");
         assert_eq!(access.len(), 2);
         assert!(remained.is_empty(), "{remained:?}");
@@ -2687,7 +2669,7 @@ mod tests {
             func("gt", vec![Expression::Column(c), int_const(0)]),
         ];
         let (ranges, access, remained) =
-            detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+            detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, RangerOptions::default())
                 .expect("detaches");
         assert_eq!(access.len(), 1);
         assert_eq!(remained.len(), 1);
@@ -2703,7 +2685,7 @@ mod tests {
             func("eq", vec![Expression::Column(b.clone()), int_const(5)]),
         ];
         let (ranges, _, _) =
-            detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+            detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, RangerOptions::default())
                 .expect("detaches");
         let shown: Vec<String> = ranges
             .iter()
