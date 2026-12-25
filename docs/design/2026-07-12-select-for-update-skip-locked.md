@@ -300,7 +300,10 @@ does today).
       region go into separate requests, because the limit must be applied in the
       caller's order. A statement whose order is not the order of the row keys (an
       index order) therefore needs more requests when the table has several
-      regions, up to one per candidate.
+      regions, up to one per candidate. In a trial implementation, one call over
+      64 candidates in 8 regions with `LIMIT 1` and 40 skipped candidates sends 6
+      requests in the order of the keys and 41 when every candidate is in another
+      region than the one before it.
     - A key the transaction already holds is not sent, as for any `LockKeys` call,
       but it counts towards the limit at its position. Otherwise a statement that
       reads rows it locked earlier would lock more rows than it returns.
@@ -399,6 +402,13 @@ Executor:
   `LIMIT 1` queue workers pop disjoint rows while each locks only the row it returns,
   and the rows skipped on the way cost one lock request per buffered chunk and
   region instead of one per row.
+  The number of candidates depends on the child. A table scan returns a chunk of 32
+  rows for a `LIMIT 1`. An index lookup returns the rows it is asked for, which is
+  one row for a `LIMIT 1`, and each skipped row would again cost one lock call.
+  `SelectLockExec` therefore asks the child for the rows the output needs at first
+  and doubles that number each time a lock call skipped rows, up to the maximum
+  chunk size: 40 skipped rows cost 6 lock calls (1, 2, 4, 8, 16 and 32 candidates)
+  instead of 41 in a trial implementation.
   `SelectLockExec` itself holds no statement-wide buffer — its memory use is bounded
   by a single chunk. (This bound is scoped to the lock operator: the no-index TopN
   fallback above it retains up to `Offset + Count` rows in its heap, with spilling
@@ -681,12 +691,20 @@ where a request carries fewer keys (see Transaction Client).
   it holds, so this is a lock the client does not know about (a first attempt that
   was executed late). Today the lock keeps its primary unless the request has a
   larger `for_update_ts`. A request without a primary then reports that key as the
-  first locked key, while the lock points elsewhere. The proposal is that a
-  skip-locked request writes such a lock again with the primary it uses.
-- How many candidates one request may carry. The executor passes the rows the
-  child returned, and TiKV takes the latches of all keys of a request, including
-  the keys after the limit. Requests of concurrent queue pops that carry the same
-  candidates therefore run one after another in the TiKV scheduler. Not measured.
+  first locked key, while the lock points elsewhere. The proposal is that TiKV
+  writes such a lock again with the primary of the request. A trial does this for
+  every pessimistic lock request, not only skip-locked ones, and passes the unit
+  tests of TiKV's storage module; whether it should be limited to skip-locked
+  requests is open.
+- How many candidates one request may carry. TiKV takes the latches of all keys of
+  a request, including the keys after the limit, so requests of concurrent queue
+  pops that carry the same candidates run one after another in the TiKV scheduler.
+  The statement of the benchmark above (a table scan) passes 32 candidates per
+  request. The effect of other numbers is not measured.
+- Whether candidates in index order on several regions can be locked with fewer
+  requests. One option is to lock a window of candidates in parallel without a
+  limit and to roll back the locks beyond the rows needed; other transactions
+  would skip those rows in the meantime.
 - `skip_locked` together with `is_shared_lock_upgrade` (added to the request for
   `SELECT ... FOR SHARE` after this document was written): a skip-locked statement
   on a row the transaction holds in shared mode. Not defined yet.
