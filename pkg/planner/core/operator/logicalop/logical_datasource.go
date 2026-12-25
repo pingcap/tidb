@@ -1069,7 +1069,7 @@ func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Sche
 		return nil
 	}
 	// Keep the existing unique point/batch-point access path for complete key lookups.
-	if path.Index.Unique && path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx()) {
+	if path.Index.Unique && path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx(), ds.TableInfo) {
 		return nil
 	}
 	col := notNullIndexColumn(predicate)

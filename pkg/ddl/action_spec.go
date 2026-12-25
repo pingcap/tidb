@@ -452,6 +452,16 @@ func buildActionSpecs() *[256]actionSpec {
 			cancelStep: cancelDirectly,
 			needGC:     noGC,
 		},
+		model.ActionCreateAffinityTableGroup: {
+			runStep:    statelessStep(onCreateAffinityTableGroup),
+			cancelStep: statelessStep(rollingbackCreateAffinityTableGroup),
+			needGC:     noGC,
+		},
+		model.ActionDropAffinityTableGroup: {
+			runStep:    statelessStep(onDropAffinityTableGroup),
+			cancelStep: cancelAtStatePublic,
+			needGC:     noGC,
+		},
 		model.ActionCreateResourceGroup: {
 			runStep:    statelessStep(onCreateResourceGroup),
 			cancelStep: cancelDirectly,

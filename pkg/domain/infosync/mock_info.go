@@ -97,6 +97,8 @@ func (m *MockGlobalServerInfoManager) getServerInfo(id string, serverIDGetter fu
 			StartTimestamp: time.Now().Unix(),
 			Keyspace:       config.GetGlobalKeyspaceName(),
 			ServerIDGetter: serverIDGetter,
+
+			AffinityTableGroup: serverinfo.AffinityTableGroupCapability(),
 		},
 		DynamicInfo: serverinfo.DynamicInfo{
 			Labels: cfg.Labels,

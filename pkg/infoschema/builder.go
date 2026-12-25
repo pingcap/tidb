@@ -95,6 +95,8 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 		return nil, applyCreateOrAlterResourceGroup(b, m, diff)
 	case model.ActionDropResourceGroup:
 		return applyDropResourceGroup(b, m, diff), nil
+	case model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup:
+		return nil, applyAffinityTableGroup(b, m, diff)
 	case model.ActionCreateMaskingPolicy, model.ActionAlterMaskingPolicy, model.ActionDropMaskingPolicy:
 		return applyMaskingPolicyChange(b, m, diff)
 	case model.ActionTruncateTablePartition, model.ActionTruncateTable:
@@ -1184,6 +1186,7 @@ func (b *Builder) InitWithOldInfoSchema(oldSchema InfoSchema) error {
 	b.infoSchema.ruleBundleMap = maps.Clone(oldIS.ruleBundleMap)
 	b.infoSchema.policyMap = oldIS.ClonePlacementPolicies()
 	b.infoSchema.resourceGroupMap = oldIS.CloneResourceGroups()
+	b.infoSchema.affinityTableGroupMap = maps.Clone(oldIS.affinityTableGroupMap)
 	oldIS.maskingPolicyMutex.RLock()
 	b.infoSchema.maskingPolicyTableColumnMap = make(map[int64]map[int64]*model.MaskingPolicyInfo, len(oldIS.maskingPolicyTableColumnMap))
 	for tableID, colMap := range oldIS.maskingPolicyTableColumnMap {
@@ -1424,6 +1427,15 @@ func NewBuilder(r autoid.Requirement, schemaCacheSize uint64, factory func() (po
 // WithStore attaches the given store to builder.
 func (b *Builder) WithStore(s kv.Storage) *Builder {
 	b.store = s
+	return b
+}
+
+// WithAffinityTableGroups sets the affinity table groups of a full load. Call it
+// before InitWithDBInfos.
+func (b *Builder) WithAffinityTableGroups(groups []*model.AffinityTableGroupInfo) *Builder {
+	for _, group := range groups {
+		b.infoSchema.affinityTableGroupMap[group.Name.L] = group
+	}
 	return b
 }
 

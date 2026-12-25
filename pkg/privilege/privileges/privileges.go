@@ -79,6 +79,7 @@ var dynamicPrivs = []string{
 	"RESTRICTED_PRIV_ADMIN",           // Can grant the restricted priv to others
 	"RESTRICTED_SQL_ADMIN",            // Can execute restricted SQL statements
 	"RESOURCE_GROUP_ADMIN",            // Create/Drop/Alter RESOURCE GROUP
+	"AFFINITY_TABLE_GROUP_ADMIN",      // Create/Drop AFFINITY TABLE GROUP
 	"RESOURCE_GROUP_USER",             // Can change the resource group of current session.
 	"TRAFFIC_CAPTURE_ADMIN",           // Can capture traffic
 	"TRAFFIC_REPLAY_ADMIN",            // Can replay traffic
