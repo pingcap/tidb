@@ -231,3 +231,28 @@ func TestPointGetForTemporaryTable(t *testing.T) {
 	tk.MustQuery("select * from t1 where id = 1").Check(testkit.Rows("1 1"))
 	tk.MustQuery("select * from t1 where id = 2").Check(testkit.Rows())
 }
+
+func TestBatchPointGetUnderPartitionUnionInUpdate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_partition_prune_mode = static")
+	// A pessimistic UPDATE reads each partition with a TableReader instead.
+	tk.MustExec("set tidb_txn_mode = 'optimistic'")
+	// With fewer workers than children, UnionExec opens later children while
+	// the UPDATE is already writing the rows returned by earlier ones.
+	tk.MustExec("set tidb_executor_concurrency = 1")
+	tk.MustExec("create table t (b int primary key, c int) partition by key (b) partitions 16")
+	inList := "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24"
+	tk.MustExec("insert into t values (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0),(11,0),(12,0)," +
+		"(13,0),(14,0),(15,0),(16,0),(17,0),(18,0),(19,0),(20,0),(21,0),(22,0),(23,0),(24,0)")
+	update := "update t set c = c + 1 where b in (" + inList + ")"
+	tk.MustHavePlan(update, "PartitionUnion")
+	tk.MustHavePlan(update, "Batch_Point_Get")
+	// The data race detector reports the unsynchronized MemBuffer read.
+	const rounds = 20
+	for range rounds {
+		tk.MustExec(update)
+	}
+	tk.MustQuery("select count(*), sum(c) from t").Check(testkit.Rows(fmt.Sprintf("24 %d", 24*rounds)))
+}
