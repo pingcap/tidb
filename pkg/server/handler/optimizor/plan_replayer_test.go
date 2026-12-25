@@ -40,6 +40,7 @@ import (
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -276,7 +277,23 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.NoError(t, db.QueryRow("select @@global.tidb_enable_auto_analyze").Scan(&autoAnalyzeValue))
 	require.Equal(t, int64(1), autoAnalyzeValue)
 	tk.MustExec("grant insert, select on planReplayer.t to load_user")
-	userTK.MustExec(loadSQL)
+
+	// PLAN REPLAYER LOAD does not change the variables that SEM restricts, the same as SET
+	userTK.MustExec("set tidb_opt_agg_push_down = ON, tidb_opt_distinct_agg_push_down = ON")
+	require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0", RestrictedVariables: []semv2.VariableRestriction{
+		{Name: "tidb_opt_agg_push_down", Hidden: true},
+		{Name: "tidb_opt_distinct_agg_push_down", Readonly: true},
+	}}))
+	_, err = userDB.Exec(loadSQL)
+	semv2.Disable()
+	require.NoError(t, err)
+	warnings := showWarnings(userTK)
+	require.Contains(t, warnings, "tidb_opt_agg_push_down")
+	require.Contains(t, warnings, "tidb_opt_distinct_agg_push_down")
+	var aggPushDown, distinctAggPushDown bool
+	require.NoError(t, userDB.QueryRow("select @@tidb_opt_agg_push_down, @@tidb_opt_distinct_agg_push_down").Scan(&aggPushDown, &distinctAggPushDown))
+	require.True(t, aggPushDown)
+	require.True(t, distinctAggPushDown)
 
 	// Extra. check the plan replayer file not exists
 	resp2, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename+"a"))
