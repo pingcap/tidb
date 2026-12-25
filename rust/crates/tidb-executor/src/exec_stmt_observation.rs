@@ -325,6 +325,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn statement_vars(&self) -> Arc<crate::stmt_ctx_build::StatementVarSnapshot>;
     /// Go `ExecStmt.FinishExecuteStmt`: the codec ID when keyspace settings are nonempty.
     fn observed_keyspace_id(&self) -> u32;
+    /// Go `keyspace.GetKeyspaceNameBySettings()` for the keyspace the
+    /// statement runs in, which a multi-keyspace node does not share between
+    /// its tenants.
+    fn observed_keyspace_name(&self) -> std::borrow::Cow<'_, str>;
     /// The connection the statement runs on.
     fn observed_connection_id(&self) -> u64;
     /// Go `StmtHints.WriteSlowLog`: the `write_slow_log` hint.
@@ -341,6 +345,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn session_phase_durations(&self) -> &tidb_variable::phase_durations::SessionPhaseDurations;
     /// Go `StmtCtx.ResourceGroupName`.
     fn observed_resource_group(&self) -> String;
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+    /// statement's own domain's resource-group controller (its keyspace's).
+    fn observed_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion;
     /// Borrowed variant of [`Self::observed_resource_group`] to avoid per-statement allocation.
     fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(self.observed_resource_group())
@@ -641,13 +648,13 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             .as_deref()
             .and_then(|identity| identity.split_once('@'))
             .map(|(user, host)| (user.to_owned(), host.to_owned()));
-        let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();
+        let keyspace_name = self.observed_keyspace_name();
         let items = tidb_variable::slow_log::SlowQueryLogItems {
             txn_ts,
             keyspace_name: if tidb_keyspace::is_keyspace_name_empty(&keyspace_name) {
                 String::new()
             } else {
-                keyspace_name
+                keyspace_name.into_owned()
             },
             keyspace_id: self.observed_keyspace_id(),
             sql: tidb_variable::slow_log::format_sql(
@@ -717,7 +724,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             result_rows,
             warnings: self.slow_log_warnings(),
             resource_group_name: self.observed_resource_group(),
-            ru_details: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total).into_owned()),
+            ru_details: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total, self.observed_ru_version()).into_owned()),
             mem_max,
             mem_arbitration: self.statement_mem_arbitration(),
             disk_max,
@@ -764,7 +771,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                     items.txn_ts,
                     crate::slow_query_cache::slow_query_time_key(items.time_total),
                     &items.digest,
-                ),
+                )
+                .in_keyspace(&items.keyspace_name),
                 observation.source.text.to_string(),
             );
         }
@@ -823,7 +831,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         let remote_read = tidb_execdetails::exec_details::get_ia_remote_read_segment_stats(
             items.exec_detail.cop_exec_details.scan_detail.as_ref(),
         );
-        tidb_domain::topn_slow_query::log_slow_query(tidb_domain::topn_slow_query::SlowQueryInfo {
+        let keyspace = self.observed_keyspace_name();
+        tidb_domain::topn_slow_query::log_slow_query(&keyspace, tidb_domain::topn_slow_query::SlowQueryInfo {
             sql: items.sql,
             start: Some(observation.start_time.into()),
             duration: elapsed,
@@ -1050,9 +1059,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         }
         let tikv_exec_details = tidb_variable::slow_log::load_tikv_exec_details(&observation.exec_details);
         let ru_details =
-            &ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total);
+            &ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total, self.observed_ru_version());
         let no_details = ExecDetails::default();
         let fast = StmtExecFastUpdate {
+            keyspace_name: &self.observed_keyspace_name(),
             schema_name: &tidb_hack::go_to_lower_cow(&self.session_vars().current_db),
             digest: observation.source.digest.as_str(),
             prev_sql_digest: previous.as_ref().map_or("", |text| text.source.digest.as_str()),
@@ -1186,7 +1196,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             result_rows: fast.result_rows,
             tikv_exec_details: fast.tikv_exec_details.copied(),
             prepared: observation.prepared,
-            keyspace_name: tidb_config::config_tree::config::get_global_config().keyspace_name.as_str().into(),
+            keyspace_name: fast.keyspace_name.into(),
             keyspace_id: self.observed_keyspace_id(),
             resource_group_name: fast.resource_group_name.into(),
             ru_detail: Some(Arc::clone(ru_details)),
@@ -1321,6 +1331,11 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         plan: &tidb_stmtctx::ProcessPlanInfo,
         txn_ts: u64,
     ) {
+        // A multi-keyspace node writes no dump to the process-wide external
+        // storage (PLAN REPLAYER is refused there until phase 3f).
+        if tidb_keyspace::is_multi_keyspace_mode() {
+            return;
+        }
         // Go also skips the statistics request sources; this node's
         // statistics statements all run on restricted sessions.
         let vars = self.session_vars();
@@ -1678,8 +1693,9 @@ fn ru_details_for_statement_log<'a>(
     ru_details: &'a Arc<tikv_client::RuDetails>,
     label: &str,
     statement_ru_total: f64,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
 ) -> std::borrow::Cow<'a, Arc<tikv_client::RuDetails>> {
-    if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
+    if ru_version != tidb_pd_client::rm_client::RuVersion::V2 {
         return std::borrow::Cow::Borrowed(ru_details);
     }
     let write = matches!(label, "Insert" | "Replace" | "Update" | "Delete" | "Commit");
@@ -1718,6 +1734,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     plan: &TopProfilingPlan,
     ru_details: &Arc<tikv_client::RuDetails>,
     user: &str,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
 ) {
     use tidb_topsql_stmtstats::StatementObserver as _;
     if plan.is_fast_plan && !top_profiling {
@@ -1731,7 +1748,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     } else {
         std::borrow::Cow::Owned(decode_hex_digest(&plan.plan_digest))
     };
-    let info = top_profiling_begin_info(ru_details, user);
+    let info = top_profiling_begin_info(ru_details, user, ru_version);
     stats.on_execution_begin(digest.as_bytes(), &plan_digest_bytes, Some(&info));
     if !top_profiling {
         // Go returns `topsql.AttachSQLAndPlanInfo(ctx, ...)` here so a ctx
@@ -1763,11 +1780,13 @@ pub fn observe_stmt_begin_for_top_profiling(
 }
 
 /// Go `observeStmtBeginForTopProfiling`'s `ExecBeginInfo`: with Top RU on,
-/// the statement's `RUDetails`, user and RU version.
+/// the statement's `RUDetails`, user and RU version (`ru_version`, its
+/// domain's `GetRUVersion`).
 #[must_use]
 pub fn top_profiling_begin_info(
     ru_details: &Arc<tikv_client::RuDetails>,
     user: &str,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
 ) -> tidb_topsql_stmtstats::ExecBeginInfo {
     let top_ru = tidb_topsql_state::top_ru_enabled();
     let mut info = tidb_topsql_stmtstats::ExecBeginInfo {
@@ -1778,9 +1797,7 @@ pub fn top_profiling_begin_info(
         info.ru_details = Some(Arc::clone(ru_details));
         info.user = user.to_owned();
         // Go `stmtstats.NormalizeRUVersion(do.GetRUVersion())`.
-        info.ru_version = tidb_topsql_stmtstats::normalize_ru_version(
-            tidb_topsql_stmtstats::bound_ru_version(),
-        );
+        info.ru_version = tidb_topsql_stmtstats::normalize_ru_version(ru_version);
     }
     info
 }

@@ -68,6 +68,35 @@ impl TikvImportStore {
     }
 }
 
+/// The etcd client of `domain`'s imports and restores. On a node that serves
+/// several keyspaces it finds TiCDC's changefeeds of the domain's keyspace,
+/// which its own keyspace-prefixed client cannot see (design §6.10).
+pub(crate) fn keyspace_etcd(
+    domain: &Domain,
+    client: Arc<tidb_pd_client::EtcdClient>,
+) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
+    let keyspace = domain.keyspace_context();
+    keyspace_etcd_for(domain, client, keyspace.as_ref().map_or("", |ks| ks.name()))
+}
+
+// A SYSTEM executor can run a task over another keyspace's storage.
+// Its changefeed check must use that store's name, even on a shared node.
+fn keyspace_etcd_for(
+    domain: &Domain,
+    client: Arc<EtcdClient>,
+    keyspace: &str,
+) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
+    let ops = |client| -> Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps> {
+        Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client))
+    };
+    if !tidb_keyspace::is_multi_keyspace_mode() {
+        return Some(ops(client));
+    }
+    let cluster = ops(domain.unprefixed_etcd_client()?);
+    if keyspace.is_empty() { return None; }
+    Some(Arc::new(tidb_br::keyspace_etcd::KeyspaceEtcd::new(ops(client), cluster, keyspace)))
+}
+
 impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     fn for_storage(
         &self,
@@ -124,9 +153,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn etcd(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
-        self.etcd_client()
-            .ok()
-            .map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>)
+        keyspace_etcd_for(&self.domain, self.etcd_client().ok()?, self.store().get_keyspace())
     }
 
     fn local_server_info(&self) -> Option<serde_json::Value> {

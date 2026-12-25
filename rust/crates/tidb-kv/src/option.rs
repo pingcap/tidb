@@ -341,6 +341,22 @@ impl StatementTagger for SqlDigestTagger {
     }
 }
 
+/// [`SqlDigestTagger`] for one keyspace's runtime: its tag carries that
+/// keyspace's name, not the process's, which a multi-keyspace node does not
+/// share between its tenants.
+pub struct KeyspaceSqlDigestTagger {
+    pub keyspace: std::sync::Arc<tidb_keyspace::KeyspaceContext>,
+    pub sql_digest: Vec<u8>,
+}
+
+impl StatementTagger for KeyspaceSqlDigestTagger {
+    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+        let mut tagger = crate::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
+        tagger.set_sql_digest(&self.sql_digest);
+        tagger
+    }
+}
+
 /// A statement's tagger with the two forms the client calls it in, built
 /// once where the tagger is: a lock, a read or a commit takes a reference to
 /// its form instead of wrapping the tagger again.
@@ -441,6 +457,9 @@ pub struct StatementKvContext {
     /// Go `txn.SetOption(kv.ResourceGroupName, ...)` for the statement that
     /// runs (the DDL worker's `prepareTxn`).
     pub resource_group_name: Option<String>,
+    /// The session's keyspace, which the deadlocks its locks detect are
+    /// recorded under (multi-keyspace design §6.8); empty for none.
+    pub keyspace_name: String,
     /// Go master `SessionVars.EnableSharedLockUpgrade` (94eb995357f), which
     /// `newLockCtx` copies to `LockCtx.AllowSharedLockUpgrade`.
     pub allow_shared_lock_upgrade: bool,

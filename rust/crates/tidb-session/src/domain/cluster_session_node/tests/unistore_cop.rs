@@ -83,6 +83,7 @@ mod index_ranges;
 mod index_tests;
 mod indexes;
 mod infoschema_v2;
+mod infoschema_v2_multi_keyspace;
 mod job_worker_tests;
 mod joins;
 mod lockstats;
@@ -136,6 +137,7 @@ mod starter_bootstrap_file;
 mod statement_edges;
 mod statement_locks;
 mod upgrade;
+mod upgrade_multi_keyspace;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.
 fn logical_rpc_key(key: &[u8]) -> &[u8] {
@@ -2784,7 +2786,7 @@ fn timestamp_entrypoints_batch_one_shot_and_external_share_history() {
     session.node_conn().control_transaction("ROLLBACK").unwrap();
     assert_eq!(session.vars().txn_read_ts(), 0);
     assert!(!tidb_kv::ACTIVE_START_TS
-        .snapshot()
+        .snapshot_all()
         .contains(&((ts >> 18) << 18)));
     rows(&mut session, &format!("SET GLOBAL tidb_external_ts={ts}"));
     assert_eq!(
@@ -2907,7 +2909,7 @@ fn snapshot_provider_batch_real_storage_switches_without_exposing_buffered_write
         assert_eq!(session.current_tso().value(), ordinary_ts);
         assert!(
             !tidb_kv::ACTIVE_START_TS
-                .snapshot()
+                .snapshot_all()
                 .contains(&historical_ts)
         );
         rows(&mut session, "SET tidb_snapshot=''");
@@ -6364,8 +6366,8 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
         is_index: false,
         is_sync_load_failed: false,
     };
-    let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
-    needed.insert(item, true);
+    let needed = stack.factory.load_workers();
+    needed.queue_async_load(item, true);
 
     let catalog = stack.factory.catalog.get_latest();
     let table = catalog
@@ -6379,9 +6381,10 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
         },
         &targets,
         stats,
+        &needed,
     )
     .expect("the demand drains on the domain's sessions");
-    assert!(needed.all_items().iter().all(|requested| requested.table_item_id != item));
+    assert!(needed.async_load_items().iter().all(|requested| requested.table_item_id != item));
     let table = stats.get(table_id).unwrap();
     let column = table.hist_coll.get_column(v_column).unwrap();
     assert!(column.stats_loaded_status.is_full_load());

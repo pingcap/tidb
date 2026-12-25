@@ -227,10 +227,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 Some(tidb_ast::AlterUserDualPassword::DiscardOld) => (false, true),
                 None => (false, false),
             };
-            let (user, host) = self.resolve_account(&spec.user)?;
+            let (mut user, host) = self.resolve_account(&spec.user)?;
             // Go reads the row before the privilege gate, and reports a
             // missing account after it.
-            let row = self.user_exists_internal(&user, &host)?;
+            let row = self.user_exists_internal_with_retry_variants(&mut user, &host)?;
             let exists = row.is_some();
             let (current_plugin, current_auth_string) = row.unwrap_or_default();
             let need_admin_check =

@@ -129,6 +129,7 @@ pub mod sieve;
 pub mod cache;
 pub mod infoschema_v2;
 mod bundle_builder;
+mod read_only_schemas;
 pub mod metric_table_def;
 pub mod session_tables;
 mod tables;

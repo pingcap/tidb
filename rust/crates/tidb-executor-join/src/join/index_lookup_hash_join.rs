@@ -26,6 +26,9 @@
 //! Go builds the outer hash table on its own goroutine while the inner rows
 //! are fetched; here the worker builds it before the fetch.
 
+#[cfg(test)]
+mod worker_progress;
+
 use super::index_lookup_join::{handle_lookup, IndexLookUpJoinParts};
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};

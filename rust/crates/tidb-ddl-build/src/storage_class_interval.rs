@@ -477,8 +477,10 @@ pub fn check_storage_class_interval_compatibility(engine_attribute: &str) -> Res
     if !has_interval {
         return Ok(());
     }
-    let servers = tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
-        .map_err(MysqlError::unknown)?;
+    // The statement keyspace's members (multi-keyspace design §6.2): a
+    // member serving only another keyspace never evaluates this table.
+    let servers =
+        tidb_domain_infosync::info_syncer::get_all_server_info().map_err(MysqlError::unknown)?;
     let unsupported = |message: &str| {
         MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message))
     };
@@ -961,5 +963,65 @@ partition p0 values less than (100), partition p1 values less than (200))",
         );
         let error = build_tiers(&range_table, &[def(ia, Some("INTERVAL 3 YEAR"), &[], &[])]).unwrap_err();
         assert!(error.message.contains("interval only supports"), "{}", error.message);
+    }
+}
+
+#[cfg(test)]
+mod keyspace_member_tests {
+    use std::sync::Arc;
+
+    use tidb_domain_infosync::info_syncer::{enter, InfoSyncer};
+    use tidb_domain_serverinfo::serverinfo::ServerInfo;
+    use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, StaticMembers, Syncer};
+
+    use super::check_storage_class_interval_compatibility;
+
+    fn member(id: &str, storage_class_interval: bool) -> ServerInfo {
+        let mut info = ServerInfo::default();
+        id.clone_into(&mut info.static_info.id);
+        info.static_info.storage_class_interval = storage_class_interval;
+        info
+    }
+
+    /// One keyspace's info syncer, over a server-info syncer whose members
+    /// are `members` (this node first).
+    fn keyspace(members: Vec<ServerInfo>) -> Arc<InfoSyncer> {
+        let syncer = Syncer::new(
+            members[0].clone(),
+            Some(Arc::new(StaticMembers::new(members))),
+        );
+        let info_syncer = Arc::new(InfoSyncer::default());
+        info_syncer.init_server_info_syncer(Some(Arc::new(syncer)));
+        info_syncer
+    }
+
+    /// A mixed fleet: this node serves keyspaces A (the process's) and B,
+    /// and an older TiDB that cannot evaluate interval selectors serves only
+    /// B. B's CREATE / ALTER TABLE with an interval rule must see that
+    /// member even though every member of A supports intervals.
+    #[test]
+    fn interval_admission_checks_the_statement_keyspaces_members() {
+        const RULE: &str = r#"{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}"#;
+        let a = keyspace(vec![member("node", true)]);
+        let b = keyspace(vec![member("node", true), member("b-only-old", false)]);
+        set_global_syncer(a.server_info_syncer());
+        let in_a = {
+            let _entered = enter(Arc::clone(&a));
+            check_storage_class_interval_compatibility(RULE)
+        };
+        let in_b = {
+            let _entered = enter(Arc::clone(&b));
+            check_storage_class_interval_compatibility(RULE)
+        };
+        set_global_syncer(None);
+        in_a.expect("every member of A evaluates intervals");
+        let error = in_b.expect_err("B's older member does not evaluate intervals");
+        assert!(
+            error
+                .message
+                .contains("do not support storage class interval selectors"),
+            "{}",
+            error.message
+        );
     }
 }

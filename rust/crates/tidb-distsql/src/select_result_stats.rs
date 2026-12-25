@@ -412,6 +412,23 @@ mod tests {
     }
 }
 
+/// The two operations a DistSQL request needs from its domain's controller.
+/// A resource group name is only unique within that domain.
+pub trait ResourceGroupController: Send + Sync {
+    fn has_limited_burst(&self, name: &str) -> Option<bool>;
+    fn report_consumption(&self, name: &str, consumption: &tidb_proto::resource_manager::Consumption);
+}
+
+impl ResourceGroupController for tikv_client::pd_resource_group::controller::ResourceGroupsController {
+    fn has_limited_burst(&self, name: &str) -> Option<bool> {
+        self.get_resource_group_runtime_state(name).map(|state| state.has_limited_burst)
+    }
+
+    fn report_consumption(&self, name: &str, consumption: &tidb_proto::resource_manager::Consumption) {
+        self.report_consumption(name, consumption);
+    }
+}
+
 /// The statistics fields of Go's `DistSQLContext` (`selectResult.ctx`): where
 /// a statement's select results record the coprocessor responses they read.
 /// A statement has one only while it collects execution info.
@@ -430,7 +447,7 @@ pub struct DistSqlStats {
     /// Go `ResourceGroupName`.
     pub resource_group_name: Arc<str>,
     /// Go `RUConsumptionReporter.ReportConsumption`.
-    pub report_ru_consumption: fn(&str, &tidb_proto::resource_manager::Consumption),
+    pub resource_controller: Option<Arc<dyn ResourceGroupController>>,
     /// Go `InRestrictedSQL`.
     pub in_restricted_sql: bool,
 }
@@ -456,7 +473,7 @@ impl DistSqlStats {
             ru_details: None,
             ruv2_metrics: None,
             resource_group_name: Arc::from("default"),
-            report_ru_consumption: |_, _| {},
+            resource_controller: None,
             in_restricted_sql: false,
         }
     }
@@ -608,8 +625,8 @@ impl DistSqlStats {
             let inter_zone_bytes = coll.get_stmt_cop_runtime_stats().tiflash_network_stats.map_or(0, |stats| {
                 stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_inter_zone_traffic_bytes()
             });
-            if inter_zone_bytes > 0 {
-                (self.report_ru_consumption)(
+            if let Some(controller) = self.resource_controller.as_ref().filter(|_| inter_zone_bytes > 0) {
+                controller.report_consumption(
                     &self.resource_group_name,
                     &tidb_proto::resource_manager::Consumption {
                         read_cross_az_traffic_bytes: inter_zone_bytes,
@@ -824,11 +841,18 @@ mod update_cop_runtime_stats_tests {
     fn cross_zone_traffic_and_read_sli_are_reported() {
         static REPORTED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
         let coll = Arc::new(RuntimeStatsColl::new(None));
+        struct Recorder;
+        impl super::ResourceGroupController for Recorder {
+            fn has_limited_burst(&self, _: &str) -> Option<bool> {
+                None
+            }
+            fn report_consumption(&self, name: &str, consumption: &tidb_proto::resource_manager::Consumption) {
+                REPORTED.lock().unwrap().push((name.to_owned(), consumption.read_cross_az_traffic_bytes));
+            }
+        }
         let ctx = DistSqlStats {
             resource_group_name: "cross-zone".into(),
-            report_ru_consumption: |name, consumption| {
-                REPORTED.lock().unwrap().push((name.to_owned(), consumption.read_cross_az_traffic_bytes));
-            },
+            resource_controller: Some(Arc::new(Recorder)),
             ..DistSqlStats::new(coll)
         };
         let mut reader = Reader::of(&ctx);

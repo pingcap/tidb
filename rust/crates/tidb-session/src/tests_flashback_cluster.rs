@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use chrono::TimeZone as _;
-use tidb_domain_infosync::schedule_manager::{get_pd_schedule_config, set_pd_schedule_config};
+use tidb_domain_infosync::info_syncer::{get_pd_schedule_config, set_pd_schedule_config};
 use tidb_model::{ActionType, Job, JobState, SchemaState};
 
 use super::Session;
@@ -379,6 +379,9 @@ fn the_flashback_concurrency_follows_its_global_variable_like_go() {
     exec(session, "set global tidb_ddl_flashback_concurrency = 32");
     assert_eq!(tidb_vardef::get_ddl_flashback_concurrency(), 32);
 }
+
+#[path = "tests_flashback_cluster_multi_keyspace.rs"]
+mod multi_keyspace;
 
 const PARTITIONS: &str =
     "partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)";

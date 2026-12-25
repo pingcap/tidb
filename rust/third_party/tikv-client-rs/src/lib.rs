@@ -210,6 +210,7 @@ pub mod context;
 pub mod error;
 pub mod go;
 pub mod interceptor;
+pub mod io_runtime;
 #[doc(hidden)]
 pub mod intest;
 #[doc(hidden)]
@@ -272,6 +273,8 @@ pub use common::ProtoRegionError;
 pub use common::Result;
 #[doc(inline)]
 pub use config::Config;
+#[doc(inline)]
+pub use io_runtime::IoRuntime;
 #[doc(inline)]
 pub use config::RawApiVersion;
 #[doc(inline)]
@@ -391,10 +394,10 @@ pub use crate::region_request::{
 pub use crate::request::RetryOptions;
 #[doc(inline)]
 pub use crate::resource_control::{
-    disable_resource_control, enable_resource_control, set_resource_control_interceptor,
+    disable_resource_control, enable_resource_control, resource_control_enabled, set_resource_control_interceptor,
     unset_resource_control_interceptor, RequestInfo as ResourceControlRequestInfo,
     RequestWaitResult, ResourceGroupController, ResourceGroupControllerHandle,
-    ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult,
+    ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult, StoreResourceControl,
 };
 #[doc(inline)]
 pub use crate::store::CommandType;

@@ -76,7 +76,7 @@ impl NetworkTrafficDetails {
     }
 }
 
-static NETWORK_TRAFFIC_DETAILS: crate::go::TaskLocal<Arc<NetworkTrafficDetails>> = crate::go::TaskLocal::new();
+use crate::trace::scopes::NETWORK_TRAFFIC_DETAILS;
 
 /// Collect network details from all physical RPCs awaited by `future`.
 pub async fn with_network_traffic_details<F>(

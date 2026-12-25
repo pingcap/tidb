@@ -532,8 +532,8 @@ fn clean_global_index_entries_from_dropped_partitions(
             index_ids: index_ids.clone(),
             merging: false,
             physical_ids: old_ids.to_vec(),
-            batch_size: job_batch_size(&active.job),
-            concurrency: job_concurrency(&active.job),
+            batch_size: job_batch_size(&active.job, &tidb_vardef::snapshot::current()),
+            concurrency: job_concurrency(&active.job, &tidb_vardef::snapshot::current()),
             session_vars: ReorgSessionVars::of_job(&active.job),
             row_count: active.job.row_count,
             column: None,
@@ -814,7 +814,7 @@ pub(super) fn on_add_table_partition(
                 if replica.read().available {
                     for definition in part_info.definitions.snapshot().iter() {
                         // Go: a failed cache update only logs.
-                        tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(
+                        tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(
                             definition.id,
                             1.0,
                         );

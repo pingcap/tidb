@@ -27,6 +27,9 @@
 //! it on its worker (a common-handle prefix lookup) or holds the shared
 //! source for its read.
 
+#[cfg(test)]
+mod worker_progress;
+
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

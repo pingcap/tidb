@@ -130,9 +130,18 @@ pub(crate) struct StmtChecker {
     /// `None` is Go's nil set: no digest filter.
     pub(crate) digests: Option<HashSet<String>>,
     pub(crate) time_ranges: Vec<StmtTimeRange>,
+    /// The viewer's keyspace on a node serving several keyspaces (design
+    /// §6.8): only its records are read, and the aggregates of evicted
+    /// statements, which name no keyspace, are not. `None` reads all, as Go.
+    pub(crate) keyspace: Option<String>,
 }
 
 impl StmtChecker {
+    /// Whether the viewer may read the records of `keyspace`.
+    pub(crate) fn is_own_keyspace(&self, keyspace: &str) -> bool {
+        self.keyspace.as_deref().is_none_or(|own| own == keyspace)
+    }
+
     /// Go `(*stmtChecker).hasPrivilege`.
     pub(crate) fn has_privilege(&self, auth_users: &HashSet<String>) -> bool {
         if let Some(user) = &self.user {
@@ -1106,7 +1115,7 @@ impl StmtParseWorker {
         if !self.checker.has_privilege(&record.auth_users) {
             return false;
         }
-        true
+        self.checker.is_own_keyspace(&record.keyspace_name)
     }
 
     fn build_row(&self, record: &StmtRecord) -> Vec<Datum> {
@@ -1136,6 +1145,7 @@ pub fn new_mem_reader(
     has_process_priv: bool,
     digests: Option<HashSet<String>>,
     time_ranges: Vec<StmtTimeRange>,
+    keyspace: Option<&str>,
 ) -> MemReader {
     MemReader {
         s,
@@ -1147,6 +1157,7 @@ pub fn new_mem_reader(
             has_process_priv,
             digests,
             time_ranges,
+            keyspace: keyspace.map(str::to_owned),
         }),
     }
 }
@@ -1192,14 +1203,14 @@ impl MemReader {
             if !self.checker.is_digest_valid(&record.digest) {
                 continue;
             }
-            if !self.checker.has_privilege(&record.auth_users) {
+            if !self.checker.has_privilege(&record.auth_users) || !self.checker.is_own_keyspace(&record.keyspace_name) {
                 continue;
             }
             record.begin = begin;
             record.end = end;
             rows.push(self.build_row(&record));
         }
-        if self.checker.digests.is_none() {
+        if self.checker.digests.is_none() && self.checker.keyspace.is_none() {
             let mut evicted = evicted.lock().expect("evicted lock poisoned");
             if evicted.other.exec_count == 0 {
                 return rows;
@@ -1247,6 +1258,7 @@ impl HistoryReader {
         digests: Option<HashSet<String>>,
         time_ranges: Vec<StmtTimeRange>,
         concurrent: usize,
+        keyspace: Option<&str>,
     ) -> Result<HistoryReader, String> {
         let token = parent.map_or_else(CancelToken::new, CancelToken::child);
         let files = new_stmt_files(&token)?;
@@ -1256,6 +1268,7 @@ impl HistoryReader {
             has_process_priv,
             digests,
             time_ranges,
+            keyspace: keyspace.map(str::to_owned),
         };
         Self::start(
             token,
@@ -1958,6 +1971,7 @@ pub(crate) mod tests {
             false,
             None,
             Vec::new(),
+            None,
         );
         let rows = reader.rows();
         assert_eq!(4, rows.len()); // 3 rows + 1 other
@@ -1966,6 +1980,88 @@ pub(crate) mod tests {
             assert_eq!(Datum::new_int(0), row[2]);
         }
         ss.evicted();
+    }
+
+    /// Two keyspaces of one node running the same statement have a record
+    /// each, in memory and in the files, and read only their own; neither
+    /// reads the aggregate of the evicted statements, which mixes them.
+    #[test]
+    fn two_keyspaces_read_their_own_persistent_records() {
+        let _guard = CONFIG_TEST_LOCK.lock().unwrap();
+        let columns = vec![ColumnInfo {
+            name: CiString::new(DIGEST_STR),
+            ..ColumnInfo::default()
+        }];
+        let digests = |rows: Vec<Vec<Datum>>| -> Vec<Datum> { rows.into_iter().map(|mut row| row.remove(0)).collect() };
+        let digest = |digest: &str| Datum::new_string_datum(digest.as_bytes());
+
+        let summary = StmtSummary::new_stmt_summary_4_test(3);
+        let add = |digest: &str, keyspace: &str| {
+            let mut info = crate::v2::record::generate_stmt_exec_info_4_test(digest);
+            info.keyspace_name = keyspace.to_owned().into();
+            summary.add(&info);
+        };
+        add("evicted", "ks_a");
+        add("same", "ks_a");
+        add("same", "ks_b");
+        add("only_b", "ks_b");
+        let mem = |keyspace: Option<&str>| {
+            let mut read = digests(
+                new_mem_reader(
+                    Some(Arc::clone(&summary)),
+                    &columns,
+                    String::new(),
+                    SessionTimeZone::utc(),
+                    None,
+                    true,
+                    None,
+                    Vec::new(),
+                    keyspace,
+                )
+                .rows(),
+            );
+            read.sort_by_key(|digest| format!("{digest:?}"));
+            read
+        };
+        assert_eq!(mem(Some("ks_a")), [digest("same")]);
+        assert_eq!(mem(Some("ks_b")), [digest("only_b"), digest("same")]);
+        assert_eq!(mem(Some("ks")), Vec::<Datum>::new());
+        assert_eq!(mem(None).len(), 4, "every record and the evicted aggregate");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = set_config_filename(dir.path());
+        std::fs::write(
+            &file,
+            "{\"begin\":1672129270,\"end\":1672129280,\"digest\":\"a\",\"keyspace_name\":\"ks_a\"}\n\
+             {\"begin\":1672129270,\"end\":1672129280,\"digest\":\"b\",\"keyspace_name\":\"ks_b\"}\n\
+             {\"begin\":1672129270,\"end\":1672129280,\"digest\":\"nobody\"}\n",
+        )
+        .unwrap();
+        let history = |keyspace: Option<&str>| {
+            let mut reader = HistoryReader::new(
+                None,
+                &columns,
+                String::new(),
+                SessionTimeZone::utc(),
+                None,
+                true,
+                None,
+                Vec::new(),
+                2,
+                keyspace,
+            )
+            .unwrap();
+            let mut all = Vec::new();
+            while let Some(rows) = reader.rows().unwrap() {
+                all.extend(rows);
+            }
+            reader.close().unwrap();
+            digests(all)
+        };
+        assert_eq!(history(Some("ks_a")), [digest("a")]);
+        assert_eq!(history(Some("ks_b")), [digest("b")]);
+        assert_eq!(history(None).len(), 3);
+        use_default_config_filename();
     }
 
     /// Go `TestHistoryReader` plus `TestHistoryReaderInvalidLine`, over a
@@ -2007,6 +2103,7 @@ pub(crate) mod tests {
                     $digests,
                     $ranges,
                     2,
+                    None,
                 )
                 .unwrap();
                 let mut all = Vec::new();
@@ -2127,6 +2224,7 @@ pub(crate) mod tests {
             None,
             Vec::new(),
             2,
+            None,
         )
         .unwrap();
         let mut all = Vec::new();

@@ -116,6 +116,10 @@ macro_rules! impl_inner_shardable_state {
             self.inner.mark_retry_request();
         }
 
+        fn region_error_codec(&self) -> Option<$crate::request::ApiV2Codec> {
+            self.inner.region_error_codec()
+        }
+
         fn start_round(&mut self, first: bool) {
             self.inner.start_round(first);
         }
@@ -368,6 +372,12 @@ pub trait Shardable {
     /// Plans without a TiKV request retain a no-op implementation.
     fn mark_retry_request(&mut self) {}
 
+    /// The API V2 codec that decoded this plan's region errors, which the
+    /// region-error handler needs to install their regions into the region
+    /// cache with physical keys ([`crate::request::ApiV2Codec::physical_region_range`]).
+    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
+        None
+    }
     /// The caller's loop builds its next `SendReqCtx`, or, as the `first`
     /// round again, new batches: a snapshot read's timeout
     /// ([`crate::request::plan::RoundTimeouts`]) goes with it.
@@ -916,6 +926,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.request.retries_undetermined_result()
     }
 
+    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
+        self.env.response_codec
+    }
+
     fn mark_retry_request(&mut self) {
         self.request.set_is_retry_request();
     }
@@ -1406,6 +1420,7 @@ mod test {
             network_traffic_details: None,
             exec_details: None,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
                 ..Default::default()
             }),
@@ -1474,6 +1489,7 @@ mod test {
             network_traffic_details: None,
             exec_details: None,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
                 ..Default::default()
             }),
@@ -1556,6 +1572,7 @@ mod test {
             network_traffic_details: None,
             exec_details: None,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
                 ..Default::default()
             }),
@@ -1634,6 +1651,7 @@ mod test {
             network_traffic_details: None,
             exec_details: None,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
                 ..Default::default()
             }),

@@ -611,3 +611,6 @@ impl ProbeFetcher {
         }
     }
 }
+
+#[cfg(test)]
+mod fetch_progress;

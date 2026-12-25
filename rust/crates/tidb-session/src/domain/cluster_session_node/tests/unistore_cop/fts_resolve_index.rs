@@ -149,7 +149,7 @@ fn full_text_index_add_and_create_end_to_end() {
     let _mock =
         tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", "return(1)");
     let stack = super::tiflash_partition::tiflash_stack(2);
-    tidb_domain_infosync::tiflash_manager::set_mock_tiflash(std::sync::Arc::new(
+    tidb_domain_infosync::info_syncer::set_mock_tiflash(std::sync::Arc::new(
         tidb_domain_infosync::tiflash_manager::MockTiFlash::new(),
     ));
     let mut session = stack.factory.open_session(session_context(4306)).unwrap();

@@ -95,7 +95,7 @@ impl BufferedReadConn {
             self.start = 0;
         }
         while self.terminal.is_none() && self.end < self.buf.len() {
-            let read = self.stream.read_nonblocking(&mut self.buf[self.end..]);
+            let read = self.stream.probe_read(&mut self.buf[self.end..]);
             if matches!(&read, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
                 return;
             }
@@ -251,6 +251,8 @@ mod tests {
 
     use super::{BufferedReadConn, SharedReadConn, DEFAULT_READER_SIZE};
     use crate::mysql_tls::ClientStream;
+
+    include!("blocked_writer_test.rs");
 
     fn connection() -> (BufferedReadConn, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

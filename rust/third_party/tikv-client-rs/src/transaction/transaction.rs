@@ -2711,6 +2711,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// configures a pipelined MemDB; a transaction that is not pipelined
     /// never needs one.
     pipelined_cancellation: Option<crate::async_util::Cancellation>,
+    /// The I/O runtime the pipelined helpers run on: the client's.
+    io: Option<tokio::runtime::Handle>,
     pipelined_state: PipelinedTransactionState,
     start_instant: Instant,
     latches: Option<Arc<LatchesScheduler>>,
@@ -2850,6 +2852,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             aggressive_locking_dirty: false,
             for_update_ts_constraints: BTreeMap::new(),
             pipelined_cancellation: None,
+            io: None,
             pipelined_state: PipelinedTransactionState::default(),
             start_instant: std::time::Instant::now(),
             latches,
@@ -3100,10 +3103,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.read_timeout()
     }
 
+    /// Runs the pipelined helpers (flushes, the heartbeat, buffered reads) on
+    /// `io`, the I/O runtime the client was built on.
+    pub(crate) fn set_io_runtime(&mut self, io: tokio::runtime::Handle) {
+        self.io = Some(io);
+        self.configure_pipelined_memdb();
+    }
+
     fn configure_pipelined_memdb(&mut self) {
         if !self.is_pipelined() {
             return;
         }
+        let io = self.io.clone();
+        let flush_io = io.clone();
         self.pipelined_state.init_pipelined();
         let primary_hint = self.buffer.get_primary_key();
         let start_version = self.timestamp.clone();
@@ -3205,30 +3217,36 @@ impl<PdC: PdClient> Transaction<PdC> {
                     );
                     committer.use_pipelined_commit_detail();
                     let heartbeat_committer = committer.clone();
+                    let heartbeat_io = flush_io.clone();
                     let heartbeat_callback: Arc<dyn Fn() + Send + Sync> =
-                        Arc::new(move || heartbeat_committer.start_pipelined_heartbeat());
+                        Arc::new(move || heartbeat_committer.start_pipelined_heartbeat(heartbeat_io.clone()));
                     let started = Instant::now();
                     let result = if mutations.is_empty() {
                         Ok(())
                     } else {
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|error| PipelinedError::message(error.to_string()))
-                            .and_then(|runtime| {
-                                runtime.block_on(async {
-                                    tokio::select! {
-                                        _ = pipelined_cancellation.cancelled() => {
-                                            Err(PipelinedError::message("pipelined flush cancelled"))
-                                        }
-                                        result = committer.flush_pipelined_generation(
-                                            mutations,
-                                            generation,
-                                            Some(heartbeat_callback),
-                                        ) => result.map_err(PipelinedError::from),
-                                    }
-                                })
-                            })
+                        let flush = async {
+                            tokio::select! {
+                                _ = pipelined_cancellation.cancelled() => {
+                                    Err(PipelinedError::message("pipelined flush cancelled"))
+                                }
+                                result = committer.flush_pipelined_generation(
+                                    mutations,
+                                    generation,
+                                    Some(heartbeat_callback),
+                                ) => result.map_err(PipelinedError::from),
+                            }
+                        };
+                        match &flush_io {
+                            // The memdb's flush thread waits for the I/O runtime
+                            // as every synchronous caller does.
+                            Some(io) => crate::io_runtime::wait(io, flush),
+                            // A transaction built without a client.
+                            None => tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|error| PipelinedError::message(error.to_string()))
+                                .and_then(|runtime| runtime.block_on(flush)),
+                        }
                     };
                     flushes
                         .progress
@@ -3317,7 +3335,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let read_lock_context = remote_read_lock_context.clone();
                 let lock_resolver_context = remote_lock_resolver_context.clone();
                 let request_source = remote_request_source.clone();
-                crate::go::block_on(async move {
+                let read = async move {
                     let snapshot_version = timestamp.version();
                     let physical_keys = logical_keys
                         .iter()
@@ -3394,7 +3412,14 @@ impl<PdC: PdClient> Transaction<PdC> {
                         .map(|pair| pair.truncate_keyspace(remote_keyspace))
                         .map(|pair| (<&[u8]>::from(&pair.0).to_vec(), pair.1))
                         .collect())
-                })
+                };
+                match &io {
+                    // A read from the memdb waits for the I/O runtime from
+                    // whatever context the reader is in.
+                    Some(io) => crate::io_runtime::block_on(io, read),
+                    // A transaction built without a client.
+                    None => crate::go::block_on(read),
+                }
             });
     }
 
@@ -9723,7 +9748,7 @@ impl<PdC: PdClient> Committer<PdC> {
     }
 
     /// client-go `ttlManager.run` after a flush wrote the primary key.
-    fn start_pipelined_heartbeat(&self) {
+    fn start_pipelined_heartbeat(&self, io: Option<tokio::runtime::Handle>) {
         if crate::util::eval_failpoint("doNotKeepAlive", |_| ()).ok().flatten().is_some() {
             return;
         }
@@ -9731,25 +9756,37 @@ impl<PdC: PdClient> Committer<PdC> {
             return;
         };
         let keep_alive = self.pipelined_keep_alive();
-        std::thread::spawn(move || {
-            let closed = flushes.ttl_manager.closed.clone();
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(_) => return flushes.ttl_manager.close(),
-            };
-            runtime.block_on(crate::async_util::with_background_rpc_context(
-                closed.clone(),
-                async move {
-                    tokio::select! {
-                        _ = closed.cancelled() => {}
-                        _ = keep_alive.run(|| false) => {}
+        let closed = flushes.ttl_manager.closed.clone();
+        let heartbeat = crate::async_util::with_background_rpc_context(
+            closed.clone(),
+            async move {
+                tokio::select! {
+                    _ = closed.cancelled() => {}
+                    _ = keep_alive.run(|| false) => {}
+                }
+            },
+        );
+        match io {
+            // client-go's `keepAlive` goroutine: a task on the I/O runtime.
+            // A current-thread runtime runs its tasks only while its owner
+            // drives it, so the heartbeat gets its own thread there.
+            Some(io) if io.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread => {
+                io.spawn(heartbeat);
+            }
+            // A transaction built without a client, or on a current-thread
+            // runtime.
+            _ => {
+                std::thread::spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime.block_on(heartbeat),
+                        Err(_) => flushes.ttl_manager.close(),
                     }
-                },
-            ));
-        });
+                });
+            }
+        }
     }
 
     fn pipelined_keep_alive(&self) -> KeepAlive<PdC> {
@@ -10340,6 +10377,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let Some(controller) = self
             .resource_control
             .clone()
+            .or_else(|| self.rpc.resource_control())
             .or_else(|| crate::resource_control::global_controller().map(|handle| (*handle).clone()))
         else {
             return Ok(None);

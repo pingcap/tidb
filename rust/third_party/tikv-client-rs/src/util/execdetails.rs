@@ -135,7 +135,7 @@ impl ExecDetails {
     }
 }
 
-static CURRENT_EXEC_DETAILS: crate::go::TaskLocal<Arc<ExecDetails>> = crate::go::TaskLocal::new();
+use crate::trace::scopes::CURRENT_EXEC_DETAILS;
 
 pub async fn with_exec_details<F>(details: Arc<ExecDetails>, future: F) -> F::Output
 where

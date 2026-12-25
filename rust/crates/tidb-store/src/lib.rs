@@ -44,6 +44,7 @@ pub fn new_etcd_cli(
         addrs,
         Duration::from_secs(5),
         std::sync::Arc::new(security.clone()),
+        store.io_runtime().clone(),
     )
     .map_err(|error| error.to_string())?;
     client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(store));

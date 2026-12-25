@@ -476,7 +476,7 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
     }
     // Go `do.GetRUVersion()`: RU v2 statements show no RU v1 details.
     if let Some(ru_details) = ru_details {
-        if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
+        if statement_context.ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
             source.register_stats(
                 plan_id,
                 Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats { ru_details: Some(ru_details.cloned()) }),
@@ -973,7 +973,7 @@ pub(crate) fn explain_analyze_context(ctx: &crate::StmtContext) -> crate::StmtCo
         ru_details: ctx.ru_details(),
         ruv2_metrics: ctx.ruv2_metrics().cloned(),
         resource_group_name: ctx.resource_group_name().into(),
-        report_ru_consumption: crate::table_reader::report_ru_consumption,
+        resource_controller: ctx.resource_group_runtime_state().cloned(),
         ..tidb_distsql::select_result_stats::DistSqlStats::new(std::sync::Arc::clone(&coll))
     };
     ctx.clone()

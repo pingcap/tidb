@@ -289,6 +289,9 @@ pub struct CursorMaterializationAuthority {
     pub current_tso: Option<tidb_exprctx::CurrentTso>,
     /// Keeps the statement's start TS from GC while the cursor reads.
     pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    /// The keyspace a snapshot the cursor activates later holds back GC
+    /// for; `None` holds back every keyspace's.
+    pub keyspace_id: Option<u32>,
     /// The result's column types.
     pub field_types: Arc<[tidb_datatype::FieldType]>,
     /// Go `SessionVars.InitChunkSize`.
@@ -498,10 +501,12 @@ impl<'a> QueryResult<'a> {
     ) -> Self {
         let current_tso = authority.take_current_tso();
         let start_ts_guard = authority.take_start_ts_guard();
+        let keyspace_id = authority.keyspace_id();
         let (memory, init_chunk_size, max_chunk_size) = authority.into_parts();
         self.cursor_materialization = Some(CursorMaterializationAuthority {
             current_tso,
             start_ts_guard,
+            keyspace_id,
             field_types: field_types.into(),
             init_chunk_size,
             max_chunk_size,

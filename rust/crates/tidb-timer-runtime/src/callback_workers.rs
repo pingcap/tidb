@@ -23,6 +23,9 @@ use super::CallbackDone;
 struct Callback {
     body: Box<dyn FnOnce() + Send>,
     done: CallbackDone,
+    /// Not in Go: the dispatcher's tenant. The idle workers are the
+    /// process's, so a reused one may have started for another tenant.
+    tenant: tidb_goruntime::tenant::TenantSlot,
 }
 
 // Only idle workers count toward this limit. Blocking a callback must not
@@ -40,6 +43,7 @@ pub(super) fn dispatch(body: impl FnOnce() + Send + 'static, done: CallbackDone)
     let callback = Callback {
         body: Box::new(body),
         done,
+        tenant: tidb_goruntime::proc::tenant(),
     };
     {
         let mut idle = idle_workers();
@@ -58,7 +62,8 @@ fn run_worker(mut callback: Callback) {
     let (sender, receiver) = bounded(1);
     let mut reused = false;
     loop {
-        let Callback { body, done } = callback;
+        let Callback { body, done, tenant } = callback;
+        tidb_goruntime::proc::set_tenant(tenant);
         if reused {
             done.set_dispatch_pending(false);
         }
@@ -94,5 +99,33 @@ fn run_worker(mut callback: Callback) {
             std::hint::spin_loop();
         };
         reused = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tidb_goruntime::{proc, tenant};
+
+    use crate::WaitGroup;
+
+    /// A callback works for the tenant that dispatched it, on a worker that
+    /// another tenant's callback started too.
+    #[test]
+    fn a_reused_worker_works_for_its_callbacks_tenant() {
+        let slots = [
+            tenant::register("timer-a", None),
+            tenant::register("timer-b", None),
+            tenant::UNTAGGED,
+        ];
+        for expected in slots.into_iter().cycle().take(30) {
+            let _tenant = proc::enter_tenant(expected);
+            let (seen, sees) = tidb_goruntime::chan::bounded(1);
+            let group = WaitGroup::new();
+            group.run(move || {
+                let _ = seen.send(proc::tenant());
+            });
+            assert_eq!(sees.recv(), Ok(expected));
+            group.wait();
+        }
     }
 }

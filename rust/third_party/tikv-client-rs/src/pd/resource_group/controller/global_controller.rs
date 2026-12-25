@@ -16,7 +16,7 @@ use prost::Message;
 use tokio::sync::mpsc;
 
 use super::config::{
-    default_config, generate_ru_config, Config, RUConfig, RUVersion, RequestUnitConfig,
+    default_config, generate_ru_config, Config, RUConfig, RUVersion, RequestUnitConfig, SqlCpuSource,
     DEFAULT_GROUP_CLEANUP_INTERVAL, DEFAULT_GROUP_STATE_UPDATE_INTERVAL, DEFAULT_RU_VERSION,
     DEFAULT_TARGET_PERIOD,
 };
@@ -156,6 +156,12 @@ pub fn enable_single_group_by_keyspace() -> ResourceControlCreateOption {
     Arc::new(|options| options.ru_config.is_single_group_by_keyspace = true)
 }
 
+/// Feeds the keyspace's own SQL CPU from `source` (not in Go; see
+/// [`SqlCpuSource`]): reported every state update, charged to no group.
+pub fn with_sql_cpu_source(source: SqlCpuSource) -> ResourceControlCreateOption {
+    Arc::new(move |options| options.ru_config.sql_cpu = Some(source.clone()))
+}
+
 /// Sets the max duration to wait for acquiring token buckets.
 pub fn with_max_wait_duration(d: Duration) -> ResourceControlCreateOption {
     Arc::new(move |options| options.ru_config.ltb_max_wait_duration = d)
@@ -239,6 +245,9 @@ pub struct ResourceGroupsController {
     /// The RU calculation version for this keyspace; 0 means not loaded or
     /// not configured, which is treated as v1.
     pub(crate) ru_version: AtomicI32,
+
+    /// The SQL CPU source's reading at the last report (milliseconds).
+    sql_cpu_reported: Mutex<f64>,
 
     wg: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
 }
@@ -386,6 +395,7 @@ impl ResourceGroupsController {
             opts,
             degraded_ru_settings: RwLock::new(options.degraded_ru_settings),
             ru_version: AtomicI32::new(0),
+            sql_cpu_reported: Mutex::new(0.0),
             wg: tokio::sync::Mutex::new(None),
         })
     }
@@ -406,8 +416,10 @@ impl ResourceGroupsController {
         v
     }
 
-    /// Extracts this keyspace's RU version from the controller config.
-    pub(crate) fn update_ru_version_from_config(&self, config: &Config) {
+    /// Extracts this keyspace's RU version from the controller config (Go
+    /// `updateRUVersionFromConfig`, which the config watch applies; public so
+    /// a caller can apply a config the way the watch does).
+    pub fn update_ru_version_from_config(&self, config: &Config) {
         match &config.base_config.ru_version_policy {
             Some(policy) => {
                 if let Some(&v) = policy.overrides.get(&self.keyspace_id) {
@@ -523,6 +535,7 @@ impl ResourceGroupsController {
             match event {
                 LoopEvent::Cleanup => self.clean_up_resource_group(),
                 LoopEvent::StateUpdate => {
+                    self.report_sql_cpu();
                     self.execute_on_all_groups(|gc| gc.update_run_state());
                     self.execute_on_all_groups(|gc| gc.update_avg_request_resource_per_sec());
                     let idle = !lock(&self.run).requests_outstanding;
@@ -653,6 +666,26 @@ impl ResourceGroupsController {
                     }
                 }
             }
+        }
+    }
+
+    /// Reports the keyspace's SQL CPU since the last state update
+    /// ([`SqlCpuSource`]) as CPU milliseconds and request units at
+    /// `cpu_ms_cost` per millisecond. Reporting charges no group.
+    pub(crate) fn report_sql_cpu(&self) {
+        let config = self.ru_config.load();
+        let Some(source) = config.sql_cpu.as_ref() else {
+            return;
+        };
+        let now = source.read_ms();
+        let delta = {
+            let mut reported = lock(&self.sql_cpu_reported);
+            let delta = (now - *reported).max(0.0);
+            *reported = reported.max(now);
+            delta
+        };
+        if delta > 0.0 {
+            source.report(delta, delta * config.cpu_ms_cost);
         }
     }
 
@@ -1450,6 +1483,14 @@ impl ResourceGroupsController {
             return None;
         }
         Some(gc.get_meta())
+    }
+
+    /// The consumption this controller has charged to the group so far
+    /// (Go's tests read `groupCostController.mu.consumption`), `None` when
+    /// it has never loaded the group. Used by tests.
+    pub fn get_resource_group_consumption(&self, resource_group_name: &str) -> Option<Consumption> {
+        let gc = self.load_group_controller(resource_group_name)?;
+        Some(gc.mu.consumption())
     }
 }
 

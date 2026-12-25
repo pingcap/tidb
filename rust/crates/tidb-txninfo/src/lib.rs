@@ -158,6 +158,8 @@ fn duration_nanos(duration: std::time::Duration) -> u64 {
 #[derive(Debug)]
 pub struct TransactionHistoryRecorder {
     state: tidb_goruntime::sync::Mutex<HistoryState>,
+    /// The recorders [`Self::fork`] made, which follow this one's settings.
+    forks: tidb_goruntime::sync::Mutex<Vec<std::sync::Weak<TransactionHistoryRecorder>>>,
     /// Go `minDuration`, in nanoseconds: every transaction's end compares
     /// against it, and only one at least this long takes the process-wide
     /// lock to record (Go reads it under the lock, so every end took it).
@@ -177,6 +179,37 @@ impl TransactionHistoryRecorder {
             state: tidb_goruntime::sync::Mutex::new(HistoryState {
                 summaries: TransactionSummaryCache::new(capacity),
             }),
+            forks: tidb_goruntime::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A recorder of its own with this one's settings, which it keeps
+    /// following: a node serving several keyspaces gives each keyspace's
+    /// process list one, so `TRX_SUMMARY` holds only that keyspace's
+    /// transactions (multi-keyspace design §6.8).
+    pub fn fork(&self) -> std::sync::Arc<Self> {
+        let (capacity, min_duration) = {
+            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let nanos = self.min_duration_nanos.load(std::sync::atomic::Ordering::Relaxed);
+            (state.summaries.capacity(), std::time::Duration::from_nanos(nanos))
+        };
+        let fork = std::sync::Arc::new(Self::new(capacity, min_duration));
+        let mut forks = self.forks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        forks.retain(|fork| fork.strong_count() > 0);
+        forks.push(std::sync::Arc::downgrade(&fork));
+        fork
+    }
+
+    fn each_fork(&self, apply: impl Fn(&Self)) {
+        let forks: Vec<_> = self
+            .forks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        for fork in forks {
+            apply(&fork);
         }
     }
 
@@ -207,6 +240,7 @@ impl TransactionHistoryRecorder {
     /// Changes duration admission without discarding retained history.
     pub fn set_min_duration(&self, duration: std::time::Duration) {
         self.min_duration_nanos.store(duration_nanos(duration), std::sync::atomic::Ordering::Relaxed);
+        self.each_fork(|fork| fork.set_min_duration(duration));
     }
 
     /// Resizes immediately, evicting oldest entries; zero clears and disables retention.
@@ -216,6 +250,7 @@ impl TransactionHistoryRecorder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .summaries
             .resize(capacity);
+        self.each_fork(|fork| fork.resize(capacity));
     }
 
     /// Returns source FNV digests and ordered JSON SQL-digest arrays, newest first.
@@ -247,6 +282,40 @@ pub static RECORDER: std::sync::LazyLock<std::sync::Arc<TransactionHistoryRecord
             std::time::Duration::from_secs(1),
         ))
     });
+
+#[cfg(test)]
+mod fork_tests {
+    use super::TransactionHistoryRecorder;
+    use std::time::{Duration, SystemTime};
+
+    /// Design §6.8: each keyspace of a multi-keyspace node records into a
+    /// fork of the process's recorder, so one keyspace's transactions never
+    /// show in another's `TRX_SUMMARY`; the forks keep following the
+    /// process's capacity and minimum duration.
+    #[test]
+    fn forks_record_apart_and_follow_the_process_settings() {
+        let process = TransactionHistoryRecorder::new(0, Duration::from_secs(1));
+        let (a, b) = (process.fork(), process.fork());
+        let millis = (SystemTime::now() - Duration::from_secs(10))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let ts = u64::try_from(millis).unwrap() << 18;
+        a.on_transaction_end(ts, vec!["d1"]);
+        assert!(a.rows().is_empty(), "capacity zero records nothing");
+        process.resize(8);
+        process.set_min_duration(Duration::ZERO);
+        a.on_transaction_end(ts, vec!["d1"]);
+        b.on_transaction_end(ts, vec!["d2"]);
+        b.on_transaction_end(ts, vec!["d3"]);
+        assert_eq!(a.rows().len(), 1);
+        assert_eq!(b.rows().len(), 2);
+        assert!(process.rows().is_empty());
+        drop(a);
+        process.resize(1);
+        assert_eq!(b.rows().len(), 1);
+    }
+}
 
 #[cfg(test)]
 mod recorder_tests {

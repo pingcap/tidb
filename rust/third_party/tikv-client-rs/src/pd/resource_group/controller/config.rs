@@ -429,6 +429,9 @@ pub struct RUConfig {
     pub cpu_ms_cost: RequestUnit,
     /// The CPU statistics need to distinguish between different environments.
     pub(crate) is_single_group_by_keyspace: bool,
+    /// The keyspace's own SQL CPU on a node whose keyspaces share one
+    /// process ([`SqlCpuSource`]); `None` keeps Go's behaviour.
+    pub(crate) sql_cpu: Option<SqlCpuSource>,
 
     // Client options.
     pub ltb_max_wait_duration: StdDuration,
@@ -455,6 +458,55 @@ impl RUConfig {
             self.wait_retry_times,
             self.degraded_mode_wait_duration.as_nanos(),
         )
+    }
+}
+
+/// The SQL CPU of one keyspace on a node whose keyspaces share one process
+/// (not in Go: Go reads the process CPU clock in single-group-by-keyspace
+/// mode and has no SQL CPU otherwise). The node's scheduler measures each
+/// keyspace's CPU; the controller reports it every state update as request
+/// units at `cpu_ms_cost` per millisecond, to the source's `report` only.
+/// Nothing is charged: no group's consumption (so nothing PD aggregates as
+/// RU or SQL CPU) and no token bucket changes.
+#[derive(Clone)]
+pub struct SqlCpuSource {
+    read: std::sync::Arc<dyn Fn() -> f64 + Send + Sync>,
+    report: std::sync::Arc<dyn Fn(f64, f64) + Send + Sync>,
+}
+
+impl SqlCpuSource {
+    /// `read` answers the keyspace's SQL CPU in milliseconds, cumulative
+    /// from any fixed start; `report` receives each state update's CPU
+    /// milliseconds and their request units.
+    pub fn new(
+        read: impl Fn() -> f64 + Send + Sync + 'static,
+        report: impl Fn(f64, f64) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            read: std::sync::Arc::new(read),
+            report: std::sync::Arc::new(report),
+        }
+    }
+
+    pub(crate) fn read_ms(&self) -> f64 {
+        (self.read)()
+    }
+
+    pub(crate) fn report(&self, cpu_ms: f64, ru: f64) {
+        (self.report)(cpu_ms, ru);
+    }
+}
+
+impl std::fmt::Debug for SqlCpuSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SqlCpuSource").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for SqlCpuSource {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.read, &other.read)
+            && std::sync::Arc::ptr_eq(&self.report, &other.report)
     }
 }
 
@@ -486,6 +538,7 @@ pub fn generate_ru_config(config: &Config) -> RUConfig {
         write_bytes_cost: unit.write_cost_per_byte,
         cpu_ms_cost: unit.cpu_ms_cost,
         is_single_group_by_keyspace: false,
+        sql_cpu: None,
         ltb_max_wait_duration: config.base_config.ltb_max_wait_duration.duration,
         wait_retry_interval: config
             .local_bucket_config

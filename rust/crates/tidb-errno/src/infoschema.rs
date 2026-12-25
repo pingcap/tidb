@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use tidb_goruntime::sync::{Mutex, MutexGuard};
+use tidb_goruntime::sync::Mutex;
 use std::time::SystemTime;
 
 /// Error and warning counters for one MySQL error code.
@@ -56,56 +56,43 @@ struct InstanceStatistics {
     hosts: ScopedErrorStats,
 }
 
-fn instance_statistics() -> &'static Mutex<InstanceStatistics> {
-    static STATS: OnceLock<Mutex<InstanceStatistics>> = OnceLock::new();
-    STATS.get_or_init(|| Mutex::new(InstanceStatistics::default()))
-}
-
-fn lock_statistics() -> MutexGuard<'static, InstanceStatistics> {
-    instance_statistics()
+/// The counters of each keyspace a server serves; a server of one keyspace
+/// has Go's one set, under the empty name.
+fn with_statistics<R>(keyspace: &str, run: impl FnOnce(&mut InstanceStatistics) -> R) -> R {
+    static STATS: OnceLock<Mutex<HashMap<String, InstanceStatistics>>> = OnceLock::new();
+    let mut all = STATS
+        .get_or_init(Mutex::default)
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match all.get_mut(keyspace) {
+        Some(statistics) => run(statistics),
+        None => run(all.entry(keyspace.to_owned()).or_default()),
+    }
 }
 
 /// Resets errors and warnings across global, user, and host summaries.
 pub fn flush_stats() {
-    *lock_statistics() = InstanceStatistics::default();
+    flush_stats_in("");
+}
+
+/// [`flush_stats`] of one keyspace.
+pub fn flush_stats_in(keyspace: &str) {
+    with_statistics(keyspace, |statistics| *statistics = InstanceStatistics::default());
 }
 
 /// Returns a deep snapshot of summaries across all users and hosts.
-pub fn global_stats() -> ErrorStats {
-    lock_statistics().global.clone()
+pub fn global_stats(keyspace: &str) -> ErrorStats {
+    with_statistics(keyspace, |statistics| statistics.global.clone())
 }
 
 /// Returns a deep snapshot of per-user summaries.
-pub fn user_stats() -> ScopedErrorStats {
-    lock_statistics().users.clone()
+pub fn user_stats(keyspace: &str) -> ScopedErrorStats {
+    with_statistics(keyspace, |statistics| statistics.users.clone())
 }
 
 /// Returns a deep snapshot of per-host summaries.
-pub fn host_stats() -> ScopedErrorStats {
-    lock_statistics().hosts.clone()
-}
-
-fn init_counters(error_code: u16, user: &str, host: &str) {
-    let seen = SystemTime::now();
-    let mut statistics = lock_statistics();
-    statistics
-        .global
-        .entry(error_code)
-        .or_insert_with(|| ErrorSummary::first_seen(seen));
-    statistics
-        .users
-        .entry(user.to_owned())
-        .or_default()
-        .entry(error_code)
-        .or_insert_with(|| ErrorSummary::first_seen(seen));
-    statistics
-        .hosts
-        .entry(host.to_owned())
-        .or_default()
-        .entry(error_code)
-        .or_insert_with(|| ErrorSummary::first_seen(seen));
+pub fn host_stats(keyspace: &str) -> ScopedErrorStats {
+    with_statistics(keyspace, |statistics| statistics.hosts.clone())
 }
 
 fn increment_summary(summary: &mut ErrorSummary, seen: SystemTime, warning: bool) {
@@ -117,70 +104,34 @@ fn increment_summary(summary: &mut ErrorSummary, seen: SystemTime, warning: bool
     summary.last_seen = Some(seen);
 }
 
+fn increment(keyspace: &str, error_code: u16, user: &str, host: &str, warning: bool) {
+    let seen = SystemTime::now();
+    with_statistics(keyspace, |statistics| {
+        let users = statistics.users.entry(user.to_owned()).or_default();
+        let hosts = statistics.hosts.entry(host.to_owned()).or_default();
+        for summaries in [&mut statistics.global, users, hosts] {
+            let summary = summaries.entry(error_code).or_insert_with(|| ErrorSummary::first_seen(seen));
+            increment_summary(summary, seen, warning);
+        }
+    });
+}
+
 /// Increments global, user, and host error statistics for `error_code`.
 pub fn increment_error(error_code: u16, user: &str, host: &str) {
-    let seen = SystemTime::now();
-    init_counters(error_code, user, host);
-
-    let mut statistics = lock_statistics();
-    increment_summary(
-        statistics
-            .global
-            .get_mut(&error_code)
-            .expect("init_counters creates the global summary"),
-        seen,
-        false,
-    );
-    increment_summary(
-        statistics
-            .users
-            .get_mut(user)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the user summary"),
-        seen,
-        false,
-    );
-    increment_summary(
-        statistics
-            .hosts
-            .get_mut(host)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the host summary"),
-        seen,
-        false,
-    );
+    increment("", error_code, user, host, false);
 }
 
 /// Increments global, user, and host warning statistics for `error_code`.
 pub fn increment_warning(error_code: u16, user: &str, host: &str) {
-    let seen = SystemTime::now();
-    init_counters(error_code, user, host);
+    increment("", error_code, user, host, true);
+}
 
-    let mut statistics = lock_statistics();
-    increment_summary(
-        statistics
-            .global
-            .get_mut(&error_code)
-            .expect("init_counters creates the global summary"),
-        seen,
-        true,
-    );
-    increment_summary(
-        statistics
-            .users
-            .get_mut(user)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the user summary"),
-        seen,
-        true,
-    );
-    increment_summary(
-        statistics
-            .hosts
-            .get_mut(host)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the host summary"),
-        seen,
-        true,
-    );
+/// [`increment_error`] of a client of `keyspace`.
+pub fn increment_error_in(keyspace: &str, error_code: u16, user: &str, host: &str) {
+    increment(keyspace, error_code, user, host, false);
+}
+
+/// [`increment_warning`] of a client of `keyspace`.
+pub fn increment_warning_in(keyspace: &str, error_code: u16, user: &str, host: &str) {
+    increment(keyspace, error_code, user, host, true);
 }

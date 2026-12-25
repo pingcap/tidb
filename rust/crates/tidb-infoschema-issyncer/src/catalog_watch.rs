@@ -414,6 +414,13 @@ impl InfoCache {
         self.published_version.store(version, std::sync::atomic::Ordering::Release);
     }
 
+    /// Go `InfoCache.GetLatest()`'s `ts`, read without taking a copy of a v2
+    /// schema (multi-keyspace: a session follows it, see `CatalogFollower`).
+    #[must_use]
+    pub fn latest_schema_ts(&self) -> u64 {
+        self.published.load().schema_ts()
+    }
+
     /// Lends the index view of [`Self::get_latest`], without a copy of a v2
     /// schema or a count on the view every session shares.
     pub fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {

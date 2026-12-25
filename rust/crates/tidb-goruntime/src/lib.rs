@@ -40,6 +40,7 @@ pub mod huge_text;
 #[allow(unsafe_code)]
 pub mod proc;
 pub mod sync;
+pub mod tenant;
 pub mod deferred_drop;
 mod block_profile;
 mod cgroup;

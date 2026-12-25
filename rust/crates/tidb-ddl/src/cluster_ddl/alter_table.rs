@@ -928,7 +928,9 @@ pub(crate) fn alter_table_attributes<S: MetaSnapshot>(
         };
         let (_, stored) = locate_table(catalog, schema, table)?;
         let stored = stored.read();
+        // Go `e.store.GetCodec()`: the session's keyspace.
         let rule = label_rules::table_attributes_rule(
+            tidb_domain_infosync::info_syncer::get().label_codec(),
             attributes,
             database.read().name.lowercase(),
             &LabelRuleTable::from_table_info(&stored),
@@ -983,6 +985,7 @@ pub(crate) fn alter_table_partition_attributes<S: MetaSnapshot>(
         let stored = stored.read();
         let partition_id = find_partition_id(&stored, partition)?;
         let rule = label_rules::partition_attributes_rule(
+            tidb_domain_infosync::info_syncer::get().label_codec(),
             attributes,
             database.read().name.lowercase(),
             stored.name.lowercase(),
@@ -2337,7 +2340,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes
             // the groups of a new level, including groups PD created before
             // it failed.
-            if info.affinity.is_some() {
+            if info.affinity.is_some() || old_affinity.is_some() {
                 crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), &info, &[])
                     .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
                 if old_affinity.is_none() {
@@ -2514,7 +2517,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             } else {
                 if info.tiflash_replica.is_some() {
                     // Go `infosync.DeleteTiFlashTableSyncProgress`.
-                    tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(
+                    tidb_domain_infosync::info_syncer::delete_tiflash_table_sync_progress(
                         &info,
                     );
                 }

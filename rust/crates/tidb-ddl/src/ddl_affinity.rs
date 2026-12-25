@@ -1546,6 +1546,10 @@ mod tests {
     }
 
     impl tidb_ddl_build::session_pool::DdlSessionPool for StubFlashbackDeleteRange {
+        fn keyspace_id(&self) -> u32 {
+            u32::MAX
+        }
+
         fn system_session(&self) -> Box<dyn tidb_ddl_build::session_context::DdlSessionContext> {
             unreachable!("the check reads mysql.gc_delete_range only")
         }

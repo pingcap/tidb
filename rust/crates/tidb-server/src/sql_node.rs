@@ -30,6 +30,7 @@ use tidb_globalconn::Allocator;
 use crate::configured_user_store::ConfiguredUserStore;
 use crate::client_socket::ClientSocket;
 use tidb_session::domain::peer_address::PeerAddress;
+use crate::keyspace_registry::ConnectionRouter;
 use crate::mysql_connection::{
     serve_mysql_connection_with_runtime, MysqlConnectionError, MysqlConnectionRuntime,
 };
@@ -236,7 +237,11 @@ impl ConnectionTracker {
         identity: Option<Arc<tidb_domain::server_id::ServerIdAuthority>>,
         connection_ids: Option<Arc<dyn Allocator + Send + Sync>>,
     ) -> Self {
-        let identity = identity.filter(|_| config.enable_global_kill);
+        // A multi-keyspace node's handshakes stop on its process
+        // reservation's loss, not on one keyspace's (design §6.6).
+        let identity = identity
+            .filter(|_| config.enable_global_kill)
+            .map(|identity| identity.admission());
         let connection_ids =
             connection_ids.unwrap_or_else(|| new_connection_id_allocator(config, identity.clone()));
         Self {
@@ -275,6 +280,8 @@ impl fmt::Debug for ConnectionTracker {
 
 impl ConnectionTracker {
     pub(crate) fn begin(self: &Arc<Self>) -> ConnectionLease {
+        // Before the ID: a loss in between leaves the greeting stale.
+        let greeting = self.identity.as_ref().and_then(|identity| identity.greeting());
         let id = self.connection_ids.next_id();
         self.accepted.fetch_add(1, Ordering::AcqRel);
         let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
@@ -282,6 +289,7 @@ impl ConnectionTracker {
         ConnectionLease {
             tracker: Arc::clone(self),
             id,
+            greeting,
             failed: false,
         }
     }
@@ -320,12 +328,18 @@ impl ConnectionTracker {
 pub(crate) struct ConnectionLease {
     tracker: Arc<ConnectionTracker>,
     id: u64,
+    /// The node identity's greeting, taken as the ID was allocated.
+    greeting: Option<tidb_domain::server_id::Greeting>,
     failed: bool,
 }
 
 impl ConnectionLease {
     pub(crate) const fn id(&self) -> u64 {
         self.id
+    }
+
+    pub(crate) const fn greeting(&self) -> Option<tidb_domain::server_id::Greeting> {
+        self.greeting
     }
 
     pub(crate) const fn mark_failed(&mut self) {
@@ -361,11 +375,25 @@ struct ConnectionWork {
     registration: ActiveSocketRegistration,
 }
 
-#[derive(Clone)]
-struct WorkerConnectionConfig {
+struct WorkerConnectionConfig<F> {
     server_port: u16,
     max_allowed_packet: usize,
     tls: Option<Arc<MysqlTlsManager>>,
+    /// Chooses each connection's keyspace from its user name when the node
+    /// serves more than one (`crate::keyspace_registry`); `None` serves
+    /// every connection from the node's one factory.
+    router: Option<Arc<dyn ConnectionRouter<F>>>,
+}
+
+impl<F> Clone for WorkerConnectionConfig<F> {
+    fn clone(&self) -> Self {
+        Self {
+            server_port: self.server_port,
+            max_allowed_packet: self.max_allowed_packet,
+            tls: self.tls.clone(),
+            router: self.router.clone(),
+        }
+    }
 }
 
 struct WorkerHandle {
@@ -609,6 +637,8 @@ pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
     socket: Option<SocketListener>,
     factory: Arc<F>,
     users: Arc<ConfiguredUserStore>,
+    /// See [`WorkerConnectionConfig::router`].
+    router: Option<Arc<dyn ConnectionRouter<F>>>,
     tracker: Arc<ConnectionTracker>,
     max_allowed_packet: usize,
     /// Shared TLS owner; each accepted connection uses its current material
@@ -782,6 +812,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             socket,
             factory,
             users,
+            router: None,
             tracker,
             max_allowed_packet: config.max_allowed_packet,
             tls,
@@ -834,6 +865,18 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
     pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
         self.shutdown_grace = Some(grace);
         self
+    }
+
+    /// Serves each connection from the keyspace its user name selects.
+    #[must_use]
+    pub(crate) fn with_router(mut self, router: Arc<dyn ConnectionRouter<F>>) -> Self {
+        self.router = Some(router);
+        self
+    }
+
+    /// The TLS owner this node bound, for the keyspaces it opens later.
+    pub(crate) fn tls_manager(&self) -> Arc<MysqlTlsManager> {
+        Arc::clone(&self.tls)
     }
 
     /// Go `Server.autoIDService`: the service this node's standby shutdown
@@ -909,6 +952,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             server_port: self.server_port,
             max_allowed_packet: self.max_allowed_packet,
             tls: Some(Arc::clone(&self.tls)),
+            router: self.router.clone(),
         };
         let accept_result = (|| loop {
             if limit == Some(accepted) || self.shutdown.is_shutdown_requested() {
@@ -1205,7 +1249,7 @@ fn serve_connection_work<F: QuerySessionFactory>(
     factory: &Arc<F>,
     users: &Arc<ConfiguredUserStore>,
     tracker: &Arc<ConnectionTracker>,
-    connection: &WorkerConnectionConfig,
+    connection: &WorkerConnectionConfig<F>,
 ) {
     let ConnectionWork {
         stream,
@@ -1223,6 +1267,7 @@ fn serve_connection_work<F: QuerySessionFactory>(
         cancellation,
         factory.as_ref(),
         users.as_ref(),
+        connection.router.as_deref(),
         tracker,
         MysqlConnectionRuntime {
             server_port: Some(connection.server_port),
@@ -1281,7 +1326,7 @@ fn dedicated_connection_job<F: QuerySessionFactory>(
     factory: Arc<F>,
     users: Arc<ConfiguredUserStore>,
     tracker: Arc<ConnectionTracker>,
-    connection: WorkerConnectionConfig,
+    connection: WorkerConnectionConfig<F>,
     terminal: TerminalSender,
 ) -> WorkerJob {
     Box::new(move || {
@@ -1544,7 +1589,7 @@ mod tests {
             }
         }
         let client =
-            tidb_pd_client::EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100))
+            tidb_pd_client::EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .unwrap();
         let identity = tidb_domain::server_id::ServerIdAuthority::new(
             Some(Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(
@@ -1854,6 +1899,9 @@ mod tests {
     /// Go `TestSeverHealth`: a server is healthy while it runs.
     #[test]
     fn test_sever_health() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use crate::standby_node::SERVER_HEALTH;
         let users = ConfiguredUserStore::parse(
             "root\t127.0.0.1\tmysql_native_password\t*0000000000000000000000000000000000000000\n",
@@ -1878,6 +1926,9 @@ mod tests {
     /// Go `TestStartShutdownMarksUnhealthyBeforeStarterCallback`.
     #[test]
     fn test_start_shutdown_marks_unhealthy_before_starter_callback() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use crate::standby_node::{set_server_standby_controller, StandbyController, SERVER_HEALTH};
         if tidb_config_kerneltype::is_classic() {
             // only for nextgen kernel

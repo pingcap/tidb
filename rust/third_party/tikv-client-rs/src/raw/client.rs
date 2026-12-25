@@ -1286,10 +1286,11 @@ impl<PdC: PdClient> Client<PdC> {
                 Ok(mut r) => {
                     if let Some(err) = r.region_error() {
                         plan::mark_busy_store_slow(&store, &err);
-                        let action = match plan::handle_region_error(
+                        let action = match plan::handle_region_error_in(
                             self.rpc.clone(),
                             err.clone(),
                             store.clone(),
+                            self.keyspace.response_codec(crate::request::KeyMode::Raw),
                         )
                         .await
                         {

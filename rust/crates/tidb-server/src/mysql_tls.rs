@@ -757,7 +757,21 @@ impl ClientStream {
     /// of the stream. The stream is held only while it processes what the
     /// socket already holds, so writes never queue behind a waiting reader.
     pub(crate) fn read_nonblocking(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        match &mut *self.inner.lock().expect("client stream lock") {
+        Self::read_available(&mut self.inner.lock().expect("client stream lock"), buffer)
+    }
+
+    /// A liveness check must not wait for a writer stalled on the same client.
+    pub(crate) fn probe_read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut stream = match self.inner.try_lock() {
+            Ok(stream) => stream,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(io::Error::other("client stream lock poisoned")),
+        };
+        Self::read_available(&mut stream, buffer)
+    }
+
+    fn read_available(stream: &mut ClientStreamInner, buffer: &mut [u8]) -> io::Result<usize> {
+        match stream {
             ClientStreamInner::Plain(socket) => socket.recv_nonblocking(buffer),
             ClientStreamInner::Tls(stream, _) => stream.read_nonblocking(buffer),
             ClientStreamInner::Upgrading => Err(io::Error::other("connection is mid-upgrade")),
@@ -913,7 +927,7 @@ mod tiflash_cluster_http_tests {
             )
             .unwrap();
         // Go `initTiFlashReplicaManager` over the store's PD HTTP client.
-        tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(Some(Arc::new(
+        tidb_domain_infosync::info_syncer::init_tiflash_replica_manager(Some(Arc::new(
             tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
         )));
         let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));
@@ -939,11 +953,17 @@ mod tiflash_cluster_http_tests {
 
     #[test]
     fn tiflash_batch_cluster_http_uses_configured_ca_and_https() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(true);
     }
 
     #[test]
     fn tiflash_batch_cluster_http_rejects_an_untrusted_peer() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(false);
     }
 }

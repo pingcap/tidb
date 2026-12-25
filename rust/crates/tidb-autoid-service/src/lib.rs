@@ -25,6 +25,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod keyspaces;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Once, PoisonError};
 use tidb_goruntime::sync::Mutex;

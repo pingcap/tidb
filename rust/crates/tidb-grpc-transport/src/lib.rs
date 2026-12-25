@@ -21,6 +21,7 @@
 //! ([`tikv_client::go::grpc_stream`]). TiKV, PD and etcd connections all go
 //! through it, so none needs a tokio runtime.
 
+mod early_response;
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use early_response::Unsent;
 use hyper::{header, Request, Response, Uri};
 use rustls::pki_types::ServerName;
 use tidb_goruntime::proc::{self, TcpStream, WorkerSleep};
@@ -248,33 +250,38 @@ impl tonic::codegen::Body for H2Body {
 
 /// Writes a request body to its stream: data as it comes, then trailers or
 /// the end of the stream.
-async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<(), Status> {
+async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<(), Unsent> {
     use tonic::codegen::Body as _;
     // grpc-go writes a unary request with Last set. Tonic reports the end
     // on the next poll. Put END_STREAM on the data itself when possible:
     // a fast peer can already have closed the stream by a second write.
     let mut data = Bytes::new();
     std::future::poll_fn(|cx| loop {
-        let next = Pin::new(&mut body).poll_frame(cx);
+        // A failed body resets the stream, which drops data not sent yet: its
+        // error comes before a write that the stream may refuse.
+        let next = Pin::new(&mut body).poll_frame(cx).map_err(|error| {
+            send.send_reset(h2::Reason::CANCEL);
+            Unsent::Body(Status::from_error(error.into()))
+        })?;
         let end = matches!(next, Poll::Ready(None));
         // Flush even on Pending: a streaming caller may need a response
         // before it can produce its next message.
         if end || !data.is_empty() {
-            send.send_data(std::mem::take(&mut data), end).map_err(unavailable)?;
+            send.send_data(std::mem::take(&mut data), end)
+                .map_err(|error| Unsent::refused(error, &mut send))?;
         }
         match std::task::ready!(next) {
-            Some(Ok(frame)) => match frame.into_data() {
+            Some(frame) => match frame.into_data() {
                 Ok(chunk) => data = chunk,
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        return Poll::Ready(send.send_trailers(trailers).map_err(unavailable));
+                        return Poll::Ready(
+                            send.send_trailers(trailers)
+                                .map_err(|error| Unsent::refused(error, &mut send)),
+                        );
                     }
                 }
             },
-            Some(Err(error)) => {
-                send.send_reset(h2::Reason::CANCEL);
-                return Poll::Ready(Err(Status::from_error(error.into())));
-            }
             None => return Poll::Ready(Ok(())),
         }
     })
@@ -357,9 +364,17 @@ impl Slot {
                 biased;
                 result = &mut writing, if !written => {
                     written = true;
-                    result?;
+                    match result {
+                        Ok(()) => {}
+                        Err(Unsent::Body(status)) => return Err(status),
+                        Err(Unsent::Refused(error)) => {
+                            break early_response::answer(error, response).await?;
+                        }
+                    }
                 }
-                response = &mut response => break response,
+                response = &mut response => {
+                    break response.map_err(|error| Status::from_error(error.into()))?;
+                }
             }
         };
         if !written {
@@ -367,7 +382,6 @@ impl Slot {
                 let _ = writing.await;
             });
         }
-        let response = response.map_err(|error| Status::from_error(error.into()))?;
         Ok(response.map(|recv| Body::new(H2Body { recv, data_done: false })))
     }
 
@@ -461,67 +475,4 @@ fn channel(slot: Slot) -> Channel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Tonic's client encoder returns the end on the poll after the data.
-    // An open request stream can instead return Pending between messages.
-    struct Frames(tokio::sync::mpsc::UnboundedReceiver<http_body::Frame<Bytes>>);
-
-    impl http_body::Body for Frames {
-        type Data = Bytes;
-        type Error = Status;
-
-        fn poll_frame(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
-            self.0.poll_recv(cx).map(|frame| frame.map(Ok))
-        }
-    }
-
-    async fn stream() -> (h2::SendStream<Bytes>, h2::RecvStream, h2::client::ResponseFuture) {
-        let (client, server) = tokio::io::duplex(65536);
-        let (mut client, driver) = h2::client::handshake(client).await.unwrap();
-        tokio::spawn(driver);
-        let mut peer = h2::server::handshake(server).await.unwrap();
-        let request = Request::post("http://localhost/test").body(()).unwrap();
-        let (response, send) = client.send_request(request, false).unwrap();
-        let (request, respond) = peer.accept().await.unwrap().unwrap();
-        tokio::spawn(async move {
-            let _respond = respond;
-            while peer.accept().await.is_some() {}
-        });
-        (send, request.into_body(), response)
-    }
-
-    #[tokio::test]
-    async fn unary_data_ends_the_request_without_a_second_frame() {
-        let (send, mut recv, _response) = stream().await;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tx.send(http_body::Frame::data(Bytes::from_static(b"query"))).unwrap();
-        drop(tx);
-        send_body(Body::new(Frames(rx)), send).await.unwrap();
-        assert_eq!(recv.data().await.unwrap().unwrap(), "query");
-        assert!(recv.data().await.is_none(), "extra DATA after the unary message");
-    }
-
-    #[tokio::test]
-    async fn streaming_data_reaches_the_peer_before_the_next_message() {
-        let (send, mut recv, _response) = stream().await;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let writer = tokio::spawn(send_body(Body::new(Frames(rx)), send));
-        tx.send(http_body::Frame::data(Bytes::from_static(b"first"))).unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), recv.data()).await.unwrap();
-        assert_eq!(first.unwrap().unwrap(), "first");
-        assert!(!recv.is_end_stream());
-        tx.send(http_body::Frame::data(Bytes::from_static(b"second"))).unwrap();
-        let mut trailers = hyper::HeaderMap::new();
-        trailers.insert("x-test", header::HeaderValue::from_static("end"));
-        tx.send(http_body::Frame::trailers(trailers.clone())).unwrap();
-        writer.await.unwrap().unwrap();
-        assert_eq!(recv.data().await.unwrap().unwrap(), "second");
-        assert!(recv.data().await.is_none());
-        assert_eq!(recv.trailers().await.unwrap().unwrap(), trailers);
-    }
-}
+mod send_body_tests;

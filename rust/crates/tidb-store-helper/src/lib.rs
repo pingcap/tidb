@@ -36,7 +36,9 @@ use tidb_tablecodec::table_key::{
 use tidb_kv::region_map::RegionStore;
 use tidb_hack::GoToLower;
 use tikv_client::pd_http;
-use tikv_client::request::Keyspace;
+
+mod region_codec;
+pub use region_codec::RegionCodec;
 
 /// Go `helper.TryGetPDHTTPClient`'s failure for a store without PD.
 pub const PD_HTTP_CLIENT_UNAVAILABLE: &str = "pd http client unavailable";
@@ -69,8 +71,8 @@ fn prefix_next(key: &[u8]) -> Vec<u8> {
 }
 
 /// Go `Helper.GetRegions`: every region of the store's key range, from PD.
-pub fn get_regions(client: &pd_http::Client, keyspace: Keyspace) -> Result<pd_http::RegionsInfo, String> {
-    let (start_key, end_key) = keyspace.encode_region_range(&[], &[]);
+pub fn get_regions(client: &pd_http::Client, codec: &RegionCodec) -> Result<pd_http::RegionsInfo, String> {
+    let (start_key, end_key) = codec.encode_region_range(&[], &[]);
     let key_range = pd_http::KeyRange::new(start_key, end_key);
     block_on_pd(client.get_regions_by_key_range(&key_range, -1))
 }
@@ -79,12 +81,12 @@ pub fn get_regions(client: &pd_http::Client, keyspace: Keyspace) -> Result<pd_ht
 /// index keys alike -- Go `memtableRetriever.getRegionsInfoForSingleTable`.
 pub fn get_regions_by_table_prefix(
     client: &pd_http::Client,
-    keyspace: Keyspace,
+    codec: &RegionCodec,
     table_id: i64,
 ) -> Result<pd_http::RegionsInfo, String> {
     let start = encode_table_prefix(table_id);
     let end = prefix_next(&start);
-    let (start_key, end_key) = keyspace.encode_region_range(&start, &end);
+    let (start_key, end_key) = codec.encode_region_range(&start, &end);
     let key_range = pd_http::KeyRange::new(start_key, end_key);
     block_on_pd(client.get_regions_by_key_range(&key_range, -1))
 }
@@ -93,12 +95,12 @@ pub fn get_regions_by_table_prefix(
 /// statistics for the table's whole `t{id}` prefix.
 pub fn get_pd_region_stats(
     client: &pd_http::Client,
-    keyspace: Keyspace,
+    codec: &RegionCodec,
     table_id: i64,
 ) -> Result<pd_http::RegionStats, String> {
     let start = encode_table_prefix(table_id);
     let end = prefix_next(&start);
-    let (start_key, end_key) = keyspace.encode_region_range(&start, &end);
+    let (start_key, end_key) = codec.encode_region_range(&start, &end);
     let key_range = pd_http::KeyRange::new(start_key, end_key);
     block_on_pd(client.get_region_status_by_key_range(&key_range, false))
 }
@@ -199,7 +201,7 @@ fn bytes_key_to_hex(key: &[u8]) -> String {
 
 /// Go `newTableInfoWithKeyRange`.
 fn new_table_info_with_key_range(
-    keyspace: Keyspace,
+    codec: &RegionCodec,
     db: &HelperSchema,
     table: &HelperTable,
     partition: Option<&HelperPartition>,
@@ -214,7 +216,7 @@ fn new_table_info_with_key_range(
             encode_index_seek_key(physical_id, index.id, &[255]),
         ),
     };
-    let (start, end) = keyspace.encode_region_range(&start, &end);
+    let (start_key, end_key) = codec.printed_region_range(&start, &end);
     TableInfoWithKeyRange {
         table_info: TableInfo {
             db_name: db.name.clone(),
@@ -223,8 +225,8 @@ fn new_table_info_with_key_range(
             partition: partition.cloned(),
             index: index.cloned(),
         },
-        start_key: bytes_key_to_hex(&start),
-        end_key: bytes_key_to_hex(&end),
+        start_key,
+        end_key,
     }
 }
 
@@ -232,7 +234,7 @@ fn new_table_info_with_key_range(
 /// range and index range of `schemas`, the memory schemas left out when
 /// `filter_mem_dbs` (Go's `FilterMemDBs` filter), sorted by start key.
 pub fn get_tables_info_with_key_range(
-    keyspace: Keyspace,
+    codec: &RegionCodec,
     schemas: &[HelperSchema],
     filter_mem_dbs: bool,
 ) -> Vec<TableInfoWithKeyRange> {
@@ -243,11 +245,11 @@ pub fn get_tables_info_with_key_range(
         }
         for table in &db.tables {
             if table.partitions.is_empty() {
-                tables.push(new_table_info_with_key_range(keyspace, db, table, None, None));
+                tables.push(new_table_info_with_key_range(codec, db, table, None, None));
             } else {
                 for partition in &table.partitions {
                     tables.push(new_table_info_with_key_range(
-                        keyspace,
+                        codec,
                         db,
                         table,
                         Some(partition),
@@ -257,12 +259,12 @@ pub fn get_tables_info_with_key_range(
             }
             for index in &table.indices {
                 if table.partitions.is_empty() || index.global {
-                    tables.push(new_table_info_with_key_range(keyspace, db, table, None, Some(index)));
+                    tables.push(new_table_info_with_key_range(codec, db, table, None, Some(index)));
                     continue;
                 }
                 for partition in &table.partitions {
                     tables.push(new_table_info_with_key_range(
-                        keyspace,
+                        codec,
                         db,
                         table,
                         Some(partition),
@@ -334,12 +336,12 @@ pub fn parse_regions_table_infos(
 
 /// Go `Helper.GetRegionsTableInfo`.
 pub fn get_regions_table_info(
-    keyspace: Keyspace,
+    codec: &RegionCodec,
     regions_info: &pd_http::RegionsInfo,
     schemas: &[HelperSchema],
     filter_mem_dbs: bool,
 ) -> HashMap<i64, Vec<TableInfo>> {
-    let tables = get_tables_info_with_key_range(keyspace, schemas, filter_mem_dbs);
+    let tables = get_tables_info_with_key_range(codec, schemas, filter_mem_dbs);
     let regions = regions_info.regions.iter().collect::<Vec<_>>();
     parse_regions_table_infos(&regions, &tables)
 }
@@ -771,7 +773,7 @@ mod tests {
     }
 
     fn hex_region_key(raw: &[u8]) -> String {
-        bytes_key_to_hex(&Keyspace::Disable.encode_region_range(raw, b"").0)
+        bytes_key_to_hex(&RegionCodec::default().encode_region_range(raw, raw).0)
     }
 
     /// Go `TestParseRegionsTableInfos`-style attribution: a region covering
@@ -784,7 +786,7 @@ mod tests {
             "test",
             vec![table(100, "t1", &[(1, "idx")]), table(102, "t2", &[])],
         )];
-        let tables = get_tables_info_with_key_range(Keyspace::Disable, &schemas, true);
+        let tables = get_tables_info_with_key_range(&RegionCodec::default(), &schemas, true);
         // t100 index range sorts before its record range ('_i' < '_r').
         assert_eq!(tables.len(), 3);
         assert_eq!(tables[0].table_info.index.as_ref().unwrap().name, "idx");
@@ -843,7 +845,7 @@ mod tests {
                 name: "p1".to_owned(),
             },
         ];
-        let tables = get_tables_info_with_key_range(Keyspace::Disable, &[schema("test", vec![partitioned])], false);
+        let tables = get_tables_info_with_key_range(&RegionCodec::default(), &[schema("test", vec![partitioned])], false);
         let described = tables
             .iter()
             .map(|range| {
@@ -871,14 +873,14 @@ mod tests {
     #[test]
     fn table_ranges_are_in_the_stores_keyspace() {
         let schemas = [schema("test", vec![table(100, "t", &[])])];
-        let of = |keyspace| get_tables_info_with_key_range(keyspace, &schemas, true);
-        let tables = of(Keyspace::Enable { keyspace_id: 42 });
+        let of = |id| get_tables_info_with_key_range(&RegionCodec::of_keyspace(id).unwrap(), &schemas, true);
+        let tables = of(42);
         let codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
         let (start, end) = get_table_handle_key_range(100);
         let (start, end) = codec.encode_region_range(&start, &end);
         assert_eq!((&tables[0].start_key, &tables[0].end_key), (&bytes_key_to_hex(&start), &bytes_key_to_hex(&end)));
 
-        let other = &of(Keyspace::Enable { keyspace_id: 43 })[0];
+        let other = &of(43)[0];
         let regions = [region(1, &tables[0].start_key, &tables[0].end_key), region(2, &other.start_key, &other.end_key)];
         let found = parse_regions_table_infos(&regions.iter().collect::<Vec<_>>(), &tables);
         assert_eq!(found[&1].len(), 1);

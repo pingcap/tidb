@@ -146,10 +146,16 @@ pub struct BrieQueue {
     last_clear_time: Mutex<Option<Instant>>,
     worker_tx: tidb_goruntime::chan::Sender<()>,
     worker_rx: tidb_goruntime::chan::Receiver<()>,
+    /// How many times a statement reached the queue's jobs (registered,
+    /// queried, cancelled or listed one), for tests that assert a statement
+    /// never did.
+    accesses: std::sync::atomic::AtomicUsize,
 }
 
 /// Go `globalBRIEQueue`.
-pub static GLOBAL_BRIE_QUEUE: LazyLock<BrieQueue> = LazyLock::new(BrieQueue::new);
+pub static GLOBAL_BRIE_QUEUE: LazyLock<Arc<BrieQueue>> = LazyLock::new(|| Arc::new(BrieQueue::new()));
+
+pub mod keyspace;
 
 impl BrieQueue {
     /// Go `globalBRIEQueue`'s initialization.
@@ -161,10 +167,20 @@ impl BrieQueue {
             last_clear_time: Mutex::new(None),
             worker_tx,
             worker_rx,
+            accesses: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+    /// How many times a statement reached the queue's jobs.
+    #[doc(hidden)]
+    pub fn accesses(&self) -> usize {
+        self.accesses.load(Ordering::SeqCst)
+    }
+    fn accessed(&self) {
+        self.accesses.fetch_add(1, Ordering::SeqCst);
     }
     /// Go `brieQueue.registerTask`.
     pub fn register_task(&self, ctx: &Context, mut info: BrieTaskInfo) -> (Context, u64) {
+        self.accessed();
         let (ctx, cancel) = Context::with_cancel(ctx);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         info.id = id;
@@ -180,6 +196,7 @@ impl BrieQueue {
     }
     /// Go `brieQueue.queryTask`.
     pub fn query_task(&self, id: u64) -> Option<Arc<Mutex<BrieTaskInfo>>> {
+        self.accessed();
         self.tasks
             .lock()
             .unwrap()
@@ -204,6 +221,7 @@ impl BrieQueue {
     }
     /// Go `brieQueue.cancelTask`: retain the row after cancelling.
     pub fn cancel_task(&self, id: u64) -> bool {
+        self.accessed();
         let tasks = self.tasks.lock().unwrap();
         let Some(item) = tasks.get(&id) else {
             return false;
@@ -234,6 +252,7 @@ impl BrieQueue {
     }
     /// Go `ShowExec.fetchShowBRIE`: fetch BEFORE opportunistic cleanup.
     pub fn fetch_show_brie(&self, kind: BrieKind) -> Vec<Vec<Datum>> {
+        self.accessed();
         let rows = self
             .tasks
             .lock()
@@ -826,11 +845,13 @@ fn backup_restore_columns(kind: BrieKind) -> Vec<(String, FieldType)> {
 /// worker, runs it, and answers its row. `SHOW BACKUPS` sees it meanwhile.
 pub fn brie_next(
     ctx: &Context,
-    exec: BRIEExec,
+    mut exec: BRIEExec,
     conn_id: u64,
     killer: Arc<tidb_sqlkiller::SqlKiller>,
 ) -> Result<StmtOutput, DriverError> {
-    let bq = &*GLOBAL_BRIE_QUEUE;
+    let services = keyspace::StatementBrie::current()?;
+    services.configure(&mut exec);
+    let bq = &services.queue;
     bq.clear_task();
     let now = || chrono::Local::now().timestamp();
     let BRIEExec { mut backup_cfg, mut restore_cfg, mut info } = exec;
@@ -840,13 +861,13 @@ pub fn brie_next(
     let (task_ctx, task_id) = bq.register_task(ctx, info);
     let info = bq.query_task(task_id).expect("the task was just registered");
     // Go `defer bq.cancelTask(taskID)`.
-    struct CancelOnDrop(u64);
-    impl Drop for CancelOnDrop {
+    struct CancelOnDrop<'a>(&'a BrieQueue, u64);
+    impl Drop for CancelOnDrop<'_> {
         fn drop(&mut self) {
-            GLOBAL_BRIE_QUEUE.cancel_task(self.0);
+            self.0.cancel_task(self.1);
         }
     }
-    let _cancel = CancelOnDrop(task_id);
+    let _cancel = CancelOnDrop(bq, task_id);
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/block-on-brie").is_some() {
         tidb_log::warn("You shall not pass, nya. :3", &[]);
         let _ = task_ctx.done().recv();
@@ -855,10 +876,10 @@ pub fn brie_next(
         }
     }
     {
-        let (task_ctx, killer) = (task_ctx.clone(), Arc::clone(&killer));
+        let (task_ctx, killer, bq) = (task_ctx.clone(), Arc::clone(&killer), Arc::clone(bq));
         tidb_goruntime::go::spawn_os_thread(move || {
             cancel_brie_on_kill(&task_ctx, &killer, &tidb_goruntime::chan::tick(Duration::from_secs(3)), || {
-                GLOBAL_BRIE_QUEUE.cancel_task(task_id);
+                bq.cancel_task(task_id);
             });
         });
     }
@@ -872,16 +893,16 @@ pub fn brie_next(
             return Err(err);
         }
     };
-    struct ReleaseOnDrop;
-    impl Drop for ReleaseOnDrop {
+    struct ReleaseOnDrop<'a>(&'a BrieQueue);
+    impl Drop for ReleaseOnDrop<'_> {
         fn drop(&mut self) {
-            GLOBAL_BRIE_QUEUE.release_task();
+            self.0.release_task();
         }
     }
-    let _release = ReleaseOnDrop;
+    let _release = ReleaseOnDrop(bq);
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/beforeRunBRIETask", &mut ());
     info.lock().unwrap().exec_time = Some(now());
-    let result = match brie_node() {
+    let result = match services.node() {
         Err(err) => Err(err),
         Ok(node) => {
             let glue = TidbGlue { node, progress, info: Arc::clone(&info) };

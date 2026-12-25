@@ -107,6 +107,21 @@ impl StmtDigestKey {
         }
     }
 
+    /// Separates the statement's keyspace into the key: on a node serving
+    /// several keyspaces, two tenants running the same statement get two
+    /// summaries (design §6.8). An empty keyspace (a classic node) leaves
+    /// the key as Go's; a `0xFF` byte, which no UTF-8 name holds, starts
+    /// the segment.
+    pub fn append_keyspace(&mut self, keyspace: &str) {
+        if keyspace.is_empty() {
+            return;
+        }
+        let keyspace_len = u32::try_from(keyspace.len()).unwrap_or(u32::MAX);
+        self.hash.push(0xFF);
+        self.hash.extend_from_slice(&keyspace_len.to_be_bytes());
+        self.hash.extend_from_slice(keyspace.as_bytes());
+    }
+
     /// Go `(*StmtDigestKey).Hash`: implements `SimpleLRUCache.Key`.
     ///
     /// Only when the current SQL is `commit` is `prevSQL` recorded; otherwise
@@ -295,6 +310,8 @@ pub struct StmtExecInfo<'a> {
 /// the cold fields (`StmtSummaryStmtCtx`, `LazyStatement`, `PlanCacheParams`,
 /// SQL text clones, charset/collation strings) that are only read when creating a new bucket.
 pub struct StmtExecFastUpdate<'a> {
+    /// Same keyspace as the full record, including on a digest hit.
+    pub keyspace_name: &'a str,
     /// Lowercase schema name.
     pub schema_name: &'a str,
     /// Lowercase hex SQL digest.
@@ -898,6 +915,7 @@ impl StmtSummaryStats {
     /// Go `(*stmtSummaryStats).add`.
     pub fn add(&mut self, sei: &StmtExecInfo, warning_count: i64, affected_rows: u64) {
         self.add_fast(&StmtExecFastUpdate {
+            keyspace_name: &sei.keyspace_name,
             schema_name: sei.schema_name.as_ref(),
             digest: sei.digest.as_ref(),
             prev_sql_digest: sei.prev_sql_digest.as_ref(),
@@ -1292,6 +1310,9 @@ pub struct StmtSummaryByDigest {
     pub binding_sql: String,
     /// Go `bindingDigest`.
     pub binding_digest: String,
+    /// The keyspace of the statements (Go `StmtExecInfo.KeyspaceName`),
+    /// which is part of the key ([`StmtDigestKey::append_keyspace`]).
+    pub keyspace_name: String,
 }
 
 impl StmtSummaryByDigest {
@@ -1328,6 +1349,8 @@ impl StmtSummaryByDigest {
         self.schema_name.push_str(&sei.schema_name);
         self.digest.clear();
         self.digest.push_str(&sei.digest);
+        self.keyspace_name.clear();
+        self.keyspace_name.push_str(&sei.keyspace_name);
         self.plan_digest = plan_digest;
         sei.stmt_ctx.stmt_type.as_ref().clone_into(&mut self.stmt_type);
         self.normalized_sql = format_sql(&sei.normalized_sql);
@@ -1706,6 +1729,7 @@ impl StmtSummaryByDigestMap {
                 &sei.resource_group_name,
                 user_for_key,
             );
+            key.append_keyspace(&sei.keyspace_name);
             if !self.enabled() || (sei.is_internal && !self.enabled_internal()) {
                 return;
             }
@@ -1743,6 +1767,7 @@ impl StmtSummaryByDigestMap {
             &sei.resource_group_name,
             user_for_key,
         );
+        key.append_keyspace(&sei.keyspace_name);
 
         // Check again. Statements could be added before disabling the flag and
         // after Clear().
@@ -1846,6 +1871,7 @@ impl StmtSummaryByDigestMap {
             fast.resource_group_name,
             user_for_key,
         );
+        key.append_keyspace(fast.keyspace_name);
         if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
             // `add_statement` records nothing either.
             return true;
@@ -2245,6 +2271,7 @@ mod fast_update_tests {
         first.start_time = Utc::now();
 
         let fast1 = StmtExecFastUpdate {
+            keyspace_name: &first.keyspace_name,
             schema_name: &first.schema_name,
             digest: &first.digest,
             prev_sql_digest: &first.prev_sql_digest,
@@ -2303,8 +2330,66 @@ mod fast_update_tests {
         assert!(guard.cumulative().auth_users.contains("root"));
     }
 
+    #[test]
+    fn shared_digest_lookup_distinguishes_unbound_and_named_keyspaces() {
+        let map = StmtSummaryByDigestMap::new();
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        let mut info = crate::statement_summary::tests::generate_any_exec_info();
+        info.is_internal = false;
+        for name in ["", "alpha", "beta"] {
+            info.keyspace_name = name.into();
+            assert!(!map.update_statement(&fast_of(&info)), "unexpected hit for {name:?}");
+            map.add_statement(&info);
+        }
+        info.keyspace_name = "alpha".into();
+        assert!(map.update_statement(&fast_of(&info)));
+        let inner = map.inner.read().unwrap();
+        let mut counts: Vec<_> = inner.summary_map.values().into_iter().map(|summary| {
+            let entry = summary.lock().unwrap();
+            (entry.keyspace_name.clone(), entry.cumulative().exec_count)
+        }).collect();
+        counts.sort();
+        assert_eq!(counts, [("".to_owned(), 1), ("alpha".to_owned(), 2), ("beta".to_owned(), 1)]);
+    }
+
+    /// Two connections of one worker record a statement while another
+    /// thread holds the map: each waits as a goroutine, so both are inside
+    /// the fast path on one thread at once.
+    #[test]
+    fn connections_on_one_worker_wait_for_the_map_together() {
+        let map = std::sync::Arc::new(StmtSummaryByDigestMap::new());
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        map.set_history_size(24);
+        let held = map.inner.write().unwrap();
+        let recording = std::sync::Arc::clone(&map);
+        let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
+            let connections: Vec<_> = (0..2)
+                .map(|_| {
+                    let map = std::sync::Arc::clone(&recording);
+                    tidb_goruntime::proc::spawn_local(4 << 20, move || {
+                        let info = crate::statement_summary::tests::generate_any_exec_info();
+                        if !map.update_statement(&fast_of(&info)) {
+                            map.add_statement(&info);
+                        }
+                    })
+                    .unwrap()
+                })
+                .collect();
+            connections.into_iter().map(|connection| connection.join().is_ok()).collect::<Vec<_>>()
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        assert_eq!(worker.join().unwrap(), [true, true]);
+    }
+
     fn fast_of<'a>(info: &'a StmtExecInfo<'_>) -> StmtExecFastUpdate<'a> {
         StmtExecFastUpdate {
+            keyspace_name: &info.keyspace_name,
             schema_name: &info.schema_name,
             digest: &info.digest,
             prev_sql_digest: &info.prev_sql_digest,

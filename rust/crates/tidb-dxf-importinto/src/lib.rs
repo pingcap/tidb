@@ -12,6 +12,9 @@ use tidb_jemalloc as _;
 mod clean_up;
 mod collect_conflicts;
 mod conflict_resolution;
+/// A call-counting [`ImportStore`] for tests.
+#[doc(hidden)]
+pub mod counting_store;
 pub mod expired_file_daemon;
 mod gc_barrier_daemon;
 pub mod job;
@@ -121,6 +124,23 @@ pub trait ImportStore: Send + Sync {
 
 static STORE: RwLock<Option<Arc<dyn ImportStore>>> = RwLock::new(None);
 
+/// The import stores of a multi-keyspace node, one for each runtime.
+static KEYSPACE_STORES: tidb_vardef::runtime_slot::RuntimeSlot<dyn ImportStore> =
+    tidb_vardef::runtime_slot::RuntimeSlot::new();
+
+/// [`set_import_store`] for one keyspace runtime of a multi-keyspace node:
+/// the store that the statements of `scope`'s keyspace import into, until
+/// the handle drops.
+///
+/// # Errors
+/// The runtime has its store already.
+pub fn bind_import_store(
+    scope: Arc<tidb_vardef::VardefSnapshot>,
+    store: Arc<dyn ImportStore>,
+) -> Result<tidb_vardef::runtime_slot::Bound<dyn ImportStore>, String> {
+    KEYSPACE_STORES.bind(scope, store).map_err(|error| format!("import store: {error}"))
+}
+
 /// Sets the store the IMPORT INTO tasks of this instance import into.
 pub fn set_import_store(store: Option<Arc<dyn ImportStore>>) {
     *STORE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = store;
@@ -131,6 +151,9 @@ pub fn set_import_store(store: Option<Arc<dyn ImportStore>>) {
 /// # Errors
 /// No store is set on this instance.
 pub fn import_store() -> Result<Arc<dyn ImportStore>, Error> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return KEYSPACE_STORES.current().ok_or_else(|| plain("no open keyspace is known for this import"));
+    }
     STORE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

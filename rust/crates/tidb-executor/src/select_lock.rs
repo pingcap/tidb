@@ -52,6 +52,19 @@ pub fn new_lock_ctx(
     lock_ctx.in_share_mode = in_shared_mode;
     // The statement's values are read in place, not copied per lock.
     let mut fill = |kv: &tidb_kv::StatementKvContext| {
+        // A named keyspace must follow the lock even if its callback runs on another worker.
+        thread_local! {
+            static ON_DEADLOCK: tikv_client::kv::DeadlockHandler =
+                Arc::new(|detail| tidb_deadlockhistory::recording::record_deadlock("", detail));
+        }
+        lock_ctx.on_deadlock = Some(if kv.keyspace_name.is_empty() {
+            ON_DEADLOCK.with(Arc::clone)
+        } else {
+            let keyspace = kv.keyspace_name.clone();
+            Arc::new(move |detail: &tikv_client::DeadlockError| {
+                tidb_deadlockhistory::recording::record_deadlock(&keyspace, detail);
+            })
+        });
         lock_ctx.killed = kv.killed.clone();
         lock_ctx.lock_expired = kv.lock_expired.clone();
         lock_ctx.allow_shared_lock_upgrade = kv.allow_shared_lock_upgrade;
@@ -63,12 +76,6 @@ pub fn new_lock_ctx(
         Some(cell) => cell.with(&mut fill),
         None => fill(&tidb_kv::StatementKvContext::default()),
     }
-    // One deadlock recorder per thread, not one allocation per lock.
-    thread_local! {
-        static ON_DEADLOCK: tikv_client::kv::DeadlockHandler =
-            Arc::new(tidb_deadlockhistory::recording::record_deadlock);
-    }
-    lock_ctx.on_deadlock = Some(ON_DEADLOCK.with(Arc::clone));
     lock_ctx
 }
 

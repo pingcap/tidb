@@ -5859,6 +5859,9 @@ mod tests;
 #[path = "join_merge_path_tests.rs"]
 mod merge_path_tests;
 
+#[cfg(test)]
+mod legacy_progress;
+
 /// The build side's spill-to-disk, ported from Go's hash join v1
 /// (`BuildWorkerV1.BuildHashTableForList` + `chunk.RowContainer`).
 ///

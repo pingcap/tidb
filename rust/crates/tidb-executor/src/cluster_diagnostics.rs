@@ -22,7 +22,6 @@
 //! every other component serves it on its client address.
 
 use tidb_br::errors::GrpcStatus;
-use tidb_goruntime::proc::GoBlockOn as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,12 +34,11 @@ use tidb_domain::cluster_topology::ClusterServer;
 use tidb_pd_client::ClusterSecurity;
 use tidb_proto::diagnosticspb as pb;
 
-/// Owns the gRPC runtime the synchronous SQL executors borrow. The runtime
-/// starts with the first diagnostics query (`CLUSTER_INFO`, `CLUSTER_LOG`,
-/// ...), so a server that serves none runs none of its threads.
+/// The diagnostics gRPC client the synchronous SQL executors call; its
+/// calls run on the process's I/O runtime.
 pub struct ClusterDiagnosticsClient {
     security: ClusterSecurity,
-    runtime: std::sync::OnceLock<tokio::runtime::Runtime>,
+    io: tikv_client::IoRuntime,
 }
 
 impl std::fmt::Debug for ClusterDiagnosticsClient {
@@ -249,38 +247,24 @@ fn heap_push(h: &mut Vec<LogStreamResult>, x: LogStreamResult) {
 }
 
 impl ClusterDiagnosticsClient {
-    /// Uses the same cluster TLS policy as the other internal transports.
-    pub fn new(security: &ClusterSecurity) -> Result<Self, String> {
+    /// Uses the same cluster TLS policy as the other internal transports,
+    /// and runs its calls on `io`, the process's I/O runtime (Go's
+    /// `grpc.Dial` connections run on the one scheduler).
+    pub fn new(security: &ClusterSecurity, io: tikv_client::IoRuntime) -> Result<Self, String> {
         Ok(Self {
             security: security.clone(),
-            runtime: std::sync::OnceLock::new(),
+            io,
         })
     }
 
-    fn runtime(&self) -> &tokio::runtime::Runtime {
-        self.runtime.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("tidb-diagnostics-client")
-                .enable_all()
-                .build()
-                .expect("start the diagnostics client runtime")
-        })
-    }
-
-    /// Runs `future` on the owned runtime from any calling context, including
-    /// a thread that is itself driving a runtime.
+    /// Runs `future` on the I/O runtime from any calling context, including
+    /// a thread that is itself driving a runtime ([`tikv_client::IoRuntime::block_on`]).
     fn run<F>(&self, future: F) -> F::Output
     where
         F: Future + Send,
         F::Output: Send,
     {
-        tidb_goruntime::thread::scope(|scope| {
-            scope
-                .spawn(|| self.runtime().go_block_on(future))
-                .join()
-                .expect("diagnostics client worker panicked")
-        })
+        self.io.block_on(future)
     }
 
     /// Go `grpc.Dial`: lazy, so a dead peer fails its first call instead.
@@ -545,7 +529,7 @@ mod tests {
             .build()
             .unwrap();
         let listener = runtime
-            .go_block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let server = tidb_sysutil::DiagnosticsServer::new(log.to_string_lossy().into_owned());
@@ -554,7 +538,11 @@ mod tests {
                 .add_service(pb::diagnostics_server::DiagnosticsServer::new(server))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
-        let client = ClusterDiagnosticsClient::new(&ClusterSecurity::plaintext()).unwrap();
+        let client = ClusterDiagnosticsClient::new(
+            &ClusterSecurity::plaintext(),
+            tidb_kv::driver::tikv_store::process_io_runtime().unwrap(),
+        )
+        .unwrap();
         let tidb = ClusterServer {
             server_type: "tidb".to_owned(),
             address: "127.0.0.1:4000".to_owned(),

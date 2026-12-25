@@ -161,6 +161,9 @@ fn resource_groups_follow_go() {
     run(&mut session, "drop resource group if exists rg2");
 }
 
+#[path = "tests_resource_group_multi_keyspace.rs"]
+mod multi_keyspace;
+
 /// Go master `TestSessionFallsBackFromDroppedResourceGroup` (#72794), on
 /// the in-process tier, whose sessions each hold their own catalog: the
 /// mid-transaction case, which needs Go's latest-schema read, runs on a node

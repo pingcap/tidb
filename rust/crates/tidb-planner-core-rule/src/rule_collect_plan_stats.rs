@@ -110,12 +110,17 @@ pub fn load_needed_items(
     ctx: &tidb_sessionctx::StmtContext,
     demand: &HashMap<TableItemID, bool>,
 ) -> Result<(), PlanError> {
+    use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
     let sync_wait = ctx.stats_load_wait_ms();
     if sync_wait > 0 {
         return request_load_stats(catalog, ctx, demand, sync_wait);
     }
+    // The domain's demand, which its asynchronous loader drains.
+    let Some(loads) = ctx.stats_handle().sync_load_service() else {
+        return Ok(());
+    };
     for (item, full_load) in demand {
-        tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(*item, *full_load);
+        loads.queue_async_load(*item, *full_load);
     }
     Ok(())
 }
@@ -187,6 +192,7 @@ pub fn sync_wait_stats_load(ctx: &tidb_sessionctx::StmtContext) -> Result<(), Pl
         &stats_load.items,
         stats_load.timeout,
         stats_load.started,
+        ctx.stats_handle().sync_load_service().as_deref(),
     ) else {
         return Ok(());
     };

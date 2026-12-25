@@ -98,6 +98,8 @@ pub mod shutdown_signal;
 pub mod signal_exit;
 pub(crate) use tidb_session::domain::session_api;
 mod cluster_boot;
+mod keyspace_registry;
+mod keyspace_runtime;
 pub use cluster_boot::{realtikv_test_stack, run_cluster_session_node};
 pub use cluster_stack::ClusterStack;
 mod unistore_run;
@@ -109,6 +111,7 @@ mod domain_test_support;
 mod production_replay;
 mod set_global_vars;
 mod sql_node;
+mod tenant_metrics;
 mod stat;
 mod status_transport;
 mod user_connections;
@@ -172,6 +175,9 @@ pub use sql_node::{
 pub fn run_configured_node(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     tidb_traceevent::register_with_client_go();
     crate::install_process_globals(&config);
+    // Before the logger is built: a multi-keyspace node labels log records by
+    // tenant instead of with the configured keyspace (design §6.1).
+    tidb_keyspace::set_multi_keyspace_mode(crate::keyspace_registry::MultiKeyspaceDev::for_node(&config).is_some());
     setup_log()?;
     setup_extensions()?;
     // Go `main`: the RU formulas compile once, after standby activation and
@@ -245,9 +251,12 @@ fn setup_log() -> Result<(), RunConfiguredNodeError> {
     log_config.config.timeout = log.timeout;
     log_config.config.timeout_action = log.timeout_action.clone();
     // `keyspace.WrapZapcoreWithKeyspace`: entries carry `keyspaceName` only
-    // when a keyspace is configured.
+    // when a keyspace is configured. A multi-keyspace node serves several
+    // keyspaces, so its process-wide records carry none; a connection's or
+    // a runtime's records carry their tenant instead
+    // (`tidb_logutil::enter_tenant`, multi-keyspace design §6.1).
     let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();
-    let core_fields = if tidb_keyspace::is_keyspace_name_empty(&keyspace_name) {
+    let core_fields = if tidb_keyspace::is_multi_keyspace_mode() || tidb_keyspace::is_keyspace_name_empty(&keyspace_name) {
         Vec::new()
     } else {
         vec![tidb_log::Field::new(
@@ -456,6 +465,8 @@ fn start_system_time_monitor() {
 /// start timestamp under the running version/hash (`conn.go`'s
 /// `addConnMetrics` counterpart in `server.go:507`).
 fn install_server_boot_gauges() {
+    // The scheduler's CPU by tenant (not in Go).
+    tenant_metrics::register();
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
@@ -590,6 +601,9 @@ mod setup_log_tests {
     /// over `log.file.filename`, `log.level` and `log.slow-query-file`.
     #[test]
     fn log_flags_override_the_config_file() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch("flags");
         let from_config = dir.join("from-config.log");
@@ -635,6 +649,9 @@ mod setup_log_tests {
     /// Without the flags, the config file names the log file and level.
     #[test]
     fn config_file_names_the_log_file_and_level() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch("config");
         let from_config = dir.join("from-config.log");

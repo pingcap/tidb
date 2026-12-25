@@ -21,15 +21,16 @@
 //! `KVStore.GetPDHTTPClient`), which every PD HTTP API user reaches through
 //! it.
 
-use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tikv_client::pd_http;
 use tikv_client::tikv::KvStore;
-use tikv_client::{PdClient, PdRpcClient};
+use tikv_client::{IoRuntime, PdClient, PdRpcClient};
 
 use crate::gc_state::StoreVisibility;
+
+mod scopes;
 
 /// Go PD client `pbToGCState` without the barriers: a scope's keyspace ID
 /// (`GetKeyspaceId`, 0 for another scope kind), `NullKeyspaceID` without one.
@@ -64,7 +65,8 @@ pub struct GcState {
 /// Go `tikvStore`'s `*tikv.KVStore`, over any client-rust PD client: a real
 /// cluster's, or the embedded store's.
 pub struct TikvStore<PdC: PdClient = PdRpcClient> {
-    runtime: Arc<tokio::runtime::Runtime>,
+    /// The process's I/O runtime the store's client runs on.
+    io: IoRuntime,
     store: KvStore<PdC>,
     authority_id: u64,
     /// Go `KVStore.pdHttpClient`: the node's one PD HTTP client, absent for
@@ -78,13 +80,13 @@ pub struct TikvStore<PdC: PdClient = PdRpcClient> {
 
 /// Go `pd.Client` of a store's PD client as `pkg/metaservice` reads it.
 struct MetaServicePd<'a> {
-    runtime: &'a tokio::runtime::Runtime,
+    io: &'a IoRuntime,
     pd: &'a PdRpcClient,
 }
 
 impl tidb_metaservice::etcd::PdClient for MetaServicePd<'_> {
     fn get_all_members(&self) -> Result<Vec<Vec<String>>, String> {
-        block_on_runtime(self.runtime, self.pd.get_all_members())
+        self.io.block_on(self.pd.get_all_members())
             .map(|response| response.members.into_iter().map(|member| member.client_urls).collect())
             .map_err(|error| error.to_string())
     }
@@ -156,7 +158,7 @@ fn next_authority_id() -> u64 {
 impl<PdC: PdClient> Clone for TikvStore<PdC> {
     fn clone(&self) -> Self {
         Self {
-            runtime: Arc::clone(&self.runtime),
+            io: self.io.clone(),
             store: self.store.clone(),
             authority_id: self.authority_id,
             pd_http_client: self.pd_http_client.clone(),
@@ -178,12 +180,34 @@ impl<PdC: PdClient> std::fmt::Debug for TikvStore<PdC> {
 /// heap; this is reserved address space, committed as touched.
 const CLIENT_GOROUTINE_STACK_BYTES: usize = 1024 * 1024;
 
+/// The process's I/O runtime handle ([`IoRuntime`]) for the existing callers
+/// that take one: [`store_runtime`], wrapped. It is not a second pool. The
+/// TiKV sockets, HTTP/2 connections and batch loops run on the Go scheduler
+/// (one shared poller), and this runtime only hosts PD, store discovery,
+/// SDKs and other Tokio clients, for every keyspace the process opens. It
+/// lives in a static and is never dropped, so a store or transaction
+/// released on one of its threads never drops the runtime it runs on. A
+/// store is given it when it is built ([`TikvStore::connect_with_io`]) and
+/// hands it on to the clients built over the store ([`TikvStore::io_runtime`]).
+pub fn process_io_runtime() -> Result<IoRuntime, String> {
+    static RUNTIME: OnceLock<Result<IoRuntime, String>> = OnceLock::new();
+    RUNTIME.get_or_init(|| store_runtime().map(IoRuntime::from_runtime)).clone()
+}
+
 /// Background runtime for store discovery, SDKs and other Tokio clients.
 /// The TiKV socket, HTTP/2 connection and batch loops use the Go scheduler.
+/// The first call installs the client's hooks, the request scopes first, so
+/// they are in place before any client starts.
 pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
     static RUNTIME: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
+            // A request's scopes (trace context, interceptors, RU, the
+            // background cancellation) belong to the running goroutine,
+            // resolved on every visit: a synchronous wait can switch stacks
+            // within one poll.
+            scopes::install();
+            warn_ignored_io_runtime_workers();
             // The client's synchronous reads and writes wait in place on a
             // goroutine, in no tokio runtime: the client's waits use the
             // goroutine timers, the tasks it starts go to its task runtime,
@@ -197,6 +221,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             tikv_client::util::monotonic::set_nanotime_source(tidb_goruntime::proc::nanotime);
             tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
                 applies: tidb_goruntime::proc::is_goroutine,
+                // Generic I/O futures can use Tokio timers and tasks. The scheduler
+                // restores their runtime on resume, including parks inside a poll.
+                run_in: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
                 run: |future| tidb_goruntime::proc::block_on(future),
             });
             // The client's synchronous scopes (Go's ctx values) live on the
@@ -209,6 +236,12 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // Batch requests from the same SQL worker together. The pool
             // is local to the caller, while all sockets share one poller.
             tikv_client::connection_thread::set_pool_per_thread(1);
+            // TEMPORARY (this sync only; multi-keyspace step 3 revisits it):
+            // a multi-keyspace process keeps each store's shared pool and
+            // opens no per-worker pools. See `set_worker_pools_gate`.
+            tikv_client::connection_thread::set_worker_pools_gate(|| !tidb_keyspace::is_multi_keyspace_mode());
+            // No local reactor hook is installed, so the per-reactor TSO
+            // path stays off in both modes.
             // While the workers are saturated their requests share one
             // batch queue per store, as Go's goroutines always do.
             tikv_client::connection_thread::set_saturation_signal(tidb_goruntime::proc::saturated);
@@ -256,6 +289,21 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             Ok(runtime)
         })
         .clone()
+}
+
+/// The environment variable that used to size a dedicated I/O runtime. That
+/// runtime is gone: TiKV I/O runs on the Go scheduler, and
+/// [`store_runtime`] is the goroutine runtime's fixed background runtime.
+/// The variable is ignored, with a warning when it is set.
+pub const STORE_RUNTIME_WORKERS_ENV: &str = "TIDB_IO_RUNTIME_WORKERS";
+
+fn warn_ignored_io_runtime_workers() {
+    if let Ok(value) = std::env::var(STORE_RUNTIME_WORKERS_ENV) {
+        tidb_logutil::bg_logger().warn(
+            "TIDB_IO_RUNTIME_WORKERS is ignored: TiKV I/O runs on the goroutine scheduler",
+            &[tidb_log::Field::new("value", tidb_log::Value::Str(value))],
+        );
+    }
 }
 
 /// Go pdhttp's `defaultTimeout`.
@@ -319,33 +367,41 @@ impl TikvStore {
     /// `prometheus` major version than client-rust's, so the client records
     /// no PD API metrics.
     pub fn connect(pd_endpoints: Vec<String>, config: tikv_client::Config) -> Result<Self, String> {
+        Self::connect_with_io(pd_endpoints, config, process_io_runtime()?)
+    }
+
+    /// [`Self::connect`] with the clients on `io`, the process's I/O runtime.
+    pub fn connect_with_io(
+        pd_endpoints: Vec<String>,
+        config: tikv_client::Config,
+        io: IoRuntime,
+    ) -> Result<Self, String> {
         // Go `TiKVDriver.OpenWithOptions` (f40c81944cc) serializes cache
         // lookup and store creation per keyspace; error cleanup completes
         // before another open can acquire the lock.
         let _keyspace = lock_keyspace(config.keyspace.as_deref().unwrap_or(""));
-        let runtime = store_runtime()?;
         let tls_config = config.security.to_tls_config().map_err(|error| error.to_string())?;
-        let pd = runtime.go_block_on(async {
+        let pd = io.block_on(async {
             match config.keyspace.as_ref() {
                 Some(name) => PdRpcClient::connect_with_keyspace(&pd_endpoints, config.clone(), tikv_client::request::KeyMode::Txn, name.clone()).await,
                 None => PdRpcClient::connect(&pd_endpoints, config.clone(), true).await,
             }
         }).map_err(|error| error.to_string())?;
-        let uuid = format!("tikv-{}/{}", runtime.go_block_on(pd.cluster_id()), config.keyspace.as_deref().unwrap_or(""));
+        let uuid = format!("tikv-{}/{}", io.block_on(pd.cluster_id()), config.keyspace.as_deref().unwrap_or(""));
         let cached = STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&uuid).cloned();
         if let Some(cached) = cached {
-            runtime.go_block_on(pd.close());
+            io.block_on(pd.close());
             return Ok(cached);
         }
         // Go `newSafePointKV`: the safe point KV dials the keyspace's meta
         // service group (`tikv.NewEtcdSafePointKV(groupAddrs, tlsConfig)`),
         // which is PD's own members unless the keyspace has a dedicated one.
         let (meta_service_info, group_addrs) = tidb_metaservice::etcd::get_info_and_group_addrs(
-            Some(&MetaServicePd { runtime: &runtime, pd: &pd }),
+            Some(&MetaServicePd { io: &io, pd: &pd }),
             pd.keyspace_meta(),
         )
         .map_err(|error| error.to_string())?;
-        let store = runtime.go_block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
+        let store = io.block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
             .map_err(|error| error.to_string())?;
         // Go pdhttp's default `&http.Client{Timeout: defaultTimeout}` (a bare
         // TLS transport with the cluster CA, else `DefaultTransport`), as a
@@ -358,11 +414,23 @@ impl TikvStore {
             opts,
         )
         .map_err(|error| error.to_string())?;
-        let mut store = Self::new(runtime, store);
+        let mut store = Self::with_io(io, store);
         store.pd_http_client = Some(pd_http_client);
         let _ = store.meta_service_info.set(meta_service_info);
         STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(uuid, store.clone());
         Ok(store)
+    }
+
+    /// Go `kvstore.GetSystemStorage().Close()`: closes the process's SYSTEM
+    /// store, if one is open. The process calls it once, after every keyspace.
+    pub fn close_system() -> Result<(), String> {
+        let system = STORE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|store| store.get_keyspace() == "SYSTEM")
+            .cloned();
+        system.map_or(Ok(()), |store| store.close())
     }
 
     /// Go `tikvStore.EtcdAddrs` returns the etcd-compatible metadata endpoints
@@ -385,7 +453,7 @@ impl TikvStore {
     /// `metaservice.GetPDAddrs`'s.
     pub fn get_pd_addrs(&self) -> Result<Vec<String>, String> {
         let pd = self.store.pd_client();
-        tidb_metaservice::etcd::get_pd_addrs(Some(&MetaServicePd { runtime: &self.runtime, pd: &pd }), false)
+        tidb_metaservice::etcd::get_pd_addrs(Some(&MetaServicePd { io: &self.io, pd: &pd }), false)
             .map_err(|error| error.to_string())
     }
 
@@ -397,7 +465,7 @@ impl TikvStore {
         }
         let pd = self.store.pd_client();
         let meta_service_info = tidb_metaservice::etcd::fetch_info(
-            Some(&MetaServicePd { runtime: &self.runtime, pd: &pd }),
+            Some(&MetaServicePd { io: &self.io, pd: &pd }),
             self.store.keyspace_meta(),
         )
         .map_err(|error| format!("build meta service info: {error}"))?;
@@ -450,8 +518,14 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// A node store over a client-rust store already built on `runtime`.
     #[must_use]
     pub fn new(runtime: Arc<tokio::runtime::Runtime>, store: KvStore<PdC>) -> Self {
+        Self::with_io(IoRuntime::from_runtime(runtime), store)
+    }
+
+    /// A node store over a client-rust store already built on `io`.
+    #[must_use]
+    pub fn with_io(io: IoRuntime, store: KvStore<PdC>) -> Self {
         Self {
-            runtime,
+            io,
             store,
             authority_id: next_authority_id(),
             pd_http_client: None,
@@ -584,7 +658,14 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// The runtime the store's calls block on.
     #[must_use]
     pub fn runtime(&self) -> &Arc<tokio::runtime::Runtime> {
-        &self.runtime
+        self.io.runtime()
+    }
+
+    /// The I/O runtime the store's client runs on, for the clients built
+    /// over the store (etcd, diagnostics), so the process has one.
+    #[must_use]
+    pub fn io_runtime(&self) -> &IoRuntime {
+        &self.io
     }
 
     /// client-go's `*tikv.KVStore`.
@@ -594,9 +675,9 @@ impl<PdC: PdClient> TikvStore<PdC> {
     }
 
     /// Runs `operation` on the store's runtime from synchronous code -- the
-    /// coprocessor's worker threads, the session's statement thread. A
-    /// caller already on a multi-thread runtime hands its worker back while it
-    /// waits; one on a current-thread runtime waits on a scoped thread.
+    /// coprocessor's worker threads, the session's statement thread --
+    /// through [`IoRuntime::block_on`]: the caller parks and the reply wakes
+    /// it.
     ///
     /// The calling thread's span is the operation's Go `ctx` span: under a
     /// traced statement the client spans it opens report under it
@@ -608,10 +689,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
         F::Output: Send,
     {
         let span = tidb_tracing::current_span();
-        block_on_runtime(
-            &self.runtime,
-            crate::rpc::trace::with_span_ctx(span, operation),
-        )
+        self.io.block_on(crate::rpc::trace::with_span_ctx(span, operation))
     }
 
     /// [`Self::block_on`] for an operation that is the client's own (a call
@@ -648,6 +726,19 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// moves on.
     pub fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
         const LOCK_WAIT_INFO_TIMEOUT: Duration = Duration::from_secs(30);
+        // A TiKV answers with every keyspace's waits, their keys encoded
+        // with their keyspace's prefix. An API-v2 store keeps its own
+        // keyspace's, decoded (client-go's codec decodes this response),
+        // and drops the rest: another keyspace's waits are not this
+        // store's to show (multi-keyspace design §6.8).
+        let codec = match self.store.keyspace().context_keyspace_id() {
+            Some(id) if self.store.keyspace().api_version() == tikv_client::proto::kvrpcpb::ApiVersion::V2 => Some(
+                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, id)
+                    .map_err(|error| error.to_string())?,
+            ),
+            _ => None,
+        };
+        let own_entries = |entries| own_lock_waits(codec.as_ref(), entries);
         self.block_on(async {
             let stores = self
                 .store
@@ -679,7 +770,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
                     }
                 };
                 match response.downcast::<tikv_client::proto::kvrpcpb::GetLockWaitInfoResponse>() {
-                    Ok(response) => result.extend(response.entries),
+                    Ok(response) => result.extend(own_entries(response.entries)),
                     Err(_) => tidb_logutil::bg_logger()
                         .warn("lock wait info from store is nil", &[]),
                 }
@@ -730,8 +821,8 @@ impl<PdC: PdClient> TikvStore<PdC> {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         StoreTimestampFuture {
-            runtime: Arc::clone(&self.runtime),
-            future: tikv_client::transaction::in_runtime_unless_goroutine(&self.runtime, || {
+            io: self.io.clone(),
+            future: tikv_client::transaction::in_runtime_unless_goroutine(self.runtime(), || {
                 self.store.get_oracle().get_low_resolution_timestamp_async(&option)
             }),
         }
@@ -757,8 +848,8 @@ impl<PdC: PdClient> TikvStore<PdC> {
         // The request is handed to the TSO dispatcher here, whose locks may
         // park a goroutine: it holds no runtime guard.
         StoreTimestampFuture {
-            runtime: Arc::clone(&self.runtime),
-            future: tikv_client::transaction::in_runtime_unless_goroutine(&self.runtime, || {
+            io: self.io.clone(),
+            future: tikv_client::transaction::in_runtime_unless_goroutine(self.runtime(), || {
                 self.store.get_oracle().get_timestamp_async(&option)
             }),
         }
@@ -773,15 +864,15 @@ impl<PdC: PdClient> TikvStore<PdC> {
 
 /// Go `oracle.Future` from the store's oracle.
 pub struct StoreTimestampFuture {
-    runtime: Arc<tokio::runtime::Runtime>,
+    io: IoRuntime,
     future: Box<dyn tikv_client::oracle::TimestampFuture>,
 }
 
 impl StoreTimestampFuture {
     /// Go `oracle.Future.Wait`.
     pub fn wait(self) -> Result<u64, String> {
-        let Self { runtime, future } = self;
-        block_on_runtime(&runtime, async move {
+        let Self { io, future } = self;
+        io.block_on(async move {
             future.wait().await.map_err(|error| error.to_string())
         })
     }
@@ -796,8 +887,7 @@ where
     F: std::future::Future + Send,
     F::Output: Send,
 {
-    let runtime = store_runtime()?;
-    Ok(block_on_runtime(&runtime, operation))
+    Ok(process_io_runtime()?.block_on(operation))
 }
 
 /// Go `servicediscovery.NewMockServiceDiscovery`: a fixed member list, none
@@ -843,48 +933,76 @@ fn block_on_goroutine<F: std::future::Future>(operation: F) -> F::Output {
     tidb_goruntime::proc::block_on(crate::rpc::trace::with_span_ctx(span, operation))
 }
 
-/// [`TikvStore::block_on`] on `runtime`.
-fn block_on_runtime<F>(runtime: &tokio::runtime::Runtime, operation: F) -> F::Output
-where
-    F: std::future::Future + Send,
-    F::Output: Send,
-{
-    // A goroutine polls the operation in place and suspends while it waits;
-    // the store runtime stays the home of whatever the operation spawns.
-    if tidb_goruntime::proc::is_goroutine() {
-        return tidb_goruntime::proc::block_on_in(runtime.handle(), operation);
-    }
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| runtime.go_block_on(operation))
-        }
-        Ok(_) => tidb_goruntime::thread::scope(|scope| {
-            scope
-                .spawn(|| runtime.go_block_on(operation))
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        }),
-        Err(_) => runtime.go_block_on(operation),
+/// The lock waits of an API-v2 store's keyspace among `entries` (every
+/// keyspace's, as a TiKV answers), their keys decoded by `codec`; every
+/// entry for an API-v1 store (`None`).
+fn own_lock_waits(
+    codec: Option<&tikv_client::request::ApiV2Codec>,
+    entries: Vec<tidb_proto::KvrpcWaitForEntry>,
+) -> Vec<tidb_proto::KvrpcWaitForEntry> {
+    let Some(codec) = codec else {
+        return entries;
+    };
+    entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            if entry.key.is_empty() {
+                return None;
+            }
+            entry.key = codec.decode_key(&entry.key).ok()?;
+            Some(entry)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod lock_wait_tests {
+    use super::*;
+    use tikv_client::request::{ApiV2Codec, KeyMode};
+
+    /// Design §6.8: a TiKV answers `GetLockWaitInfo` with every keyspace's
+    /// waits; a keyspace's store keeps its own, decoded, and never another
+    /// keyspace's, even with the same raw key.
+    #[test]
+    fn a_keyspace_store_keeps_only_its_own_lock_waits() {
+        let (a, b) = (ApiV2Codec::new(KeyMode::Txn, 1).unwrap(), ApiV2Codec::new(KeyMode::Txn, 2).unwrap());
+        let entry = |codec: &ApiV2Codec, txn: u64| tidb_proto::KvrpcWaitForEntry {
+            txn,
+            wait_for_txn: txn + 1,
+            key: codec.encode_key(b"t\x80\x00\x00\x00\x00\x00\x00\x64_r1"),
+            ..Default::default()
+        };
+        let entries = vec![entry(&a, 10), entry(&b, 20), entry(&a, 30)];
+        let own = own_lock_waits(Some(&a), entries.clone());
+        assert_eq!(own.iter().map(|entry| entry.txn).collect::<Vec<_>>(), [10, 30]);
+        assert_eq!(own[0].key, b"t\x80\x00\x00\x00\x00\x00\x00\x64_r1", "decoded");
+        assert_eq!(own_lock_waits(Some(&b), entries.clone()).iter().map(|entry| entry.txn).collect::<Vec<_>>(), [20]);
+        assert_eq!(own_lock_waits(None, entries).len(), 3, "an API-v1 store keeps every entry");
     }
 }
 
 #[cfg(test)]
 mod goroutine_wait_tests {
-    use super::block_on_runtime;
+    use std::time::Duration;
+
+    use tikv_client::IoRuntime;
+
+    fn io() -> IoRuntime {
+        super::store_runtime().unwrap();
+        IoRuntime::new(2, "io-goroutine-test").unwrap()
+    }
 
     /// On a goroutine the operation is polled in place with the store
     /// runtime entered: what it spawns lands there, and the goroutine (not
     /// its worker thread) waits.
     #[test]
     fn a_goroutine_waits_on_the_store_runtime_in_place() {
-        let runtime = std::sync::Arc::new(
-            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap(),
-        );
-        let on_goroutine = std::sync::Arc::clone(&runtime);
+        let io = io();
+        let on_goroutine = io.clone();
         let value = tidb_goruntime::proc::spawn(1 << 20, move || {
-            block_on_runtime(&on_goroutine, async {
+            on_goroutine.block_on(async {
                 tokio::spawn(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                     41
                 })
                 .await
@@ -896,6 +1014,31 @@ mod goroutine_wait_tests {
         .join()
         .unwrap();
         assert_eq!(value, 42);
+    }
+
+    /// Each synchronous wait of the client suspends the goroutine: what it
+    /// waits for comes from another goroutine of the same worker, which a
+    /// parked worker would never run.
+    #[test]
+    fn a_waiting_goroutine_leaves_its_worker_to_the_others() {
+        type Wait = fn(&IoRuntime, tokio::sync::oneshot::Receiver<i32>) -> i32;
+        let waits: [(&str, Wait); 3] = [
+            ("IoRuntime::block_on", |io, answer| io.block_on(answer).unwrap()),
+            ("io_runtime::block_on", |io, answer| tikv_client::io_runtime::block_on(io.handle(), answer).unwrap()),
+            ("io_runtime::wait", |io, answer| tikv_client::io_runtime::wait(io.handle(), answer).unwrap()),
+        ];
+        let io = io();
+        for (name, wait) in waits {
+            let on_goroutine = io.clone();
+            let (done, finished) = std::sync::mpsc::channel();
+            tidb_goruntime::proc::spawn(1 << 20, move || {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let _other = tidb_goruntime::proc::spawn_local(1 << 20, move || reply.send(7).unwrap()).unwrap();
+                done.send(wait(&on_goroutine, answer)).unwrap();
+            })
+            .unwrap();
+            assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(7), "{name} parked the worker");
+        }
     }
 }
 
@@ -984,6 +1127,182 @@ mod keyspace_lock_tests {
         assert!(acquired.load(Ordering::SeqCst));
         let locks = KEYSPACE_LOCKS.lock().unwrap();
         assert!(!locks.contains_key("ks_a") && !locks.contains_key("ks_b"));
+    }
+}
+
+#[cfg(test)]
+mod io_runtime_tests {
+    use std::future::Future;
+
+    use tikv_client::IoRuntime;
+
+    /// A caller outside any runtime, one on a worker of another
+    /// multi-thread runtime and one on a current-thread runtime all wait
+    /// for a reply sent by a task on the I/O runtime.
+    #[test]
+    fn every_kind_of_caller_waits_for_a_reply_from_the_io_runtime() {
+        let io = IoRuntime::new(1, "io-test").unwrap();
+        let ask = |io: &IoRuntime| {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            io.handle().spawn(async move { reply.send(7).unwrap() });
+            io.block_on(answer).unwrap()
+        };
+        assert_eq!(ask(&io), 7);
+        let other = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let from_worker = io.clone();
+        assert_eq!(
+            other.block_on(async move { tokio::spawn(async move { ask(&from_worker) }).await.unwrap() }),
+            7
+        );
+        let current = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(current.block_on(async { ask(&io) }), 7);
+        assert_eq!(io, io.clone());
+    }
+
+    /// A worker of a one-worker multi-thread runtime that waits on a
+    /// current-thread I/O runtime keeps its runtime running: the future it
+    /// waits for awaits a task scheduled back on that runtime, and the task
+    /// still runs (the worker is handed back with `block_in_place`, as the
+    /// callers did before the I/O runtime).
+    #[test]
+    fn a_runtime_worker_waiting_on_a_current_thread_runtime_lets_its_own_tasks_run() {
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let io = IoRuntime::from_runtime(std::sync::Arc::new(current));
+        // The test thread keeps the I/O runtime: it is never dropped on a
+        // worker.
+        let kept = io.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let caller = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let back = caller.handle().clone();
+            let answer = caller.block_on(async move {
+                tokio::spawn(async move {
+                    io.block_on(async move { back.spawn(async { 7 }).await.unwrap() })
+                })
+                .await
+                .unwrap()
+            });
+            let _ = done.send(answer);
+            // A worker still blocked must not hold up the test's end.
+            caller.shutdown_background();
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_millis(400)),
+            Ok(7),
+            "the waiting worker held up its runtime's other tasks"
+        );
+        drop(kept);
+    }
+
+    /// `TikvStore::new` takes the runtime a store was built on, which tests
+    /// build current-thread, and the pipelined helpers hold the handle of
+    /// the runtime their client was built in. Only `Runtime::block_on`
+    /// drives a current-thread runtime's timers: a caller that waits on one
+    /// from an ordinary thread, or from a worker of another runtime, still
+    /// sees a timer fire.
+    #[test]
+    fn a_wait_on_a_current_thread_runtime_drives_its_timers() {
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let io = IoRuntime::from_runtime(std::sync::Arc::new(current));
+        let timer = || async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            7
+        };
+        let within = |what: &str, call: Box<dyn FnOnce() -> i32 + Send>| {
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(call()).unwrap());
+            assert_eq!(
+                finished.recv_timeout(std::time::Duration::from_secs(2)),
+                Ok(7),
+                "{what}: a 10 ms timer did not fire"
+            );
+        };
+        let from_thread = io.clone();
+        within("IoRuntime::block_on", Box::new(move || from_thread.block_on(timer())));
+        let handle = io.handle().clone();
+        within("io_runtime::wait", Box::new(move || tikv_client::io_runtime::wait(&handle, timer())));
+        let handle = io.handle().clone();
+        within(
+            "io_runtime::block_on",
+            Box::new(move || tikv_client::io_runtime::block_on(&handle, timer())),
+        );
+        let other = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let from_worker = io.clone();
+        within(
+            "IoRuntime::block_on on another runtime's worker",
+            Box::new(move || {
+                other.block_on(async move { tokio::spawn(async move { from_worker.block_on(timer()) }).await.unwrap() })
+            }),
+        );
+    }
+
+    /// A caller outside any runtime polls with the I/O runtime's handle
+    /// current (its timers and spawns work), is woken by every reply over
+    /// many waits, and a wait nested in a poll does not take the outer
+    /// wait's wake-up.
+    #[test]
+    fn a_waiting_caller_uses_the_runtime_and_is_woken_by_each_reply() {
+        let io = IoRuntime::new(2, "io-test").unwrap();
+        for round in 0..2000u32 {
+            let answer = io.block_on(async move {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    if round % 100 == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    reply.send(round).unwrap()
+                });
+                answer.await.unwrap()
+            });
+            assert_eq!(answer, round);
+        }
+        // The outer future registers for its reply, which comes while a wait
+        // nested in the same poll is parked; the outer poll then returns
+        // pending, so only the outer reply's wake-up can end the outer wait.
+        let (done, finished) = std::sync::mpsc::channel();
+        let outer_io = io.clone();
+        std::thread::spawn(move || {
+            let (outer_reply, mut outer_answer) = tokio::sync::oneshot::channel::<u32>();
+            let mut outer_reply = Some(outer_reply);
+            let nested = outer_io.clone();
+            let got = tikv_client::io_runtime::wait(
+                outer_io.handle(),
+                std::future::poll_fn(move |cx| {
+                    let polled = std::pin::Pin::new(&mut outer_answer).poll(cx).map(Result::unwrap);
+                    if let Some(outer_reply) = outer_reply.take() {
+                        assert!(polled.is_pending());
+                        let (inner_reply, inner_answer) = tokio::sync::oneshot::channel::<u32>();
+                        nested.handle().spawn(async move {
+                            outer_reply.send(1).unwrap();
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            inner_reply.send(2).unwrap();
+                        });
+                        assert_eq!(tikv_client::io_runtime::wait(nested.handle(), inner_answer).unwrap(), 2);
+                        return std::task::Poll::Pending;
+                    }
+                    polled
+                }),
+            );
+            done.send(got).unwrap();
+        });
+        let got = finished.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(got, Ok(1), "the outer wait missed its wake-up");
     }
 }
 

@@ -1764,8 +1764,10 @@ pub struct TiFlashSystemTableExtractor {
     pub tidb_databases: String,
     /// Go `TiDBTables`: the quoted, comma-joined lower-cased names.
     pub tidb_tables: String,
-    database_set: StringSet,
-    table_set: StringSet,
+    /// The names of `tidb_databases`.
+    pub database_set: StringSet,
+    /// The names of `tidb_tables`.
+    pub table_set: StringSet,
 }
 
 impl TiFlashSystemTableExtractor {

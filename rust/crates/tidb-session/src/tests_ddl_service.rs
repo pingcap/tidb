@@ -93,3 +93,6 @@ fn a_failed_job_leaves_the_session_untouched_and_surfaces_the_service_error() {
     assert_eq!((mysql.code, mysql.message.as_str()), (1105, "the owner is gone"));
     assert_eq!(session.current_database(), "d_svc2");
 }
+
+#[path = "tests_ddl_service_multi_keyspace.rs"]
+mod multi_keyspace;

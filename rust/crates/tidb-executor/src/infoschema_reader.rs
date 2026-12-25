@@ -465,14 +465,14 @@ pub(crate) fn tiflash_replica_rows(catalog: &SessionExtendedInfoSchema, visibili
             } else {
                 ids.iter()
                     .map(|id| {
-                        tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(*id)
+                        tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(*id)
                             .unwrap_or(fallback)
                     })
                     .sum::<f64>()
                     / ids.len() as f64
             }
         } else {
-            tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(table.table_id())
+            tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(table.table_id())
                 .unwrap_or(fallback)
         };
         let progress = tidb_datatype::truncate(progress, 2);
@@ -1216,14 +1216,19 @@ fn information_schema_tables_rows(zone: &tidb_datatype::SessionTimeZone) -> Vec<
 
 /// Go `memtableRetriever.setDataForAttributes`: each label rule naming a
 /// table or partition that still exists, and whose table the session may
-/// SELECT from. A malformed rule is skipped (Go logs it).
+/// SELECT from. A malformed rule is skipped (Go logs it). The rules are
+/// those of the session's domain's `info_syncer` (design §6.2).
 pub fn set_data_for_attributes(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    info_syncer: &tidb_domain_infosync::info_syncer::InfoSyncer,
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
     use tidb_ddl_label as ddl_label;
-    // Go `infosync.GetAllLabelRules`: the node's label-rule manager.
-    let mut rules = tidb_domain_infosync::label_manager::label_rule_manager().get_all_label_rules(&ddl_label::CodecV1);
+    // Go `infosync.GetAllLabelRules`: the domain's label-rule manager, whose
+    // rules of the domain's keyspace it lists.
+    let mut rules = info_syncer
+        .label_rule_manager()
+        .get_all_label_rules(info_syncer.label_codec());
     let mut skip_validate_table = false;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockOutputOfAttributes").is_some() {
         let rule = |id: &str, start_key: &str, end_key: &str| ddl_label::Rule {
@@ -2624,6 +2629,7 @@ pub(crate) fn tiflash_system_table_rows(
     output_columns: &[String],
     extractor: &tidb_planner::memtable_predicate_extractor::TiFlashSystemTableExtractor,
     stores: &[tidb_domain::cluster_topology::ClusterServer],
+    keyspace_id: Option<u32>,
     client: Option<&dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
@@ -2665,15 +2671,7 @@ pub(crate) fn tiflash_system_table_rows(
         crate::DriverError::unsupported("Get tiflash system tables can only run with tikv compatible storage")
     })?;
     let target_table = tiflash_target_table_name(table_name).unwrap_or_default();
-    // Go adds `keyspace_id=` only under a keyspace name, which this port
-    // does not run (O15).
-    let mut filters = Vec::new();
-    if !extractor.tidb_databases.is_empty() {
-        filters.push(format!("tidb_database IN ({})", extractor.tidb_databases.replace('"', "'")));
-    }
-    if !extractor.tidb_tables.is_empty() {
-        filters.push(format!("tidb_table IN ({})", extractor.tidb_tables.replace('"', "'")));
-    }
+    let filters = crate::tiflash_system_table_keyspace::filters(keyspace_id, extractor);
     let mut base_sql = format!("SELECT * FROM system.{target_table}");
     if !filters.is_empty() {
         base_sql = format!("{base_sql} WHERE {}", filters.join(" AND "));
@@ -2698,6 +2696,7 @@ pub(crate) fn tiflash_system_table_rows(
                 crate::DriverError::unsupported(format!("Failed to decode JSON from TiFlash: {error}"))
             })?;
             let meta = result.get("meta").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+            crate::tiflash_system_table_keyspace::check_rows(keyspace_id, &result)?;
             let data_rows = result.get("data").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
             // Go `tiflashColIndexMap`: TiFlash column index -> output index.
             let tiflash_col_index: std::collections::HashMap<usize, usize> = meta
@@ -3006,9 +3005,9 @@ mod tiflash_system_table_tests {
         };
         let stores = [store("tikv", "kv:20160"), store("tiflash", "tf1:3930"), store("tiflash_write", "tf2:3930")];
         let mut extractor = TiFlashSystemTableExtractor::default();
-        extractor.tidb_databases = "\"test\"".to_owned();
+        extractor.database_set.insert("test".to_owned());
         let read = |columns: &[&str], extractor: &TiFlashSystemTableExtractor| {
-            tiflash_system_table_rows("TIFLASH_TABLES", &names(columns), extractor, &stores, Some(&client), &catalog)
+            tiflash_system_table_rows("TIFLASH_TABLES", &names(columns), extractor, &stores, None, Some(&client), &catalog)
         };
         let columns = tidb_infoschema::infoschema_meta::table_schema("TIFLASH_TABLES").unwrap();
         let at = |name: &str| columns.iter().position(|(column, _)| column == name).unwrap();
@@ -3041,6 +3040,7 @@ mod tiflash_system_table_tests {
             &names(&["TABLE_ID", "TIFLASH_INSTANCE"]),
             &only,
             &stores,
+            None,
             Some(&FakeTiFlash {
                 sent: Mutex::new(Vec::new()),
                 answer: Box::new(|_, _| serde_json::json!({"meta": [{"name": "table_id"}], "data": [[1000000]]})),
@@ -3082,6 +3082,7 @@ mod tiflash_system_table_tests {
             &output,
             &TiFlashSystemTableExtractor::default(),
             &[store("tiflash", "tf1:3930")],
+            None,
             Some(&client),
             &catalog,
         )

@@ -117,6 +117,9 @@ fn test_resource_groups_controller_keyspace() {
     }
 }
 
+#[path = "resource_groups_keyspace_test_multi_keyspace.rs"]
+mod multi_keyspace;
+
 /// A statement's runaway settings come from the controller's cache when the
 /// group is cached (Go `GetResourceGroup`'s first branch) and are the ones
 /// the blocking lookup returns; a group the cache lacks takes that lookup.

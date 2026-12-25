@@ -22,6 +22,7 @@ use tidb_datatype::Datum;
 use tidb_planner::common_plans::DistributeTable;
 use tikv_client::pd_http;
 
+use crate::region_keyspace::SchedulerScope;
 use crate::DriverError;
 
 /// Go `schedulerName`.
@@ -35,6 +36,7 @@ fn unknown(message: String) -> DriverError {
 pub struct DistributeTableExec {
     p: DistributeTable,
     key_ranges: Vec<pd_http::KeyRange>,
+    scope: SchedulerScope,
 }
 
 impl DistributeTableExec {
@@ -44,9 +46,10 @@ impl DistributeTableExec {
     /// # Errors
     /// A partition the table does not have.
     pub fn open(mut p: DistributeTable) -> Result<Self, DriverError> {
-        let key_ranges = get_key_ranges(&p)?;
+        let scope = SchedulerScope::current()?;
+        let key_ranges = get_key_ranges(&p, &scope)?;
         p.partition_names.sort_by(|i, j| i.lowercase().cmp(j.lowercase()));
-        Ok(Self { p, key_ranges })
+        Ok(Self { p, key_ranges, scope })
     }
 
     /// Go `DistributeTableExec.Next`: creates the scheduler job, then reads
@@ -136,12 +139,12 @@ impl DistributeTableExec {
             let names: Vec<&str> = self.p.partition_names.iter().map(|name| name.original()).collect();
             format!("partition({})", names.join(","))
         };
-        [self.p.db_name.as_str(), self.p.table_info.read().name.original(), partition_str.as_str()].join(".")
+        self.scope.alias([self.p.db_name.as_str(), self.p.table_info.read().name.original(), partition_str.as_str()].join("."))
     }
 }
 
 /// Go `getKeyRanges`: one range per run of consecutive physical IDs.
-fn get_key_ranges(p: &DistributeTable) -> Result<Vec<pd_http::KeyRange>, DriverError> {
+fn get_key_ranges(p: &DistributeTable, scope: &SchedulerScope) -> Result<Vec<pd_http::KeyRange>, DriverError> {
     let info = p.table_info.read();
     let mut physical_ids = Vec::new();
     match info.get_partition_info() {
@@ -167,17 +170,17 @@ fn get_key_ranges(p: &DistributeTable) -> Result<Vec<pd_http::KeyRange>, DriverE
         }
     }
     physical_ids.sort_unstable();
-    let key = |pid: i64| {
-        let mut key = Vec::new();
-        tidb_codec::encode_bytes(&mut key, &tidb_tablecodec::table_key::gen_table_prefix(pid));
-        key
+    let range = |pid: i64| {
+        use tidb_tablecodec::table_key::gen_table_prefix;
+        scope.region_range(&gen_table_prefix(pid), &gen_table_prefix(pid + 1))
     };
     let mut ranges: Vec<pd_http::KeyRange> = Vec::with_capacity(physical_ids.len());
     for (i, pid) in physical_ids.iter().enumerate() {
+        let (start, end) = range(*pid);
         if i == 0 || *pid != physical_ids[i - 1] + 1 {
-            ranges.push(pd_http::KeyRange::new(key(*pid), key(pid + 1)));
+            ranges.push(pd_http::KeyRange::new(start, end));
         } else if let Some(last) = ranges.last_mut() {
-            last.end_key = key(pid + 1);
+            last.end_key = end;
         }
     }
     Ok(ranges)
@@ -188,6 +191,9 @@ fn get_key_ranges(p: &DistributeTable) -> Result<Vec<pd_http::KeyRange>, DriverE
 /// # Errors
 /// PD's.
 pub fn cancel_distribution_job(job_id: u64) -> Result<(), DriverError> {
+    if tidb_keyspace::is_multi_keyspace_mode() && fetch_show_distribution_jobs(i64::try_from(job_id).ok())?.is_empty() {
+        return Err(unknown("job not found".to_owned()));
+    }
     tidb_domain_infosync::region::cancel_scheduler_job(SCHEDULER_NAME, job_id).map_err(unknown)
 }
 
@@ -197,11 +203,13 @@ pub fn cancel_distribution_job(job_id: u64) -> Result<(), DriverError> {
 /// # Errors
 /// PD's, or a job PD answered in another shape.
 pub fn fetch_show_distribution_jobs(job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let config = tidb_domain_infosync::region::get_scheduler_config(SCHEDULER_NAME).map_err(unknown)?;
-    let Some(configs) = config.as_array() else {
+    let scope = SchedulerScope::current()?;
+    let mut config = tidb_domain_infosync::region::get_scheduler_config(SCHEDULER_NAME).map_err(unknown)?;
+    let Some(configs) = config.as_array_mut() else {
         // it means that no any jobs
         return Ok(Vec::new());
     };
+    scope.keep_jobs(configs);
     let mut jobs = Vec::with_capacity(configs.len());
     for cfg in configs {
         let Some(job) = cfg.as_object() else {

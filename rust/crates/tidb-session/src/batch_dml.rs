@@ -151,7 +151,7 @@ impl Session {
     /// Go `insertRows` / `deleteSingleTableByChunk`'s
     /// `BatchInsert && !InTxn() && EnableBatchDML && DMLBatchSize > 0`.
     fn batch_dml_vars(&self) -> Option<BatchDmlVars> {
-        if !tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::SeqCst) || self.in_transaction() {
+        if !tidb_vardef::snapshot::current().enable_batch_dml().load(std::sync::atomic::Ordering::SeqCst) || self.in_transaction() {
             return None;
         }
         let (_, batch_delete, batch_size) =

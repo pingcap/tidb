@@ -355,7 +355,8 @@ fn statements_over_tls_are_answered_while_the_reader_waits() {
 /// `TestPacketIOReadLoopTLSCloseAfterReadDeadline`): a TLS client that sends
 /// `close_notify` and closes its write side while its statement runs is
 /// gone, and the statement's SQL killer interrupts it. A raw-socket peek
-/// cannot tell: the alert record sits unread in front of the FIN.
+/// cannot tell: the alert record sits unread in front of the FIN. The
+/// liveness probe reads it through the TLS session.
 #[test]
 fn a_tls_client_that_closes_mid_statement_interrupts_it() {
     let server = serve("tls-close-mid-statement", store(GlobalSysvars::default()));
@@ -389,6 +390,70 @@ fn a_tls_client_that_closes_mid_statement_interrupts_it() {
     );
     assert!(closed_at.elapsed() < std::time::Duration::from_secs(4), "{:?}", closed_at.elapsed());
     std::fs::remove_dir_all(&server.directory).ok();
+}
+
+/// Logs `user` in over plaintext and leaves the session open: the client's
+/// socket and the server's reply packet.
+fn open_plaintext_session(address: SocketAddr, user: &str, password: &[u8]) -> (TcpStream, Vec<u8>) {
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    reader.set_sequence(0);
+    let salt = handshake_salt(&reader.read_packet().unwrap());
+    let mut writer = PacketWriter::with_sequence(&mut client, 1);
+    writer
+        .write_packet(&handshake_response(user, &native_response(password, &salt), false))
+        .unwrap();
+    writer.flush().unwrap();
+    reader.set_sequence(2);
+    let reply = reader.read_packet().unwrap();
+    (client, reply)
+}
+
+fn query_packet(sql: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::new();
+    let mut writer = PacketWriter::with_sequence(&mut framed, 0);
+    let mut query = vec![tidb_server::command::COM_QUERY];
+    query.extend_from_slice(sql);
+    writer.write_packet(&query).unwrap();
+    writer.flush().unwrap();
+    framed
+}
+
+/// Go `clientConn.isConnectionAlive` over a plain socket: a client that
+/// closes its write side while its statement runs is gone, and the
+/// statement's SQL killer interrupts it. With `pending`, the client sends
+/// its next command first (a pipelining client): the liveness probe reads
+/// ahead past those bytes to the end of stream behind them, where a
+/// raw-socket peek sees only pending input.
+fn a_plaintext_client_that_closes_mid_statement(label: &str, pending: bool) {
+    let server = serve(label, store(GlobalSysvars::default()));
+    let (mut client, ok) = open_plaintext_session(server.address, "open", b"pw");
+    assert_eq!(ok[0], 0, "{ok:?}");
+    client.write_all(&query_packet(b"SELECT SLEEP(5)")).unwrap();
+    // Let the statement start before the client goes away.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let closed_at = std::time::Instant::now();
+    if pending {
+        client.write_all(&query_packet(b"SELECT SLEEP(0)")).unwrap();
+    }
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    server.worker.join().unwrap();
+    assert!(
+        server.interrupted.load(std::sync::atomic::Ordering::SeqCst),
+        "the statement ran out its five seconds after the client left",
+    );
+    assert!(closed_at.elapsed() < std::time::Duration::from_secs(4), "{:?}", closed_at.elapsed());
+    std::fs::remove_dir_all(&server.directory).ok();
+}
+
+#[test]
+fn a_plaintext_client_that_closes_mid_statement_interrupts_it() {
+    a_plaintext_client_that_closes_mid_statement("plain-close-mid-statement", false);
+}
+
+#[test]
+fn a_plaintext_client_that_closes_behind_a_pending_command_interrupts_its_statement() {
+    a_plaintext_client_that_closes_mid_statement("plain-close-behind-command", true);
 }
 
 /// An account with `REQUIRE SSL` is refused over plaintext and admitted over

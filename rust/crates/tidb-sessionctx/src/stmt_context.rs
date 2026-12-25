@@ -1663,6 +1663,10 @@ pub struct StmtSessionScope {
     pub connection_collation: Arc<str>,
     /// Captured `@@default_collation_for_utf8mb4`.
     pub default_collation_for_utf8mb4: Arc<str>,
+    /// The session's keyspace's values of the vardef global statics, for the
+    /// workers a statement starts: their threads entered no snapshot
+    /// (multi-keyspace design §6.3).
+    pub vardef: Option<Arc<tidb_vardef::VardefSnapshot>>,
     /// The charset and collation the statement was parsed with, where they
     /// are not the connection's: PREPARE parsed it under others, or a
     /// `SET_VAR` hint changed them.
@@ -1679,6 +1683,7 @@ impl Default for StmtSessionScope {
             connection_charset: "utf8mb4".into(),
             connection_collation: "utf8mb4_bin".into(),
             default_collation_for_utf8mb4: "utf8mb4_bin".into(),
+            vardef: None,
             parser_charset_info: None,
         }
     }
@@ -2243,6 +2248,13 @@ impl tidb_expropt::AdvisoryLockContext for StmtAdvisoryLocks {
 
 /// Go `kv.Storage.GetMinSafeTS(txnScope)`.
 pub type MinSafeTsProvider = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
+
+/// The statement's own keyspace's controller for DistSQL.
+pub type ResourceGroupRuntimeState = Arc<dyn tidb_distsql::select_result_stats::ResourceGroupController>;
+
+/// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+/// statement's own domain's resource-group controller (its keyspace's).
+pub type RuVersionProvider = Arc<dyn tidb_topsql_stmtstats::RuVersionProvider>;
 
 /// Go `sctx.GetLatestInfoSchema()`: the latest domain infoschema as
 /// statement code reads it (`infoschema/context.MetaOnlyInfoSchema`), with
@@ -3013,6 +3025,13 @@ pub struct StmtContextData {
     /// consults it short-circuits on empty, so the ordinary path pays
     /// nothing.
     expr_pushdown_blacklist: std::sync::Arc<std::collections::HashMap<String, u32>>,
+    /// Go `domain.GetDomain(sctx).ResourceGroupsController()`'s runtime state
+    /// as `GetDistSQLCtx` reads it: the statement's own domain's (its
+    /// keyspace's), never another keyspace's.
+    resource_group_runtime_state: Option<ResourceGroupRuntimeState>,
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`'s provider: the
+    /// statement's own domain's, never another keyspace's.
+    ru_version_provider: Option<RuVersionProvider>,
     /// Go `plannercore.DefaultDisabledLogicalRulesList`, published by `ADMIN
     /// RELOAD OPT_RULE_BLACKLIST` and read by `isLogicalRuleDisabled`.
     disabled_logical_rules: std::sync::Arc<std::collections::HashSet<String>>,
@@ -3826,6 +3845,23 @@ context_configuration! {
     #[must_use]
     pub fn with_stats_handle_any(mut self, handle: Arc<dyn std::any::Any + Send + Sync>) -> Self {
         Arc::make_mut(&mut self.handles).stats_handle = Some(handle);
+        self
+    }
+
+    /// Installs the statement's domain's resource-group controller lookup
+    /// (Go `dom.ResourceGroupsController()`); `None` where the domain has
+    /// no controller.
+    #[must_use]
+    pub fn with_resource_group_runtime_state(mut self, state: Option<ResourceGroupRuntimeState>) -> Self {
+        self.resource_group_runtime_state = state;
+        self
+    }
+
+    /// Installs the statement's domain's RU-version provider (Go
+    /// `Domain.GetRUVersion`); `None` where the domain has no controller.
+    #[must_use]
+    pub fn with_ru_version_provider(mut self, provider: Option<RuVersionProvider>) -> Self {
+        self.ru_version_provider = provider;
         self
     }
 
@@ -5014,6 +5050,8 @@ statement_context_fields! {
         user_vars: None,
         readonly_user_vars: empty_string_set(),
         expr_pushdown_blacklist: empty_pushdown_blacklist(),
+        resource_group_runtime_state: None,
+        ru_version_provider: None,
         disabled_logical_rules: empty_string_set(),
         vars: statement_default_vars(),
     },
@@ -7361,6 +7399,23 @@ impl StmtContext {
         self.handles.stats_handle.as_ref()
     }
 
+    /// The statement's domain's resource-group controller lookup, if its
+    /// domain has a controller.
+    #[must_use]
+    pub fn resource_group_runtime_state(&self) -> Option<&ResourceGroupRuntimeState> {
+        self.resource_group_runtime_state.as_ref()
+    }
+
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the statement's domain's
+    /// RU version, or the process-bound one (a single-keyspace node's
+    /// domain, or the default) where the statement has no domain provider.
+    #[must_use]
+    pub fn ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.ru_version_provider
+            .as_ref()
+            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
+    }
+
     /// The published `mysql.expr_pushdown_blacklist`.
     #[must_use]
     pub fn expr_pushdown_blacklist(&self) -> &std::collections::HashMap<String, u32> {
@@ -7932,6 +7987,13 @@ impl StmtContext {
     #[must_use]
     pub fn resource_group_name(&self) -> &str {
         self.runaway.switch_group.get().map_or(&self.scope.resource_group_name, String::as_str)
+    }
+
+    /// The vardef global statics of the statement's keyspace, on whichever
+    /// thread asks; a context no session built reads the thread's own.
+    #[must_use]
+    pub fn vardef(&self) -> Arc<tidb_vardef::VardefSnapshot> {
+        self.scope.vardef.clone().unwrap_or_else(tidb_vardef::snapshot::current)
     }
 
     /// Go `GetDistSQLCtx`'s `PagingSizeBytes`, computed by `compute` the

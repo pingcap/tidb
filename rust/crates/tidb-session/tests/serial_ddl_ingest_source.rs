@@ -1067,3 +1067,6 @@ fn test_dist_task_without_fast_reorg_is_refused() {
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = on;");
     tk.must_exec("set global tidb_enable_dist_task = off;");
 }
+
+#[path = "serial_ddl_ingest_source_multi_keyspace.rs"]
+mod multi_keyspace;
