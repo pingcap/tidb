@@ -140,11 +140,18 @@ func (ssr *stmtSummaryReader) SetChecker(checker *stmtSummaryChecker) {
 }
 
 func (ssr *stmtSummaryReader) isAuthed(ssStats *stmtSummaryStats) bool {
-	isAuthed := true
 	if ssr.user != nil && !ssr.hasProcessPriv {
-		_, isAuthed = ssStats.authUsers[ssr.user.Username]
+		if len(ssStats.authAccounts) > 0 {
+			_, isAuthed := ssStats.authAccounts[AuthAccountKey(ssr.user)]
+			return isAuthed
+		}
+		if ssr.user.AuthHostname == "" && ssr.user.Hostname == "" {
+			_, isAuthed := ssStats.authUsers[ssr.user.Username]
+			return isAuthed
+		}
+		return false
 	}
-	return isAuthed
+	return true
 }
 
 func (ssr *stmtSummaryReader) getStmtByDigestCumulativeRow(ssbd *stmtSummaryByDigest) []types.Datum {

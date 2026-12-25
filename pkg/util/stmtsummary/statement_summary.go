@@ -30,6 +30,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/hack"
@@ -231,6 +232,7 @@ type stmtSummaryStats struct {
 	sumBackoffTimes      int64
 	backoffTypes         map[string]int
 	authUsers            map[string]struct{}
+	authAccounts         map[string]struct{}
 	// other
 	sumMem               int64
 	maxMem               int64
@@ -286,6 +288,7 @@ type StmtExecInfo struct {
 	PrevSQLDigest  string
 	PlanDigest     string
 	User           string
+	AuthAccount    string
 	TotalLatency   time.Duration
 	ParseLatency   time.Duration
 	CompileLatency time.Duration
@@ -400,7 +403,11 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 	// under the wrong grouping mode.
 	userForKey := ""
 	if ssMap.optGroupByUser.Load() {
-		userForKey = sei.User
+		if len(sei.AuthAccount) > 0 {
+			userForKey = sei.AuthAccount
+		} else {
+			userForKey = sei.User
+		}
 	}
 	key.Init(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey)
 
@@ -793,10 +800,38 @@ func (ssElement *stmtSummaryByDigestElement) onExpire(intervalSeconds int64) {
 	}
 }
 
+// AuthAccountKey returns a canonical, unambiguous account key for statement summary
+// authorization using the authenticated grant account (AuthUsername, AuthHostname)
+// when present, falling back to (Username, Hostname).
+func AuthAccountKey(user *auth.UserIdentity) string {
+	if user == nil {
+		return ""
+	}
+	var u, h string
+	if len(user.AuthUsername) > 0 || len(user.AuthHostname) > 0 {
+		u, h = user.AuthUsername, user.AuthHostname
+	} else if len(user.Username) > 0 || len(user.Hostname) > 0 {
+		u, h = user.Username, user.Hostname
+	} else {
+		return ""
+	}
+	return fmt.Sprintf("%d:%s@%s", len(u), u, strings.ToLower(h))
+}
+
 func (ssStats *stmtSummaryStats) add(sei *StmtExecInfo, warningCount int, affectedRows uint64) {
 	// add user to auth users set
 	if len(sei.User) > 0 {
 		ssStats.authUsers[sei.User] = struct{}{}
+	}
+	account := sei.AuthAccount
+	if len(account) == 0 && len(sei.User) > 0 {
+		account = AuthAccountKey(&auth.UserIdentity{Username: sei.User})
+	}
+	if len(account) > 0 {
+		if ssStats.authAccounts == nil {
+			ssStats.authAccounts = make(map[string]struct{})
+		}
+		ssStats.authAccounts[account] = struct{}{}
 	}
 
 	ssStats.execCount++

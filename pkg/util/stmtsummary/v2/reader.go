@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/set"
+	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"go.uber.org/zap"
 )
@@ -117,7 +118,7 @@ func (r *MemReader) Rows() [][]types.Datum {
 		func() {
 			record.Lock()
 			defer record.Unlock()
-			if !r.checker.hasPrivilege(record.AuthUsers) {
+			if !r.checker.hasRecordPrivilege(record.StmtRecord) {
 				return
 			}
 			record.Begin = w.begin.Unix()
@@ -136,7 +137,7 @@ func (r *MemReader) Rows() [][]types.Datum {
 			if evicted.other.ExecCount == 0 {
 				return
 			}
-			if !r.checker.hasPrivilege(evicted.other.AuthUsers) {
+			if !r.checker.hasRecordPrivilege(evicted.other) {
 				return
 			}
 			evicted.other.Begin = w.begin.Unix()
@@ -450,6 +451,23 @@ func (c *stmtChecker) hasPrivilege(authUsers map[string]struct{}) bool {
 		_, authed = authUsers[c.user.Username]
 	}
 	return authed
+}
+
+func (c *stmtChecker) hasRecordPrivilege(record *StmtRecord) bool {
+	if c.user != nil && !c.hasProcessPriv {
+		if record == nil {
+			return false
+		}
+		if len(record.AuthAccounts) > 0 {
+			_, authed := record.AuthAccounts[stmtsummary.AuthAccountKey(c.user)]
+			return authed
+		}
+		if c.user.AuthHostname == "" && c.user.Hostname == "" {
+			return c.hasPrivilege(record.AuthUsers)
+		}
+		return false
+	}
+	return true
 }
 
 func (c *stmtChecker) isDigestValid(digest string) bool {
@@ -1082,7 +1100,7 @@ func (w *stmtParseWorker) matchConds(record *StmtRecord) bool {
 	if !w.checker.isDigestValid(record.Digest) {
 		return false
 	}
-	if !w.checker.hasPrivilege(record.AuthUsers) {
+	if !w.checker.hasRecordPrivilege(record) {
 		return false
 	}
 	return true

@@ -25,6 +25,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -527,4 +528,82 @@ func TestEvictedConcurrentWithRotate(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestCloneRecordForLogEmptyMapsNoAlias(t *testing.T) {
+	info := GenerateStmtExecInfo4Test("digest_clone_empty")
+	info.User = "alice"
+	info.AuthAccount = stmtsummary.AuthAccountKey(&auth.UserIdentity{
+		Username:     "alice",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "alice",
+		AuthHostname: "10.0.0.1",
+	})
+
+	record := NewStmtRecord(info)
+	require.NotNil(t, record.AuthUsers)
+	require.Empty(t, record.AuthUsers)
+	require.NotNil(t, record.AuthAccounts)
+	require.Empty(t, record.AuthAccounts)
+	require.NotNil(t, record.BackoffTypes)
+	require.Empty(t, record.BackoffTypes)
+
+	clone := cloneRecordForLog(record)
+
+	// Empty AuthAccounts map must still be omitted by encoding/json's omitempty tag.
+	raw, err := json.Marshal(clone)
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.NotContains(t, decoded, "auth_accounts")
+
+	// Mutating the source concurrently with marshaling the clone must not race or affect the clone.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			record.Add(info)
+			record.BackoffTypes["regionMiss"]++
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			b, err := json.Marshal(clone)
+			require.NoError(t, err)
+			require.NotEmpty(t, b)
+		}
+	}()
+	wg.Wait()
+
+	require.Empty(t, clone.AuthUsers)
+	require.Empty(t, clone.AuthAccounts)
+	require.Empty(t, clone.BackoffTypes)
+	require.Contains(t, record.AuthUsers, "alice")
+	require.Contains(t, record.AuthAccounts, info.AuthAccount)
+	require.Equal(t, 200, record.BackoffTypes["regionMiss"])
+
+	// Non-empty maps must also be cloned independently.
+	populatedClone := cloneRecordForLog(record)
+	otherAccount := stmtsummary.AuthAccountKey(&auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.2",
+		AuthUsername: "bob",
+		AuthHostname: "10.0.0.2",
+	})
+	record.AuthUsers["bob"] = struct{}{}
+	record.AuthAccounts[otherAccount] = struct{}{}
+	record.BackoffTypes["tikvRPC"] = 1
+
+	require.Contains(t, populatedClone.AuthAccounts, info.AuthAccount)
+	require.NotContains(t, populatedClone.AuthAccounts, otherAccount)
+	require.NotContains(t, populatedClone.AuthUsers, "bob")
+	require.NotContains(t, populatedClone.BackoffTypes, "tikvRPC")
+
+	rawPopulated, err := json.Marshal(populatedClone)
+	require.NoError(t, err)
+	var decodedPopulated map[string]any
+	require.NoError(t, json.Unmarshal(rawPopulated, &decodedPopulated))
+	require.Contains(t, decodedPopulated, "auth_accounts")
 }
