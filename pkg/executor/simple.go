@@ -2835,6 +2835,20 @@ func userExistsInternal(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, na
 		rows = req.NumRows()
 	}
 
+	if err == nil && rows > 0 {
+		// SelectLockExec collects row keys while chunks are non-empty and only
+		// acquires FOR UPDATE locks once a subsequent Next receives an empty
+		// chunk. Drain until EOF so the lock is always acquired even when
+		// TryFastPlan is skipped (e.g. stable result mode or Fix52592).
+		drainReq := recordSet.NewChunk(nil)
+		for {
+			err = recordSet.Next(ctx, drainReq)
+			if err != nil || drainReq.NumRows() == 0 {
+				break
+			}
+		}
+	}
+
 	pluginColIdx, authStringColIdx := -1, -1
 	for i, f := range recordSet.Fields() {
 		switch f.ColumnAsName.L {
@@ -2844,7 +2858,7 @@ func userExistsInternal(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, na
 			authStringColIdx = i
 		}
 	}
-	if rows == 1 {
+	if err == nil && rows == 1 {
 		// rows can only be 0 or 1
 		// When user + host does not exist, the rows is 0
 		// When user + host exists, the rows is 1 because user + host is primary key of the table.
@@ -2858,10 +2872,13 @@ func userExistsInternal(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, na
 	}
 
 	errClose := recordSet.Close()
+	if err != nil {
+		return false, "", "", err
+	}
 	if errClose != nil {
 		return false, "", "", errClose
 	}
-	return rows > 0, authPlugin, authString, err
+	return rows > 0, authPlugin, authString, nil
 }
 
 func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error {

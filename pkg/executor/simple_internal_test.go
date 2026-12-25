@@ -22,6 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// UserExistsInternalForTest exposes userExistsInternal for tests in package executor_test.
+var UserExistsInternalForTest = userExistsInternal
+
 // TestAlterUserHasPrivilegedOptions enumerates every statement-level option
 // family on ast.AlterUserStmt so that the allowlist in
 // alterUserHasPrivilegedOptions cannot silently drift: if a new option field
