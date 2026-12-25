@@ -4396,14 +4396,19 @@ func (b *PlanBuilder) getDefaultValueForInsert(col *table.Column) (*expression.C
 }
 
 // resolveGeneratedColumns resolves generated columns with their generation expressions respectively.
-// If not-nil onDups is passed in, it will be **modified in place** and record columns in on-duplicate list
+// If non-empty onDups is passed in, it will be **modified in place** and record columns in on-duplicate list
 func (b *PlanBuilder) resolveGeneratedColumns(ctx context.Context, columns []*table.Column, onDups map[string]struct{}, mockPlan base.LogicalPlan) (igc physicalop.InsertGeneratedColumns, err error) {
-	for _, column := range columns {
-		if !column.IsGenerated() {
-			// columns having on-update-now flag should also be considered.
-			if onDups != nil && mysql.HasOnUpdateNowFlag(column.GetFlag()) {
+	if len(onDups) > 0 {
+		// Pre-populate columns with ON UPDATE CURRENT_TIMESTAMP before iterating generated
+		// columns, so generated columns declared earlier in the table still see them.
+		for _, column := range columns {
+			if !column.IsGenerated() && mysql.HasOnUpdateNowFlag(column.GetFlag()) {
 				onDups[column.Name.L] = struct{}{}
 			}
+		}
+	}
+	for _, column := range columns {
+		if !column.IsGenerated() {
 			continue
 		}
 		columnName := &ast.ColumnName{Name: column.Name}
@@ -4431,7 +4436,7 @@ func (b *PlanBuilder) resolveGeneratedColumns(ctx context.Context, columns []*ta
 		}
 
 		igc.Exprs = append(igc.Exprs, expr)
-		if onDups == nil {
+		if len(onDups) == 0 {
 			continue
 		}
 		// There may be chain dependencies between columns,
