@@ -441,8 +441,6 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
-<<<<<<< HEAD
-=======
 // checkSubQueryPrivilege checks the privileges collected so far before a
 // non-correlated subquery is pre-evaluated during plan building. The
 // statement-level CheckPrivilege runs only after the whole plan is built, so
@@ -467,14 +465,6 @@ func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context) error {
 	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
 }
 
-// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
-// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
-// targets) that still need a table-mode check.
-func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
-	return b.tableModeCheckTables
-}
-
->>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
 func (b *PlanBuilder) GetIsForUpdateRead() bool {
 	return b.isForUpdateRead

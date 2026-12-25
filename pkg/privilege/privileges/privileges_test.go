@@ -3043,7 +3043,7 @@ func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
 
 	start = time.Now()
 	err = tk.ExecToErr(`UPDATE pre_eval_secret.victim SET secret = (SELECT SLEEP(3))`)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
 	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before UPDATE target privilege check")
 
 	err = tk.ExecToErr(`DELETE FROM pre_eval_secret.victim WHERE id = (SELECT UUID_TO_BIN('bad'))`)
@@ -3102,8 +3102,8 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_exists_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AND l.id = 1`)
 	// LATERAL joins reject ON rewrites that change the Apply plan, so deferred
 	// ON subqueries are attached to the Apply's right child as well.
-	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON t2.c = (SELECT MAX(c) + 1 FROM definer_secret.base)`)
-	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on_exists AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on AS SELECT t1.id, t2.c FROM definer_secret.base t1 JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON t2.c = (SELECT MAX(c) + 1 FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on_exists AS SELECT t1.id, t2.c FROM definer_secret.base t1 JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
 	rootTk.MustExec(`CREATE TABLE definer_secret.leak_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
 	rootTk.MustExec(`INSERT INTO definer_secret.leak_base VALUES (1, 'topsecret')`)
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
@@ -3220,16 +3220,16 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	outerTk.MustQuery(`SELECT * FROM definer_secret.outer_v`).Check(testkit.Rows("42"))
 	outerTk.MustQuery(`SELECT * FROM definer_secret.v_outer_sub`).Check(testkit.Rows("42"))
 
-	// An INVOKER view runs with the caller's privileges, so the missing base
-	// privilege is reported as access denied, not as an invalid view.
+	// An INVOKER view runs with the caller's privileges; on release-8.5 a missing
+	// base privilege inside a view is reported as ErrViewInvalid.
 	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv`)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
 
 	// The view body owns no privilege on base, so the nested SLEEP subquery must
-	// not be pre-evaluated before SELECT command denied is returned.
+	// not be pre-evaluated before the view privilege error is returned.
 	start = time.Now()
 	err = tk.ExecToErr(`SELECT (SELECT x FROM definer_secret.v_inv_nested) FROM definer_secret.allowed_base`)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
 	require.Less(t, time.Since(start), 1500*time.Millisecond, "nested subquery in INVOKER view should not run before privilege check")
 
 	// When the caller has the base table privilege, a top-level INVOKER view
@@ -3264,28 +3264,10 @@ func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
 	rootTk := testkit.NewTestKit(t, store)
 	rootTk.MustExec(`CREATE USER 'sem_low'@'%'`)
-	rootTk.MustExec(`CREATE USER 'sem_admin'@'%'`)
-	rootTk.MustExec(`GRANT SUPER, RESTRICTED_VARIABLES_ADMIN ON *.* TO 'sem_admin'@'%'`)
+	rootTk.MustExec(`GRANT USAGE ON *.* TO 'sem_low'@'%'`)
 
-	origVer := mysql.TiDBReleaseVersion
-	mysql.TiDBReleaseVersion = "v9.0.0"
-	t.Cleanup(func() {
-		mysql.TiDBReleaseVersion = origVer
-		semv2.Disable()
-	})
-	require.NoError(t, semv2.EnableBy(&semv2.Config{
-		Version:     "1.0",
-		TiDBVersion: "v8.4.0",
-		RestrictedVariables: []semv2.VariableRestriction{
-			{Name: vardef.TiDBColumnarStorageEnabled, Readonly: true, Hidden: true},
-		},
-	}))
-
-	adminTk := testkit.NewTestKit(t, store)
-	require.NoError(t, adminTk.Session().Auth(&auth.UserIdentity{
-		Username: "sem_admin", Hostname: "%", AuthUsername: "sem_admin", AuthHostname: "%",
-	}, nil, nil, nil))
-	adminTk.MustExec(`SET GLOBAL tidb_columnar_storage_enabled = 'ON'`)
+	sem.Enable()
+	defer sem.Disable()
 
 	tk := testkit.NewTestKit(t, store)
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
@@ -3293,13 +3275,13 @@ func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
 	}, nil, nil, nil))
 
 	// Direct read of the hidden variable is denied with 1227.
-	err := tk.ExecToErr(`SELECT @@GLOBAL.tidb_columnar_storage_enabled`)
+	err := tk.ExecToErr(`SELECT @@GLOBAL.tidb_force_priority`)
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 
 	// Pre-evaluating the subquery used to read the hidden variable first and
-	// surface 1411 (UUID_TO_BIN('x')) when it is ON, leaking its value through
-	// the error channel. The privilege check must come first.
-	err = tk.ExecToErr(`SELECT (SELECT IF(@@GLOBAL.tidb_columnar_storage_enabled = 1, UUID_TO_BIN('x'), 0))`)
+	// surface 1411 (UUID_TO_BIN('x')), leaking its value through the error
+	// channel. The privilege check must come first.
+	err = tk.ExecToErr(`SELECT (SELECT IF(@@GLOBAL.tidb_force_priority = 'NO_PRIORITY', UUID_TO_BIN('x'), 0))`)
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 
 	// A privilege error raised while building/evaluating an INVOKER view body

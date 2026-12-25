@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace/logicaltrace"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
 
@@ -344,21 +345,13 @@ func (la *LogicalApply) ExtractFD() *fd.FDSet {
 		}
 	}
 	switch la.JoinType {
-<<<<<<< HEAD
 	case InnerJoin:
 		return la.ExtractFDForInnerJoin(eqCond)
 	case LeftOuterJoin, RightOuterJoin:
 		return la.ExtractFDForOuterJoin(eqCond)
 	case SemiJoin:
 		return la.ExtractFDForSemiJoin(eqCond)
-=======
-	case base.InnerJoin:
-		return la.ExtractFDForInnerJoin(equivs)
-	case base.LeftOuterJoin, base.RightOuterJoin:
-		return la.ExtractFDForOuterJoin(equivs)
-	case base.SemiJoin:
-		return la.ExtractFDForSemiJoin(equivs)
-	case base.LeftOuterSemiJoin, base.AntiLeftOuterSemiJoin:
+	case LeftOuterSemiJoin, AntiLeftOuterSemiJoin:
 		// Only an uncorrelated, condition-free outer semi apply (i.e. an
 		// uncorrelated EXISTS/NOT EXISTS) appends a boolean column whose value is
 		// constant for the whole statement. Conditional outer semi applies (for
@@ -378,7 +371,6 @@ func (la *LogicalApply) ExtractFD() *fd.FDSet {
 			return fds
 		}
 		return &fd.FDSet{HashCodeToUniqueID: make(map[string]int)}
->>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 	default:
 		return &fd.FDSet{HashCodeToUniqueID: make(map[string]int)}
 	}

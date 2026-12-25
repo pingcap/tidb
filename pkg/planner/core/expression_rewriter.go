@@ -267,8 +267,6 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
 // over p resolves column references against.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
-<<<<<<< HEAD
-=======
 	switch x := p.(type) {
 	case *logicalop.LogicalJoin:
 		if x.FullSchema != nil {
@@ -279,7 +277,6 @@ func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameS
 			return x.FullSchema, x.FullNames
 		}
 	}
->>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 	return p.Schema(), p.OutputNames()
 }
 
@@ -1223,14 +1220,14 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 				boolCol, err := b.attachExistsSubqueryToJoinRight(joinPlan, np, v.Not, semiJoinRewrite, noDecorrelate)
 				if err != nil {
 					er.err = err
-					return true
+					return v, true
 				}
 				// The attachment may insert hidden columns into the join's FullSchema
 				// (right-first order for RIGHT JOIN), so refresh the cached schema
 				// and names pair before resolving later column references.
 				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
 				er.ctxStackAppend(boolCol, types.EmptyName)
-				return true
+				return v, true
 			}
 		}
 		planCtx.plan, er.err = b.buildSemiApply(planCtx.plan, np, nil, er.asScalar, v.Not, semiJoinRewrite, noDecorrelate)
@@ -1241,7 +1238,7 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 	} else {
 		if err := b.checkSubQueryPrivilege(ctx); err != nil {
 			er.err = err
-			return true
+			return v, true
 		}
 		// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.
 		nthPlanBackup := b.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan
@@ -1600,10 +1597,6 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	correlatedColumn := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
 	noDecorrelate := isNoDecorrelate(planCtx, correlatedColumn, hintFlags, handlingScalarSubquery)
 
-<<<<<<< HEAD
-	if planCtx.builder.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || hasCTEConsumerInSubPlan(np) {
-		planCtx.plan = planCtx.builder.buildApplyWithJoinType(planCtx.plan, np, logicalop.LeftOuterJoin, noDecorrelate)
-=======
 	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
 	hasCTE := hasCTEConsumerInSubPlan(np)
 	if planCtx.builder.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
@@ -1623,17 +1616,16 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 					expr, err1 := er.newFunction(ast.RowFunc, newCols[0].GetType(er.sctx.GetEvalCtx()), exprs...)
 					if err1 != nil {
 						er.err = err1
-						return true
+						return v, true
 					}
 					er.ctxStackAppend(expr, types.EmptyName)
 				} else {
 					er.ctxStackAppend(newCols[0], types.EmptyName)
 				}
-				return true
+				return v, true
 			}
 		}
-		planCtx.plan = planCtx.builder.buildApplyWithJoinType(planCtx.plan, np, base.LeftOuterJoin, noDecorrelate)
->>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
+		planCtx.plan = planCtx.builder.buildApplyWithJoinType(planCtx.plan, np, logicalop.LeftOuterJoin, noDecorrelate)
 		if np.Schema().Len() > 1 {
 			newCols := make([]expression.Expression, 0, np.Schema().Len())
 			for _, col := range np.Schema().Columns {
@@ -1652,7 +1644,7 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	}
 	if err := planCtx.builder.checkSubQueryPrivilege(ctx); err != nil {
 		er.err = err
-		return true
+		return v, true
 	}
 	// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.
 	nthPlanBackup := planCtx.builder.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan

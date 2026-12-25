@@ -5857,16 +5857,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	if err != nil {
 		return nil, err
 	}
-<<<<<<< HEAD
-=======
-	if b.buildingFoundRows {
-		// View definitions are expanded after preprocessing. Check them as inner queries,
-		// preserving legacy modifiers as noops and rejecting or falling back on non-repeatable expressions.
-		if err := b.checkViewForFoundRows(selectNode); err != nil {
-			return nil, err
-		}
-	}
-	if !b.disableSubQueryPreprocessing && tableInfo.View.Security != ast.SecurityDefiner {
+	if !b.disableSubQueryPreprocessing && tableInfo.View.Security != pmodel.SecurityDefiner {
 		// Verify the enclosing statement's privileges before swapping in the
 		// view-body visit slice, so a nested pre-evaluation in an INVOKER view
 		// body cannot run before outer FROM/DML target or the view's own SELECT
@@ -5878,7 +5869,6 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 			return nil, err
 		}
 	}
->>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 	originalVisitInfo := b.visitInfo
 	b.visitInfo = make([]visitInfo, 0)
 
@@ -5956,7 +5946,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	// them to execution time for DEFINER views. INVOKER views keep evaluating
 	// with the caller's privileges, checking each subquery before it runs.
 	originDisableSubQueryPreprocessing := b.disableSubQueryPreprocessing
-	if tableInfo.View.Security == ast.SecurityDefiner {
+	if tableInfo.View.Security == pmodel.SecurityDefiner {
 		b.disableSubQueryPreprocessing = true
 	}
 	selectLogicalPlan, err := b.Build(ctx, nodeW)
@@ -6087,7 +6077,7 @@ func attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.Lo
 	schema := joinPlan.Schema()
 	origSchemaLen := schema.Len()
 	schema.Append(hiddenCols...)
-	if joinPlan.JoinType == base.LeftOuterJoin || joinPlan.JoinType == base.FullOuterJoin {
+	if joinPlan.JoinType == logicalop.LeftOuterJoin {
 		util.ResetNotNullFlag(schema, origSchemaLen, schema.Len())
 	}
 	oldNames := joinPlan.OutputNames()
@@ -6099,7 +6089,7 @@ func attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.Lo
 	joinPlan.SetOutputNames(names)
 	if joinPlan.FullSchema != nil && len(joinPlan.FullNames) == joinPlan.FullSchema.Len() {
 		insertPos := joinPlan.FullSchema.Len()
-		if joinPlan.JoinType == base.RightOuterJoin {
+		if joinPlan.JoinType == logicalop.RightOuterJoin {
 			// The FullSchema of a RIGHT JOIN is ordered as (right, left), so the
 			// new right-side columns go after the existing right-side columns.
 			leftFullLen := leftPlan.Schema().Len()
@@ -6131,7 +6121,7 @@ func attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.Lo
 		}
 		fullNames = append(fullNames, joinPlan.FullNames[insertPos:]...)
 		joinPlan.FullNames = fullNames
-		if joinPlan.JoinType == base.LeftOuterJoin || joinPlan.JoinType == base.FullOuterJoin {
+		if joinPlan.JoinType == logicalop.LeftOuterJoin {
 			util.ResetNotNullFlag(joinPlan.FullSchema, insertPos, insertPos+len(fullCols))
 		}
 	}
@@ -6144,7 +6134,7 @@ func attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.Lo
 func (b *PlanBuilder) attachScalarSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, np base.LogicalPlan, noDecorrelate bool) []*expression.Column {
 	rightPlan := joinPlan.Children()[1]
 	origRightLen := rightPlan.Schema().Len()
-	newRight := b.buildApplyWithJoinType(rightPlan, np, base.LeftOuterJoin, noDecorrelate)
+	newRight := b.buildApplyWithJoinType(rightPlan, np, logicalop.LeftOuterJoin, noDecorrelate)
 	return attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
 }
 
@@ -6996,39 +6986,10 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 	oldSchema := p.Schema()
 	oldLen := oldSchema.Len()
 
-	// For explicit column usage, should use the all-public columns.
-	if ds.Where != nil {
-		p, err = b.buildSelection(ctx, p, ds.Where, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
-		if !ds.IsMultiTable {
-			p, err = b.buildSelectLock(p, &ast.SelectLockInfo{
-				LockType: ast.SelectLockForUpdate,
-			})
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	if ds.Order != nil {
-		p, err = b.buildSort(ctx, p, ds.Order.Items, nil, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if ds.Limit != nil {
-		p, err = b.buildLimit(p, ds.Limit)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// If the delete is non-qualified it does not require Select Priv
+	// Collect the target-table DELETE privilege before building WHERE/ORDER
+	// expressions so a subquery pre-evaluated while building them can see the
+	// statement's target privileges through checkSubQueryPrivilege.
+	// If the delete is non-qualified it does not require Select Priv.
 	if ds.Where == nil && ds.Order == nil {
 		b.popVisitInfo()
 	}
@@ -7108,6 +7069,39 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, dbName, v.Name.L, "", authErr)
 		}
 	}
+
+	// For explicit column usage, should use the all-public columns.
+	if ds.Where != nil {
+		p, err = b.buildSelection(ctx, p, ds.Where, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
+		if !ds.IsMultiTable {
+			p, err = b.buildSelectLock(p, &ast.SelectLockInfo{
+				LockType: ast.SelectLockForUpdate,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if ds.Order != nil {
+		p, err = b.buildSort(ctx, p, ds.Order.Items, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if ds.Limit != nil {
+		p, err = b.buildLimit(p, ds.Limit)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	handleColsMap := b.handleHelper.tailMap()
 	tblID2Handle, err := resolveIndicesForTblID2Handle(handleColsMap, p.Schema())
 	if err != nil {
