@@ -165,6 +165,7 @@ nogo(
                "//build/linter/prealloc",
                "//build/linter/predeclared",
                "//build/linter/printexpression",
+               "//build/linter/readerclose",
                "//build/linter/unconvert",
                "//build/linter/rowserrcheck",
                "//build/linter/toomanytests",
