@@ -7,6 +7,7 @@ go_library(
         "compress.go",
         "disk_quota.go",
         "duplicate.go",
+        "duplicate_controller.go",
         "duplicate_stream.go",
         "engine.go",
         "engine_mgr.go",
