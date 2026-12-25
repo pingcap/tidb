@@ -370,7 +370,7 @@ pub fn dump_real_outfile(real_buf: &mut Vec<u8>, line_buf: &mut Vec<u8>, v: f64,
         && (abs_v >= EXP_FORMAT_BIG || (abs_v != 0.0 && abs_v < EXP_FORMAT_SMALL))
     {
         real_buf.clear();
-        tidb_goruntime::go_strconv::append_float(real_buf, v, b'e', prec, 64);
+        tidb_go_strconv::append_float(real_buf, v, b'e', prec, 64);
         if let Some(idx) = real_buf.iter().position(|&b| b == b'+') {
             line_buf.extend_from_slice(&real_buf[..idx]);
             line_buf.extend_from_slice(&real_buf[idx + 1..]);
@@ -378,7 +378,7 @@ pub fn dump_real_outfile(real_buf: &mut Vec<u8>, line_buf: &mut Vec<u8>, v: f64,
             line_buf.extend_from_slice(real_buf);
         }
     } else {
-        tidb_goruntime::go_strconv::append_float(line_buf, v, b'f', prec, 64);
+        tidb_go_strconv::append_float(line_buf, v, b'f', prec, 64);
     }
 }
 

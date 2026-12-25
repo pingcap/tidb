@@ -212,8 +212,8 @@ pub fn modify_task_param_loop(
                 Field::new("newRequiredSlots", Value::I64(required_slots)),
                 Field::new("oldBatchSize", Value::I64(last_batch_size)),
                 Field::new("newBatchSize", Value::I64(batch_size)),
-                Field::new("oldMaxWriteSpeed", Value::Str(human_size(last_max_write_speed as f64))),
-                Field::new("newMaxWriteSpeed", Value::Str(human_size(max_write_speed as f64))),
+                Field::new("oldMaxWriteSpeed", Value::Str(tidb_config_configtypes::human_size(last_max_write_speed as f64))),
+                Field::new("newMaxWriteSpeed", Value::Str(tidb_config_configtypes::human_size(max_write_speed as f64))),
             ],
         );
         last_required_slots = required_slots;
@@ -296,17 +296,6 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
 /// zap `zap.Error(err)`.
 fn zap_error(error: &dyn std::fmt::Display) -> Field {
     Field::new("error", Value::Str(error.to_string()))
-}
-
-/// go-units `HumanSize`: `%.4g` of the size in decimal (1000) units.
-fn human_size(mut size: f64) -> String {
-    const ABBRS: [&str; 9] = ["B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
-    let mut i = 0;
-    while size >= 1000.0 && i < ABBRS.len() - 1 {
-        size /= 1000.0;
-        i += 1;
-    }
-    format!("{}{}", tidb_goruntime::go_strconv::format_float(size, b'g', 4, 64), ABBRS[i])
 }
 
 /// Go `adjustConcurrency`.

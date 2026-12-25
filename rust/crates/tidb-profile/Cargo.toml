@@ -11,6 +11,7 @@ description = "TiDB util/profile: Go pkg/util/profile (Rust rewrite), the profil
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 flate2 = "1"
 prost.workspace = true
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }

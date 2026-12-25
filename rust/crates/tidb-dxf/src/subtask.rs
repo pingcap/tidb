@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{DateTime, FixedOffset};
 
-use crate::node::step_resource_bytes_size;
 use crate::step::Step;
 use crate::task::{go_zero_time, TaskType};
 
@@ -260,7 +259,7 @@ impl StepResource {
 
 impl fmt::Display for StepResource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mem = step_resource_bytes_size(self.mem.capacity() as f64);
+        let mem = tidb_config_configtypes::bytes_size(self.mem.capacity() as f64);
         write!(f, "[CPU={}, Mem={}]", self.cpu.capacity(), mem)
     }
 }

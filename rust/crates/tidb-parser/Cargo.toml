@@ -22,6 +22,7 @@ harness = true
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-parser-types = { path = "../tidb-parser-types" }
 tidb-terror = { path = "../tidb-terror" }

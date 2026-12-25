@@ -101,7 +101,7 @@ pub struct JsonColumn {
     #[serde(default)]
     pub last_update_version: u64,
     /// Column correlation.
-    #[serde(default, serialize_with = "serialize_go_float")]
+    #[serde(default, serialize_with = "tidb_stringutil::serialize_go_float")]
     pub correlation: f64,
     /// Go `SampledFMSketch` (6e7213df1bb): the binary sampled sketch
     /// envelope, written as a base64 string under `fm_sketch` so older
@@ -171,7 +171,7 @@ impl Serialize for JsonColumn {
         struct GoFloat(f64);
         impl Serialize for GoFloat {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serialize_go_float(&self.0, serializer)
+                tidb_stringutil::serialize_go_float(&self.0, serializer)
             }
         }
         let mut state = serializer.serialize_struct("JSONColumn", 8)?;
@@ -471,21 +471,6 @@ fn option_string_is_none_or_empty(value: &Option<String>) -> bool {
     value.as_ref().is_none_or(String::is_empty)
 }
 
-fn serialize_go_float<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    if value.is_finite()
-        && value.fract() == 0.0
-        && *value >= i64::MIN as f64
-        && *value <= i64::MAX as f64
-    {
-        serializer.serialize_i64(*value as i64)
-    } else {
-        serializer.serialize_f64(*value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{base64_decoded_len, varint_len};
@@ -499,6 +484,16 @@ mod tests {
             assert_eq!(varint_len(boundary), width + 1);
         }
         assert_eq!(varint_len(u64::MAX), 10);
+    }
+
+    /// Go `encoding/json` writes a float in full between 1e-6 and 1e21.
+    #[test]
+    fn correlation_is_written_as_go_writes_a_float() {
+        for (value, text) in [(1.0, "1"), (0.00001, "0.00001"), (1e-7, "1e-7"), (1e20, "100000000000000000000"), (-0.0, "-0")] {
+            let column = super::JsonColumn { correlation: value, ..Default::default() };
+            let json = serde_json::to_string(&column).unwrap();
+            assert!(json.contains(&format!("\"correlation\":{text},")) || json.contains(&format!("\"correlation\":{text}}}")), "{json}");
+        }
     }
 
     #[test]

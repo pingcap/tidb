@@ -335,7 +335,8 @@ pub fn get_split_index_keys(
 }
 
 /// Go `datumSliceToString`.
-fn datum_slice_to_string(ds: &[Datum]) -> String {
+#[must_use]
+pub fn datum_slice_to_string(ds: &[Datum]) -> String {
     let mut parts = Vec::with_capacity(ds.len());
     for d in ds {
         match d.sql_string() {

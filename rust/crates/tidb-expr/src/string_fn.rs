@@ -969,7 +969,7 @@ fn oct_string_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
     // valid UTF-8 value can use Rust's Unicode-equivalent `trim`; malformed
     // bytes cannot be decoded, so trim the ASCII whitespace that Go also
     // recognizes around such a payload and leave every other octet intact.
-    let value = trim_go_space(&value);
+    let value = tidb_datatype::trim_go_space(&value);
     let prefix_len = value
         .iter()
         .enumerate()
@@ -998,26 +998,6 @@ fn oct_string_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
     } else {
         bits
     }))
-}
-
-/// Trims the same source-visible whitespace around an `ETString` value that
-/// `strings.TrimSpace` sees. Keeping this byte-preserving matters for values
-/// such as `OCT(UNHEX('FF'))`: Go treats the invalid leading byte as an empty
-/// numeric prefix and returns zero, whereas a checked UTF-8 conversion would
-/// incorrectly raise an evaluator error before `getValidPrefix` runs.
-fn trim_go_space(bytes: &[u8]) -> &[u8] {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.trim().as_bytes();
-    }
-    let mut start = 0;
-    let mut end = bytes.len();
-    while start < end && bytes[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    &bytes[start..end]
 }
 
 /// `BIN`'s argument path.  This mirrors
@@ -1063,7 +1043,7 @@ fn radix_integer_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
 /// value` when the text carries anything the numeric parse could not
 /// consume — a remainder after the digit run, or no digits at all.
 fn radix_truncated(value: &[u8]) -> bool {
-    let value = trim_go_space(value);
+    let value = tidb_datatype::trim_go_space(value);
     let digits = if value.len() > 1 && value.starts_with(b"-") {
         &value[1..]
     } else {
@@ -1077,7 +1057,7 @@ fn radix_truncated(value: &[u8]) -> bool {
 }
 
 fn radix_string_bits_bytes(value: &[u8]) -> u64 {
-    let value = trim_go_space(value);
+    let value = tidb_datatype::trim_go_space(value);
     let negative = value.len() > 1 && value.starts_with(b"-");
     let digits = if negative {
         &value[1..]
@@ -2059,7 +2039,7 @@ pub(crate) fn format_locale(
 
 /// The shortest fixed-point spelling Go passes to roundFormatArgs.
 pub(crate) fn append_format_real(number: f64, output: &mut Vec<u8>) {
-    tidb_goruntime::go_strconv::append_float(output, number, b'f', -1, 64);
+    tidb_go_strconv::append_float(output, number, b'f', -1, 64);
 }
 
 /// Go `formatMaxDecimals` (`pkg/expression/builtin_string.go`).

@@ -35,7 +35,7 @@
 //!   `zap.Uint64` `Value::U64`, `zap.String` `Value::Str`, and `zap.Error`
 //!   `Value::Error`.
 //! - **`github.com/docker/go-units.HumanSize`** is reimplemented as
-//!   [`human_size`]: divide by 1000 while the value is at least 1000, stopping
+//!   [`tidb_config_configtypes::human_size`]: divide by 1000 while the value is at least 1000, stopping
 //!   at `YB`, then render with Go's `%.4g` — which [`format_g4`] provides,
 //!   since Rust has no `%g` verb. That is the whole of what BR uses from
 //!   `go-units`.
@@ -319,18 +319,18 @@ impl LogCollector for LogCollectorImpl {
                 if data_name == TOTAL_BYTES {
                     log_fields.push(Field::new(
                         "total-kv-size",
-                        Value::Str(human_size(data_float)),
+                        Value::Str(tidb_config_configtypes::human_size(data_float)),
                     ));
                     log_fields.push(Field::new(
                         "average-speed",
-                        Value::Str(format!("{}/s", human_size(data_float / total_seconds))),
+                        Value::Str(format!("{}/s", tidb_config_configtypes::human_size(data_float / total_seconds))),
                     ));
                     continue;
                 }
                 if data_name == SKIPPED_BYTES_BY_CHECKPOINT {
                     log_fields.push(Field::new(
                         "skipped-kv-size-by-checkpoint",
-                        Value::Str(human_size(data_float)),
+                        Value::Str(tidb_config_configtypes::human_size(data_float)),
                     ));
                     continue;
                 }
@@ -346,7 +346,7 @@ impl LogCollector for LogCollectorImpl {
                     } else {
                         log_fields.push(Field::new(
                             log_key_for(data_name),
-                            Value::Str(human_size(data_float)),
+                            Value::Str(tidb_config_configtypes::human_size(data_float)),
                         ));
                     }
                     continue;
@@ -368,25 +368,6 @@ impl LogCollector for LogCollectorImpl {
     fn log(&self, msg: &str, fields: &[Field]) {
         (self.log)(msg, fields);
     }
-}
-
-/// Go `units.HumanSize`: decimal (base-1000) byte sizes rendered with `%.4g`.
-pub fn human_size(size: f64) -> String {
-    const DECIMAL_ABBRS: [&str; 9] = ["B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
-    const BASE: f64 = 1000.0;
-
-    let mut size = size;
-    let mut index = 0usize;
-    while size >= BASE && index < DECIMAL_ABBRS.len() - 1 {
-        size /= BASE;
-        index += 1;
-    }
-    format!("{}{}", format_g4(size), DECIMAL_ABBRS[index])
-}
-
-/// Go's `fmt` verb `%.4g`, i.e. `strconv.FormatFloat(v, 'g', 4, 64)`.
-fn format_g4(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'g', 4, 64)
 }
 
 /// The process-wide collector, Go's package-level `collector` var.
@@ -583,53 +564,6 @@ mod tests {
             &Value::Duration(Duration::from_secs(2).as_nanos() as i64),
         );
         assert_contains(&recorder, "c", &Value::I64(4));
-    }
-
-    /// Not in the Go package's test set: `units.HumanSize` is reimplemented
-    /// here, so its output is pinned against `docker/go-units`' documented
-    /// behavior (base 1000, `%.4g`, `B..YB`).
-    #[test]
-    fn test_human_size() {
-        assert_eq!(human_size(0.0), "0B");
-        assert_eq!(human_size(1.0), "1B");
-        assert_eq!(human_size(999.0), "999B");
-        assert_eq!(human_size(1000.0), "1kB");
-        assert_eq!(human_size(1024.0), "1.024kB");
-        assert_eq!(human_size(1_000_000.0), "1MB");
-        assert_eq!(human_size(1_048_576.0), "1.049MB");
-        assert_eq!(human_size(1_000_000_000.0), "1GB");
-        assert_eq!(human_size(1e12), "1TB");
-        assert_eq!(human_size(1e15), "1PB");
-        assert_eq!(human_size(1e18), "1EB");
-        assert_eq!(human_size(1e21), "1ZB");
-        assert_eq!(human_size(1e24), "1YB");
-        // Past YB the unit saturates and the number keeps growing.
-        assert_eq!(human_size(1e27), "1000YB");
-        assert_eq!(human_size(1e30), "1e+06YB");
-        // Four significant digits, trailing zeros trimmed.
-        assert_eq!(human_size(12_345.0), "12.35kB");
-        assert_eq!(human_size(123_456.0), "123.5kB");
-        assert_eq!(human_size(1_234_567.0), "1.235MB");
-    }
-
-    /// Not in the Go package's test set: `%.4g` is the piece of `HumanSize`
-    /// most likely to drift, including its non-finite spellings.
-    #[test]
-    fn test_format_g4() {
-        assert_eq!(format_g4(0.0001), "0.0001");
-        assert_eq!(format_g4(0.00001), "1e-05");
-        assert_eq!(format_g4(0.5), "0.5");
-        assert_eq!(format_g4(9999.0), "9999");
-        assert_eq!(format_g4(10000.0), "1e+04");
-        // Rounding to four significant digits can push the value into the
-        // exponent branch.
-        assert_eq!(format_g4(9999.5), "1e+04");
-        assert_eq!(format_g4(1.0006), "1.001");
-        // `1.0005` is stored as 1.00049999...; both Go and Rust round it down.
-        assert_eq!(format_g4(1.0005), "1");
-        assert_eq!(format_g4(f64::NAN), "NaN");
-        assert_eq!(format_g4(f64::INFINITY), "+Inf");
-        assert_eq!(format_g4(f64::NEG_INFINITY), "-Inf");
     }
 
     /// Not in the Go package's test set: the success path's byte-valued fields

@@ -26,6 +26,8 @@ use tidb_jemalloc as _;
 
 use std::fmt;
 
+pub use tidb_goruntime::go_duration::format_go_duration;
+
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -35,30 +37,25 @@ pub struct ByteSize(pub u64);
 
 const BINARY_ABBRS: [&str; 9] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"];
 
+const DECIMAL_ABBRS: [&str; 9] = ["B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
+
 /// go-units `BytesSize`: binary units, `%.4g` significand.
-pub fn bytes_size(mut size: f64) -> String {
-    let mut i = 0;
-    while size >= 1024.0 && i < BINARY_ABBRS.len() - 1 {
-        size /= 1024.0;
-        i += 1;
-    }
-    format!("{}{}", format_g4(size), BINARY_ABBRS[i])
+pub fn bytes_size(size: f64) -> String {
+    size_with_unit(size, 1024.0, BINARY_ABBRS)
 }
 
-// Go `%.4g`: 4 significant digits, trailing zeros trimmed (the post-division
-// value is always in [0, 1024), so %e-style output never triggers).
-fn format_g4(v: f64) -> String {
-    let exp = if v == 0.0 {
-        0
-    } else {
-        v.abs().log10().floor() as i32
-    };
-    let decimals = (4 - 1 - exp).max(0) as usize;
-    let mut s = format!("{v:.decimals$}");
-    if s.contains('.') {
-        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+/// go-units `HumanSize`: decimal units, `%.4g` significand.
+pub fn human_size(size: f64) -> String {
+    size_with_unit(size, 1000.0, DECIMAL_ABBRS)
+}
+
+fn size_with_unit(mut size: f64, base: f64, units: [&str; 9]) -> String {
+    let mut i = 0;
+    while size >= base && i < units.len() - 1 {
+        size /= base;
+        i += 1;
     }
-    s
+    format!("{}{}", tidb_go_strconv::format_float(size, b'g', 4, 64), units[i])
 }
 
 /// go-units `RAMInBytes`: parses a human size with binary units (both `KB`
@@ -91,11 +88,7 @@ fn parse_size(size: &str, binary: bool) -> Result<i64, String> {
     } else {
         (&size[..=separator], &size[separator + 1..])
     };
-    let mut value =
-        parse_go_float(number).map_err(|()| format!("strconv.ParseFloat: parsing {number:?}: invalid syntax"))?;
-    if value.is_infinite() {
-        return Err(format!("strconv.ParseFloat: parsing {number:?}: value out of range"));
-    }
+    let mut value = tidb_go_strconv::parse_float(number).map_err(|(_, error)| error.error())?;
     if value.is_nan() || value < 0.0 {
         return Err(format!("invalid size: '{size}'"));
     }
@@ -144,106 +137,6 @@ fn parse_size(size: &str, binary: bool) -> Result<i64, String> {
     Ok(go_float_to_i64(value))
 }
 
-/// Parses the decimal and hexadecimal floating-point forms accepted by Go's
-/// `strconv.ParseFloat`. Rust's standard `f64` parser does not accept the
-/// hexadecimal or digit-separator forms that `docker/go-units` inherits.
-fn parse_go_float(input: &str) -> Result<f64, ()> {
-    let input = strip_go_float_underscores(input)?;
-    let body_start = usize::from(input.starts_with(['+', '-']));
-    let body = &input[body_start..];
-    if body.len() >= 2 && body.as_bytes()[0] == b'0' && matches!(body.as_bytes()[1], b'x' | b'X') {
-        parse_hex_float(&input)
-    } else {
-        input.parse::<f64>().map_err(|_| ())
-    }
-}
-
-/// Removes Go numeric separators while enforcing their placement rules.
-fn strip_go_float_underscores(input: &str) -> Result<String, ()> {
-    if !input.contains('_') {
-        return Ok(input.to_owned());
-    }
-    let bytes = input.as_bytes();
-    let sign_len = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
-    let is_hex = bytes.len() >= sign_len + 2
-        && bytes[sign_len] == b'0'
-        && matches!(bytes[sign_len + 1], b'x' | b'X');
-    let prefix_end = sign_len + 2;
-    let mut output = String::with_capacity(input.len());
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte != b'_' {
-            output.push(byte as char);
-            continue;
-        }
-        let Some(&next) = bytes.get(index + 1) else {
-            return Err(());
-        };
-        let previous = bytes[index.saturating_sub(1)];
-        let valid = if is_hex && index == prefix_end {
-            next.is_ascii_hexdigit()
-        } else if is_hex {
-            previous.is_ascii_hexdigit() && next.is_ascii_hexdigit()
-        } else {
-            previous.is_ascii_digit() && next.is_ascii_digit()
-        };
-        if !valid {
-            return Err(());
-        }
-    }
-    Ok(output)
-}
-
-/// Parses a Go hexadecimal floating-point literal (`0x1.8p+1`).
-fn parse_hex_float(input: &str) -> Result<f64, ()> {
-    let sign_len = usize::from(input.starts_with(['+', '-']));
-    let negative = input.as_bytes().first() == Some(&b'-');
-    let body = &input[sign_len + 2..];
-    let exponent_start = body.find(['p', 'P']).ok_or(())?;
-    let (mantissa, exponent) = body.split_at(exponent_start);
-    let exponent = exponent
-        .get(1..)
-        .ok_or(())?
-        .parse::<i32>()
-        .map_err(|_| ())?;
-    if mantissa.is_empty() {
-        return Err(());
-    }
-
-    let mut value = 0.0;
-    let mut fractional_digits = 0i32;
-    let mut after_dot = false;
-    let mut digit_count = 0;
-    for byte in mantissa.bytes() {
-        if byte == b'.' {
-            if after_dot {
-                return Err(());
-            }
-            after_dot = true;
-            continue;
-        }
-        let digit = match byte {
-            b'0'..=b'9' => f64::from(byte - b'0'),
-            b'a'..=b'f' => f64::from(byte - b'a' + 10),
-            b'A'..=b'F' => f64::from(byte - b'A' + 10),
-            _ => return Err(()),
-        };
-        value = value * 16.0 + digit;
-        digit_count += 1;
-        if after_dot {
-            fractional_digits += 1;
-        }
-    }
-    if digit_count == 0 {
-        return Err(());
-    }
-    value *= 16.0f64.powi(-fractional_digits);
-    value *= 2.0f64.powi(exponent);
-    if !value.is_finite() {
-        return Err(());
-    }
-    Ok(if negative { -value } else { value })
-}
-
 fn go_float_to_i64(value: f64) -> i64 {
     if value >= 9_223_372_036_854_775_808.0 {
         i64::MIN
@@ -270,65 +163,6 @@ impl<'de> Deserialize<'de> for ByteSize {
 /// `time.Duration`); the inner value is nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, PartialOrd, Ord)]
 pub struct Duration(pub i64);
-
-/// Go `time.Duration.String()`.
-pub fn format_go_duration(d: i64) -> String {
-    if d == 0 {
-        return "0s".to_string();
-    }
-    let neg = d < 0;
-    let u = d.unsigned_abs();
-    let mut out = String::new();
-
-    if u < 1_000_000_000 {
-        // Sub-second: ns, µs, or ms with fractional part.
-        let (unit, prec): (&str, u32) = if u < 1_000 {
-            ("ns", 0)
-        } else if u < 1_000_000 {
-            ("µs", 3)
-        } else {
-            ("ms", 6)
-        };
-        let scale = 10u64.pow(prec);
-        let int = u / scale;
-        let frac = u % scale;
-        out.push_str(&int.to_string());
-        if frac != 0 {
-            let f = format!("{frac:0width$}", width = prec as usize);
-            let f = f.trim_end_matches('0');
-            out.push('.');
-            out.push_str(f);
-        }
-        out.push_str(unit);
-    } else {
-        let frac = u % 1_000_000_000;
-        let mut secs = u / 1_000_000_000;
-        let mut sec_part = (secs % 60).to_string();
-        if frac != 0 {
-            let f = format!("{frac:09}");
-            sec_part.push('.');
-            sec_part.push_str(f.trim_end_matches('0'));
-        }
-        secs /= 60; // now minutes
-        let mins = secs % 60;
-        let hours = secs / 60;
-        if hours != 0 {
-            out.push_str(&hours.to_string());
-            out.push('h');
-        }
-        if hours != 0 || mins != 0 {
-            out.push_str(&mins.to_string());
-            out.push('m');
-        }
-        out.push_str(&sec_part);
-        out.push('s');
-    }
-    if neg {
-        format!("-{out}")
-    } else {
-        out
-    }
-}
 
 /// Go `time.ParseDuration`.
 pub fn parse_duration(s: &str) -> Result<i64, String> {
@@ -667,6 +501,40 @@ mod tests {
         ] {
             assert_eq!(format_go_duration(v), s, "case {v}");
         }
+    }
+
+    /// `docker/go-units`' documented output (base 1000, `%.4g`, `B..YB`).
+    #[test]
+    fn test_human_size() {
+        assert_eq!(super::human_size(0.0), "0B");
+        assert_eq!(super::human_size(1.0), "1B");
+        assert_eq!(super::human_size(999.0), "999B");
+        assert_eq!(super::human_size(1000.0), "1kB");
+        assert_eq!(super::human_size(1024.0), "1.024kB");
+        assert_eq!(super::human_size(1_000_000.0), "1MB");
+        assert_eq!(super::human_size(1_048_576.0), "1.049MB");
+        assert_eq!(super::human_size(1_000_000_000.0), "1GB");
+        assert_eq!(super::human_size(1e12), "1TB");
+        assert_eq!(super::human_size(1e15), "1PB");
+        assert_eq!(super::human_size(1e18), "1EB");
+        assert_eq!(super::human_size(1e21), "1ZB");
+        assert_eq!(super::human_size(1e24), "1YB");
+        // Past YB the unit saturates and the number keeps growing.
+        assert_eq!(super::human_size(1e27), "1000YB");
+        assert_eq!(super::human_size(1e30), "1e+06YB");
+        // Four significant digits, trailing zeros trimmed.
+        assert_eq!(super::human_size(12_345.0), "12.35kB");
+        assert_eq!(super::human_size(123_456.0), "123.5kB");
+        assert_eq!(super::human_size(1_234_567.0), "1.235MB");
+    }
+
+    /// Go `strconv.ParseFloat`'s own error, `%q` included.
+    #[test]
+    fn a_bad_size_names_the_number_as_go_does() {
+        assert_eq!(
+            super::from_human_size("1\u{7f}1"),
+            Err("strconv.ParseFloat: parsing \"1\\x7f1\": invalid syntax".to_owned())
+        );
     }
 
     #[test]

@@ -51,7 +51,7 @@ pub(crate) fn eval_string_cast_with_type(
                 Some(FieldTypeCode::Float) => 32,
                 _ => 64,
             };
-            tidb_goruntime::go_strconv::format_float(*real, b'f', -1, bits).into_bytes()
+            tidb_go_strconv::format_float(*real, b'f', -1, bits).into_bytes()
         }
         (_, None) => datum_binary_bytes(&value)?,
     };

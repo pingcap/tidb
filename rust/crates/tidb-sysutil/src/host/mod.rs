@@ -345,12 +345,8 @@ pub(crate) fn ip_net_string(ip: std::net::IpAddr, mask: &[u8]) -> String {
     };
     match simple_mask_length(mask) {
         Some(length) => format!("{}/{length}", go_ip_string(ip)),
-        None => format!("{}/{}", go_ip_string(ip), hex_string(mask)),
+        None => format!("{}/{}", go_ip_string(ip), tidb_goruntime::go_hex::encode_to_string(mask)),
     }
-}
-
-fn hex_string(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Go `net.Interface.Flags` bits gopsutil names, in gopsutil's order.

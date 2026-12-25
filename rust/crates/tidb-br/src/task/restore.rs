@@ -30,7 +30,6 @@ use tidb_model::{ActionType, Job};
 use tidb_proto::backup::BackupMeta;
 
 use super::common::Config;
-use crate::checkpoint::gojson;
 use crate::checkpoint::manager::{new_snapshot_table_meta_manager, SnapshotMetaManager};
 use crate::checkpoint::restore::PreallocIDs as CheckpointPreallocIDs;
 use crate::checkpoint::storage::{is_checkpoint_db, SNAPSHOT_RESTORE_CHECKPOINT_DATABASE_NAME};
@@ -265,16 +264,16 @@ impl RestoreConfig {
                 self.config
                     .filter_str
                     .iter()
-                    .map(|f| gojson::string(f))
+                    .map(|f| tidb_goruntime::go_json_literal(f))
                     .collect::<Vec<_>>()
                     .join(",")
             )
         };
         format!(
             "{{\"CmdName\":{},\"UpstreamClusterID\":{},\"Storage\":{},\"ExplictFilter\":{},\"FilterStr\":{filters},\"WithSysTable\":{},\"FastLoadSysTables\":{},\"LoadStats\":{}}}",
-            gojson::string(cmd_name),
+            tidb_goruntime::go_json_literal(cmd_name),
             self.upstream_cluster_id,
-            gojson::string(storage),
+            tidb_goruntime::go_json_literal(storage),
             b(false),
             b(self.with_sys_table),
             b(self.fast_load_sys_tables),

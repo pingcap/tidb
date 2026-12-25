@@ -30,7 +30,7 @@ pub mod engine_attribute;
 pub mod flags;
 pub mod generated_expr;
 pub mod go_any;
-pub mod go_duration;
+pub use tidb_goruntime::go_duration;
 pub mod go_json_scanner;
 pub mod go_runtime;
 pub mod history;

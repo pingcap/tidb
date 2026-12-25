@@ -609,7 +609,7 @@ fn plan_location(plan: &Plan) -> Result<tidb_datatype::SessionTimeZone, String> 
         return Ok(tidb_datatype::SessionTimeZone::utc());
     }
     tidb_timeutil::parse_time_zone(&plan.location_id)
-        .map(tidb_dumpformat_parquetfile::session_zone)
+        .map(Into::into)
         .map_err(|error| format!("invalid location {}: {error}", plan.location_id))
 }
 
@@ -1037,12 +1037,6 @@ pub(crate) fn plain(message: impl Into<String>) -> DriverError {
 const SUPPORTED_SUFFIX_FOR_SERVER_DISK: &[&str] =
     &[".csv", ".sql", ".parquet", ".gz", ".gzip", ".zstd", ".zst", ".snappy"];
 
-/// Go `filepath.Ext`.
-fn filepath_ext(path: &str) -> &str {
-    let base_start = path.rfind('/').map_or(0, |i| i + 1);
-    path[base_start..].rfind('.').map_or("", |i| &path[base_start + i..])
-}
-
 /// Go `filepath.Dir` and `filepath.Base` of a server-disk path.
 fn split_dir_base(path: &str) -> (String, String) {
     let p = std::path::Path::new(path);
@@ -1255,7 +1249,7 @@ impl LoadDataController {
                     "file location should be absolute path when import from server disk",
                 ));
             }
-            let ext = filepath_ext(&self.plan.path).to_lowercase();
+            let ext = tidb_goruntime::go_filepath::ext(&self.plan.path).to_lowercase();
             if !SUPPORTED_SUFFIX_FOR_SERVER_DISK.contains(&ext.as_str()) {
                 return Err(invalid_uri(
                     IMPORT_INTO_DATA_SOURCE,

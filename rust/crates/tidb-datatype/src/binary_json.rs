@@ -3757,12 +3757,12 @@ fn format_float64(value: f64, buffer: &mut Vec<u8>) -> Option<&str> {
         let (digits, len) = &SMALL_FLOAT_FRACTIONS[(units & 255) as usize];
         buffer.extend_from_slice(&digits[..*len]);
     } else if absolute != 0.0 && !(1e-15..1e15).contains(&absolute) {
-        crate::go_strconv::append_float(buffer, value, b'e', -1, 64);
+        tidb_go_strconv::append_float(buffer, value, b'e', -1, 64);
         if let Some(plus) = buffer.iter().position(|&byte| byte == b'+') {
             buffer.remove(plus);
         }
     } else {
-        crate::go_strconv::append_float(buffer, value, b'f', -1, 64);
+        tidb_go_strconv::append_float(buffer, value, b'f', -1, 64);
         if !buffer.contains(&b'.') {
             buffer.extend_from_slice(b".0");
         }

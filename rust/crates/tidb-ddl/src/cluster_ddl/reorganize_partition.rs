@@ -652,7 +652,7 @@ pub(super) fn on_reorganize_partition(
                     &info,
                     &adding_ids,
                     crate::pre_split::SCATTER_TABLE,
-                    &crate::pre_split::system_session_zone(),
+                    &tidb_timeutil::system_location().into(),
                     crate::pre_split::SPLIT_REGION_TIMEOUT,
                 );
             }

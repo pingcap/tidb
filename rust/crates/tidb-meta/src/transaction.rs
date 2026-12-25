@@ -1564,7 +1564,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     fn set_float_setting(&self, logical_key: &[u8], setting: f64) -> Result<()> {
-        let stored = go_fixed_two(setting);
+        let stored = tidb_go_strconv::format_float(setting, b'f', 2, 64);
         let mut transaction = self.lock()?;
         meta_structure(&mut *transaction).set(logical_key, stored.as_bytes())
     }

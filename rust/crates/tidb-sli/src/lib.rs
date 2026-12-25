@@ -119,7 +119,7 @@ impl fmt::Display for TxnWriteThroughputSli {
             self.write_size,
             self.read_keys,
             self.write_keys,
-            format_go_duration(self.write_time),
+            tidb_goruntime::go_duration::format_go_duration(self.write_time),
         )
     }
 }
@@ -162,54 +162,3 @@ fn new_registered_histogram(options: HistogramOpts) -> Histogram {
     histogram
 }
 
-fn format_go_duration(duration: i64) -> String {
-    let total = u128::from(duration.unsigned_abs());
-    if total == 0 {
-        return "0s".to_owned();
-    }
-    let sign = if duration < 0 { "-" } else { "" };
-    if total < 1_000_000_000 {
-        let (scale, precision, unit) = if total < 1_000 {
-            (1, 0, "ns")
-        } else if total < 1_000_000 {
-            (1_000, 3, "µs")
-        } else {
-            (1_000_000, 6, "ms")
-        };
-        let mut output = format!("{sign}{}", total / scale);
-        push_fraction(&mut output, total % scale, precision);
-        output.push_str(unit);
-        return output;
-    }
-    let seconds = total / 1_000_000_000;
-    let mut tail = format!("{sign}{}", seconds % 60);
-    push_fraction(&mut tail, total % 1_000_000_000, 9);
-    tail.push('s');
-    let minutes = seconds / 60;
-    if minutes == 0 {
-        return tail;
-    }
-    let hours = minutes / 60;
-    if hours == 0 {
-        return format!("{sign}{minutes}m{}", tail.trim_start_matches('-'));
-    }
-    format!(
-        "{sign}{hours}h{}m{}",
-        minutes % 60,
-        tail.trim_start_matches('-')
-    )
-}
-
-fn push_fraction(output: &mut String, fraction: u128, precision: usize) {
-    if fraction == 0 || precision == 0 {
-        return;
-    }
-    let mut digits = format!("{fraction:0precision$}");
-    while digits.ends_with('0') {
-        digits.pop();
-    }
-    if !digits.is_empty() {
-        output.push('.');
-        output.push_str(&digits);
-    }
-}

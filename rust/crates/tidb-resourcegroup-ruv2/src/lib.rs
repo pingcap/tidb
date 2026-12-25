@@ -193,7 +193,7 @@ pub fn default_ddl_weights() -> DdlWeights {
 fn invalid_weight(name: &str, value: f64) -> String {
     format!(
         "{name} must be finite and non-negative, got {}",
-        tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64)
+        tidb_go_strconv::format_float(value, b'g', -1, 64)
     )
 }
 

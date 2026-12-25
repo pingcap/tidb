@@ -5,7 +5,7 @@ use crate::arg_eval_type::{eval_int, eval_real};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{Datum, EvalType, MAX_TIME_NANOS, MySqlDuration, TIME_MAX_HOUR, parse_frac};
-use tidb_goruntime::go_strconv::append_float;
+use tidb_go_strconv::append_float;
 use tidb_proto::tipb::ScalarFuncSig;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;

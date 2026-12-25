@@ -181,9 +181,9 @@ impl Datum {
             Self::Int(value) => value.to_string().into_bytes(),
             Self::UInt(value) => value.to_string().into_bytes(),
             Self::Decimal(value) => value.to_string().into_bytes(),
-            Self::Real(value) => crate::go_strconv::format_float(*value, b'f', -1, 64).into_bytes(),
+            Self::Real(value) => tidb_go_strconv::format_float(*value, b'f', -1, 64).into_bytes(),
             Self::Float32(value) => {
-                crate::go_strconv::format_float(f64::from(*value as f32), b'f', -1, 32).into_bytes()
+                tidb_go_strconv::format_float(f64::from(*value as f32), b'f', -1, 32).into_bytes()
             }
             Self::String(value) => return Ok(Cow::Borrowed(value.bytes())),
             Self::Bytes(value) => return Ok(Cow::Borrowed(value)),
@@ -246,9 +246,9 @@ impl Datum {
             Self::VectorFloat32(value) => value.truncated_string().into_bytes(),
             Self::Int(value) => value.to_string().into_bytes(),
             Self::UInt(value) => value.to_string().into_bytes(),
-            Self::Real(value) => crate::go_strconv::format_float(*value, b'g', -1, 64).into_bytes(),
+            Self::Real(value) => tidb_go_strconv::format_float(*value, b'g', -1, 64).into_bytes(),
             Self::Float32(value) => {
-                crate::go_strconv::format_float(f64::from(*value as f32), b'g', -1, 32).into_bytes()
+                tidb_go_strconv::format_float(f64::from(*value as f32), b'g', -1, 32).into_bytes()
             }
             Self::BinaryLiteral(value) | Self::Bit(value) => value.to_hex_bytes(),
             other => return other.sql_text(),
@@ -286,9 +286,9 @@ impl Datum {
             Self::Int(value) => value.to_string().into_bytes(),
             Self::UInt(value) => value.to_string().into_bytes(),
             Self::Float32(value) => {
-                crate::go_strconv::format_float(f64::from(*value as f32), b'e', -1, 32).into_bytes()
+                tidb_go_strconv::format_float(f64::from(*value as f32), b'e', -1, 32).into_bytes()
             }
-            Self::Real(value) => crate::go_strconv::format_float(*value, b'e', -1, 64).into_bytes(),
+            Self::Real(value) => tidb_go_strconv::format_float(*value, b'e', -1, 64).into_bytes(),
             Self::String(value) => quote_value_expr(value.bytes()),
             Self::Bytes(value) => quote_value_expr(value),
             Self::BinaryLiteral(value) => value.to_bit_literal_string(true).into_bytes(),

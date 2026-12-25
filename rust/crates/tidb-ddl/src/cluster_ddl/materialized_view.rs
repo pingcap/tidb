@@ -2364,7 +2364,7 @@ fn datum_as_text(datum: &tidb_datatype::Datum) -> String {
         tidb_datatype::Datum::UInt(value) => value.to_string(),
         tidb_datatype::Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
         tidb_datatype::Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        tidb_datatype::Datum::Real(value) => tidb_goruntime::go_strconv::format_float(*value, b'f', -1, 64),
+        tidb_datatype::Datum::Real(value) => tidb_go_strconv::format_float(*value, b'f', -1, 64),
         _ => String::new(),
     }
 }

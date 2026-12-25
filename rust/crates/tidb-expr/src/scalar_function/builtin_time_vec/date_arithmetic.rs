@@ -205,7 +205,7 @@ fn interval(unit: &str, value: Datum, decimal: i64, ctx: &dyn Columns) -> Result
         Datum::Null => return Ok(Datum::Null),
         Datum::Int(value) => value.to_string(),
         Datum::UInt(value) => value.to_string(),
-        Datum::Real(value) => tidb_goruntime::go_strconv::format_float(
+        Datum::Real(value) => tidb_go_strconv::format_float(
             value,
             b'f',
             i32::try_from(decimal).unwrap_or(-1),

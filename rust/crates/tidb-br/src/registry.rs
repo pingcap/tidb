@@ -273,7 +273,7 @@ fn marshal_route_strings(routes: &[String]) -> String {
     }
     let encoded: Vec<String> = routes
         .iter()
-        .map(|r| crate::checkpoint::gojson::string(r))
+        .map(|r| tidb_goruntime::go_json_literal(r))
         .collect();
     format!("[{}]", encoded.join(","))
 }

@@ -463,7 +463,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 // hash, JSON-encoded (`json.Marshal`).
                 new_attributes.push(format!(
                     "\"additional_password\": {}",
-                    super::account_tables::json_string_literal(&current_auth_string)
+                    tidb_goruntime::go_json_literal(&current_auth_string)
                 ));
             }
             // Go: DISCARD removes the secondary, and a plugin change drops
@@ -892,7 +892,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             let attrs_clause = if set_password.retain_current_password {
                 let object = format!(
                     "{{\"additional_password\": {}}}",
-                    super::account_tables::json_string_literal(&current_auth_string)
+                    tidb_goruntime::go_json_literal(&current_auth_string)
                 );
                 format!(
                     ",user_attributes=json_merge_patch(coalesce(user_attributes, '{{}}'), {})",

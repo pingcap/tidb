@@ -118,13 +118,7 @@ pub fn tidb_opt_float64(opt: &str, default_val: f64) -> f64 {
 ///
 /// Go's `NumError` text for a malformed or out-of-range number.
 pub fn parse_uint(text: &str) -> Result<u64, String> {
-    text.parse::<u64>().map_err(|error| {
-        let reason = match error.kind() {
-            std::num::IntErrorKind::PosOverflow => "value out of range",
-            _ => "invalid syntax",
-        };
-        format!("strconv.ParseUint: parsing {text:?}: {reason}")
-    })
+    tidb_go_strconv::parse_uint(text, 10, 64).map_err(|(_, error)| error.error())
 }
 
 /// Go `strconv.ParseFloat(text, 64)`, with its error text: the syntax every
@@ -135,14 +129,7 @@ pub fn parse_uint(text: &str) -> Result<u64, String> {
 ///
 /// Go's `NumError` text for a malformed or out-of-range literal.
 pub fn parse_float(text: &str) -> Result<f64, String> {
-    use tidb_goruntime::go_strconv::{parse_float64, ParseFloatError};
-    parse_float64(text).map_err(|error| {
-        let reason = match error {
-            ParseFloatError::Syntax => "invalid syntax",
-            ParseFloatError::Range => "value out of range",
-        };
-        format!("strconv.ParseFloat: parsing {text:?}: {reason}")
-    })
+    tidb_go_strconv::parse_float(text).map_err(|(_, error)| error.error())
 }
 
 /// `fmt.Sscanf(s, "%d...")` into a uint64: the number after leading blanks,
@@ -387,6 +374,9 @@ mod tests {
         assert_eq!(tidb_opt_positive_int32("1234", 5), 1234);
         assert_eq!(tidb_opt_positive_int32("-1234", 5), 5);
         assert_eq!(tidb_opt_positive_int32("bogus", 5), 5);
+
+        // Go `ParseUint` takes no sign.
+        assert_eq!(parse_uint("+5"), Err("strconv.ParseUint: parsing \"+5\": invalid syntax".to_owned()));
 
         assert_eq!(tidb_opt_int("1234", 5), 1234);
         assert_eq!(tidb_opt_int("-1234", 5), -1234);

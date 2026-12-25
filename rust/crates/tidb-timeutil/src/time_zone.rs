@@ -22,6 +22,7 @@ use chrono::{Local, Offset, TimeZone as _, Utc};
 use tidb_go_zoneinfo::Location;
 
 use super::ERR_UNKNOWN_TIME_ZONE;
+use tidb_datatype::SessionTimeZone;
 use tidb_terror::TerrorError;
 
 /// The Rust shape of Go's `*time.Location`.
@@ -38,6 +39,28 @@ pub enum TimeZone {
         /// Seconds east of UTC.
         offset_secs: i32,
     },
+}
+
+/// Go passes the one `*time.Location` around; the datum layer has its own shape
+/// of it, [`SessionTimeZone`].
+impl From<TimeZone> for SessionTimeZone {
+    fn from(zone: TimeZone) -> Self {
+        match zone {
+            TimeZone::Local => Self::Local,
+            TimeZone::Named(zone) => Self::Named(zone),
+            TimeZone::Fixed { name, offset_secs } => Self::Fixed { name: name.into(), offset_secs },
+        }
+    }
+}
+
+impl From<SessionTimeZone> for TimeZone {
+    fn from(zone: SessionTimeZone) -> Self {
+        match zone {
+            SessionTimeZone::Local => Self::Local,
+            SessionTimeZone::Named(zone) => Self::Named(zone),
+            SessionTimeZone::Fixed { name, offset_secs } => Self::Fixed { name: name.into_owned(), offset_secs },
+        }
+    }
 }
 
 /// Error mirroring the source's `fmt.Errorf` failures (`GetSystemTZ`,

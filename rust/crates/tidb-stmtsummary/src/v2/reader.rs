@@ -655,7 +655,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     // .log
-    let ext = filepath_ext(&configured);
+    let ext = tidb_goruntime::go_filepath::ext(&configured);
     // tidb-statements
     let prefix = &configured[..configured.len() - ext.len()];
 
@@ -664,7 +664,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     // .log
-    let name_ext = filepath_ext(&name);
+    let name_ext = tidb_goruntime::go_filepath::ext(&name);
     // tidb-statements-2022-12-27T16-21-20.245
     let stem = &name[..name.len() - name_ext.len()];
 
@@ -781,7 +781,7 @@ pub(crate) fn new_stmt_files_with_read_dir(
     read_dir: impl Fn(&Path) -> std::io::Result<Vec<DirEntryLike>>,
 ) -> Result<StmtFiles, String> {
     let filename = stmt_summary_filename();
-    let ext = filepath_ext(&filename);
+    let ext = tidb_goruntime::go_filepath::ext(&filename);
     let prefix = &filename[..filename.len() - ext.len()];
 
     if token.is_done() {
@@ -819,7 +819,7 @@ pub(crate) fn new_stmt_files_with_read_dir(
         });
     }
 
-    let dir = filepath_dir(&filename);
+    let dir = tidb_goruntime::go_filepath::dir(&filename);
     let entries = {
         let result = read_dir(Path::new(&dir));
         match result {
@@ -888,7 +888,7 @@ pub(crate) fn new_stmt_files_with_read_dir(
     };
 
     for entry in &entries {
-        let path = filepath_join(&dir, &entry.name);
+        let path = tidb_goruntime::go_filepath::join(&[&dir, &entry.name]);
         if let Err(error) = walk(path, entry) {
             let mut opened = StmtFiles {
                 files,
@@ -911,33 +911,6 @@ fn stmt_summary_filename() -> String {
         .instance
         .stmt_summary_filename
         .clone()
-}
-
-/// Go `filepath.Ext`: the suffix beginning at the final dot in the final
-/// slash-separated element, including the dot.
-fn filepath_ext(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    match name.rfind('.') {
-        Some(index) => &name[index..],
-        None => "",
-    }
-}
-
-/// Go `filepath.Dir`.
-fn filepath_dir(path: &str) -> String {
-    match path.rfind('/') {
-        Some(0) => "/".to_owned(),
-        Some(index) => path[..index].to_owned(),
-        None => ".".to_owned(),
-    }
-}
-
-/// Go `filepath.Join` for exactly two clean parts.
-fn filepath_join(dir: &str, name: &str) -> String {
-    if dir == "." {
-        return name.to_owned();
-    }
-    format!("{dir}/{name}")
 }
 
 /// Go `stmtScanWorker`.
@@ -2307,7 +2280,7 @@ mod rotation_time_zone_tests {
     fn stmt_file_rotation_time_zone() {
         let prefix = {
             let filename = stmt_summary_filename();
-            let ext = filepath_ext(&filename);
+            let ext = tidb_goruntime::go_filepath::ext(&filename);
             filename[..filename.len() - ext.len()].to_owned()
         };
         for (name, zone, stamp, unbounded) in [

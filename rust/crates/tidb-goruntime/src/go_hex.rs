@@ -139,8 +139,8 @@ pub fn decode_pairs(dst: &mut [u8], pairs: &[[u8; 2]]) -> Result<(), u8> {
 }
 
 /// Go `hex.DecodeString`, with its errors' text.
-pub fn decode_string(text: &str) -> Result<Vec<u8>, String> {
-    let input = text.as_bytes();
+pub fn decode_string(text: impl AsRef<[u8]>) -> Result<Vec<u8>, String> {
+    let input = text.as_ref();
     if let Some(&first) = input.first() {
         if !first.is_ascii_hexdigit() {
             return Err(invalid_byte_message(first));

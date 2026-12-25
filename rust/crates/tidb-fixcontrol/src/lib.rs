@@ -22,7 +22,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::{collections::BTreeMap, fmt, num::IntErrorKind};
+use std::{collections::BTreeMap, fmt};
+
+use tidb_go_strconv::NumError;
 
 /// Disables PointGet and BatchPointGet fast paths when enabled.
 pub const FIX_52592: u64 = 52592;
@@ -104,11 +106,11 @@ impl OptimizerFixControl {
     }
 
     /// Fetches a signed decimal integer as Go's `(value, exists, parseErr)` triple.
-    pub fn get_int(&self, key: u64) -> (i64, bool, Option<IntParseError>) {
+    pub fn get_int(&self, key: u64) -> (i64, bool, Option<NumError>) {
         let Some(raw) = self.get_str(key) else {
             return (0, false, None);
         };
-        let (value, error) = parse_go_int(raw);
+        let (value, error) = value_and_error(tidb_go_strconv::parse_int(raw, 10, 64));
         (value, true, error)
     }
 
@@ -123,11 +125,11 @@ impl OptimizerFixControl {
     }
 
     /// Fetches a float as Go's `(value, exists, parseErr)` triple.
-    pub fn get_float(&self, key: u64) -> (f64, bool, Option<FloatParseError>) {
+    pub fn get_float(&self, key: u64) -> (f64, bool, Option<NumError>) {
         let Some(raw) = self.get_str(key) else {
             return (0.0, false, None);
         };
-        let (value, error) = parse_go_float(raw);
+        let (value, error) = value_and_error(tidb_go_strconv::parse_float(raw));
         (value, true, error)
     }
 
@@ -142,371 +144,12 @@ impl OptimizerFixControl {
     }
 }
 
-/// An error reported with Go's `strconv.ParseInt` spelling.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IntParseError {
-    input: String,
-    out_of_range: bool,
-}
-
-impl fmt::Display for IntParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "strconv.ParseInt: parsing {}: {}",
-            tidb_mysql::errors::go_quote_string(&self.input),
-            if self.out_of_range {
-                "value out of range"
-            } else {
-                "invalid syntax"
-            }
-        )
-    }
-}
-
-impl std::error::Error for IntParseError {}
-
-fn parse_go_int(input: &str) -> (i64, Option<IntParseError>) {
-    let (negative, magnitude_text) = match input.as_bytes().first() {
-        Some(b'+') => (false, &input[1..]),
-        Some(b'-') => (true, &input[1..]),
-        _ => (false, input),
-    };
-    let (magnitude, parse_error) = parse_go_uint_decimal(magnitude_text);
-    if parse_error == Some(DecimalParseError::Syntax) {
-        return (
-            0,
-            Some(IntParseError {
-                input: input.to_owned(),
-                out_of_range: false,
-            }),
-        );
-    }
-    if parse_error == Some(DecimalParseError::Range) {
-        return (
-            if negative { i64::MIN } else { i64::MAX },
-            Some(IntParseError {
-                input: input.to_owned(),
-                out_of_range: true,
-            }),
-        );
-    }
-
-    let negative_cutoff = 1_u64 << 63;
-    if (!negative && magnitude >= negative_cutoff) || (negative && magnitude > negative_cutoff) {
-        return (
-            if negative { i64::MIN } else { i64::MAX },
-            Some(IntParseError {
-                input: input.to_owned(),
-                out_of_range: true,
-            }),
-        );
-    }
-    if negative {
-        if magnitude == negative_cutoff {
-            (i64::MIN, None)
-        } else {
-            (-(magnitude as i64), None)
-        }
-    } else {
-        (magnitude as i64, None)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DecimalParseError {
-    Syntax,
-    Range,
-}
-
-/// Go `strconv.ParseUint(s, 10, 64)`'s digit loop, including its observable
-/// error precedence: once the accumulator crosses uint64, ErrRange returns
-/// immediately and a later non-digit is never inspected.
-fn parse_go_uint_decimal(input: &str) -> (u64, Option<DecimalParseError>) {
-    if input.is_empty() {
-        return (0, Some(DecimalParseError::Syntax));
-    }
-    let cutoff = u64::MAX / 10 + 1;
-    let mut value = 0_u64;
-    for byte in input.bytes() {
-        if !byte.is_ascii_digit() {
-            return (0, Some(DecimalParseError::Syntax));
-        }
-        if value >= cutoff {
-            return (u64::MAX, Some(DecimalParseError::Range));
-        }
-        value *= 10;
-        let Some(next) = value.checked_add(u64::from(byte - b'0')) else {
-            return (u64::MAX, Some(DecimalParseError::Range));
-        };
-        value = next;
-    }
-    (value, None)
-}
-
-/// The syntax/range distinction reported by Go's `strconv.ParseFloat`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FloatParseError {
-    input: String,
-    out_of_range: bool,
-}
-
-impl fmt::Display for FloatParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "strconv.ParseFloat: parsing {}: {}",
-            tidb_mysql::errors::go_quote_string(&self.input),
-            if self.out_of_range {
-                "value out of range"
-            } else {
-                "invalid syntax"
-            }
-        )
-    }
-}
-
-impl std::error::Error for FloatParseError {}
-
-fn float_error(input: &str, out_of_range: bool) -> FloatParseError {
-    FloatParseError {
-        input: input.to_owned(),
-        out_of_range,
-    }
-}
-
-/// Parses the grammar accepted by Go's `strconv.ParseFloat` for `float64`.
-///
-/// Rust's `f64::from_str` handles decimal rounding, while hexadecimal literals
-/// need a small binary parser. Keeping the conversion here prevents values such
-/// as `0x1p2` from silently taking the default in Rust-only planner consumers.
-fn parse_go_float(input: &str) -> (f64, Option<FloatParseError>) {
-    let (negative, unsigned) = match input.as_bytes().first() {
-        Some(b'+') => (false, &input[1..]),
-        Some(b'-') => (true, &input[1..]),
-        _ => (false, input),
-    };
-
-    if unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity") {
-        return (
-            if negative {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            },
-            None,
-        );
-    }
-    if !negative && !input.starts_with('+') && unsigned.eq_ignore_ascii_case("nan") {
-        return (f64::NAN, None);
-    }
-    if unsigned.eq_ignore_ascii_case("nan") {
-        return (0.0, Some(float_error(input, false)));
-    }
-
-    if unsigned.starts_with("0x") || unsigned.starts_with("0X") {
-        return parse_go_hex_float(input, negative, &unsigned[2..]);
-    }
-
-    let Some(normalized) = normalize_decimal_underscores(input) else {
-        return (0.0, Some(float_error(input, false)));
-    };
-    match normalized.parse::<f64>() {
-        Ok(value) if value.is_infinite() => (value, Some(float_error(input, true))),
+/// A strconv answer as Go's `(value, parseErr)` pair.
+fn value_and_error<T>(parsed: Result<T, (T, NumError)>) -> (T, Option<NumError>) {
+    match parsed {
         Ok(value) => (value, None),
-        Err(_) => (0.0, Some(float_error(input, false))),
+        Err((value, error)) => (value, Some(error)),
     }
-}
-
-fn normalize_decimal_underscores(input: &str) -> Option<String> {
-    if !input.contains('_') {
-        return Some(input.to_owned());
-    }
-    let bytes = input.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'_'
-            && (index == 0
-                || index + 1 == bytes.len()
-                || !bytes[index - 1].is_ascii_digit()
-                || !bytes[index + 1].is_ascii_digit())
-        {
-            return None;
-        }
-    }
-    Some(
-        input
-            .chars()
-            .filter(|character| *character != '_')
-            .collect(),
-    )
-}
-
-fn parse_go_hex_float(
-    input: &str,
-    negative: bool,
-    unsigned_body: &str,
-) -> (f64, Option<FloatParseError>) {
-    let Some(exponent_index) = unsigned_body.find(['p', 'P']) else {
-        return (0.0, Some(float_error(input, false)));
-    };
-    if unsigned_body[exponent_index + 1..].contains(['p', 'P']) {
-        return (0.0, Some(float_error(input, false)));
-    }
-    let mantissa = &unsigned_body[..exponent_index];
-    let mut digits = Vec::new();
-    let mut digits_before_dot = None;
-    let bytes = mantissa.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'.' if digits_before_dot.is_none() => digits_before_dot = Some(digits.len()),
-            b'_' => {
-                let after_prefix = index == 0;
-                let between_digits = index > 0
-                    && index + 1 < bytes.len()
-                    && bytes[index - 1].is_ascii_hexdigit()
-                    && bytes[index + 1].is_ascii_hexdigit();
-                if !(after_prefix
-                    && index + 1 < bytes.len()
-                    && bytes[index + 1].is_ascii_hexdigit())
-                    && !between_digits
-                {
-                    return (0.0, Some(float_error(input, false)));
-                }
-            }
-            byte if byte.is_ascii_hexdigit() => digits.push(hex_value(*byte)),
-            _ => return (0.0, Some(float_error(input, false))),
-        }
-    }
-    let digits_before_dot = digits_before_dot.unwrap_or(digits.len());
-    if digits.is_empty() {
-        return (0.0, Some(float_error(input, false)));
-    }
-
-    let exponent_text = &unsigned_body[exponent_index + 1..];
-    let Some(exponent_text) = normalize_decimal_underscores(exponent_text)
-        .filter(|text| !text.is_empty() && text != "+" && text != "-")
-    else {
-        return (0.0, Some(float_error(input, false)));
-    };
-    // Go validates the entire exponent before classifying range errors. Rust's
-    // integer parser can stop at overflow without examining an invalid suffix.
-    let exponent_digits = exponent_text
-        .strip_prefix(['+', '-'])
-        .unwrap_or(&exponent_text);
-    if !exponent_digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return (0.0, Some(float_error(input, false)));
-    }
-    enum Exponent {
-        Finite(i64),
-        PositiveOverflow,
-        NegativeOverflow,
-    }
-    let exponent = match exponent_text.parse::<i64>() {
-        Ok(exponent) => Exponent::Finite(exponent),
-        Err(error) if matches!(error.kind(), IntErrorKind::PosOverflow) => {
-            Exponent::PositiveOverflow
-        }
-        Err(error) if matches!(error.kind(), IntErrorKind::NegOverflow) => {
-            Exponent::NegativeOverflow
-        }
-        Err(_) => return (0.0, Some(float_error(input, false))),
-    };
-
-    let signed_zero = if negative { -0.0 } else { 0.0 };
-    let signed_infinity = if negative {
-        f64::NEG_INFINITY
-    } else {
-        f64::INFINITY
-    };
-    let Some(first_nonzero) = digits.iter().position(|digit| *digit != 0) else {
-        return (signed_zero, None);
-    };
-    let exponent = match exponent {
-        Exponent::Finite(exponent) => exponent,
-        Exponent::PositiveOverflow => {
-            return (signed_infinity, Some(float_error(input, true)));
-        }
-        Exponent::NegativeOverflow => return (signed_zero, None),
-    };
-    let significant = &digits[first_nonzero..];
-    let first_bits = u8::BITS as i64 - significant[0].leading_zeros() as i64;
-    let significant_len = i64::try_from(significant.len()).unwrap_or(i64::MAX);
-    let bit_len = first_bits.saturating_add(4_i64.saturating_mul(significant_len - 1));
-    let integer_digits = i64::try_from(digits_before_dot).unwrap_or(i64::MAX);
-    let total_digits = i64::try_from(digits.len()).unwrap_or(i64::MAX);
-    let binary_scale =
-        exponent.saturating_add(4_i64.saturating_mul(integer_digits.saturating_sub(total_digits)));
-    let mut unbiased_exponent = bit_len.saturating_sub(1).saturating_add(binary_scale);
-
-    let bits = if unbiased_exponent >= -1022 {
-        let mut significand = round_hex_significand(significant, bit_len.saturating_sub(53));
-        if significand == 1_u64 << 53 {
-            significand >>= 1;
-            unbiased_exponent = unbiased_exponent.saturating_add(1);
-        }
-        if unbiased_exponent > 1023 {
-            return (signed_infinity, Some(float_error(input, true)));
-        }
-        (((unbiased_exponent + 1023) as u64) << 52) | (significand & ((1_u64 << 52) - 1))
-    } else {
-        let right_shift = binary_scale.saturating_neg().saturating_sub(1074);
-        let significand = round_hex_significand(significant, right_shift);
-        if significand >= 1_u64 << 52 {
-            1_u64 << 52
-        } else {
-            significand
-        }
-    };
-    (f64::from_bits(bits | (u64::from(negative) << 63)), None)
-}
-
-fn hex_value(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => unreachable!("the caller validates hexadecimal digits"),
-    }
-}
-
-fn round_hex_significand(digits: &[u8], right_shift: i64) -> u64 {
-    let bit_len =
-        (u8::BITS as i64 - digits[0].leading_zeros() as i64) + 4 * (digits.len() as i64 - 1);
-    if right_shift <= 0 {
-        let value = top_hex_bits(digits, bit_len as usize);
-        return value.checked_shl((-right_shift) as u32).unwrap_or(u64::MAX);
-    }
-    if right_shift >= bit_len.saturating_add(1) {
-        return 0;
-    }
-    let retained = (bit_len - right_shift).max(0) as usize;
-    let mut value = top_hex_bits(digits, retained);
-    let guard_index = right_shift - 1;
-    let guard = hex_bit(digits, guard_index);
-    let sticky = (0..guard_index).any(|index| hex_bit(digits, index));
-    if guard && (sticky || value & 1 == 1) {
-        value += 1;
-    }
-    value
-}
-
-fn top_hex_bits(digits: &[u8], count: usize) -> u64 {
-    let bit_len = (u8::BITS as usize - digits[0].leading_zeros() as usize) + 4 * (digits.len() - 1);
-    (0..count).fold(0_u64, |value, offset| {
-        (value << 1) | u64::from(hex_bit(digits, (bit_len - 1 - offset) as i64))
-    })
-}
-
-fn hex_bit(digits: &[u8], index_from_right: i64) -> bool {
-    if index_from_right < 0 {
-        return false;
-    }
-    let nibble_from_right = (index_from_right / 4) as usize;
-    if nibble_from_right >= digits.len() {
-        return false;
-    }
-    let digit = digits[digits.len() - 1 - nibble_from_right];
-    digit & (1 << (index_from_right % 4)) != 0
 }
 
 impl From<BTreeMap<u64, String>> for OptimizerFixControl {
@@ -530,12 +173,7 @@ pub enum ParseError {
     /// An assignment did not contain a colon.
     MissingColon,
     /// The text before a colon was not an unsigned decimal key.
-    InvalidKey {
-        /// The exact key text passed to Go's `strconv.ParseUint`.
-        input: String,
-        /// Whether parsing failed because the value exceeded `uint64`.
-        out_of_range: bool,
-    },
+    InvalidKey(NumError),
     /// A quoted value did not contain its closing quote.
     MissingQuote,
 }
@@ -544,21 +182,7 @@ impl fmt::Display for ParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::MissingColon => "invalid fix control: expected colon not found",
-            Self::InvalidKey {
-                input,
-                out_of_range,
-            } => {
-                return write!(
-                    formatter,
-                    "strconv.ParseUint: parsing {}: {}",
-                    tidb_mysql::errors::go_quote_string(input),
-                    if *out_of_range {
-                        "value out of range"
-                    } else {
-                        "invalid syntax"
-                    }
-                );
-            }
+            Self::InvalidKey(error) => return error.fmt(formatter),
             Self::MissingQuote => "invalid fix control: expected quote not found",
         };
         formatter.write_str(message)
@@ -581,13 +205,8 @@ pub fn parse_to_map(input: &str) -> Result<ParsedFixControls, ParseError> {
     while !remaining.is_empty() {
         let colon = remaining.find(':').ok_or(ParseError::MissingColon)?;
         let key_text = remaining[..colon].trim();
-        let (key, error) = parse_go_uint_decimal(key_text);
-        if let Some(error) = error {
-            return Err(ParseError::InvalidKey {
-                input: key_text.to_owned(),
-                out_of_range: error == DecimalParseError::Range,
-            });
-        }
+        let key = tidb_go_strconv::parse_uint(key_text, 10, 64)
+            .map_err(|(_, error)| ParseError::InvalidKey(error))?;
         remaining = remaining[colon + 1..].trim();
 
         let mut value = String::new();

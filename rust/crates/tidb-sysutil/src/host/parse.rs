@@ -26,6 +26,21 @@ use super::{
     CpuInfo, CpuTimes, DiskIoCounters, DiskUsage, LoadAvg, NetIoCounters, Partition, VirtualMemory,
 };
 
+/// Go `strconv.ParseUint(s, 10, 64)`, with its error's text.
+pub(crate) fn parse_uint(s: &str) -> Result<u64, String> {
+    tidb_go_strconv::parse_uint(s, 10, 64).map_err(|(_, error)| error.error())
+}
+
+/// Go `strconv.ParseInt(s, 10, 64)`, with its error's text.
+pub(crate) fn parse_int(s: &str) -> Result<i64, String> {
+    tidb_go_strconv::parse_int(s, 10, 64).map_err(|(_, error)| error.error())
+}
+
+/// Go `strconv.ParseFloat(s, 64)`, with its error's text.
+pub(crate) fn parse_float(s: &str) -> Result<f64, String> {
+    tidb_go_strconv::parse_float(s).map_err(|(_, error)| error.error())
+}
+
 /// gopsutil `common.ReadLines` over already-read content: lines without
 /// their `\n`; a final unterminated line counts when non-empty.
 pub(crate) fn read_lines(content: &str) -> Vec<&str> {
@@ -35,31 +50,6 @@ pub(crate) fn read_lines(content: &str) -> Vec<&str> {
         *line = line.trim_matches('\n');
     }
     lines
-}
-
-/// Go `strconv.ParseUint(s, 10, 64)`: digits only, no sign.
-pub(crate) fn parse_uint(s: &str) -> Result<u64, String> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("strconv.ParseUint: parsing {s:?}: invalid syntax"));
-    }
-    s.parse::<u64>()
-        .map_err(|_| format!("strconv.ParseUint: parsing {s:?}: value out of range"))
-}
-
-/// Go `strconv.ParseInt(s, 10, 64)`.
-pub(crate) fn parse_int(s: &str) -> Result<i64, String> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("strconv.ParseInt: parsing {s:?}: invalid syntax"));
-    }
-    s.parse::<i64>()
-        .map_err(|_| format!("strconv.ParseInt: parsing {s:?}: value out of range"))
-}
-
-/// Go `strconv.ParseFloat(s, 64)`.
-pub(crate) fn parse_float(s: &str) -> Result<f64, String> {
-    tidb_goruntime::go_strconv::parse_float64(s)
-        .map_err(|_| format!("strconv.ParseFloat: parsing {s:?}: invalid syntax"))
 }
 
 /// gopsutil `disk.Usage`'s arithmetic over a `statfs` result.

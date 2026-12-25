@@ -857,7 +857,7 @@ pub(super) fn on_add_table_partition(
                     &info,
                     &adding_ids,
                     &scatter_scope,
-                    &crate::pre_split::system_session_zone(),
+                    &tidb_timeutil::system_location().into(),
                     crate::pre_split::SPLIT_REGION_TIMEOUT,
                 );
             }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_goruntime::go_hex::decode_string;
 use std::collections::HashMap;
 
 use std::fmt::Write as _;
@@ -114,7 +115,10 @@ impl TidbDecodeKeySnapshot {
 
     /// Decodes the hexadecimal argument using the statement's catalog and time zone.
     pub fn decode(&self, input: &[u8], zone: &SessionTimeZone) -> Result<Vec<u8>, String> {
-        let mut key = decode_hex(input).map_err(|partial| invalid_key(&partial))?;
+        let mut key = decode_string(input).map_err(|_| {
+            // Go names the key by the bytes before the first bad digit.
+            invalid_key(&input.chunks(2).map_while(|pair| decode_string(pair).ok()).flatten().collect::<Vec<_>>())
+        })?;
         if let Ok((_, decoded)) = tidb_codec::decode_bytes(&key) {
             key = decoded;
         }
@@ -304,34 +308,6 @@ fn datum_json(datum: &Datum) -> Result<Value, String> {
     }
     let bytes = datum.sql_bytes().map_err(|error| error.to_string())?;
     Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-fn decode_hex(input: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
-    let mut decoded = Vec::with_capacity(input.len() / 2);
-    let mut pairs = input.chunks_exact(2);
-    for pair in &mut pairs {
-        let Some(high) = hex_nibble(pair[0]) else {
-            return Err(decoded);
-        };
-        let Some(low) = hex_nibble(pair[1]) else {
-            return Err(decoded);
-        };
-        decoded.push((high << 4) | low);
-    }
-    if pairs.remainder().is_empty() {
-        Ok(decoded)
-    } else {
-        Err(decoded)
-    }
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn invalid_key(key: &[u8]) -> String {

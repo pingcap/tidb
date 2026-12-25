@@ -27,7 +27,6 @@
 
 use crate::slow_query_cache::{update_slow_query_key, SlowQueryKey};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
@@ -251,31 +250,6 @@ fn file_end_time(path: &str) -> Result<DateTime<FixedOffset>, String> {
     Err(format!("invalid slow query file {path}"))
 }
 
-/// Go `filepath.Dir` for the paths a slow-log file setting takes.
-fn go_dir(path: &str) -> String {
-    match Path::new(path).parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
-        _ => {
-            if path.starts_with('/') {
-                "/".to_owned()
-            } else {
-                ".".to_owned()
-            }
-        }
-    }
-}
-
-/// Go `filepath.Join(dir, name)` for a cleaned directory.
-fn go_join(dir: &str, name: &str) -> String {
-    if dir == "." {
-        name.to_owned()
-    } else if dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 /// Go `getAllFiles`: the slow-log file and its rotations that may hold
 /// entries in the checker's time ranges, ordered by start time. A file that
 /// cannot be read is skipped with a warning (an empty one silently).
@@ -297,11 +271,8 @@ fn get_all_files_counted(
     warnings: &mut Vec<String>,
     total_file_num: &mut usize,
 ) -> Result<Vec<LogFile>, String> {
-    let log_dir = go_dir(log_file_path);
-    let ext = Path::new(log_file_path)
-        .extension()
-        .map(|ext| format!(".{}", ext.to_string_lossy()))
-        .unwrap_or_default();
+    let log_dir = tidb_goruntime::go_filepath::dir(log_file_path);
+    let ext = tidb_goruntime::go_filepath::ext(log_file_path);
     let prefix = &log_file_path[..log_file_path.len() - ext.len()];
     let entries = std::fs::read_dir(&log_dir).map_err(|error| go_open_error(&log_dir, &error))?;
     let mut names: Vec<(String, bool)> = entries
@@ -318,7 +289,7 @@ fn get_all_files_counted(
         if is_dir {
             continue;
         }
-        let path = go_join(&log_dir, &name);
+        let path = tidb_goruntime::go_filepath::join(&[&log_dir, &name]);
         // All rotated log files have the same prefix with the original file.
         if !path.starts_with(prefix) {
             continue;
@@ -619,17 +590,6 @@ fn column_kind(name: &str) -> Option<ColumnKind> {
     })
 }
 
-/// Go `strconv.ParseBool`.
-fn parse_go_bool(value: &str) -> Result<bool, String> {
-    match value {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
-        _ => Err(format!(
-            "strconv.ParseBool: parsing {value:?}: invalid syntax"
-        )),
-    }
-}
-
 /// The rows of one SLOW_QUERY read, and the warnings Go appends to the
 /// statement while reading.
 pub struct SlowQueryRows {
@@ -811,7 +771,7 @@ impl Parser<'_> {
                         format!("strconv.ParseInt: parsing {value:?}: invalid syntax")
                     })?)
                 }
-                ColumnKind::Bool => Datum::Int(i64::from(parse_go_bool(value)?)),
+                ColumnKind::Bool => Datum::Int(i64::from(tidb_go_strconv::parse_bool(value).map_err(|error| error.error())?)),
                 ColumnKind::Json => {
                     if value.is_empty() {
                         return Ok(true);

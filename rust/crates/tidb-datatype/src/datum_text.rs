@@ -51,7 +51,7 @@ pub fn sysvar_datum_text(value: &Datum) -> Option<String> {
             Some(String::from_utf8_lossy(literal.as_bytes()).into_owned())
         }
         // Go `strconv.FormatFloat(float64(f), 'f', -1, 32)`.
-        Datum::Float32(value) => Some(crate::go_strconv::format_float(
+        Datum::Float32(value) => Some(tidb_go_strconv::format_float(
             *value, b'f', -1, 32,
         )),
         _ => None,

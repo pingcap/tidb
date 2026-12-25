@@ -1353,23 +1353,7 @@ fn check_name_const_args(args: &[tidb_ast::Expr]) -> Result<(), tidb_exprctx::Ev
     if args.len() != 2 {
         return Err(tidb_exprctx::EvalError::WrongParameterCount("name_const"));
     }
-    let literal = |expr: &Expr| {
-        matches!(
-            expr,
-            Expr::Null
-                | Expr::Int(_)
-                | Expr::Decimal(_)
-                | Expr::Float(_)
-                | Expr::Hex(_)
-                | Expr::Bit(_)
-                | Expr::String(_)
-                | Expr::RawString(_)
-                | Expr::CharsetString { .. }
-                | Expr::CharsetBinary { .. }
-                | Expr::Bool(_)
-        )
-    };
-    if literal(&args[0]) && (literal(&args[1]) || matches!(args[1], Expr::Unary(_, _))) {
+    if args[0].is_value_expr() && (args[1].is_value_expr() || matches!(args[1], Expr::Unary(_, _))) {
         Ok(())
     } else {
         Err(tidb_exprctx::EvalError::IncorrectArguments(
@@ -2594,16 +2578,7 @@ fn value_expr_is_null(expr: &tidb_ast::Expr) -> Option<bool> {
         Expr::Value(value) => {
             tidb_expr::ValueExprDatum::of(value).map(|value| value.datum.is_null())
         }
-        Expr::Int(_)
-        | Expr::Decimal(_)
-        | Expr::Float(_)
-        | Expr::Hex(_)
-        | Expr::Bit(_)
-        | Expr::String(_)
-        | Expr::RawString(_)
-        | Expr::CharsetString { .. }
-        | Expr::CharsetBinary { .. }
-        | Expr::Bool(_) => Some(false),
+        _ if expr.is_value_expr() => Some(false),
         _ => None,
     }
 }

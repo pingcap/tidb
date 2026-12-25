@@ -773,12 +773,22 @@ pub fn escape_glob_question_mark(value: impl AsRef<[u8]>) -> String {
     escaped
 }
 
+/// [`go_json_float`] as a field's `serialize_with`.
+///
+/// # Errors
+/// The serializer's own.
+pub fn serialize_go_float<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    let number = serde_json::value::RawValue::from_string(go_json_float(*value))
+        .map_err(serde::ser::Error::custom)?;
+    serde::Serialize::serialize(&number, serializer)
+}
+
 /// Go `encoding/json`'s `float64`: the shortest decimal that round-trips,
 /// in exponent form (with `e-7`, not `e-07`) below 1e-6 and from 1e21.
 pub fn go_json_float(value: f64) -> String {
     let abs = value.abs();
     if abs != 0.0 && (abs < 1e-6 || abs >= 1e21) {
-        let formatted = tidb_goruntime::go_strconv::format_float(value, b'e', -1, 64);
+        let formatted = tidb_go_strconv::format_float(value, b'e', -1, 64);
         // Go cleans `e-07` to `e-7`.
         if let Some(index) = formatted.find("e-0") {
             let mut cleaned = formatted.clone();
@@ -787,7 +797,7 @@ pub fn go_json_float(value: f64) -> String {
         }
         return formatted;
     }
-    tidb_goruntime::go_strconv::format_float(value, b'f', -1, 64)
+    tidb_go_strconv::format_float(value, b'f', -1, 64)
 }
 
 /// Go `json.Marshal` of a value: `encoding/json` escapes `<`, `>`, `&` and the

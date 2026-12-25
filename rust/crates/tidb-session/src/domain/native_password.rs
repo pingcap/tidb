@@ -47,11 +47,8 @@ impl NativePasswordHash {
         }
 
         let mut decoded = [0; NATIVE_PASSWORD_HASH_LEN];
-        for (destination, pair) in decoded.iter_mut().zip(bytes[1..].chunks_exact(2)) {
-            let high = decode_hex(pair[0]).ok_or(NativePasswordHashError::InvalidHex)?;
-            let low = decode_hex(pair[1]).ok_or(NativePasswordHashError::InvalidHex)?;
-            *destination = high << 4 | low;
-        }
+        tidb_goruntime::go_hex::decode_pairs(&mut decoded, bytes[1..].as_chunks::<2>().0)
+            .map_err(|_| NativePasswordHashError::InvalidHex)?;
         Ok(Self(decoded))
     }
 
@@ -134,11 +131,3 @@ pub fn verify_candidate(
     matched & verified
 }
 
-const fn decode_hex(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
-}

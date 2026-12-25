@@ -179,7 +179,7 @@ impl MViewExecutionSessionVars {
             ),
             assignment(
                 tidb_vars::TIFLASH_QUERY_SPILL_RATIO,
-                tidb_goruntime::go_strconv::format_float(self.tiflash_query_spill_ratio, b'f', -1, 64),
+                tidb_go_strconv::format_float(self.tiflash_query_spill_ratio, b'f', -1, 64),
                 "mv execution: failed to apply tiflash_query_spill_ratio",
             ),
             assignment(

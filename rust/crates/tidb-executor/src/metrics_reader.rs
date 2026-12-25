@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 
 use tidb_datatype::Datum;
 use tidb_domain_infosync::prometheus_addr::{get_prometheus_addr, PrometheusAddrError};
-use tidb_goruntime::go_strconv;
 use tidb_infoschema::metric_table_def::{
     gen_label_condition_values, get_metric_table_def, MetricTableDef,
 };
@@ -252,7 +251,7 @@ fn time_datum(unix_milli: i64) -> Datum {
 /// Go `promv1.formatTime`.
 fn format_time(time: chrono::DateTime<chrono::Utc>) -> String {
     let seconds = time.timestamp() as f64 + f64::from(time.timestamp_subsec_nanos()) / 1e9;
-    go_strconv::format_float(seconds, b'f', -1, 64)
+    tidb_go_strconv::format_float(seconds, b'f', -1, 64)
 }
 
 /// Go `promv1.httpAPI.QueryRange` over `api.NewClient(api.Config{Address})`,
@@ -272,7 +271,7 @@ fn query_range(
         ("end", format_time(end)),
         ("query", query.to_owned()),
         ("start", format_time(start)),
-        ("step", go_strconv::format_float(step as f64, b'f', -1, 64)),
+        ("step", tidb_go_strconv::format_float(step as f64, b'f', -1, 64)),
     ];
     // Go's Prometheus `api.Client` sends over `api.DefaultRoundTripper`,
     // `http.DefaultTransport`'s proxy and dialer.
@@ -398,10 +397,10 @@ fn sample_value(value: &serde_json::Value) -> Result<f64, String> {
     let text = value
         .as_str()
         .ok_or_else(|| "sample value must be a quoted string".to_owned())?;
-    go_strconv::parse_float64(text).map_err(|error| {
+    tidb_go_strconv::parse_float64(text).map_err(|error| {
         let reason = match error {
-            go_strconv::ParseFloatError::Syntax => "invalid syntax",
-            go_strconv::ParseFloatError::Range => "value out of range",
+            tidb_go_strconv::ParseFloatError::Syntax => "invalid syntax",
+            tidb_go_strconv::ParseFloatError::Range => "value out of range",
         };
         format!("strconv.ParseFloat: parsing {text:?}: {reason}")
     })

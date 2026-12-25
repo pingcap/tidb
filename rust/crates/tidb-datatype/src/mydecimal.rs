@@ -183,7 +183,7 @@ fn pow10(exp: i32) -> f64 {
 /// diagnostic carries.
 #[must_use]
 pub fn format_float_g_shortest(f: f64) -> String {
-    crate::go_strconv::format_float(f, b'g', -1, 64)
+    tidb_go_strconv::format_float(f, b'g', -1, 64)
 }
 
 /// Go `isSpace` (`helper.go`): only a space or a tab.
@@ -329,7 +329,7 @@ fn str_to_int(str: &[u8]) -> (i64, Option<DecimalError>) {
 /// remain significant just as they do when Go ranges over a string containing
 /// malformed UTF-8. This keeps the parser byte-oriented without dropping
 /// Unicode whitespace that Go accepts.
-fn trim_go_space(bytes: &[u8]) -> &[u8] {
+pub fn trim_go_space(bytes: &[u8]) -> &[u8] {
     let mut start = 0;
     let mut end = bytes.len();
 

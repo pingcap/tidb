@@ -194,35 +194,7 @@ pub fn decode_password(password: &str) -> Result<Vec<u8>, AuthError> {
     let encoded = bytes
         .get(1..)
         .ok_or_else(|| AuthError::Hex("encoded password is empty".to_owned()))?;
-    if !encoded.len().is_multiple_of(2) {
-        return Err(AuthError::Hex(
-            "encoding/hex: odd length hex string".to_owned(),
-        ));
-    }
-    let mut decoded = Vec::with_capacity(encoded.len() / 2);
-    for pair in encoded.as_chunks::<2>().0 {
-        let high = hex_nibble(pair[0]);
-        let low = hex_nibble(pair[1]);
-        match (high, low) {
-            (Some(high), Some(low)) => decoded.push((high << 4) | low),
-            _ => {
-                let bad = if high.is_none() { pair[0] } else { pair[1] };
-                return Err(AuthError::Hex(format!(
-                    "encoding/hex: invalid byte: U+{bad:04X}"
-                )));
-            }
-        }
-    }
-    Ok(decoded)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    tidb_goruntime::go_hex::decode_string(encoded).map_err(AuthError::Hex)
 }
 
 fn b64_from_24_bit(bytes: [u8; 3], count: usize, output: &mut Vec<u8>) {

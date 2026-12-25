@@ -3300,8 +3300,8 @@ impl RuntimeStats for ExplainRuRuntimeStats {
         }
         format!(
             "selfRU:{}, cumRU:{}",
-            tidb_goruntime::go_strconv::format_float(self.self_ru, b'f', 2, 64),
-            tidb_goruntime::go_strconv::format_float(self.cum_ru, b'f', 2, 64)
+            tidb_go_strconv::format_float(self.self_ru, b'f', 2, 64),
+            tidb_go_strconv::format_float(self.cum_ru, b'f', 2, 64)
         )
     }
 
@@ -3341,7 +3341,7 @@ impl RuRuntimeStats {
         };
         format!(
             "RU:{}",
-            tidb_goruntime::go_strconv::format_float(details.read_ru() + details.write_ru(), b'f', 2, 64)
+            tidb_go_strconv::format_float(details.read_ru() + details.write_ru(), b'f', 2, 64)
         )
     }
 

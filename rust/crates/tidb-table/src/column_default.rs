@@ -174,23 +174,6 @@ impl ColumnDefault {
     }
 }
 
-fn is_value_expr(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Int(_)
-            | Expr::Decimal(_)
-            | Expr::Float(_)
-            | Expr::Hex(_)
-            | Expr::Bit(_)
-            | Expr::String(_)
-            | Expr::RawString(_)
-            | Expr::CharsetString { .. }
-            | Expr::CharsetBinary { .. }
-            | Expr::Null
-            | Expr::Bool(_)
-    )
-}
-
 fn function_args<'a>(expr: &'a Expr, expected: &str) -> Option<&'a [Expr]> {
     let Expr::Func { name, args, .. } = expr else {
         return None;
@@ -599,7 +582,7 @@ fn func_call_default(
                         .gen_with_stack_by_args(&["str_to_date".into()]),
                 ));
             }
-            if !args.iter().all(is_value_expr) {
+            if !args.iter().all(Expr::is_value_expr) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
                         .gen_with_stack_by_args(&[
@@ -821,18 +804,8 @@ pub fn materialize_stored_literal(
         column_info_version,
         ctx,
         session_zone,
-        system_location_as_session_zone,
+        || tidb_timeutil::system_location().into(),
     )
-}
-
-pub(crate) fn system_location_as_session_zone() -> SessionTimeZone {
-    match tidb_timeutil::system_location() {
-        tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name: name.into(), offset_secs }
-        }
-    }
 }
 
 fn materialize_stored_literal_with_system_zone(

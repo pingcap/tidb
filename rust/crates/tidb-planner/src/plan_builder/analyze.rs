@@ -360,7 +360,7 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<(AnalyzeOp
     }
     // TiKV draws the TopN and histogram rows from the rows selected for NDV.
     if ndv_rate > 0.0 && ndv_rate < sample_rate {
-        let g = |value: f64| tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64);
+        let g = |value: f64| tidb_go_strconv::format_float(value, b'g', -1, 64);
         return Err(errorf(format!(
             "{} NDVRATE must not be smaller than {} SAMPLERATE, because TopN and histograms sample only the rows selected for NDV",
             g(ndv_rate),

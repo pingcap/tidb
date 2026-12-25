@@ -611,7 +611,7 @@ impl Decimal {
         if !value.is_finite() {
             return None;
         }
-        let rendered = crate::go_strconv::format_float(value, b'g', -1, 64);
+        let rendered = tidb_go_strconv::format_float(value, b'g', -1, 64);
         Some(Self::from_signed_literal(&rendered))
     }
 

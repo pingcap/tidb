@@ -42,18 +42,6 @@ pub fn opt_bytes(b: &[u8]) -> String {
     }
 }
 
-/// Go `json.Marshal(string)`: `<`, `>`, `&`, U+2028 and U+2029 escaped.
-#[must_use]
-pub fn string(s: &str) -> String {
-    serde_json::to_string(s)
-        .unwrap_or_default()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
 /// Go's decode of a `[]byte` field.
 ///
 /// # Errors
@@ -107,7 +95,7 @@ fn table_meta(m: &TableMeta) -> String {
 #[must_use]
 pub fn file(file: &File) -> String {
     let mut f = Vec::new();
-    field(&mut f, "name", string(&file.name), file.name.is_empty());
+    field(&mut f, "name", tidb_goruntime::go_json_literal(&file.name), file.name.is_empty());
     field(
         &mut f,
         "sha256",
@@ -163,7 +151,7 @@ pub fn file(file: &File) -> String {
         format!("[{}]", metas.join(",")),
         file.table_metas.is_empty(),
     );
-    field(&mut f, "cf", string(&file.cf), file.cf.is_empty());
+    field(&mut f, "cf", tidb_goruntime::go_json_literal(&file.cf), file.cf.is_empty());
     field(&mut f, "size", file.size.to_string(), file.size == 0);
     field(
         &mut f,

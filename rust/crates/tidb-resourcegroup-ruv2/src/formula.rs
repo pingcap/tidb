@@ -134,7 +134,7 @@ fn compile_ru_formula_expr(expression: &Expr<'_>, total: bool, depth: usize) -> 
     }
     match expression {
         Expr::Paren(inner) => compile_ru_formula_expr(inner, total, depth + 1),
-        Expr::Number(literal) => match tidb_goruntime::go_strconv::parse_float64(literal) {
+        Expr::Number(literal) => match tidb_go_strconv::parse_float64(literal) {
             Ok(value) if value.is_finite() => Ok(RuFormulaExpr::Value(value)),
             _ => Err("invalid numeric literal"),
         },

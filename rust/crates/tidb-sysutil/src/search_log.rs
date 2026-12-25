@@ -138,53 +138,6 @@ fn path_error(op: &str, path: &str, error: &std::io::Error) -> String {
     format!("{op} {path}: {}", tidb_goruntime::go_syscall::errno_text(error))
 }
 
-/// Go `filepath.Dir`, `filepath.Ext` over a slash-separated path.
-fn dir_and_ext(path: &str) -> (String, &str) {
-    let dir = match path.rfind('/') {
-        Some(0) => "/".to_owned(),
-        Some(index) => clean(&path[..index]),
-        None => ".".to_owned(),
-    };
-    let ext = match path.rfind(['.', '/']) {
-        Some(index) if path.as_bytes()[index] == b'.' => &path[index..],
-        _ => "",
-    };
-    (dir, ext)
-}
-
-/// Go `filepath.Clean`.
-fn clean(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_owned();
-    }
-    let rooted = path.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.last().is_some_and(|last| *last != "..") {
-                    parts.pop();
-                } else if !rooted {
-                    parts.push("..");
-                }
-            }
-            part => parts.push(part),
-        }
-    }
-    let joined = parts.join("/");
-    match (rooted, joined.is_empty()) {
-        (true, _) => format!("/{joined}"),
-        (false, true) => ".".to_owned(),
-        (false, false) => joined,
-    }
-}
-
-/// Go `filepath.Join(dir, name)` for one plain directory entry name.
-fn join(dir: &str, name: &str) -> String {
-    clean(&format!("{dir}/{name}"))
-}
-
 /// Go `resolveFiles`: every rotated sibling of the log file (same prefix,
 /// same extension, optionally gzipped) whose valid lines overlap the range,
 /// sorted by first line; leading files wholly before `begin_time` are
@@ -200,7 +153,7 @@ pub(crate) fn resolve_files(
     }
 
     let mut log_files = Vec::new();
-    let (log_dir, ext) = dir_and_ext(log_file_path);
+    let (log_dir, ext) = (tidb_goruntime::go_filepath::dir(log_file_path), tidb_goruntime::go_filepath::ext(log_file_path));
     let file_prefix = &log_file_path[..log_file_path.len() - ext.len()];
     let mut names = std::fs::read_dir(&log_dir)
         .and_then(|entries| {
@@ -214,7 +167,7 @@ pub(crate) fn resolve_files(
     // Go `os.ReadDir` sorts by name.
     names.sort();
     for (name, is_dir) in names {
-        let path = join(&log_dir, &name.to_string_lossy());
+        let path = tidb_goruntime::go_filepath::join(&[&log_dir, &name.to_string_lossy()]);
         if is_dir {
             continue;
         }

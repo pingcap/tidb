@@ -18,20 +18,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tidb_datatype::SessionTimeZone;
 use tidb_timeutil::TimeZone;
 use tidb_ttl_ttlworker::{InfoSchemaRef, Row, SessionVars, Store, TtlSessionContext};
 
 use super::sessions::{ClusterStatsSessionContext, ClusterStatsSessionState, ClusterStatsSqlExecutor};
 use super::Domain;
-
-fn time_zone_of(zone: SessionTimeZone) -> TimeZone {
-    match zone {
-        SessionTimeZone::Local => TimeZone::Local,
-        SessionTimeZone::Named(zone) => TimeZone::Named(zone),
-        SessionTimeZone::Fixed { name, offset_secs } => TimeZone::Fixed { name: name.into_owned(), offset_secs },
-    }
-}
 
 pub(super) fn read_system(state: &ClusterStatsSessionState, name: &str) -> Result<String, String> {
     state
@@ -59,7 +50,7 @@ pub(super) fn read_global(state: &ClusterStatsSessionState, name: &str) -> Resul
 
 fn location_of(state: &ClusterStatsSessionState) -> TimeZone {
     state
-        .with_session(|session| Ok(time_zone_of(session.session.vars().session_time_zone())))
+        .with_session(|session| Ok(session.session.vars().session_time_zone().into()))
         .unwrap_or(TimeZone::Named(tidb_go_zoneinfo::Location::UTC))
 }
 

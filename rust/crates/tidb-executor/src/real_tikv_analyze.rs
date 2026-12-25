@@ -358,7 +358,7 @@ fn choose_ndv_rate(
         table.push_str("'s partition ");
         table.push_str(&info.partition_name);
     }
-    let g = |value: f64| tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64);
+    let g = |value: f64| tidb_go_strconv::format_float(value, b'g', -1, 64);
     notes.push((
         true,
         1105,
@@ -503,7 +503,7 @@ fn prepare_analyze_columns_job_info(
         b.push_str(&format!("{} samplerate", options.sample_rate.unwrap_or(1.0)));
     }
     if let Some(rate) = options.ndv_rate {
-        b.push_str(&format!(", {} ndvrate", tidb_goruntime::go_strconv::format_float(rate, b'g', -1, 64)));
+        b.push_str(&format!(", {} ndvrate", tidb_go_strconv::format_float(rate, b'g', -1, 64)));
     }
     b
 }

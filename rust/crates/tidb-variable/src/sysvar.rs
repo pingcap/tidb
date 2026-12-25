@@ -1522,7 +1522,7 @@ impl SysVarDef {
         }
         // Go `strconv.ParseFloat`: its own syntax (hex floats included), and
         // an overflowing literal is `ErrRange`, a type error -- not a clamp.
-        let parsed = tidb_goruntime::go_strconv::parse_float64(value)
+        let parsed = tidb_go_strconv::parse_float64(value)
             .map_err(|_| ValidationError::WrongType)?;
         if parsed < self.min_value as f64 {
             validation::warn_truncated(self, value, lookup);

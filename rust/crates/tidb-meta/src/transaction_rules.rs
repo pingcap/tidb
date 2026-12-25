@@ -378,18 +378,6 @@ fn check_global_id(generated: i64) -> Result<()> {
     Ok(())
 }
 
-fn go_fixed_two(value: f64) -> String {
-    if value.is_nan() {
-        "NaN".to_owned()
-    } else if value == f64::INFINITY {
-        "+Inf".to_owned()
-    } else if value == f64::NEG_INFINITY {
-        "-Inf".to_owned()
-    } else {
-        format!("{value:.2}")
-    }
-}
-
 fn is_zero_f64(value: &f64) -> bool {
     *value == 0.0
 }

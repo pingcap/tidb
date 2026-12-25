@@ -662,7 +662,8 @@ fn compute_partition_id(
     let mut instance_id = 0_i64;
     if instance_bits > 0 && !rule.arguments[0].is_empty() {
         shift_cnt = shift_cnt.wrapping_sub(instance_bits as usize);
-        let unsigned = parse_uint(&rule.arguments[0], instance_bits)?;
+        let unsigned = tidb_go_strconv::parse_uint(&rule.arguments[0], 10, instance_bits as u32)
+            .map_err(|(_, error)| not_valid(error.error()))?;
         instance_id = go_shift_i64(unsigned, shift_cnt);
     }
 
@@ -700,27 +701,12 @@ fn compute_id(
     }
 
     let id_str = &name[prefix.len()..];
-    let id = parse_uint(id_str, bit_size).map_err(|_| {
+    let id = tidb_go_strconv::parse_uint(id_str, 10, bit_size as u32).map_err(|_| {
         not_valid(format!(
             "the suffix of {id_str} can't be converted to int64"
         ))
     })?;
     Ok(go_shift_i64(id, shift_count))
-}
-
-/// `strconv.ParseUint(s, 10, bit_size)`: base-10, rejecting a value that does
-/// not fit in `bit_size` bits (or non-digits).
-fn parse_uint(s: &str, bit_size: isize) -> Result<u64, ColumnMappingError> {
-    if !(0..=64).contains(&bit_size) {
-        return Err(not_valid(format!("invalid bit size {bit_size}")));
-    }
-    let value: u64 = s.parse().map_err(|_| not_valid(format!("parsing {s:?}")))?;
-    if bit_size != 0 && bit_size < 64 && value >= (1_u64 << bit_size as usize) {
-        return Err(not_valid(format!(
-            "value {value} out of range for {bit_size} bits"
-        )));
-    }
-    Ok(value)
 }
 
 fn go_shift_i64(value: u64, shift: usize) -> i64 {

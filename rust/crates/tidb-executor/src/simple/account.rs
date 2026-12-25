@@ -422,13 +422,8 @@ pub fn tls_policy_of(
         x509_subject: fields.get("x509_subject"),
         san: fields.get("san"),
     };
-    Ok(serde_json::to_string(&policy)
-        .map_err(|error| invalid(error.to_string()))?
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029"))
+    let policy = serde_json::to_string(&policy).map_err(|error| invalid(error.to_string()))?;
+    Ok(tidb_stringutil::go_json_html_escape(&policy))
 }
 
 

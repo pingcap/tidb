@@ -190,7 +190,7 @@ fn run_load_workers<T: Sync>(
                     };
                     let result =
                         catch_unwind(AssertUnwindSafe(|| load(task))).unwrap_or_else(|panic| {
-                            Err(ClusterLoadStatsCommitError::Other(panic_text(panic)))
+                            Err(ClusterLoadStatsCommitError::Other(tidb_logutil::panic_text(&*panic)))
                         });
                     match result {
                         Ok(count) => {
@@ -227,16 +227,6 @@ fn run_load_workers<T: Sync>(
         return Err(error);
     }
     Ok(loaded_items.load(Ordering::Relaxed))
-}
-
-fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(message) = panic.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = panic.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "partition load worker panicked".to_owned()
-    }
 }
 
 fn resolve_tables<S: StoreClient>(

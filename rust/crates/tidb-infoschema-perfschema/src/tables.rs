@@ -216,7 +216,7 @@ fn internal_http_schema() -> &'static str {
 }
 
 /// Go `util.InternalHTTPClient()`.
-fn internal_http_client() -> Result<tidb_go_http::Client, String> {
+pub fn internal_http_client() -> Result<tidb_go_http::Client, String> {
     let security = &tidb_config::config_tree::config::get_global_config().security;
     let security = tidb_pd_client::ClusterSecurity::new(
         security.cluster_ssl_ca.clone(),

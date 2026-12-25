@@ -128,7 +128,7 @@ impl BackupConfig {
                 tidb_log::warn(
                     "setting `--ratelimit` and `--concurrency` at the same time, ignoring `--concurrency`: `--ratelimit` forces sequential (i.e. concurrency = 1) backup",
                     &[
-                        Field::new("ratelimit", Value::Str(format!("{}/s", crate::summary::human_size(self.config.rate_limit as f64)))),
+                        Field::new("ratelimit", Value::Str(format!("{}/s", tidb_config_configtypes::human_size(self.config.rate_limit as f64)))),
                         Field::new("concurrency-specified", Value::U64(u64::from(self.config.concurrency))),
                     ],
                 );
@@ -153,7 +153,7 @@ impl BackupConfig {
     /// Go `json.Marshal(immutableBackupConfig{...})`.
     fn immutable_json(&self) -> String {
         let c = &self.config;
-        let s = |v: &str| gojson::string(v);
+        let s = |v: &str| tidb_goruntime::go_json_literal(v);
         let b = |v: bool| if v { "true" } else { "false" };
         let s3 = &c.backend_options.s3;
         let gcs = &c.backend_options.gcs;

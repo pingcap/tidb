@@ -68,21 +68,6 @@ fn sysvar_native_expr(name: &str, value: String) -> tidb_ast::Expr {
     }
 }
 
-fn is_set_literal(expr: &tidb_ast::Expr) -> bool {
-    matches!(
-        expr,
-        tidb_ast::Expr::Int(_)
-            | tidb_ast::Expr::Decimal(_)
-            | tidb_ast::Expr::Float(_)
-            | tidb_ast::Expr::Hex(_)
-            | tidb_ast::Expr::Bit(_)
-            | tidb_ast::Expr::String(_)
-            | tidb_ast::Expr::RawString(_)
-            | tidb_ast::Expr::Bool(_)
-            | tidb_ast::Expr::Null
-    )
-}
-
 /// One complete mutable AST pass for variable substitution.
 ///
 /// The AST owns the child graph, including functions, CASE, casts, windows,
@@ -627,7 +612,7 @@ impl Session {
         // Go SetExecutor evaluates constants directly, without allocating a
         // SELECT result under the previous query quota. In particular, SET
         // must be able to raise a quota after a cancelled query.
-        if is_set_literal(bound) {
+        if bound.is_value_expr() {
             return tidb_expr::eval(bound)
                 .map_err(|error| DriverError::Exec(tidb_driver_error::ExecError::Eval(error)));
         }

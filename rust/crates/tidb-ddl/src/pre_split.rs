@@ -127,19 +127,6 @@ pub fn pre_split_and_scatter_parts(
     }
 }
 
-/// The zone of an internal (DDL worker) session, whose `time_zone` is
-/// `SYSTEM` (Go `w.sess`).
-#[must_use]
-pub fn system_session_zone() -> tidb_datatype::SessionTimeZone {
-    match tidb_timeutil::system_location() {
-        tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
-        }
-    }
-}
-
 /// Go `vardef.ScatterTable`.
 pub(crate) const SCATTER_TABLE: &str = "table";
 

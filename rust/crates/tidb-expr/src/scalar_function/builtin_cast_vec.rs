@@ -102,7 +102,7 @@ pub(super) fn eval(
                         64
                     };
                     write_text(result, rows, field, ctx, cell, |bytes, text| {
-                        tidb_goruntime::go_strconv::append_float(
+                        tidb_go_strconv::append_float(
                             text,
                             f64::from_ne_bytes(*bytes),
                             b'f',

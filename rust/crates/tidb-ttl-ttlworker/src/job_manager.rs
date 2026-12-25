@@ -221,18 +221,6 @@ fn status_time(time: &Option<Time>, location: &TimeZone) -> GoTime {
     time.map_or_else(GoTime::zero, |time| mysql_time_to_go(time, location))
 }
 
-/// Go's `*time.Location` as `codec.EncodeKey` takes it.
-fn session_time_zone(location: &TimeZone) -> SessionTimeZone {
-    match location {
-        TimeZone::Local => SessionTimeZone::Local,
-        TimeZone::Named(zone) => SessionTimeZone::Named(*zone),
-        TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed {
-            name: name.clone().into(),
-            offset_secs: *offset_secs,
-        },
-    }
-}
-
 /// The store's region cache as `PhysicalTable.SplitScanRanges` reads it.
 struct StoreRegionCache<'a>(&'a dyn tidb_kv::region_map::RegionStore);
 
@@ -1285,7 +1273,7 @@ impl JobManagerState {
 
                 let region_cache = self.store.as_deref().map(StoreRegionCache);
                 let region_cache = region_cache.as_ref().map(|cache| cache as &dyn RegionCache);
-                let time_zone = session_time_zone(&se.get_session_vars().location());
+                let time_zone = SessionTimeZone::from(se.get_session_vars().location());
                 let split_cnt = get_scan_split_cnt(&se.get_store()) as i64;
                 let mut ranges = None;
                 let mut scan_index_id = None;

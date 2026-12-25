@@ -2585,7 +2585,7 @@ fn go_sprint_json(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => "<nil>".to_owned(),
         serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(number) => tidb_goruntime::go_strconv::format_float(
+        serde_json::Value::Number(number) => tidb_go_strconv::format_float(
             number.as_f64().unwrap_or_default(),
             b'g',
             -1,

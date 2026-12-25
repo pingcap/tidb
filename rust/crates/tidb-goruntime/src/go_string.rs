@@ -541,10 +541,17 @@ impl GoString {
     /// `encoding/json` with HTML escaping enabled.
     #[must_use]
     pub fn to_go_json_literal(&self) -> String {
-        let mut output = String::with_capacity(self.len() + 2);
-        append_go_json_string(&mut output, self.as_bytes());
-        output
+        go_json_literal(self.as_bytes())
     }
+}
+
+/// Go `json.Marshal` of a string.
+#[must_use]
+pub fn go_json_literal(text: impl AsRef<[u8]>) -> String {
+    let bytes = text.as_ref();
+    let mut output = String::with_capacity(bytes.len() + 2);
+    append_go_json_string(&mut output, bytes);
+    output
 }
 
 /// Appends one quoted string with Go's HTML escaping and per-byte UTF-8 replacement.

@@ -11,6 +11,7 @@ description = "TiDB pkg/resourcegroup/ruv2: the raw units and weighting model of
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 serde.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 

@@ -236,32 +236,9 @@ pub(crate) fn url_query(mut query: &str) -> Values {
 
 /// Go `url.QueryUnescape`.
 pub(crate) fn query_unescape(s: &str) -> Result<String, String> {
-    let bytes = s.as_bytes();
-    let is_hex = |byte: u8| byte.is_ascii_hexdigit();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                if i + 2 >= bytes.len() || !is_hex(bytes[i + 1]) || !is_hex(bytes[i + 2]) {
-                    let tail = &bytes[i..bytes.len().min(i + 3)];
-                    return Err(format!("invalid URL escape {}", tidb_go_strconv::quote_bytes(tail)));
-                }
-                let digit = |byte: u8| (byte as char).to_digit(16).expect("checked hex") as u8;
-                out.push((digit(bytes[i + 1]) << 4) | digit(bytes[i + 2]));
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    tidb_go_url::query_unescape(s.as_bytes())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|error| error.to_string())
 }
 
 /// Go `TikvHandlerTool.HandleMvccGetByHex`.

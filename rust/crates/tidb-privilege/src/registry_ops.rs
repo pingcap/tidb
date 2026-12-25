@@ -56,7 +56,10 @@ fn compare_host(left: &str, right: &str) -> Comparison {
     }
 }
 
-fn host_matches(pattern: &str, host: &str) -> bool {
+/// Go `UserRecord`'s host match: an IPv4 network with its mask, `localhost` for a
+/// loopback address, else a pattern.
+#[must_use]
+pub fn host_matches(pattern: &str, host: &str) -> bool {
     if let Some((network, mask)) = parse_ipv4_network(pattern) {
         if let Ok(IpAddr::V4(address)) = host.parse::<IpAddr>() {
             return network

@@ -22,7 +22,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::num::IntErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::LazyLock;
 
@@ -685,7 +684,7 @@ fn decode_plan_info(value: &[u8]) -> std::result::Result<Option<PlanInfo<'_>>, P
     let Some(id_field) = values.next() else {
         return Ok(None);
     };
-    let depth = parse_go_int(depth).map_err(|error| {
+    let depth = atoi(depth).map_err(|error| {
         PlanCodecError::InvalidPlan(format!(
             "decode plan: {}, depth: {}, error: {error}",
             String::from_utf8_lossy(value),
@@ -702,7 +701,7 @@ fn decode_plan_info(value: &[u8]) -> std::result::Result<Option<PlanInfo<'_>>, P
             String::from_utf8_lossy(id_field)
         )));
     }
-    let id = parse_go_int(id).map_err(|error| {
+    let id = atoi(id).map_err(|error| {
         PlanCodecError::InvalidPlan(format!(
             "decode plan: {}, plan id: {}, error: {error}",
             String::from_utf8_lossy(value),
@@ -738,6 +737,13 @@ fn decode_plan_info(value: &[u8]) -> std::result::Result<Option<PlanInfo<'_>>, P
     Ok(Some(PlanInfo { depth, fields }))
 }
 
+/// Go `strconv.Atoi`.
+fn atoi(value: &[u8]) -> std::result::Result<isize, String> {
+    tidb_go_strconv::parse_int(&String::from_utf8_lossy(value), 10, 0)
+        .map(|value| value as isize)
+        .map_err(|(_, error)| tidb_go_strconv::NumError { func: "Atoi", ..error }.error())
+}
+
 fn decode_task_type_bytes(value: &[u8]) -> std::result::Result<&'static [u8], PlanCodecError> {
     let mut segments = value.split(|byte| *byte == b'_');
     if segments.next() == Some(b"0") {
@@ -746,25 +752,8 @@ fn decode_task_type_bytes(value: &[u8]) -> std::result::Result<&'static [u8], Pl
     let Some(store) = segments.next() else {
         return Ok(b"cop");
     };
-    let store = parse_go_int(store).map_err(PlanCodecError::InvalidPlan)?;
+    let store = atoi(store).map_err(PlanCodecError::InvalidPlan)?;
     Ok(cop_task_type(store))
-}
-
-fn parse_go_int(value: &[u8]) -> std::result::Result<isize, String> {
-    let diagnostic = |message| {
-        format!(
-            "strconv.Atoi: parsing {:?}: {message}",
-            String::from_utf8_lossy(value)
-        )
-    };
-    let text = std::str::from_utf8(value).map_err(|_| diagnostic("invalid syntax"))?;
-    text.parse::<isize>().map_err(|error| {
-        let message = match error.kind() {
-            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
-            _ => "invalid syntax",
-        };
-        diagnostic(message)
-    })
 }
 
 /// Appends one textual plan node to an encoded plan stream.
@@ -853,7 +842,7 @@ fn append_escaped_info(output: &mut String, value: &str) {
 }
 
 fn format_plan_float(value: f64, integral: bool) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'f', if integral { 0 } else { 2 }, 64)
+    tidb_go_strconv::format_float(value, b'f', if integral { 0 } else { 2 }, 64)
 }
 
 const NO_RUNTIME_TITLES: [&str; 6] = [

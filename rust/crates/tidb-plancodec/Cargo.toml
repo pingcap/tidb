@@ -16,6 +16,7 @@ failpoints = ["tidb-memory/failpoints"]
 intest = ["tidb-memory/intest"]
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 itoa = "1"
 memchr = "2"
 tidb-goruntime = { path = "../tidb-goruntime" }

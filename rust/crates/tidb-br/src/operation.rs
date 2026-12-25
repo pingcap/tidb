@@ -57,25 +57,6 @@ fn rfc3339(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// Go `strconv.Quote` for the hint detail.
-fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 impl Context {
     /// Go `NewContext`: a fresh id, logged with the command.
     #[must_use]
@@ -148,7 +129,7 @@ impl Context {
             }
         }
         if !hint.is_empty() {
-            fields.push(format!("detail={}", go_quote(hint)));
+            fields.push(format!("detail={}", tidb_go_strconv::quote_bytes(hint.as_bytes())));
         }
         Ok(LockMetaInput { owner_id: self.operation_id.clone(), lock_type: resource.to_owned(), hint: fields.join(" ") })
     }
@@ -174,6 +155,9 @@ mod tests {
         assert!(meta.hint.starts_with("operation_started_at="), "{}", meta.hint);
         assert!(meta.hint.contains("lineage_id=123"), "{}", meta.hint);
         assert!(meta.hint.contains(r#"detail="test hint""#), "{}", meta.hint);
+        // `%q` writes Go's own escapes, and spells out what does not print.
+        let meta = ctx.lock_meta(LOCK_RESOURCE_MIGRATION_READ, "a\u{8}b\u{7}\u{7f}\u{200b}").unwrap();
+        assert!(meta.hint.contains(r#"detail="a\bb\a\x7f\u200b""#), "{}", meta.hint);
     }
 
     /// Go `TestLockMetaValidation`.

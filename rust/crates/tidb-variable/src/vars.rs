@@ -1071,13 +1071,7 @@ fn resolve_session_time_zone_value(written: &str) -> tidb_datatype::SessionTimeZ
     // SYSTEM is TiDB's process-wide SystemLocation, not an offset snapshot.
     // Preserve a resolved IANA zone (and therefore DST), with the process
     // local zone as the same fallback Go uses.
-    match tidb_timeutil::system_location() {
-        tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name: name.into(), offset_secs }
-        }
-    }
+    tidb_timeutil::system_location().into()
 }
 
 /// Go `crypto/tls.ConnectionState`, the fields TiDB reads.
@@ -2819,7 +2813,7 @@ impl SessionVars {
 
 /// Go `strconv.FormatFloat(value, 'f', -1, 64)`.
 fn format_double(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'f', -1, 64)
+    tidb_go_strconv::format_float(value, b'f', -1, 64)
 }
 
 

@@ -916,20 +916,8 @@ fn check_partition_expr_allowed(
     match expr {
         // Go's leaves: a column, a literal (`driver.ValueExpr`, which NULL
         // and a string with a charset introducer are too) and DEFAULT.
-        Expr::Column(_)
-        | Expr::Int(_)
-        | Expr::Decimal(_)
-        | Expr::Float(_)
-        | Expr::Hex(_)
-        | Expr::Bit(_)
-        | Expr::String(_)
-        | Expr::RawString(_)
-        | Expr::CharsetString { .. }
-        | Expr::CharsetBinary { .. }
-        | Expr::Value(_)
-        | Expr::Bool(_)
-        | Expr::Null
-        | Expr::Default(_) => Ok(()),
+        Expr::Column(_) | Expr::Default(_) => Ok(()),
+        _ if expr.is_value_expr() => Ok(()),
         Expr::Paren(inner) => check_partition_expr_allowed(inner, columns),
         Expr::Extract { value, .. } => check_partition_expr_allowed(value, columns),
         // Go `AllowedPartition4UnaryOpMap`.

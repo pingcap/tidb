@@ -1400,7 +1400,7 @@ pub(super) fn sql_mode(
 /// Go master `strconv.ParseFloat(normalizedValue, 64)` inside the
 /// materialized view variables' closures.
 fn parse_float(text: &str) -> Option<f64> {
-    tidb_goruntime::go_strconv::parse_float64(text).ok()
+    tidb_go_strconv::parse_float64(text).ok()
 }
 
 /// Go master's `tidb_mlog_purge_min_rate` Validation: a rate of 0 is refused.

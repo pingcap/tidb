@@ -92,39 +92,16 @@ impl Threshold {
             Self::Uint(value) => value.to_string(),
             Self::Int(value) => value.to_string(),
             // `%v` of a float64 is `%g` with the shortest representation.
-            Self::Float(value) => tidb_goruntime::go_strconv::format_float(*value, b'g', -1, 64),
+            Self::Float(value) => tidb_go_strconv::format_float(*value, b'g', -1, 64),
             Self::Bool(value) => value.to_string(),
             Self::Text(value) => value.clone(),
         }
     }
 }
 
-/// Go's `strconv` error text for a failed parse.
-fn syntax_error(function: &str, text: &str) -> String {
-    format!("strconv.{function}: parsing {text:?}: invalid syntax")
-}
-
-fn range_error(function: &str, text: &str) -> String {
-    format!("strconv.{function}: parsing {text:?}: value out of range")
-}
-
-fn parse_uint(text: &str) -> Result<Threshold, String> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(syntax_error("ParseUint", text));
-    }
-    text.parse::<u64>()
-        .map(Threshold::Uint)
-        .map_err(|_| range_error("ParseUint", text))
-}
-
 fn parse_int(text: &str) -> Result<Threshold, String> {
-    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(syntax_error("ParseInt", text));
-    }
-    let value = text
-        .parse::<i64>()
-        .map_err(|_| range_error("ParseInt", text))?;
+    let value =
+        tidb_go_strconv::parse_int(text, 10, 64).map_err(|(_, error)| error.error())?;
     if value < 0 {
         return Err(format!("threshold value must be non-negative, got {value}"));
     }
@@ -132,36 +109,20 @@ fn parse_int(text: &str) -> Result<Threshold, String> {
 }
 
 fn parse_float(text: &str) -> Result<Threshold, String> {
-    let value = crate::varsutil::parse_float(text)
-        .map_err(|_| syntax_error("ParseFloat", text))?;
-    let spelled_infinity = text
-        .trim_start_matches(['+', '-'])
-        .to_ascii_lowercase()
-        .starts_with("inf");
-    if value.is_infinite() && !spelled_infinity {
-        return Err(range_error("ParseFloat", text));
-    }
+    let value = crate::varsutil::parse_float(text)?;
     if value.is_nan() || value.is_infinite() {
         return Err(format!(
             "threshold value must be finite, got {}",
-            tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64)
+            tidb_go_strconv::format_float(value, b'g', -1, 64)
         ));
     }
     if value < 0.0 {
         return Err(format!(
             "threshold value must be non-negative, got {}",
-            tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64)
+            tidb_go_strconv::format_float(value, b'g', -1, 64)
         ));
     }
     Ok(Threshold::Float(value))
-}
-
-fn parse_bool(text: &str) -> Result<Threshold, String> {
-    match text {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(Threshold::Bool(true)),
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(Threshold::Bool(false)),
-        _ => Err(syntax_error("ParseBool", text)),
-    }
 }
 
 /// Go `ParseSlowLogFieldValue`.
@@ -173,10 +134,10 @@ fn parse_field_value(field: &str, value: &str) -> Result<Threshold, String> {
         return Err(format!("unknown slow log field name:{field}"));
     };
     match kind {
-        Kind::Uint => parse_uint(value),
+        Kind::Uint => crate::varsutil::parse_uint(value).map(Threshold::Uint),
         Kind::Int => parse_int(value),
         Kind::Float => parse_float(value),
-        Kind::Bool => parse_bool(value),
+        Kind::Bool => tidb_go_strconv::parse_bool(value).map(Threshold::Bool).map_err(|error| error.error()),
         Kind::Text => Ok(Threshold::Text(value.to_owned())),
     }
 }

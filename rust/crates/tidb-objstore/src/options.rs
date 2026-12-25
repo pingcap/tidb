@@ -88,15 +88,6 @@ pub trait QueryParameters {
     fn set_query_parameter(&mut self, tag: &str, param: &[u8]);
 }
 
-/// Go `strconv.ParseBool`.
-fn parse_bool(param: &[u8]) -> Option<bool> {
-    match param {
-        b"1" | b"t" | b"T" | b"TRUE" | b"true" | b"True" => Some(true),
-        b"0" | b"f" | b"F" | b"FALSE" | b"false" | b"False" => Some(false),
-        _ => None,
-    }
-}
-
 macro_rules! query_parameters {
     ($ty:ty, strings { $($s:literal => $sf:ident),* $(,)? }, bools { $($b:literal => $bf:ident),* $(,)? }) => {
         impl QueryParameters for $ty {
@@ -104,7 +95,7 @@ macro_rules! query_parameters {
                 match tag {
                     $($s => self.$sf = String::from_utf8_lossy(param).into_owned(),)*
                     $($b => {
-                        if let Some(value) = parse_bool(param) {
+                        if let Ok(value) = tidb_go_strconv::parse_bool(&String::from_utf8_lossy(param)) {
                             self.$bf = value;
                         }
                     })*

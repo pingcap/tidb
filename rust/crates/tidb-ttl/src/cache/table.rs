@@ -1487,7 +1487,7 @@ pub fn eval_expire_time<Tz: chrono::TimeZone>(
     let expr_ctx = ExprContext::new([]);
     // we need to set the location to UTC to make sure the time is in the same
     // timezone as the start time.
-    let location = to_session_time_zone(expr_ctx.get_eval_ctx().location());
+    let location = SessionTimeZone::from(expr_ctx.get_eval_ctx().location().clone());
     debug_assert!(location.is_utc(), "exprstatic's default location is UTC");
 
     let sql = format!(
@@ -1522,19 +1522,6 @@ pub fn eval_expire_time<Tz: chrono::TimeZone>(
     // the precision is always the same with the one stored in a table to avoid
     // some comparing problems in testing.
     Ok(truncate_to_second(now.clone() + (end - start)))
-}
-
-/// `tidb_timeutil::TimeZone` -> `tidb_datatype::SessionTimeZone`: Go's
-/// one `*time.Location` split across two Rust types, joined arm for arm.
-fn to_session_time_zone(zone: &tidb_timeutil::TimeZone) -> SessionTimeZone {
-    match zone {
-        tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(*zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed {
-            name: name.clone().into(),
-            offset_secs: *offset_secs,
-        },
-    }
 }
 
 impl PhysicalTable {

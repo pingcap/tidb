@@ -363,40 +363,11 @@ pub fn is_s3_like(u: &URL) -> bool {
 /// unavailable.
 fn go_abs(path: &str) -> Option<String> {
     if path.starts_with('/') {
-        return Some(go_clean(path));
+        return Some(gopath::clean(path));
     }
     let wd = std::env::current_dir().ok()?;
     let wd = wd.to_str()?;
-    Some(go_clean(&format!("{wd}/{path}")))
-}
-
-/// Go `path.Clean` (Unix `filepath.Clean`): the shortest lexically
-/// equivalent path.
-fn go_clean(path: &str) -> String {
-    if path.is_empty() {
-        return ".".into();
-    }
-    let rooted = path.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.last().is_some_and(|last| *last != "..") {
-                    parts.pop();
-                } else if !rooted {
-                    parts.push("..");
-                }
-            }
-            part => parts.push(part),
-        }
-    }
-    let joined = parts.join("/");
-    match (rooted, joined.is_empty()) {
-        (true, _) => format!("/{joined}"),
-        (false, true) => ".".into(),
-        (false, false) => joined,
-    }
+    Some(gopath::clean(&format!("{wd}/{path}")))
 }
 
 #[cfg(test)]

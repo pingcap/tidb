@@ -2271,7 +2271,7 @@ impl<'sql> Parser<'sql> {
         let tidb_ast::Expr::Float(value) = number else {
             return Ok(number.restore());
         };
-        Ok(tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64))
+        Ok(tidb_go_strconv::format_float(value, b'g', -1, 64))
     }
 
     /// Go's lists of options with commas between them or none, up to the

@@ -738,7 +738,7 @@ fn push_zap_duration_field(fields: &mut Vec<Field>, key: &str, duration: Duratio
 /// `strconv.FormatFloat(d.Seconds(), 'f', -1, 64)`.
 #[must_use]
 pub fn format_seconds(d: Duration) -> String {
-    tidb_goruntime::go_strconv::format_float(d.as_secs_f64(), b'f', -1, 64)
+    tidb_go_strconv::format_float(d.as_secs_f64(), b'f', -1, 64)
 }
 
 /// Renders a duration's seconds the way Go spells
@@ -756,52 +756,7 @@ pub fn format_seconds_3(d: Duration) -> String {
 /// with this spelling.
 #[must_use]
 pub fn format_go_duration(d: Duration) -> String {
-    let total = d.as_nanos();
-    if total == 0 {
-        return "0s".to_owned();
-    }
-    if total < 1_000_000_000 {
-        let (scale, prec, unit) = if total < 1_000 {
-            (1u128, 0usize, "ns")
-        } else if total < 1_000_000 {
-            (1_000, 3, "µs")
-        } else {
-            (1_000_000, 6, "ms")
-        };
-        let mut out = (total / scale).to_string();
-        push_fraction(&mut out, total % scale, prec);
-        out.push_str(unit);
-        return out;
-    }
-    let secs = total / 1_000_000_000;
-    let mut tail = (secs % 60).to_string();
-    push_fraction(&mut tail, total % 1_000_000_000, 9);
-    tail.push('s');
-    let minutes = secs / 60;
-    if minutes == 0 {
-        return tail;
-    }
-    let hours = minutes / 60;
-    if hours == 0 {
-        return format!("{minutes}m{tail}");
-    }
-    format!("{hours}h{}m{tail}", minutes % 60)
-}
-
-/// Appends Go's trimmed fractional digits (`fmtFrac`): `prec` zero-padded
-/// digits with trailing zeros removed, and no dot when nothing remains.
-fn push_fraction(out: &mut String, frac: u128, prec: usize) {
-    if frac == 0 || prec == 0 {
-        return;
-    }
-    let mut digits = format!("{frac:0prec$}");
-    while digits.ends_with('0') {
-        digits.pop();
-    }
-    if !digits.is_empty() {
-        out.push('.');
-        out.push_str(&digits);
-    }
+    tidb_goruntime::go_duration::format_go_duration(i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }
 
 /// Renders a Go `[]string` the way `fmt.Sprintf("%v", s)` does:
@@ -1165,7 +1120,7 @@ impl TaskTimeStats {
         addr_str: &str,
     ) -> String {
         let seconds =
-            |d: Duration| tidb_goruntime::go_strconv::format_float(d.as_secs_f64(), b'g', -1, 64);
+            |d: Duration| tidb_go_strconv::format_float(d.as_secs_f64(), b'g', -1, 64);
         if num_cop_tasks == 1 {
             return format!(
                 "{avg_str}{space_mark_str}{} {addr_str}{space_mark_str}{}",

@@ -768,16 +768,9 @@ fn uuid_has_separators(body: &[u8]) -> bool {
 }
 
 fn hex_pair(high: u8, low: u8) -> Option<u8> {
-    Some((hex_nibble(high)? << 4) | hex_nibble(low)?)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    let mut byte = [0];
+    tidb_goruntime::go_hex::decode_pairs(&mut byte, &[[high, low]]).ok()?;
+    Some(byte[0])
 }
 
 #[cfg(test)]

@@ -855,7 +855,7 @@ pub(crate) fn time_to_sec(vals: &[Datum]) -> Result<Datum, EvalError> {
 /// Go's `errTruncatedWrongValue` is the expression package's.
 #[cold]
 pub(crate) fn sec_to_time_overflow(magnitude: f64, ctx: &dyn Columns) -> Result<(), EvalError> {
-    let mut seconds = tidb_goruntime::go_strconv::format_float(magnitude, b'f', -1, 64);
+    let mut seconds = tidb_go_strconv::format_float(magnitude, b'f', -1, 64);
     // The error template clips its argument to 128 characters. Float text is ASCII.
     seconds.truncate(128);
     ctx.handle_truncate_error(

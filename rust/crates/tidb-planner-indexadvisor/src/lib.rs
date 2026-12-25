@@ -217,11 +217,11 @@ fn save_recommendations(sctx: &mut impl AdvisorSession, results: &[Recommendatio
         let queries = impacted_queries_json(&result.top_impacted_queries);
         let workload = format!(
             "{{\"WorkloadImprovement\":{}}}",
-            go_json_float(result.workload_improvement)
+            tidb_stringutil::go_json_float(result.workload_improvement)
         );
         let detail = format!(
             "{{\"Reason\":{},\"IndexSize\":{}}}",
-            go_json_string(&result.reason),
+            tidb_goruntime::go_json_literal(&result.reason),
             result.index_size
         );
         let _ = exec(
@@ -456,49 +456,6 @@ fn graceful_index_name(
     name
 }
 
-/// Go `json.Marshal` of a string.
-fn go_json_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Go `encoding/json`'s float64 encoding.
-fn go_json_float(value: f64) -> String {
-    let magnitude = value.abs();
-    let exponent_form = magnitude != 0.0 && (magnitude < 1e-6 || magnitude >= 1e21);
-    let mut text = tidb_goruntime::go_strconv::format_float(
-        value,
-        if exponent_form { b'e' } else { b'f' },
-        -1,
-        64,
-    );
-    if exponent_form {
-        // Clean up e-09 to e-9.
-        if let Some(position) = text.find("e-0") {
-            text.remove(position + 2);
-        }
-    }
-    text
-}
-
 /// Go `json.Marshal` of `[]*ImpactedQuery`.
 pub fn impacted_queries_json(queries: &[ImpactedQuery]) -> String {
     let items: Vec<String> = queries
@@ -506,8 +463,8 @@ pub fn impacted_queries_json(queries: &[ImpactedQuery]) -> String {
         .map(|query| {
             format!(
                 "{{\"Query\":{},\"Improvement\":{}}}",
-                go_json_string(&query.query),
-                go_json_float(query.improvement)
+                tidb_goruntime::go_json_literal(&query.query),
+                tidb_stringutil::go_json_float(query.improvement)
             )
         })
         .collect();

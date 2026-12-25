@@ -17,6 +17,7 @@ intest = ["tidb-disk/intest", "tidb-logutil/intest", "tidb-memory/intest", "tidb
 testexport = []
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-disk = { path = "../tidb-disk" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-memory = { path = "../tidb-memory" }

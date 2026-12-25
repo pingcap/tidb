@@ -118,18 +118,13 @@ impl PeerService {
             session.set_server_info_syncer(info.clone());
         }
         // Go ConstructTimeZone prefers the name to the offset, including System.
-        let zone = match tidb_timeutil::construct_time_zone(
-            dag.time_zone_name.as_deref().unwrap_or(""),
-            dag.time_zone_offset.unwrap_or(0) as i32,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-            tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-            tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-                SessionTimeZone::Fixed { name: name.into(), offset_secs }
-            }
-        };
+        let zone = SessionTimeZone::from(
+            tidb_timeutil::construct_time_zone(
+                dag.time_zone_name.as_deref().unwrap_or(""),
+                dag.time_zone_offset.unwrap_or(0) as i32,
+            )
+            .map_err(|e| e.to_string())?,
+        );
         // Go `core.NewPBPlanBuilder(sctx, is, req.Ranges).Build(executors)`.
         let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(zone.clone());
         let plan = tidb_executor::coprocessor::PBPlanBuilder::new(&ctx, &request.ranges)

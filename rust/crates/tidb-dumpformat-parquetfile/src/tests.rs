@@ -116,7 +116,7 @@ fn parquet_matches_go_capture() {
         store.write_file(&ctx, "f.parquet", &data).unwrap();
         let store: Arc<dyn Storage> = store;
         assert_eq!(read_row_count(&ctx, store.clone(), "f.parquet").unwrap(), rec["row_count"].as_i64().unwrap(), "{case}");
-        let loc = session_zone(tidb_timeutil::parse_time_zone(rec["loc"].as_str().unwrap()).unwrap());
+        let loc = SessionTimeZone::from(tidb_timeutil::parse_time_zone(rec["loc"].as_str().unwrap()).unwrap());
         let meta = FileMeta { loc: Some(loc) };
         let parser = Parser::new(&ctx, store.clone(), "f.parquet", data.len() as i64, meta.clone());
         let mut parser = match parser {

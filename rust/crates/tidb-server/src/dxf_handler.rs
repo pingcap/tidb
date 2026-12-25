@@ -21,20 +21,6 @@ pub(crate) fn atoi(value: &str) -> Result<isize, String> {
     })
 }
 
-/// Go `strconv.ParseFloat`.
-fn parse_float(value: &str) -> Result<f64, String> {
-    tidb_goruntime::go_strconv::parse_float64(value).map_err(|error| {
-        let reason = match error {
-            tidb_goruntime::go_strconv::ParseFloatError::Syntax => "invalid syntax",
-            tidb_goruntime::go_strconv::ParseFloatError::Range => "value out of range",
-        };
-        format!(
-            "strconv.ParseFloat: parsing {}: {reason}",
-            tidb_go_strconv::quote_bytes(value.as_bytes())
-        )
-    })
-}
-
 /// Go `dxfOperationDefaultTTL`.
 const DEFAULT_TTL: i64 = 3_600_000_000_000;
 
@@ -247,7 +233,7 @@ pub(crate) fn serve_with_context(
                     "POST" => {
                         let ttl_info = parse_ttl_info(&form).map_err(bad)?;
                         let value = form.get("amplify_factor").map_or("", String::as_str);
-                        let factor = parse_float(value).map_err(|error| {
+                        let factor = tidb_variable::varsutil::parse_float(value).map_err(|error| {
                             bad(format!("invalid amplify_factor {value}, error {error}"))
                         })?;
                         if factor < tidb_dxf::schstatus::MIN_AMPLIFY_FACTOR

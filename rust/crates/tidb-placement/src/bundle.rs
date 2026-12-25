@@ -577,17 +577,6 @@ fn transformable_leader_constraint(
     Ok(())
 }
 
-/// Go `hex.EncodeToString`.
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
-}
-
 /// Go `codec.EncodeBytes(nil, input)`.
 fn encode_bytes_owned(input: &[u8]) -> Vec<u8> {
     let mut buffer = Vec::new();
@@ -601,8 +590,8 @@ pub fn get_range_start_and_end_key_hex(range_bundle_id: &str) -> (String, String
     let (mut start_key, mut end_key) = (String::new(), String::new());
     if range_bundle_id == TIDB_BUNDLE_RANGE_PREFIX_FOR_META {
         // Use codec.EncodeBytes to properly encode the meta prefix in table mode.
-        start_key = hex_encode(&encode_bytes_owned(META_PREFIX));
-        end_key = hex_encode(&encode_bytes_owned(&gen_table_prefix(0)));
+        start_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(META_PREFIX));
+        end_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(0)));
     }
     (start_key, end_key)
 }
@@ -726,8 +715,8 @@ impl Bundle {
                 format!("partition_rule_{new_id}")
             };
             // Involve all the table level objects.
-            let start_key = hex_encode(&encode_bytes_owned(&gen_table_prefix(new_id)));
-            let end_key = hex_encode(&encode_bytes_owned(&gen_table_prefix(new_id + 1)));
+            let start_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(new_id)));
+            let end_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(new_id + 1)));
             for (position, rule) in basic_rules.iter().enumerate() {
                 let mut clone = rule.clone_rule();
                 // For the rules of one element id, distinguish the rule ids to

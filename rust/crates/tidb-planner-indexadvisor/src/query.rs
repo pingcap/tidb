@@ -264,32 +264,14 @@ pub(crate) fn collect_dnf_columns_from_query(query: &Query) -> Result<Option<Col
     Ok(Some(dnf_columns))
 }
 
-fn is_constant(expression: &Expr) -> bool {
-    matches!(
-        expression,
-        Expr::Int(_)
-            | Expr::Decimal(_)
-            | Expr::Float(_)
-            | Expr::Hex(_)
-            | Expr::Bit(_)
-            | Expr::String(_)
-            | Expr::RawString(_)
-            | Expr::CharsetString { .. }
-            | Expr::CharsetBinary { .. }
-            | Expr::Null
-            | Expr::Bool(_)
-            | Expr::ParamMarker { .. }
-    )
-}
-
 /// Go `flattenColEQConst`: the column of `col = const` or `const = col`.
 fn flatten_col_eq_const(expression: &Expr) -> Option<&str> {
     match expression {
         Expr::Paren(inner) => flatten_col_eq_const(inner),
         Expr::Binary(BinaryOp::Eq, left, right) => {
-            if is_constant(right) {
+            if Expr::is_literal_or_marker(right) {
                 column_name(left)
-            } else if is_constant(left) {
+            } else if Expr::is_literal_or_marker(left) {
                 column_name(right)
             } else {
                 None

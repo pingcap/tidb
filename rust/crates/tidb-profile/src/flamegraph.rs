@@ -169,8 +169,8 @@ pub(crate) fn percentage(value: i64, total: i64) -> String {
     if (99.95..=100.05).contains(&ratio) {
         "100%".to_owned()
     } else if ratio >= 1.0 {
-        format!("{}%", tidb_goruntime::go_strconv::format_float(ratio, b'f', 2, 64))
+        format!("{}%", tidb_go_strconv::format_float(ratio, b'f', 2, 64))
     } else {
-        format!("{}%", tidb_goruntime::go_strconv::format_float(ratio, b'g', 2, 64))
+        format!("{}%", tidb_go_strconv::format_float(ratio, b'g', 2, 64))
     }
 }

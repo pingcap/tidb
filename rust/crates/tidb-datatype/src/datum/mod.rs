@@ -893,9 +893,9 @@ impl Datum {
             Self::Null => "<nil>".to_owned(),
             Self::Int(value) => value.to_string(),
             Self::UInt(value) => value.to_string(),
-            Self::Real(value) => tidb_goruntime::go_strconv::format_float(*value, b'g', -1, 64),
+            Self::Real(value) => tidb_go_strconv::format_float(*value, b'g', -1, 64),
             Self::Float32(value) => {
-                tidb_goruntime::go_strconv::format_float(f64::from(*value), b'g', -1, 32)
+                tidb_go_strconv::format_float(f64::from(*value), b'g', -1, 32)
             }
             Self::String(value) => unquoted(value.bytes()),
             Self::Bytes(value) | Self::Raw(value) => unquoted(value),

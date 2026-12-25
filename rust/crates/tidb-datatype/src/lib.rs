@@ -50,7 +50,6 @@ mod explain_format;
 mod field_name;
 mod field_type;
 mod fsp;
-use tidb_goruntime::go_strconv;
 mod json_path;
 pub mod json_scanner;
 mod mydecimal;
@@ -203,6 +202,7 @@ pub use json_path::{
     parse_json_path_expr, JSONPathArraySelection, JSONPathError, JSONPathExpression, JSONPathLeg,
 };
 pub use mydecimal::{
+    trim_go_space,
     format_float_g_shortest, DecimalError, MyDecimal, RoundMode, MYDECIMAL_STRUCT_SIZE,
 };
 pub use mysql_time::{

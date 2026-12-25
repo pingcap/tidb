@@ -1177,6 +1177,12 @@ impl Expr {
     /// Go's `*driver.ValueExpr` and `*driver.ParamMarkerExpr`: the node is a
     /// value, with nothing beneath it to rewrite.
     pub const fn is_literal_or_marker(&self) -> bool {
+        self.is_value_expr() || matches!(self, Self::ParamMarker { .. })
+    }
+
+    /// Go's `*driver.ValueExpr`: a literal, NULL and a string with a charset
+    /// introducer too. A signed number is a unary expression.
+    pub const fn is_value_expr(&self) -> bool {
         matches!(
             self,
             Self::Int(_)
@@ -1184,7 +1190,6 @@ impl Expr {
                 | Self::Bool(_)
                 | Self::Null
                 | Self::Value(_)
-                | Self::ParamMarker { .. }
                 | Self::String(_)
                 | Self::RawString(_)
                 | Self::Decimal(_)

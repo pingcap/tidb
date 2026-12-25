@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::Any;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -303,16 +302,6 @@ pub fn update_sctx_vars_for_stats<C: StatsSessionContext + ?Sized>(
     Ok(restore)
 }
 
-fn panic_text(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        String::new()
-    }
-}
-
 /// Go `CallWithSCtx`.
 pub fn call_with_sctx<C, F>(
     pool: &dyn SessionPool<C>,
@@ -345,7 +334,7 @@ where
         Ok(result) => result,
         Err(payload)
             if tidb_intest::in_test()
-                && panic_text(payload.as_ref()).contains("assert failed") =>
+                && tidb_logutil::panic_text(payload.as_ref()).contains("assert failed") =>
         {
             resume_unwind(payload)
         }

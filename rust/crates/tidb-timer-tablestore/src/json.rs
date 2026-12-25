@@ -32,31 +32,6 @@
 //! Not covered (nothing in the package needs it): struct tag reflection,
 //! streaming decoders, and `json.Number`.
 
-use std::fmt::Write as _;
-
-/// Appends `text` as a JSON string literal, escaped the way Go's
-/// `encoding/json` escapes by default.
-pub fn write_json_string(out: &mut String, text: &str) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            ch if (ch as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", ch as u32);
-            }
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
-}
-
 /// A parsed JSON document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
@@ -326,7 +301,7 @@ mod tests {
     #[test]
     fn escapes_like_go() {
         let mut out = String::new();
-        write_json_string(&mut out, "a<b>&\"c\"\n");
-        assert_eq!(out, r#""a\u003cb\u003e\u0026\"c\"\n""#);
+        tidb_goruntime::append_go_json_string(&mut out, "a<b>&\"c\"\n\u{8}\u{c}\u{2028}".as_bytes());
+        assert_eq!(out, r#""a\u003cb\u003e\u0026\"c\"\n\b\f\u2028""#);
     }
 }

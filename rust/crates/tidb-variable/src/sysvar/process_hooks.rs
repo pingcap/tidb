@@ -564,8 +564,8 @@ get_global! {
     get_tidb_enable_gc_aware_memory_track => on_off(tidb_memory::ENABLE_GC_AWARE_MEMORY_TRACK.load(SeqCst));
     get_tidb_gogc_tuner_max_value => tidb_memory::gctuner::max_gc_percent().to_string();
     get_tidb_gogc_tuner_min_value => tidb_memory::gctuner::min_gc_percent().to_string();
-    get_tidb_gogc_tuner_threshold => tidb_goruntime::go_strconv::format_float(tidb_vardef::gogc_tuner_threshold(), b'f', -1, 64);
-    get_tidb_server_memory_limit_gc_trigger => tidb_goruntime::go_strconv::format_float(tidb_memory::gctuner::memory_limit_percentage(), b'f', -1, 64);
+    get_tidb_gogc_tuner_threshold => tidb_go_strconv::format_float(tidb_vardef::gogc_tuner_threshold(), b'f', -1, 64);
+    get_tidb_server_memory_limit_gc_trigger => tidb_go_strconv::format_float(tidb_memory::gctuner::memory_limit_percentage(), b'f', -1, 64);
     // Go `memory.ServerMemoryLimitOriginText.Load()`.
     get_tidb_server_memory_limit => tidb_memory::server_memory_limit_origin_text();
     // Go `memory.ServerMemoryLimitSessMinSize.String()`.
@@ -619,7 +619,7 @@ set_global! {
 }
 
 get_global! {
-    get_tidb_prepared_plan_cache_memory_guard_ratio => tidb_goruntime::go_strconv::format_float(
+    get_tidb_prepared_plan_cache_memory_guard_ratio => tidb_go_strconv::format_float(
         f64::from_bits(tidb_vardef::PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO.load(SeqCst)),
         b'f',
         -1,

@@ -394,12 +394,12 @@ fn write_slow_log_item(buf: &mut String, key: &str, value: &str) {
 
 /// Go `strconv.FormatFloat(v, 'f', -1, 64)`.
 fn format_float(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'f', -1, 64)
+    tidb_go_strconv::format_float(value, b'f', -1, 64)
 }
 
 /// Go `fmt`'s `%v` of a float64.
 fn format_float_v(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64)
+    tidb_go_strconv::format_float(value, b'g', -1, 64)
 }
 
 const ZERO_STR: &str = "0";
@@ -477,29 +477,6 @@ fn kv_exec_detail_format(buf: &mut String, detail: Option<&KvExecDetails>) {
     }
 }
 
-/// Go `encoding/json`'s string encoding with `SetEscapeHTML(false)`.
-pub(crate) fn go_json_string(buf: &mut String, value: &str) {
-    buf.push('"');
-    for character in value.chars() {
-        match character {
-            '\\' => buf.push_str("\\\\"),
-            '"' => buf.push_str("\\\""),
-            '\u{8}' => buf.push_str("\\b"),
-            '\u{c}' => buf.push_str("\\f"),
-            '\n' => buf.push_str("\\n"),
-            '\r' => buf.push_str("\\r"),
-            '\t' => buf.push_str("\\t"),
-            '\u{2028}' => buf.push_str("\\u2028"),
-            '\u{2029}' => buf.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => {
-                buf.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => buf.push(c),
-        }
-    }
-    buf.push('"');
-}
-
 /// Go `json.NewEncoder(&buf).Encode(warnings)` with HTML escaping off,
 /// including the newline `Encode` appends.
 fn encode_warnings(buf: &mut String, warnings: &[JSONSQLWarnForSlowLog]) {
@@ -509,9 +486,9 @@ fn encode_warnings(buf: &mut String, warnings: &[JSONSQLWarnForSlowLog]) {
             buf.push(',');
         }
         buf.push_str("{\"Level\":");
-        go_json_string(buf, &warning.level);
+        buf.push_str(&tidb_datatype::json_marshal_string_to(&warning.level));
         buf.push_str(",\"Message\":");
-        go_json_string(buf, &warning.message);
+        buf.push_str(&tidb_datatype::json_marshal_string_to(&warning.message));
         if warning.is_extra {
             buf.push_str(",\"IsExtra\":true");
         }
@@ -528,9 +505,9 @@ fn encode_string_map(buf: &mut String, map: &BTreeMap<String, String>) {
         if index > 0 {
             buf.push(',');
         }
-        go_json_string(buf, key);
+        buf.push_str(&tidb_datatype::json_marshal_string_to(key));
         buf.push(':');
-        go_json_string(buf, value);
+        buf.push_str(&tidb_datatype::json_marshal_string_to(value));
     }
     buf.push_str("}\n");
 }

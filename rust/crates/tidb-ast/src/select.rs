@@ -831,20 +831,7 @@ fn was_written_as_literal(field: &SelectField) -> bool {
     while let Expr::Paren(next) | Expr::Unary(crate::UnaryOp::Plus, next) = inner {
         inner = next;
     }
-    matches!(
-        inner,
-        Expr::Null
-            | Expr::Int(_)
-            | Expr::Decimal(_)
-            | Expr::Float(_)
-            | Expr::Hex(_)
-            | Expr::Bit(_)
-            | Expr::String(_)
-            | Expr::RawString(_)
-            | Expr::Bool(_)
-            | Expr::CharsetString { .. }
-            | Expr::CharsetBinary { .. }
-    )
+    inner.is_value_expr()
 }
 
 impl From<Vec<SelectField>> for SelectFieldList {

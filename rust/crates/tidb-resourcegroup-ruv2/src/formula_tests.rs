@@ -40,7 +40,7 @@ fn formulas_compile_as_in_go() {
         let got = compile_formula(&formula, "0", "0", "tidbRU")
             .and_then(|compiled| compiled.calculate(&units))
             .map_or_else(|error| error, |ru| {
-                format!("={}", tidb_goruntime::go_strconv::format_float(ru.tidb, b'g', -1, 64))
+                format!("={}", tidb_go_strconv::format_float(ru.tidb, b'g', -1, 64))
             });
         if got != want {
             different.push(format!("{text}\n  go   {want}\n  rust {got}"));

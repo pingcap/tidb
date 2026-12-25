@@ -77,36 +77,13 @@ pub fn create_file_backend(key_path: &Path) -> Result<FileBackend, String> {
         return Err("master key file should end with newline".to_owned());
     }
 
-    let key = decode_hex(&content[..file_len - 1])
+    let key = tidb_goruntime::go_hex::decode_string(&content[..file_len - 1])
         .map_err(|error| format!("failed to decode hex format master key from file: {error}"))?;
 
     let backend = MemAesGcmBackend::new(&key)
         .map_err(|error| format!("failed to create MemAesGcmBackend: {error}"))?;
 
     Ok(FileBackend { mem_cache: backend })
-}
-
-/// Go `encoding/hex.DecodeString`, narrowed to what the key file needs.
-fn decode_hex(text: &[u8]) -> Result<Vec<u8>, String> {
-    fn digit(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-    if !text.len().is_multiple_of(2) {
-        return Err("encoding/hex: odd length hex string".to_owned());
-    }
-    text.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| match (digit(pair[0]), digit(pair[1])) {
-            (Some(high), Some(low)) => Ok(high << 4 | low),
-            _ => Err("encoding/hex: invalid byte".to_owned()),
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -118,7 +95,7 @@ mod tests {
     use super::*;
 
     fn unhex(text: &str) -> Vec<u8> {
-        decode_hex(text.as_bytes()).expect("hex")
+        tidb_goruntime::go_hex::decode_string(text.as_bytes()).expect("hex")
     }
 
     /// Go `createMasterKeyFile` plus its `TempKeyFile` wrapper; `tempfile`'s

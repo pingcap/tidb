@@ -296,10 +296,6 @@ fn materialize_with_json(fields: &[(String, String)]) -> String {
     ))
 }
 
-fn json_string(text: &str) -> String {
-    tidb_stringutil::go_json_marshal(&serde_json::Value::String(text.to_owned()))
-}
-
 fn varchar() -> FieldType {
     FieldType::new(FieldTypeCode::VarString)
 }
@@ -491,9 +487,9 @@ pub fn json_format(
     fn annotation(key: &str, value: Option<&str>) -> String {
         let value = value.map_or_else(
             || "null".to_owned(),
-            |value| json_string(&base64(value.as_bytes())),
+            |value| tidb_goruntime::go_json_literal(&base64(value.as_bytes())),
         );
-        format!("{{\"Key\":{},\"Value\":{value}}}", json_string(key))
+        format!("{{\"Key\":{},\"Value\":{value}}}", tidb_goruntime::go_json_literal(key))
     }
     fn node(
         span: &Span,

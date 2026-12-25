@@ -1663,14 +1663,7 @@ impl tidb_exprctx::Columns for EvalContext {
     }
 
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        match self.location() {
-            TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
-            TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(*zone),
-            TimeZone::Fixed { name, offset_secs } => tidb_datatype::SessionTimeZone::Fixed {
-                name: name.clone().into(),
-                offset_secs: *offset_secs,
-            },
-        }
+        self.location().clone().into()
     }
 
     fn type_flags(&self) -> ConversionFlags {

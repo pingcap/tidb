@@ -237,8 +237,8 @@ fn get_split_idx_keys_from_bound(
             let err_msg = format!(
                 "Split index `{}` region lower value {} should less than the upper value {}",
                 idx_info.name.original(),
-                datum_slice_to_string(lower),
-                datum_slice_to_string(upper)
+                tidb_util_regionsplit::datum_slice_to_string(lower),
+                tidb_util_regionsplit::datum_slice_to_string(upper)
             );
             return Err(DdlPlanError::from_mysql_error(MysqlError::from_terror(
                 &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES.gen_with_stack_by_args(&[err_msg.into()]),
@@ -266,18 +266,6 @@ fn gen_index_key(
     table
         .split_index_key(&index, values, physical_id, zone)
         .map_err(|error| encode(format!("{error:?}")))
-}
-
-/// Go `datumSliceToString`.
-fn datum_slice_to_string(ds: &[Datum]) -> String {
-    let mut parts = Vec::with_capacity(ds.len());
-    for d in ds {
-        match d.sql_string() {
-            Ok(s) => parts.push(s),
-            Err(_) => return format!("{ds:?}"),
-        }
-    }
-    format!("({})", parts.join(","))
 }
 
 /// Go `splitIndexRegionAndWait`: how many regions the split made and how many

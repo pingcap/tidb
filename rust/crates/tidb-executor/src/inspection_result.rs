@@ -125,7 +125,7 @@ fn get_time(row: &[Datum], index: usize) -> String {
 
 /// Go `fmt`'s `%v` of a float64.
 fn float_v(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64)
+    tidb_go_strconv::format_float(value, b'g', -1, 64)
 }
 
 /// Go `cmp.Compare` of two float64s: a NaN is less than any non-NaN and
