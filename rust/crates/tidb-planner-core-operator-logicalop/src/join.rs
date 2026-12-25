@@ -44,18 +44,18 @@ use tidb_expr::expr_util::normal_form::expr_from_schema;
 use tidb_expr::expr_util::normal_form::{
     derive_relaxed_filters_from_dnf, extract_filters_from_dn_fs,
 };
-use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
+use tidb_expr::expr_util::predicates::{is_immutable_func, is_mutable_effects_expr};
 use tidb_expr::expr_util::push_not::push_down_not;
 use tidb_expr::expr_util::substitute::{build_not_null_expr, SubstituteOptions};
 use tidb_expr::expression::{is_null_rejected, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_columns, extract_cor_columns};
 
-use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_util::join_hint_flags::REWRITE_SEMI_JOIN;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use crate::schema_producer;
+use crate::aggregation::build_distinct_for_schema;
 use crate::selection::SELECTION_FACTOR;
 use crate::{BaseLogicalPlan, LogicalPlan};
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -245,6 +245,109 @@ fn plan_can_resolve_used_col(plan: &LogicalPlan, column: &Column) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Go `ExposeOuterHandle`: passes the outer row handle through projections. It
+/// can restore pruned scan columns, refresh index coverage and extend
+/// projections in place, so a caller that needs the original output keeps its
+/// schema and names first. `None` if it cannot preserve row identity across
+/// repeated index lookups.
+pub fn expose_outer_handle(plan: &mut LogicalPlan, opt_prefix_index_single_scan: bool) -> Option<Vec<Column>> {
+    fn expose(plan: &mut LogicalPlan, opt_prefix_index_single_scan: bool) -> Option<Vec<Column>> {
+        match plan {
+            LogicalPlan::DataSource(source) => source.expose_integer_handle(opt_prefix_index_single_scan),
+            LogicalPlan::Selection(_) | LogicalPlan::UnionScan(_) => {
+                expose(&mut plan.base_mut().children_mut()[0], opt_prefix_index_single_scan)
+            }
+            LogicalPlan::Projection(projection) => {
+                let keys = expose(&mut projection.base.children_mut()[0], opt_prefix_index_single_scan)?;
+                projection.project_handle_columns(keys)
+            }
+            _ => None,
+        }
+    }
+    if can_join_before_dedup(plan) {
+        expose(plan, opt_prefix_index_single_scan)
+    } else {
+        None
+    }
+}
+
+/// Go `canJoinBeforeDedup`: joining before grouping can repeat evaluations on
+/// either side, so this fallback is limited to immutable single-table reads,
+/// which reordering cannot turn into a cross join.
+fn can_join_before_dedup(plan: &LogicalPlan) -> bool {
+    let immutable = |exprs: &[Expression]| exprs.iter().all(is_immutable_func);
+    let reads_immutably = match plan {
+        LogicalPlan::DataSource(source) => {
+            return !source.is_cluster_table && source.sample_info.is_none() && immutable(&source.all_conds);
+        }
+        LogicalPlan::Projection(projection) => !projection.proj4_expand && immutable(&projection.exprs),
+        LogicalPlan::Selection(selection) => immutable(&selection.conditions),
+        LogicalPlan::UnionScan(union_scan) => immutable(&union_scan.conditions),
+        _ => false,
+    };
+    reads_immutably && can_join_before_dedup(&plan.children()[0])
+}
+
+/// Go `CanDeduplicateJoinKey`: whether grouping the right operand of `eq`
+/// preserves its join equality semantics. Finer groups can duplicate outer
+/// rows, while coarser groups can discard the only matching representative.
+#[must_use]
+pub fn can_deduplicate_join_key(eq: &tidb_expr::scalar_function::ScalarFunction, inner: &LogicalPlan) -> bool {
+    use tidb_datatype::{EvalType, FieldTypeCode};
+    let key = &eq.args[1];
+    let (Some(left_type), Some(key_type)) = (eq.args[0].static_type(), key.static_type()) else {
+        return false;
+    };
+    // ENUM/SET labels can compare differently from their stored ordinals.
+    // BIT and YEAR lookups also require the probe to fit the column's
+    // domain.
+    for tp in [left_type, key_type] {
+        match tp.code() {
+            FieldTypeCode::Enum | FieldTypeCode::Set => return false,
+            FieldTypeCode::Bit | FieldTypeCode::Year
+                if left_type.code() != key_type.code() || left_type.flen() != key_type.flen() =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    match key_type.eval_type() {
+        // Equal JSON numbers or vector elements with opposite signed zeros
+        // can have distinct group keys.
+        EvalType::Json | EvalType::VectorFloat32 => return false,
+        // Only deduplicate DECIMALs read directly from storage, where all
+        // values of the column have the same scale.
+        EvalType::Decimal => {
+            // A SELECT projection preserves the unique ID of a plain
+            // column reference.
+            let source = match inner {
+                LogicalPlan::Projection(_) => &inner.children()[0],
+                other => other,
+            };
+            let (LogicalPlan::DataSource(_), Expression::Column(key)) = (source, key) else {
+                return false;
+            };
+            if key.virtual_expr.is_some() || !source.schema_or_empty().contains(key) {
+                return false;
+            }
+        }
+        EvalType::String => {
+            let comparison = eq.derived_collation().name();
+            // Some collators compare malformed strings equal despite
+            // different sort keys.
+            if !tidb_datatype::compatible_collate(key_type.collation_name(), comparison)
+                || (tidb_datatype::new_collation_enabled()
+                    && !tidb_datatype::is_bin_collation(comparison))
+            {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 impl LogicalJoin {
@@ -1343,116 +1446,78 @@ impl LogicalJoin {
     #[must_use]
     pub fn semi_join_rewrite(self, context: &super::plan_context::RuleContext<'_>) -> LogicalPlan {
         let mut join = self;
-        if !matches!(
-            join.join_type,
-            LogicalJoinType::Semi | LogicalJoinType::LeftOuterSemi
-        ) || (join.prefer_join_type & REWRITE_SEMI_JOIN == 0
-            && !context.enable_semi_join_rewrite)
+        let prefer_rewrite = join.prefer_join_type & REWRITE_SEMI_JOIN != 0;
+        if !matches!(join.join_type, LogicalJoinType::Semi | LogicalJoinType::LeftOuterSemi)
+            || !(prefer_rewrite || context.enable_semi_join_rewrite)
         {
             return LogicalPlan::Join(Box::new(join));
         }
+        let warn = |warning: &str| {
+            if let Some(sink) = context.hint_warning_sink {
+                sink.set_hint_warning(warning);
+            }
+        };
 
         // The hint bit is consumed here even when a later applicability
         // check refuses the rewrite.
         join.prefer_join_type &= !REWRITE_SEMI_JOIN;
         if join.join_type == LogicalJoinType::LeftOuterSemi {
-            if let Some(sink) = context.hint_warning_sink {
-                sink.set_hint_warning("SEMI_JOIN_REWRITE() is inapplicable for LeftOuterSemiJoin.");
-            }
+            warn("SEMI_JOIN_REWRITE() is inapplicable for LeftOuterSemiJoin.");
             return LogicalPlan::Join(Box::new(join));
         }
         if !join.left_conditions.is_empty() || !join.other_conditions.is_empty() {
-            if let Some(sink) = context.hint_warning_sink {
-                sink.set_hint_warning(
-                    "SEMI_JOIN_REWRITE() is inapplicable for SemiJoin with left conditions or other conditions.",
-                );
-            }
+            warn("SEMI_JOIN_REWRITE() is inapplicable for SemiJoin with left conditions or other conditions.");
             return LogicalPlan::Join(Box::new(join));
         }
-
-        // Go's implementation indexes the right argument as a column below. Keep
-        // the original join intact if an independently-constructed Rust plan does
-        // not satisfy that planner invariant.
-        let Some(inner_columns) = join
-            .equal_conditions
-            .iter()
-            .map(|condition| match condition.get_args().get(1) {
-                Some(Expression::Column(column)) => Some(column.clone()),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return LogicalPlan::Join(Box::new(join));
-        };
 
         let mut children = join.base.take_children();
-        if children.len() != 2 {
-            join.base.set_children(children);
-            return LogicalPlan::Join(Box::new(join));
-        }
-        let right = children.pop().expect("two join children");
-        let left = children.pop().expect("two join children");
-        // Go `p.Children()[0].Schema().Clone()` nil-derefs on a schema-less child.
-        let left_schema = left
-            .schema()
-            .cloned()
-            .expect("semi join rewrite requires the outer child schema");
-        let right_offset = right.query_block_offset();
-
-        let right = if join.right_conditions.is_empty() {
-            right
-        } else {
-            let mut selection = crate::LogicalSelection::new(
-                BaseLogicalPlan::new(context.allocator, crate::LogicalSelection::TYPE, right_offset),
-                join.right_conditions.clone(),
-            );
+        let mut right = children.pop().expect("a semi join has two children");
+        let mut left = children.pop().expect("a semi join has two children");
+        let left_schema = left.schema().expect("the outer side of a semi join has a schema").clone();
+        // DECIMAL column provenance is read before the right-side filter is
+        // added.
+        let can_group_inner = join.equal_conditions.iter().all(|eq| can_deduplicate_join_key(eq, &right));
+        if !join.right_conditions.is_empty() {
+            let base = BaseLogicalPlan::new(context.allocator, crate::LogicalSelection::TYPE, right.query_block_offset());
+            let mut selection = crate::LogicalSelection::new(base, join.right_conditions.clone());
             selection.base.set_children(vec![right]);
-            LogicalPlan::Selection(Box::new(selection))
-        };
-
-        let mut agg_funcs = Vec::with_capacity(join.equal_conditions.len());
-        let mut group_by_items = Vec::with_capacity(join.equal_conditions.len());
-        let mut output_columns = Vec::with_capacity(join.equal_conditions.len());
-        for inner_column in inner_columns {
-            let expression = Expression::Column(inner_column.clone());
-            let ret_type = inner_column.ret_type.clone().unwrap_or_else(|| {
-                tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Unspecified))
-            });
-            agg_funcs.push(AggFuncDesc {
-                base: BaseFuncDesc::from_parts(
-                    crate::aggregation::AGG_FUNC_FIRST_ROW.to_owned(),
-                    vec![expression.clone()],
-                    ret_type.into_inner(),
-                ),
-                mode: AggFunctionMode::Complete,
-                has_distinct: false,
-                order_by_items: Vec::new(),
-                grouping_id: 0,
-            });
-            group_by_items.push(expression);
-            output_columns.push(inner_column);
+            right = LogicalPlan::Selection(Box::new(selection));
         }
-
-        let mut aggregation = crate::LogicalAggregation::new(
-            BaseLogicalPlan::new(context.allocator, crate::LogicalAggregation::TYPE, right_offset),
-            agg_funcs,
-            group_by_items,
-        );
-        aggregation.base.set_children(vec![right]);
-        let mut aggregation_schema = Schema::new(output_columns);
-        aggregation.build_self_key_info(&mut aggregation_schema);
-        aggregation
-            .base
-            .base
-            .set_schema(Some(aggregation_schema.clone()));
+        let outer_handle = if can_group_inner {
+            None
+        } else {
+            // Joining before deduplication can repeat evaluation of the
+            // right-side filter.
+            let handle = can_join_before_dedup(&right)
+                .then(|| expose_outer_handle(&mut left, context.opt_prefix_index_single_scan))
+                .flatten();
+            if handle.is_none() {
+                // Predicate pushdown can retry with the session variable
+                // enabled.
+                if prefer_rewrite {
+                    warn("SEMI_JOIN_REWRITE() is inapplicable because neither inner keys nor an outer handle can safely deduplicate matches.");
+                }
+                if !join.right_conditions.is_empty() {
+                    right = right.base_mut().take_children().remove(0);
+                }
+                join.base.set_children(vec![left, right]);
+                return LogicalPlan::Join(Box::new(join));
+            }
+            handle
+        };
+        if can_group_inner {
+            let inner_keys = join.extract_join_keys(1);
+            let keys = inner_keys.columns.clone();
+            let mut sub_agg = build_distinct_for_schema(context.allocator, right, inner_keys, Vec::new(), keys);
+            let mut schema = sub_agg.base.base.schema().expect("the aggregation was just given one").clone();
+            sub_agg.build_self_key_info(&mut schema);
+            sub_agg.base.base.set_schema(Some(schema));
+            right = LogicalPlan::Aggregation(Box::new(sub_agg));
+        }
 
         let query_block_offset = join.base.base.query_block_offset();
         let mut inner_join = LogicalJoin::new(
-            BaseLogicalPlan::new(
-                context.allocator,
-                LogicalJoin::TYPE,
-                query_block_offset,
-            ),
+            BaseLogicalPlan::new(context.allocator, LogicalJoin::TYPE, query_block_offset),
             LogicalJoinType::Inner,
         );
         inner_join.hint_info = join.hint_info;
@@ -1460,39 +1525,25 @@ impl LogicalJoin {
         inner_join.prefer_join_type = join.prefer_join_type;
         inner_join.prefer_join_order = join.prefer_join_order;
         inner_join.internal_prefer_join_order = join.internal_prefer_join_order;
-        inner_join
-            .base
-            .set_children(vec![left, LogicalPlan::Aggregation(Box::new(aggregation))]);
-        let merged = tidb_expr::schema::merge_schema(Some(&left_schema), Some(&aggregation_schema)).unwrap_or_default();
-        inner_join.base.base.set_schema(Some(merged));
+        inner_join.base.base.set_schema(tidb_expr::schema::merge_schema(left.schema(), right.schema()));
         inner_join.attach_on_conds(
-            &join
-                .equal_conditions
-                .into_iter()
-                .map(Expression::from)
-                .collect::<Vec<_>>(),
-            &left_schema,
-            &aggregation_schema,
+            &join.equal_conditions.into_iter().map(Expression::from).collect::<Vec<_>>(),
+            left.schema_or_empty(),
+            right.schema_or_empty(),
             &SubstituteOptions::new(context.builder),
         );
-
-        let projection_exprs = left_schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        inner_join.base.set_children(vec![left, right]);
+        let inner_join = LogicalPlan::Join(Box::new(inner_join));
+        if let Some(outer_handle) = outer_handle {
+            let output = join.base.base.schema().cloned().unwrap_or(left_schema);
+            let names = join.base.base.output_names().to_vec();
+            return LogicalPlan::Aggregation(Box::new(build_distinct_for_schema(context.allocator, inner_join, output, names, outer_handle)));
+        }
         let mut projection = crate::LogicalProjection::new(
-            BaseLogicalPlan::new(
-                context.allocator,
-                crate::LogicalProjection::TYPE,
-                query_block_offset,
-            ),
-            projection_exprs,
+            BaseLogicalPlan::new(context.allocator, crate::LogicalProjection::TYPE, query_block_offset),
+            left_schema.columns.iter().cloned().map(Expression::Column).collect(),
         );
-        projection
-            .base
-            .set_children(vec![LogicalPlan::Join(Box::new(inner_join))]);
+        projection.base.set_children(vec![inner_join]);
         projection.base.base.set_schema(Some(left_schema));
         LogicalPlan::Projection(Box::new(projection))
     }

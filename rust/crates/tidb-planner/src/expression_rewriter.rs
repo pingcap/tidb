@@ -143,7 +143,7 @@ use tidb_exprctx::Columns;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
-use tidb_planner_core_operator_logicalop::join::LogicalJoin;
+use tidb_planner_core_operator_logicalop::join::{can_deduplicate_join_key, expose_outer_handle, LogicalJoin};
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
 use tidb_planner_core_operator_logicalop::max_one_row::LogicalMaxOneRow;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
@@ -780,43 +780,27 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
 
     /// Go `PlanBuilder.buildDistinctForSchema`: `output` over `child`, one row
     /// for each distinct value of `keys`.
-    ///
-    /// # Errors
-    ///
-    /// The `firstrow()` type-inference error.
     fn build_distinct_for_schema(
         &self,
         child: LogicalPlan,
         output: Schema,
         names: Vec<FieldName>,
         keys: Vec<Column>,
-    ) -> Result<LogicalPlan, RewriteError> {
+    ) -> LogicalPlan {
         use tidb_planner_core_rule::flags;
         self.env
             .opt_flags
             .set(self.env.opt_flags.get() | flags::BUILD_KEY_INFO | flags::PUSH_DOWN_AGG);
-        let group_by_items = keys.into_iter().map(Expression::Column).collect();
-        let mut agg_funcs = Vec::with_capacity(output.len());
-        for col in &output.columns {
-            agg_funcs.push(self.new_agg_func(
-                "firstrow",
-                vec![Expression::Column(col.clone())],
-                false,
-            )?);
-        }
-        let offset = child.base().base.query_block_offset();
-        let base = BaseLogicalPlan::new(self.env.plan_ids, LogicalAggregation::TYPE, offset);
-        let mut agg = LogicalAggregation::new(base, agg_funcs, group_by_items);
+        let mut agg = tidb_planner_core_operator_logicalop::aggregation::build_distinct_for_schema(
+            self.env.plan_ids,
+            child,
+            output,
+            names,
+            keys,
+        );
         agg.prefer_agg_type = self.env.hints.prefer_agg_type;
         agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
-        let mut schema = output;
-        for (i, col) in schema.columns.iter_mut().enumerate() {
-            col.ret_type = Some(tidb_datatype::SharedFieldType::new(agg.agg_funcs[i].ret_type().clone()));
-        }
-        let mut plan = LogicalPlan::Aggregation(Box::new(agg));
-        plan.set_children(vec![child]);
-        set_own_schema(&mut plan, schema, names);
-        Ok(plan)
+        LogicalPlan::Aggregation(Box::new(agg))
     }
 
     /// Go `PlanBuilder.buildApplyWithJoinType(outer, inner, tp, mark)`
@@ -1718,7 +1702,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                     // Deduplicating after the join lets reorder introduce a
                     // Cartesian join between the outer table and a table from
                     // the subquery.
-                    dedup = expose_in_subquery_outer_handle(&mut outer).map(InSubqueryDedup::OuterHandle);
+                    // No statistics are derived yet, so no path is refreshed.
+                    dedup = expose_outer_handle(&mut outer, false).map(InSubqueryDedup::OuterHandle);
                 }
             }
         }
@@ -1816,7 +1801,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 let schema = child.schema().ok_or(RewriteError::MissingSchema)?.clone();
                 let names = child.output_names().to_vec();
                 let columns = schema.columns.clone();
-                (self.build_distinct_for_schema(child, schema, names, columns)?, None)
+                (self.build_distinct_for_schema(child, schema, names, columns), None)
             }
             InSubqueryDedup::OuterHandle(handle) => (np, Some(handle)),
         };
@@ -1872,7 +1857,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         match outer_handle {
             Some(handle) => {
                 output_names.truncate(output_schema.len());
-                self.build_distinct_for_schema(plan, output_schema, output_names, handle)
+                Ok(self.build_distinct_for_schema(plan, output_schema, output_names, handle))
             }
             None => Ok(plan),
         }
@@ -2238,65 +2223,6 @@ fn in_subquery_predicates_are_immutable(plan: &LogicalPlan) -> bool {
         .all(is_immutable_func)
 }
 
-/// Go `exposeInSubqueryOuterHandle`: the outer plan's integer handle, added to
-/// the projections above it that do not carry it.
-fn expose_in_subquery_outer_handle(plan: &mut LogicalPlan) -> Option<Vec<Column>> {
-    match plan {
-        LogicalPlan::DataSource(source) => {
-            let partitioned = source
-                .table_info
-                .as_ref()
-                .is_some_and(|table| table.read().get_partition_info().is_some());
-            if source.is_cluster_table || partitioned || source.sample_info.is_some() || source.handle_cols.is_empty() {
-                return None;
-            }
-            // All components must group exactly as the storage handle does. A
-            // partition-local handle would additionally need the partition ID.
-            let schema = source.base.base.schema()?;
-            source
-                .handle_cols
-                .iter()
-                .all(|column| {
-                    column.get_static_type().is_some_and(|tp| tp.code().is_integer_type())
-                        && schema.contains(column)
-                })
-                .then(|| source.handle_cols.clone())
-        }
-        LogicalPlan::Selection(selection) => {
-            if !selection.conditions.iter().all(is_immutable_func) {
-                return None;
-            }
-            expose_in_subquery_outer_handle(&mut plan.base_mut().children_mut()[0])
-        }
-        LogicalPlan::UnionScan(_) => expose_in_subquery_outer_handle(&mut plan.base_mut().children_mut()[0]),
-        LogicalPlan::Projection(proj) => {
-            if proj.proj4_expand || !proj.exprs.iter().all(is_immutable_func) {
-                return None;
-            }
-            let mut keys = expose_in_subquery_outer_handle(&mut proj.base.children_mut()[0])?;
-            let mut schema = proj.base.base.schema()?.clone();
-            let mut added = 0;
-            for key in &mut keys {
-                match proj.exprs.iter().position(|expr| key.equal_column(expr)) {
-                    Some(index) => *key = schema.columns[index].clone(),
-                    None => {
-                        schema.append(std::iter::once(key.clone()));
-                        proj.exprs.push(Expression::Column(key.clone()));
-                        added += 1;
-                    }
-                }
-            }
-            if added > 0 {
-                let mut names = plan.output_names().to_vec();
-                names.extend(std::iter::repeat_n(FieldName::default(), added));
-                set_own_schema(plan, schema, names);
-            }
-            Some(keys)
-        }
-        _ => None,
-    }
-}
-
 /// Go `isInnerColumnOrCastOf`.
 fn is_inner_column_or_cast_of(expr: &Expression, col: &Column) -> bool {
     match expr {
@@ -2318,7 +2244,6 @@ fn in_subquery_distinct_keys(
     on_conds: &[Expression],
     inner: &LogicalPlan,
 ) -> Option<Vec<Expression>> {
-    use tidb_datatype::{EvalType, FieldTypeCode};
     let inner_cols = &inner.schema()?.columns;
     let mut keys = Vec::with_capacity(inner_cols.len());
     for (i, col) in inner_cols.iter().enumerate() {
@@ -2342,57 +2267,8 @@ fn in_subquery_distinct_keys(
             return None;
         }
         let key = &eq.args[1];
-        if !is_inner_column_or_cast_of(key, col) {
+        if !is_inner_column_or_cast_of(key, col) || !can_deduplicate_join_key(eq, inner) {
             return None;
-        }
-        let left_type = eq.args[0].static_type()?;
-        let key_type = key.static_type()?;
-        // ENUM/SET labels can compare differently from their stored ordinals.
-        // BIT and YEAR lookups also require the probe to fit the column's
-        // domain.
-        for tp in [left_type, key_type] {
-            match tp.code() {
-                FieldTypeCode::Enum | FieldTypeCode::Set => return None,
-                FieldTypeCode::Bit | FieldTypeCode::Year
-                    if left_type.code() != key_type.code() || left_type.flen() != key_type.flen() =>
-                {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        match key_type.eval_type() {
-            // Equal JSON numbers or vector elements with opposite signed zeros
-            // can have distinct group keys.
-            EvalType::Json | EvalType::VectorFloat32 => return None,
-            // Only deduplicate DECIMALs read directly from storage, where all
-            // values of the column have the same scale.
-            EvalType::Decimal => {
-                // A SELECT projection preserves the unique ID of a plain
-                // column reference.
-                let source = match inner {
-                    LogicalPlan::Projection(_) => &inner.children()[0],
-                    other => other,
-                };
-                let (LogicalPlan::DataSource(_), Expression::Column(key)) = (source, key) else {
-                    return None;
-                };
-                if key.virtual_expr.is_some() || !source.schema()?.contains(key) {
-                    return None;
-                }
-            }
-            EvalType::String => {
-                let comparison = eq.derived_collation().name();
-                // Some collators compare malformed strings equal despite
-                // different sort keys.
-                if !tidb_datatype::compatible_collate(key_type.collation_name(), comparison)
-                    || (tidb_datatype::new_collation_enabled()
-                        && !tidb_datatype::is_bin_collation(comparison))
-                {
-                    return None;
-                }
-            }
-            _ => {}
         }
         keys.push(key.clone());
     }

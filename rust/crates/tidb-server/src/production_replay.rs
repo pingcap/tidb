@@ -592,8 +592,9 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// LATERAL where the recording has `Error 3809`; Go master (2bb0d68d5da)
 /// answers `SQL_CALC_FOUND_ROWS` natively where the recording has the noop
 /// refusal; Go master (72f98c5258b) makes `tidb_paging_size_bytes`
-/// GLOBAL-only, so neither a SET_VAR hint nor a session SET changes it. An
-/// entry starting with
+/// GLOBAL-only, so neither a SET_VAR hint nor a session SET changes it; Go
+/// master (07bf72745e) caps a union IndexMerge's rows at the sum of its
+/// partial paths (0.20 where the recording has 8.08). An entry starting with
 /// `[topic]` matches that topic's statement only. Exact: a statement that
 /// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
@@ -608,6 +609,7 @@ const STALE_RECORDINGS: &[&str] = &[
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=default;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=0;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=4194304;",
+    "[explain_indexmerge_stats] desc select /*+ USE_INDEX_MERGE(t, aid_c1, aid_c2) */ * from t where (aid = 1 and c1='aaa') or (aid = 2 and c2='bbb');",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale

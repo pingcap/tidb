@@ -51,6 +51,34 @@ pub const AGG_FUNC_MAX: &str = "max";
 /// Go `ast.AggFuncMin`.
 pub const AGG_FUNC_MIN: &str = "min";
 
+/// Go `BuildDistinctForSchema`: one representative row of `child` for each
+/// group of `keys`, exposing only `output`'s columns even when the keys
+/// include internal handles.
+#[must_use]
+pub fn build_distinct_for_schema(
+    allocator: &tidb_planner_core_base::PlanIdAllocator,
+    child: crate::LogicalPlan,
+    mut output: Schema,
+    names: Vec<tidb_datatype::FieldName>,
+    keys: Vec<Column>,
+) -> LogicalAggregation {
+    let first_row = |col: &Column| {
+        AggFuncDesc::new(&NoColumns, AGG_FUNC_FIRST_ROW, vec![Expression::Column(col.clone())], false)
+            .expect("firstrow of a column has the column's type")
+    };
+    let agg_funcs = output.columns.iter().map(first_row).collect();
+    let base = BaseLogicalPlan::new(allocator, LogicalAggregation::TYPE, child.query_block_offset());
+    let mut agg = LogicalAggregation::new(base, agg_funcs, keys.into_iter().map(Expression::Column).collect());
+    // Go: the return type of first_row is not always the column's.
+    for (col, func) in output.columns.iter_mut().zip(agg.agg_funcs.iter()) {
+        col.ret_type = Some(tidb_datatype::SharedFieldType::new(func.ret_type().clone()));
+    }
+    agg.base.set_children(vec![child]);
+    agg.base.base.set_schema(Some(output));
+    agg.base.base.set_output_names(names);
+    agg
+}
+
 /// Go `logicalop.LogicalAggregation` (`logical_aggregation.go:38`).
 #[derive(Clone, Debug, Default)]
 pub struct LogicalAggregation {

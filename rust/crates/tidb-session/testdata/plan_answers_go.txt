@@ -1265,3 +1265,62 @@ select (select release_lock('alt_plan')) from at1 t join as1 s using (a) order b
 => ROWS 1
 select release_lock('alt_plan')
 => ROWS 1
+## semi_join_rewrite_keeps_outer_rows
+create table l (k varchar(10) collate utf8mb4_bin)
+create table r (k varchar(10) collate utf8mb4_general_ci)
+insert into l values ('A'), ('a'), ('a'), ('b')
+insert into r values ('A'), ('a'), ('a')
+set tidb_opt_enable_alternative_logical_plans=off, tidb_opt_insubq_to_join_and_agg=off
+select k from l where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=l.k)
+=> RS A;a;a
+explain format='brief' select k from l where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=l.k)
+=> ROWS HashAgg|7992.00|root||group by:test.l._tidb_rowid, funcs:firstrow(test.l.k)->test.l.k;└─HashJoin|12487.50|root||inner join, equal:[eq(test.l.k, test.r.k)];  ├─TableReader(Build)|9990.00|root||data:Selection;  │ └─Selection|9990.00|cop[tikv]||not(isnull(test.r.k));  │   └─TableFullScan|10000.00|cop[tikv]|table:r|keep order:false, stats:pseudo;  └─TableReader(Probe)|9990.00|root||data:Selection;    └─Selection|9990.00|cop[tikv]||not(isnull(test.l.k));      └─TableFullScan|10000.00|cop[tikv]|table:l|keep order:false, stats:pseudo
+set tidb_opt_enable_semi_join_rewrite=on
+select k from l where k in (select k from r)
+=> RS a;a;A
+explain format='brief' select k from l where k in (select k from r)
+=> ROWS HashAgg|7992.00|root||group by:test.l._tidb_rowid, funcs:firstrow(test.l.k)->test.l.k;└─HashJoin|12487.50|root||inner join, equal:[eq(test.l.k, test.r.k)];  ├─TableReader(Build)|9990.00|root||data:Selection;  │ └─Selection|9990.00|cop[tikv]||not(isnull(test.r.k));  │   └─TableFullScan|10000.00|cop[tikv]|table:r|keep order:false, stats:pseudo;  └─TableReader(Probe)|9990.00|root||data:Selection;    └─Selection|9990.00|cop[tikv]||not(isnull(test.l.k));      └─TableFullScan|10000.00|cop[tikv]|table:l|keep order:false, stats:pseudo
+set tidb_opt_enable_semi_join_rewrite=off
+create table r_bin like l
+insert into r_bin select k from l
+explain format='brief' select k from l where exists (select /*+ semi_join_rewrite() */ 1 from r_bin where r_bin.k=l.k)
+=> ROWS HashJoin|9990.00|root||inner join, equal:[eq(test.l.k, test.r_bin.k)];├─HashAgg(Build)|7992.00|root||group by:test.r_bin.k, funcs:firstrow(test.r_bin.k)->test.r_bin.k;│ └─TableReader|7992.00|root||data:HashAgg;│   └─HashAgg|7992.00|cop[tikv]||group by:test.r_bin.k, ;│     └─Selection|9990.00|cop[tikv]||not(isnull(test.r_bin.k));│       └─TableFullScan|10000.00|cop[tikv]|table:r_bin|keep order:false, stats:pseudo;└─TableReader(Probe)|9990.00|root||data:Selection;  └─Selection|9990.00|cop[tikv]||not(isnull(test.l.k));    └─TableFullScan|10000.00|cop[tikv]|table:l|keep order:false, stats:pseudo
+select k from l where exists (select /*+ semi_join_rewrite() */ 1 from r_bin where r_bin.k=l.k)
+=> RS A;a;a;b
+create table cc (a int, b int, k varchar(10) collate utf8mb4_bin, primary key(a,b) clustered)
+insert into cc values (1,1,'a'), (1,2,'a'), (2,1,'a')
+explain format='brief' select d.* from (select k from cc) d where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=d.k)
+=> ROWS HashAgg|7992.00|root||group by:test.cc.a, test.cc.b, funcs:firstrow(test.cc.k)->test.cc.k;└─HashJoin|12487.50|root||inner join, equal:[eq(test.cc.k, test.r.k)];  ├─TableReader(Build)|9990.00|root||data:Selection;  │ └─Selection|9990.00|cop[tikv]||not(isnull(test.r.k));  │   └─TableFullScan|10000.00|cop[tikv]|table:r|keep order:false, stats:pseudo;  └─TableReader(Probe)|9990.00|root||data:Selection;    └─Selection|9990.00|cop[tikv]||not(isnull(test.cc.k));      └─TableFullScan|10000.00|cop[tikv]|table:cc|keep order:false, stats:pseudo
+select d.* from (select k from cc) d where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=d.k)
+=> RS a;a;a
+create table ci (id bigint primary key clustered, k varchar(10) collate utf8mb4_general_ci)
+insert into r values ('b')
+insert into ci values (1,'A'), (2,'a'), (3,'b')
+explain format='brief' select k from ci where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=ci.k and r.k <> 'b')
+=> ROWS HashAgg|7992.00|root||group by:test.ci.id, funcs:firstrow(test.ci.k)->test.ci.k;└─HashJoin|8320.83|root||inner join, equal:[eq(test.ci.k, test.r.k)];  ├─TableReader(Build)|6656.67|root||data:Selection;  │ └─Selection|6656.67|cop[tikv]||ne(test.r.k, "b"), not(isnull(test.r.k));  │   └─TableFullScan|10000.00|cop[tikv]|table:r|keep order:false, stats:pseudo;  └─TableReader(Probe)|9990.00|root||data:Selection;    └─Selection|9990.00|cop[tikv]||not(isnull(test.ci.k));      └─TableFullScan|10000.00|cop[tikv]|table:ci|keep order:false, stats:pseudo
+select k from ci where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=ci.k and r.k <> 'b')
+=> RS a;A
+create table ss (k varchar(10) collate utf8mb4_bin primary key clustered)
+insert into ss values ('A'), ('a')
+explain format='brief' select k from ss where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=ss.k)
+=> ROWS HashJoin|8000.00|root||semi join, left side:TableReader, equal:[eq(test.ss.k, test.r.k)];├─TableReader(Build)|9990.00|root||data:Selection;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.r.k));│   └─TableFullScan|10000.00|cop[tikv]|table:r|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;  └─TableFullScan|10000.00|cop[tikv]|table:ss|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1815|SEMI_JOIN_REWRITE() is inapplicable because neither inner keys nor an outer handle can safely deduplicate matches.
+select k from ss where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=ss.k)
+=> RS A;a
+create table dl (id int primary key, d decimal(10,2), e enum('x','y'), j json)
+create table dr (id int primary key, d decimal(10,3), e enum('y','x'), j json)
+insert into dl values (1,1.50,'x','1'),(2,2.00,'y','2')
+insert into dr values (1,1.500,'x','1'),(2,2.000,'y','2'),(3,1.500,'x','1')
+explain format='brief' select id from dl where exists (select /*+ semi_join_rewrite() */ 1 from dr where dr.d=dl.d)
+=> ROWS HashJoin|9990.00|root||inner join, equal:[eq(test.dl.d, test.dr.d)];├─HashAgg(Build)|7992.00|root||group by:test.dr.d, funcs:firstrow(test.dr.d)->test.dr.d;│ └─TableReader|7992.00|root||data:HashAgg;│   └─HashAgg|7992.00|cop[tikv]||group by:test.dr.d, ;│     └─Selection|9990.00|cop[tikv]||not(isnull(test.dr.d));│       └─TableFullScan|10000.00|cop[tikv]|table:dr|keep order:false, stats:pseudo;└─TableReader(Probe)|9990.00|root||data:Selection;  └─Selection|9990.00|cop[tikv]||not(isnull(test.dl.d));    └─TableFullScan|10000.00|cop[tikv]|table:dl|keep order:false, stats:pseudo
+select id from dl where exists (select /*+ semi_join_rewrite() */ 1 from dr where dr.d=dl.d)
+=> RS 1;2
+explain format='brief' select id from dl where exists (select /*+ semi_join_rewrite() */ 1 from dr where dr.e=dl.e)
+=> ROWS HashAgg|7992.00|root||group by:test.dl.id, funcs:firstrow(test.dl.id)->test.dl.id;└─HashJoin|12487.50|root||inner join, equal:[eq(test.dl.e, test.dr.e)];  ├─TableReader(Build)|9990.00|root||data:Selection;  │ └─Selection|9990.00|cop[tikv]||not(isnull(test.dr.e));  │   └─TableFullScan|10000.00|cop[tikv]|table:dr|keep order:false, stats:pseudo;  └─TableReader(Probe)|9990.00|root||data:Selection;    └─Selection|9990.00|cop[tikv]||not(isnull(test.dl.e));      └─TableFullScan|10000.00|cop[tikv]|table:dl|keep order:false, stats:pseudo
+select id from dl where exists (select /*+ semi_join_rewrite() */ 1 from dr where dr.e=dl.e)
+=> RS 2;1
+explain format='brief' select id from dl where exists (select /*+ semi_join_rewrite() */ 1 from dr where dr.d+1=dl.d+1)
+=> ROWS HashJoin|8000.00|root||semi join, left side:Projection, equal:[eq(Column#12, Column#13)];├─Projection(Build)|10000.00|root||plus(test.dr.d, 1)->Column#13;│ └─TableReader|10000.00|root||data:TableFullScan;│   └─TableFullScan|10000.00|cop[tikv]|table:dr|keep order:false, stats:pseudo;└─Projection(Probe)|10000.00|root||test.dl.id, plus(test.dl.d, 1)->Column#12;  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:dl|keep order:false, stats:pseudo
+select id from dl where exists (select /*+ semi_join_rewrite() */ 1 from dr where dr.d+1=dl.d+1)
+=> RS 1;2

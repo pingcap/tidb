@@ -1465,28 +1465,13 @@ impl DataSource {
             }
         } else if emptied {
             // Go `preferKeyColumnFromTable`: an ordinary table first reuses
-            // its live handle, then the immutable PK handle on a later prune
-            // pass, and finally the implicit row id. `table_columns` is this
-            // port's immutable copy of the original DataSource schema.
+            // its live handle, then the one it was built with.
             let forced = self
                 .handle_cols
                 .first()
-                .or_else(|| {
-                    self.pk_is_handle().then(|| {
-                        self.table_columns.iter().find(|column| {
-                            column.ret_type.as_deref().is_some_and(|field_type| {
-                                field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
-                            })
-                        })
-                    })?
-                })
-                .or_else(|| {
-                    self.table_columns
-                        .iter()
-                        .find(|column| column.id == EXTRA_HANDLE_ID)
-                })
-                .or_else(|| self.table_columns.first())
-                .cloned();
+                .cloned()
+                .or_else(|| self.un_mutable_int_handle().cloned())
+                .or_else(|| self.table_columns.first().cloned());
             if let Some(forced) = forced {
                 // Go `preferKeyColumnFromTable`'s `*model.ColumnInfo`: the
                 // column's own, from the columns before pruning or the table,
@@ -1495,18 +1480,7 @@ impl DataSource {
                     .iter()
                     .find(|info| info.read().id == forced.id)
                     .cloned()
-                    .or_else(|| {
-                        self.table_info
-                            .as_ref()
-                            .and_then(|table| table.read().find_column_by_id(forced.id))
-                    })
-                    .unwrap_or_else(|| {
-                        assert_eq!(
-                            forced.id, EXTRA_HANDLE_ID,
-                            "a forced column is the table's or its row id"
-                        );
-                        tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info())
-                    });
+                    .unwrap_or_else(|| self.stored_column_info(&forced));
                 self.columns.push(info);
                 schema.columns.push(forced);
             }
@@ -1525,6 +1499,65 @@ impl DataSource {
             self.handle_is_int = false;
         }
         emptied
+    }
+
+    /// The column description of a table column or of the row id.
+    fn stored_column_info(&self, column: &Column) -> DataSourceColumn {
+        self.table_info
+            .as_ref()
+            .and_then(|table| table.read().find_column_by_id(column.id))
+            .unwrap_or_else(|| {
+                assert_eq!(column.id, EXTRA_HANDLE_ID, "a stored column is the table's or its row id");
+                tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info())
+            })
+    }
+
+    /// Go `UnMutableHandleCols` of an integer handle: the integer primary key
+    /// or the row id the source was built with, which pruning forgets in
+    /// `handle_cols`.
+    fn un_mutable_int_handle(&self) -> Option<&Column> {
+        let pk_is_handle = self.pk_is_handle();
+        self.table_columns.iter().find(|column| {
+            if pk_is_handle {
+                column.ret_type.as_deref().is_some_and(|tp| tp.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
+            } else {
+                column.id == EXTRA_HANDLE_ID
+            }
+        })
+    }
+
+    /// Go `exposeIntegerHandle`: restores any handle columns removed by
+    /// column pruning before semi-join decorrelation. The entire key is
+    /// validated before the scan changes.
+    pub(crate) fn expose_integer_handle(&mut self, opt_prefix_index_single_scan: bool) -> Option<Vec<Column>> {
+        // Partition-local handles also need a partition ID.
+        if self.table_info.as_ref()?.read().get_partition_info().is_some() {
+            return None;
+        }
+        let restored = self.handle_cols.is_empty();
+        let keys = if restored { vec![self.un_mutable_int_handle()?.clone()] } else { self.handle_cols.clone() };
+        if !keys.iter().all(|col| col.get_static_type().is_some_and(|tp| tp.code().is_integer_type())) {
+            return None;
+        }
+        let mut schema = self.base.base.schema()?.clone();
+        for col in &keys {
+            if !schema.contains(col) {
+                self.columns.push(self.stored_column_info(col));
+                schema.columns.push(col.clone());
+            }
+            if let Some(required) = &mut self.cols_requiring_full_len {
+                if !required.iter().any(|kept| kept.unique_id == col.unique_id) {
+                    required.push(col.clone());
+                }
+            }
+        }
+        self.base.base.set_schema(Some(schema));
+        if restored {
+            self.handle_cols.clone_from(&keys);
+            self.handle_is_int = true;
+        }
+        self.refresh_single_scan_of_index_paths(opt_prefix_index_single_scan);
+        Some(keys)
     }
 
     /// Go `DataSource.PreparePossibleProperties(_, _)`

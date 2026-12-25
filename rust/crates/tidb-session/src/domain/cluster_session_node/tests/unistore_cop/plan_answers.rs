@@ -68,6 +68,7 @@ go_answers! { "plan_answers_go.txt":
     reversed_expressions_over_a_nullable_column,
     recommend_index_refuses_parameter_markers,
     alternative_plans_evaluate_once,
+    semi_join_rewrite_keeps_outer_rows,
 }
 
 /// Go `GetStatsTable` counts each table a statement plans from without

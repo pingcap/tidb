@@ -58,6 +58,29 @@ pub struct LogicalProjection {
 }
 
 impl LogicalProjection {
+    /// Go `projectHandleColumns`: maps `keys` to this projection's outputs in
+    /// place, adding the ones it does not carry.
+    pub(crate) fn project_handle_columns(&mut self, mut keys: Vec<Column>) -> Option<Vec<Column>> {
+        let mut schema = self.base.base.schema()?.clone();
+        let carried = schema.len();
+        for key in &mut keys {
+            match self.exprs.iter().position(|expr| key.equal_column(expr)) {
+                Some(index) => *key = schema.columns[index].clone(),
+                None => {
+                    schema.columns.push(key.clone());
+                    self.exprs.push(Expression::Column(key.clone()));
+                }
+            }
+        }
+        if schema.len() > carried {
+            let mut names = self.base.base.output_names().to_vec();
+            names.resize(names.len() + schema.len() - carried, tidb_datatype::FieldName::default());
+            self.base.base.set_schema(Some(schema));
+            self.base.base.set_output_names(names);
+        }
+        Some(keys)
+    }
+
     /// Go `LogicalProjection.PreparePossibleProperties` maps every child
     /// order through the projection's bare-column expressions. A computed
     /// expression stops an order at that position; an order with no mapped
