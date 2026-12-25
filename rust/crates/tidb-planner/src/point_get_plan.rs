@@ -330,11 +330,11 @@ fn apply_point_get_masking(
         return Ok(());
     };
     let tbl = table.meta();
-    let (schema, names) = (
-        plan.base().base.schema().cloned().unwrap_or_default(),
-        plan.base().base.output_names().to_vec(),
-    );
-    let masking_exprs = build_masking_exprs_for_point_get(ctx, catalog, &schema, &names, &tbl)?;
+    let base = &plan.base().base;
+    let Some(schema) = base.schema() else {
+        return Ok(());
+    };
+    let masking_exprs = build_masking_exprs_for_point_get(ctx, catalog, schema, base.output_names(), &tbl)?;
     match plan {
         tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(point) => point.masking_exprs = masking_exprs,
         tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(batch) => batch.masking_exprs = masking_exprs,

@@ -1445,13 +1445,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &mut self,
         tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>,
     ) -> Result<bool, PlanError> {
-        let (table_id, column_ids): (i64, Vec<i64>) = {
-            let info = tbl_info.read();
-            (info.id, info.columns.iter_deref().map(|col| col.read().id).collect())
-        };
+        let table_id = tbl_info.read().id;
         if let Some(found) = self.masking_policy_tables.get(&table_id) {
             return Ok(*found);
         }
+        let column_ids: Vec<i64> = tbl_info.read().columns.iter_deref().map(|col| col.read().id).collect();
         let mut found = false;
         for column_id in column_ids {
             if self

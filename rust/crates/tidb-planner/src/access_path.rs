@@ -30,8 +30,16 @@ pub(crate) mod ordinary;
 /// `isolation-read.engines` when the session names none.
 const DEFAULT_ENGINES: &str = "tikv,tiflash,tidb";
 
-fn has_engine(value: &str, name: &str) -> bool {
-    value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case(name))
+/// Which of TiKV, TiFlash and TiDB `value` names, in that order.
+fn engines(value: &str) -> [bool; 3] {
+    let mut named = [false; 3];
+    for engine in value.split(',') {
+        let engine = engine.trim();
+        for (named, name) in named.iter_mut().zip(["tikv", "tiflash", "tidb"]) {
+            *named |= engine.eq_ignore_ascii_case(name);
+        }
+    }
+    named
 }
 
 /// Go `SessionVars.GetIsolationReadEngines()` with the statement state
@@ -63,10 +71,11 @@ impl IsolationRead {
     pub fn new(value: &str, tiflash_engine_removed_due_to_strict_sql_mode: bool) -> Self {
         let value: std::borrow::Cow<'static, str> =
             if value.is_empty() { DEFAULT_ENGINES.into() } else { value.to_owned().into() };
+        let [tikv, tiflash, tidb] = engines(&value);
         Self {
-            tikv: has_engine(&value, "tikv"),
-            tidb: has_engine(&value, "tidb"),
-            tiflash: Self::reads_tiflash(&value, tiflash_engine_removed_due_to_strict_sql_mode),
+            tikv,
+            tidb,
+            tiflash: tiflash && !tiflash_engine_removed_due_to_strict_sql_mode,
             value,
             tiflash_engine_removed_due_to_strict_sql_mode,
         }
@@ -76,7 +85,7 @@ impl IsolationRead {
     #[must_use]
     pub fn reads_tiflash(value: &str, removed_due_to_strict_sql_mode: bool) -> bool {
         let value = if value.is_empty() { DEFAULT_ENGINES } else { value };
-        !removed_due_to_strict_sql_mode && has_engine(value, "tiflash")
+        !removed_due_to_strict_sql_mode && engines(value)[1]
     }
 
     /// Whether the engines admit `path`'s store.
