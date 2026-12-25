@@ -1405,6 +1405,8 @@ func TestExpBackoffHistogramLowerBound(t *testing.T) {
 			from (with recursive x as (select 1 as a union all select a + 1 from x where a < 120) select a from x) as x,
 				(with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y) as y`)
 	tk.MustExec("set @@session.tidb_analyze_version=2")
+	// UniStore's ANALYZE scan can miss rows while secondary keys are still committing.
+	tk.Session().GetCommitWaitGroup().Wait()
 	tk.MustExec("analyze table t")
 	require.NotEmpty(t, tk.MustQuery("show stats_histograms where db_name = 'test' and table_name = 't' and column_name = 'iabc' and is_index = 1").Rows())
 
@@ -1453,6 +1455,7 @@ func TestExpBackoffHistogramLowerBound(t *testing.T) {
 		from (select (x.a - 1) * 100 + y.a as a
 			from (with recursive x as (select 1 as a union all select a + 1 from x where a < 120) select a from x) as x,
 				(with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y) as y`)
+	tk.Session().GetCommitWaitGroup().Wait()
 	tk.MustExec("analyze table t2")
 	require.Empty(t, tk.MustQuery("show stats_buckets where db_name = 'test' and table_name = 't2' and column_name = 'iabc' and is_index = 1").Rows())
 	tk.MustQuery("select count(*) from t2 where a = 1 and b = 1").Check(testkit.Rows("4800"))
