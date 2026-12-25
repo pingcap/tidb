@@ -62,6 +62,11 @@ type BasePhysicalAgg struct {
 	GroupByItems     []expression.Expression
 	MppRunMode       AggMppRunMode
 	MppPartitionCols []*property.MPPPartitionColumn
+	// IndexJoinReductionFactor is the aggregation output/input row ratio in (0, 1)
+	// used when inheriting probe-side stats from the child on the inner side of an
+	// IndexJoin. Zero means no reduction adjustment (e.g., final agg of a 2-phase
+	// agg or a non-reducing agg).
+	IndexJoinReductionFactor float64
 }
 
 // Init initializes BasePhysicalAgg.
@@ -114,6 +119,7 @@ func (p *BasePhysicalAgg) CloneForPlanCacheWithSelf(newCtx base.PlanContext, new
 	}
 	cloned.GroupByItems = util.CloneExprs(p.GroupByItems)
 	cloned.MppRunMode = p.MppRunMode
+	cloned.IndexJoinReductionFactor = p.IndexJoinReductionFactor
 	for _, p := range p.MppPartitionCols {
 		cloned.MppPartitionCols = append(cloned.MppPartitionCols, p.Clone())
 	}
@@ -132,6 +138,7 @@ func (p *BasePhysicalAgg) CloneWithSelf(newCtx base.PlanContext, newSelf base.Ph
 		cloned.AggFuncs = append(cloned.AggFuncs, aggDesc.Clone())
 	}
 	cloned.GroupByItems = util.CloneExprs(p.GroupByItems)
+	cloned.IndexJoinReductionFactor = p.IndexJoinReductionFactor
 	return cloned, nil
 }
 

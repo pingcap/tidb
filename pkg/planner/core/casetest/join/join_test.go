@@ -478,3 +478,143 @@ func TestIssue70757IndexJoinInnerIndexSelection(t *testing.T) {
 	plan.CheckContain("table:i, index:idx_k(k)")
 	plan.CheckNotContain("table:i, index:idx_c(c)")
 }
+
+func TestIssue75436IndexJoinInnerAggEstRows(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("SET SESSION cte_max_recursion_depth = 100000")
+	tk.MustExec("USE test")
+	tk.MustExec(`CREATE TABLE t_meta_75436 (
+		id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		k INT NOT NULL,
+		tp INT NOT NULL,
+		KEY idx_k (k)
+	)`)
+	tk.MustExec(`CREATE TABLE t_detail_75436 (
+		id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		k INT NOT NULL,
+		src INT NOT NULL,
+		d INT NOT NULL,
+		ver INT NOT NULL,
+		pad VARCHAR(64),
+		KEY idx_src_d_ver (src, d, ver),
+		KEY idx_k_ver (k, ver)
+	)`)
+	tk.MustExec(`INSERT INTO t_meta_75436 (k, tp)
+		WITH RECURSIVE seq(n) AS (
+			SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000
+		)
+		SELECT n, CASE WHEN n <= 1000 THEN 2 ELSE 1 END FROM seq`)
+	tk.MustExec(`INSERT INTO t_detail_75436 (k, src, d, ver, pad)
+		WITH RECURSIVE
+			ks(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM ks WHERE k < 100),
+			vs(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM vs WHERE v < 1000)
+		SELECT ks.k, (vs.v % 5) + 1, (vs.v % 100) + 1, vs.v, REPEAT('a', 40)
+		FROM ks JOIN vs`)
+	tk.MustExec("ANALYZE TABLE t_meta_75436")
+	tk.MustExec("ANALYZE TABLE t_detail_75436")
+	tk.MustExec("SET SESSION tidb_enable_inl_join_inner_multi_pattern = ON")
+
+	parseEstRows := func(rows [][]any) map[string][]float64 {
+		res := make(map[string][]float64)
+		for _, row := range rows {
+			id := row[0].(string)
+			est, err := strconv.ParseFloat(row[1].(string), 64)
+			require.NoError(t, err)
+			for _, op := range []string{"IndexRangeScan", "TableRowIDScan", "Selection", "HashAgg", "StreamAgg", "IndexLookUp", "IndexReader"} {
+				if strings.Contains(id, op) {
+					res[op] = append(res[op], est)
+				}
+			}
+		}
+		return res
+	}
+
+	// 1. Without hints, the optimizer should accurately price the probe-side scan
+	// under the aggregation and avoid driving IndexJoin from t_meta into agg.
+	qDefault := `SELECT t1.k, agg.max_ver
+		FROM (
+			SELECT k, MAX(ver) AS max_ver
+			FROM t_detail_75436
+			WHERE src = 1 AND d BETWEEN 1 AND 80 AND ver BETWEEN 1 AND 1000
+			GROUP BY k
+		) agg
+		JOIN t_meta_75436 t1 ON agg.k = t1.k AND t1.tp = 2`
+	defaultPlan := tk.MustQuery("EXPLAIN FORMAT='verbose' " + qDefault)
+	defaultPlan.CheckContain("outer key:test.t_detail_75436.k, inner key:test.t_meta_75436.k")
+	require.Len(t, tk.MustQuery(qDefault).Rows(), 100)
+
+	// 2. Forcing agg onto the probe side of IndexJoin (double-read + 2-phase HashAgg):
+	// IndexRangeScan and TableRowIDScan should reflect pre-aggregation scanned rows (~100k),
+	// Selection should reflect pre-aggregation filtered rows (~16.4k), and both partial and
+	// final HashAgg should reflect post-aggregation rows (~16.40, not double-reduced).
+	qForcedHashAgg := `SELECT /*+ INL_JOIN(agg) */ t1.k, agg.max_ver
+		FROM (
+			SELECT k, MAX(ver) AS max_ver
+			FROM t_detail_75436
+			WHERE src = 1 AND d BETWEEN 1 AND 80 AND ver BETWEEN 1 AND 1000
+			GROUP BY k
+		) agg
+		JOIN t_meta_75436 t1 ON agg.k = t1.k AND t1.tp = 2`
+	hashAggPlan := tk.MustQuery("EXPLAIN FORMAT='verbose' " + qForcedHashAgg)
+	hashAggPlan.CheckContain("outer key:test.t_meta_75436.k, inner key:test.t_detail_75436.k")
+	hashEst := parseEstRows(hashAggPlan.Rows())
+	require.Len(t, hashEst["IndexRangeScan"], 1)
+	require.Greater(t, hashEst["IndexRangeScan"][0], 50000.0)
+	require.Len(t, hashEst["TableRowIDScan"], 1)
+	require.Greater(t, hashEst["TableRowIDScan"][0], 50000.0)
+	// Two Selections exist: outer t_meta (1000) and inner t_detail (~16400).
+	require.Len(t, hashEst["Selection"], 2)
+	require.Greater(t, hashEst["Selection"][1], 10000.0)
+	// Both final and partial HashAgg should stay at post-aggregation cardinality (~16.40).
+	require.Len(t, hashEst["HashAgg"], 2)
+	require.InDelta(t, hashEst["HashAgg"][0], hashEst["HashAgg"][1], 0.01)
+	require.Less(t, hashEst["HashAgg"][0], 100.0)
+	require.Greater(t, hashEst["HashAgg"][0], 1.0)
+	require.Len(t, tk.MustQuery(qForcedHashAgg).Rows(), 100)
+
+	// 3. Covering index single-read with 2-phase StreamAgg on the probe side:
+	// IndexRangeScan reflects pre-aggregation rows (~100k), while partial and final
+	// StreamAgg reflect post-aggregation rows (and are not double-reduced).
+	qCoveringStreamAgg := `SELECT /*+ INL_JOIN(agg) */ t1.k, agg.max_ver
+		FROM (
+			SELECT /*+ STREAM_AGG() */ k, MAX(ver) AS max_ver
+			FROM t_detail_75436
+			WHERE ver BETWEEN 1 AND 1000
+			GROUP BY k
+		) agg
+		JOIN t_meta_75436 t1 ON agg.k = t1.k AND t1.tp = 2`
+	coveringPlan := tk.MustQuery("EXPLAIN FORMAT='verbose' " + qCoveringStreamAgg)
+	coveringPlan.CheckContain("outer key:test.t_meta_75436.k, inner key:test.t_detail_75436.k")
+	coveringEst := parseEstRows(coveringPlan.Rows())
+	require.Len(t, coveringEst["IndexRangeScan"], 1)
+	require.Greater(t, coveringEst["IndexRangeScan"][0], 50000.0)
+	// Require both the partial and final StreamAgg so that losing partial pushdown fails the test.
+	require.Len(t, coveringEst["StreamAgg"], 2)
+	require.InDelta(t, coveringEst["StreamAgg"][0], coveringEst["StreamAgg"][1], 0.01)
+	for _, est := range coveringEst["StreamAgg"] {
+		require.Less(t, est, 1000.0)
+		require.Greater(t, est, 1.0)
+	}
+	require.Len(t, tk.MustQuery(qCoveringStreamAgg).Rows(), 100)
+
+	// 4. 1-phase root StreamAgg over double-read IndexLookUp on the probe side:
+	// pre-agg scan/selection reflect pre-aggregation rows, root StreamAgg reflects post-agg rows.
+	qRootStreamAgg := `SELECT /*+ INL_JOIN(agg) */ t1.k, agg.max_ver
+		FROM (
+			SELECT /*+ STREAM_AGG() */ k, MAX(ver) AS max_ver
+			FROM t_detail_75436
+			WHERE src = 1 AND d BETWEEN 1 AND 80 AND ver BETWEEN 1 AND 1000
+			GROUP BY k
+		) agg
+		JOIN t_meta_75436 t1 ON agg.k = t1.k AND t1.tp = 2`
+	rootStreamPlan := tk.MustQuery("EXPLAIN FORMAT='verbose' " + qRootStreamAgg)
+	rootStreamPlan.CheckContain("outer key:test.t_meta_75436.k, inner key:test.t_detail_75436.k")
+	rootStreamEst := parseEstRows(rootStreamPlan.Rows())
+	require.Len(t, rootStreamEst["IndexRangeScan"], 1)
+	require.Greater(t, rootStreamEst["IndexRangeScan"][0], 50000.0)
+	require.Len(t, rootStreamEst["StreamAgg"], 1)
+	require.Less(t, rootStreamEst["StreamAgg"][0], 100.0)
+	require.Greater(t, rootStreamEst["StreamAgg"][0], 1.0)
+	require.Len(t, tk.MustQuery(qRootStreamAgg).Rows(), 100)
+}
