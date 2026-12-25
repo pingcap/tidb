@@ -2,7 +2,6 @@
 code	tidb-ast::accept tidb-ast::accept_ref	119
 code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51
 code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
-code	tidb-chunk::go_test_append_chunk tidb-chunk::go_test_truncate_to	124
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
 code	tidb-copr::mpp_error_fields tidb-executor::dispatch_log_fields	41
 code	tidb-copr::recover tidb-ddl::recover_ddl_action	46
@@ -10,7 +9,7 @@ code	tidb-copr::recover tidb-executor::scan_result	60
 code	tidb-datatype::calendar_time tidb-ddl-build::statement_instant_text	80
 code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
-code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options_of	147
+code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options	147
 code	tidb-ddl-build::build_index_info tidb-infoschema::from_table_info	40
 code	tidb-ddl-build::build_index_info tidb-planner::fast_dml_point_output	51
 code	tidb-ddl-build::build_list_columns_values tidb-table::load_list_columns_values	46
@@ -141,33 +140,7 @@ code	tidb-planner::optimize_apply tidb-planner::pull_up_projection	219
 code	tidb-planner::rebuild_index_scan tidb-planner::rebuild_table_scan	101
 code	tidb-ranger::build_column_ranges_for tidb-ranger::build_index_ranges_for	144
 code	tidb-ranger::build_column_ranges_for tidb-ranger::build_ranges_for	158
-code	tidb-ranger::build_column_ranges_for tidb-ranger::index_ranges_match_go	140
-code	tidb-ranger::build_column_ranges_for tidb-ranger::min_access_conds_for_dnf_match_go	102
-code	tidb-ranger::build_column_ranges_for tidb-ranger::prefix_index_null_ranges_match_go	140
-code	tidb-ranger::build_column_ranges_for tidb-ranger::prefix_index_range_scan_matches_go	140
-code	tidb-ranger::build_column_ranges_for tidb-ranger::year_index_ranges_match_go	140
 code	tidb-ranger::build_index_ranges_for tidb-ranger::build_ranges_for	144
-code	tidb-ranger::build_index_ranges_for tidb-ranger::index_ranges_match_go	149
-code	tidb-ranger::build_index_ranges_for tidb-ranger::min_access_conds_for_dnf_match_go	102
-code	tidb-ranger::build_index_ranges_for tidb-ranger::prefix_index_null_ranges_match_go	149
-code	tidb-ranger::build_index_ranges_for tidb-ranger::prefix_index_range_scan_matches_go	149
-code	tidb-ranger::build_index_ranges_for tidb-ranger::year_index_ranges_match_go	149
-code	tidb-ranger::build_range_fallbacks_match_go tidb-ranger::range_fallback_ladder_matches_go	119
-code	tidb-ranger::build_ranges_for tidb-ranger::index_ranges_match_go	140
-code	tidb-ranger::build_ranges_for tidb-ranger::min_access_conds_for_dnf_match_go	102
-code	tidb-ranger::build_ranges_for tidb-ranger::prefix_index_null_ranges_match_go	140
-code	tidb-ranger::build_ranges_for tidb-ranger::prefix_index_range_scan_matches_go	140
-code	tidb-ranger::build_ranges_for tidb-ranger::year_index_ranges_match_go	140
-code	tidb-ranger::index_ranges_match_go tidb-ranger::min_access_conds_for_dnf_match_go	106
-code	tidb-ranger::index_ranges_match_go tidb-ranger::prefix_index_null_ranges_match_go	153
-code	tidb-ranger::index_ranges_match_go tidb-ranger::prefix_index_range_scan_matches_go	200
-code	tidb-ranger::index_ranges_match_go tidb-ranger::year_index_ranges_match_go	153
-code	tidb-ranger::min_access_conds_for_dnf_match_go tidb-ranger::prefix_index_null_ranges_match_go	213
-code	tidb-ranger::min_access_conds_for_dnf_match_go tidb-ranger::prefix_index_range_scan_matches_go	106
-code	tidb-ranger::min_access_conds_for_dnf_match_go tidb-ranger::year_index_ranges_match_go	106
-code	tidb-ranger::prefix_index_null_ranges_match_go tidb-ranger::prefix_index_range_scan_matches_go	153
-code	tidb-ranger::prefix_index_null_ranges_match_go tidb-ranger::year_index_ranges_match_go	153
-code	tidb-ranger::prefix_index_range_scan_matches_go tidb-ranger::year_index_ranges_match_go	153
 code	tidb-rowcodec::decode_column_datum tidb-tablecodec::unflatten_datum_in_place	59
 code	tidb-server::extract_task_serve_response tidb-server::handle_download_file	103
 code	tidb-server::handle_delete_key tidb-server::handle_mvcc_get_by_idx	116
@@ -177,11 +150,9 @@ code	tidb-session::open_system_session_over tidb-workloadrepo::get	49
 code	tidb-stats-handle-storage::cmsketch_from_json tidb-stats::cm_sketch_and_top_n_from_proto	49
 code	tidb-stmtsummary::add tidb-stmtsummary::add_fast	366
 code	tidb-stmtsummary::add tidb-stmtsummary::add_statement_with_key	114
-code	tidb-table::trailing_spaces tidb-tablecodec::generate_index_value_v1	42
 code	tidb-timer-tablestore::create tidb-timer::create	40
 code	tidb-ttl-client::wait_cmd_response tidb-ttl-ttlworker::scan_with_generator	40
 idle	tidb-ast::get_full_text_parser_type_by_name	14
-idle	tidb-autoid-service::new_with_manager	15
 idle	tidb-autoid::get_auto_id_service_leader_etcd_path	7
 idle	tidb-autoid::transfer	21
 idle	tidb-bindinfo::set_binding	13
@@ -191,19 +162,12 @@ idle	tidb-br::check_tidb_version	7
 idle	tidb-br::database_settings_compatible	11
 idle	tidb-br::get_incomplete_range	5
 idle	tidb-br::get_rewrite_encoded_keys	28
-idle	tidb-br::get_rewrite_rule_of_table	16
 idle	tidb-br::get_rewrite_table_id	5
-idle	tidb-br::get_table_map	7
 idle	tidb-br::go_clone	12
 idle	tidb-br::init_collector	17
 idle	tidb-br::is_log_backup_enabled	13
-idle	tidb-br::merged_ranges	7
 idle	tidb-br::needs_merge	17
-idle	tidb-br::new_checkpoint_file_item	7
 idle	tidb-br::new_file_set	7
-idle	tidb-br::new_flashback_backoff_strategy	9
-idle	tidb-br::new_raw_client_backoff_strategy	10
-idle	tidb-br::new_recovery_backoff_strategy	9
 idle	tidb-br::next_major_version	9
 idle	tidb-br::remove_all_pd_schedulers	23
 idle	tidb-br::rewrite_range	9
@@ -222,7 +186,6 @@ idle	tidb-chunk::append_rows_by_col_idxs	19	TopN appends one held row at a time 
 idle	tidb-chunk::shallow_copy_partial_row	14
 idle	tidb-chunk::swap_column	16	Rust cannot borrow one chunk twice: swap_column_with is the live two-chunk form
 idle	tidb-codec::decode_comparable_varint	27
-idle	tidb-codec::decode_one_to_chunk	9
 idle	tidb-codec::encode_bytes_ext	7
 idle	tidb-config::get_keyspace_observability_metric_labels	5
 idle	tidb-config::init_by_ld_flags	6
@@ -230,12 +193,9 @@ idle	tidb-config::initialize_config	18
 idle	tidb-config::merge_config_items	87
 idle	tidb-config::to_tracing_config	8
 idle	tidb-context::warn_skip_plan_cache	7
-idle	tidb-copr::ensure_monotonic_key_ranges	9
 idle	tidb-copr::small_task_concurrency	4
 idle	tidb-datatype::align_frac	13
-idle	tidb-datatype::decimal_div	4
 idle	tidb-datatype::get_collator_by_id	7
-idle	tidb-datatype::get_timezone	9
 idle	tidb-datatype::hash_key_size	4
 idle	tidb-datatype::is_default_collation_for_utf8mb4	6
 idle	tidb-datatype::parse_date_format	9
@@ -244,10 +204,6 @@ idle	tidb-datatype::vec_compare_ii	6
 idle	tidb-datatype::vec_compare_iu	6
 idle	tidb-datatype::vec_compare_ui	6
 idle	tidb-datatype::vec_compare_uu	6
-idle	tidb-ddl-build::build_hidden_column_info	20
-idle	tidb-ddl-build::get_charset_and_collate_in_column_def	9
-idle	tidb-ddl-build::overwrite_collation_with_binary_flag	9
-idle	tidb-ddl-build::process_modify_column_options	7
 idle	tidb-ddl-copr::new_cop_context	29
 idle	tidb-ddl-ingest::consume_with_tag	5
 idle	tidb-ddl-ingest::cop_read_batch_size	7
@@ -273,27 +229,21 @@ idle	tidb-domain-infosync::close_status_server	5
 idle	tidb-domain::check_plan_replayer_task_exists	10
 idle	tidb-dxf-example::new_task_executor	7
 idle	tidb-dxf-operator::new_async_operator_with_transform	20
-idle	tidb-dxf-storage::adjust_task_overflow_concurrency	10
 idle	tidb-dxf-testutil::collect_subtask	4
 idle	tidb-dxf-testutil::get_task_ks	6
 idle	tidb-dxf-testutil::new_test_dxf_context	5
 idle	tidb-dxf::get_task_disk_resource	5
-idle	tidb-errctx::with_err_group_level	6
 idle	tidb-errctx::with_err_group_levels	6
-idle	tidb-execdetails::exists_cop_stats	7
 idle	tidb-execdetails::merge_exec_details	11
 idle	tidb-execdetails::update_tikv_exec_details	14
 idle	tidb-executor-join::append_build_row_to_cached_build_rows_v1	21
 idle	tidb-executor-join::append_build_row_to_cached_build_rows_v_2	19
-idle	tidb-executor-join::can_skip_probe_if_hash_table_is_empty	8
 idle	tidb-executor-join::clear_all_segments_in_row_table	5
 idle	tidb-executor-join::clear_segments_in_row_table	5
 idle	tidb-executor-join::get_next_row_address	8
-idle	tidb-executor-join::get_segments_in_row_table	9
 idle	tidb-executor-join::reset_hash_table_context_for_restore	9
 idle	tidb-executor-join::reset_probe_status	5
 idle	tidb-executor-join::set_next_row_address	5
-idle	tidb-executor-join::should_limit_probe_fetch_size	7
 idle	tidb-executor-sortexec::greater_row	4
 idle	tidb-executor-sortexec::spill_to_disk	9
 idle	tidb-executor::get_analyze_exec_to_executed_no_delay	18
@@ -302,7 +252,6 @@ idle	tidb-executor::get_mem_rows_iter	15
 idle	tidb-executor::is_analyze_worker_panic	6
 idle	tidb-executor::table_kv_ranges	24
 idle	tidb-executor::update_trigger_interval_by_heap_in_use	18
-idle	tidb-expr::adjust_nullability_from_grouping_sets	14
 idle	tidb-expr::columns_by_indices	6
 idle	tidb-expr::extract_all_columns_from_expressions	13
 idle	tidb-expr::extract_all_columns_from_expressions_in_used_slices	15
@@ -314,10 +263,7 @@ idle	tidb-expr::get_extra_handle_column	10
 idle	tidb-expr::get_time_value	81
 idle	tidb-expr::in_column_array	5
 idle	tidb-expr::maketime_row	21
-idle	tidb-expr::new_function_try_fold	15
-idle	tidb-expr::new_function_with_init	16
 idle	tidb-expr::pos_from_position_expr	14
-idle	tidb-expr::push_down_exprs	9
 idle	tidb-expr::sec_to_time_row	12
 idle	tidb-expr::with_cast_expr_to	4
 idle	tidb-expression-aggregation::pb_agg_func_mode_to_agg_func_mode	9
@@ -350,32 +296,22 @@ idle	tidb-intest::assert_not_nil	5
 idle	tidb-keyspace::build_api_context	7
 idle	tidb-keyspace::get_original_username	10
 idle	tidb-keyspace::make_keyspace_etcd_namespace_slash	6
-idle	tidb-kv::batch_get_value	13
-idle	tidb-kv::find_keys_in_stage	9
 idle	tidb-kv::for_each_partition	5
-idle	tidb-kv::get_min_inner_txn_start_ts	8
 idle	tidb-kv::inc_int64	14
 idle	tidb-kv::key_range_slice_mem_usage	10
 idle	tidb-kv::next_until	10
 idle	tidb-kv::set_to_non_partitioned	7
-idle	tidb-lightning-backend-kv::actual_datum	4
 idle	tidb-lightning-backend::unsafe_close_engine	4
 idle	tidb-lightning-common::same_disk	5
-idle	tidb-lightning-duplicate::key_adder	6
 idle	tidb-lightning-log::set_app_logger	7
 idle	tidb-lightning-membuf::add_bytes	5
 idle	tidb-lightning-membuf::try_add_bytes	7
-idle	tidb-lightning-metric::read_all_counters	12
-idle	tidb-lightning-metric::read_histogram	9
 idle	tidb-lightning-metric::record_engine_count	10
 idle	tidb-lightning-metric::record_table_count	10
-idle	tidb-lightning-metric::with_metric	6
 idle	tidb-lightning-mydump::new_reader_opener	11
 idle	tidb-lightning-verification::data_and_index_sum_kvs	12
 idle	tidb-logutil::log_env_variables	10
 idle	tidb-logutil::new_file_log_config	6
-idle	tidb-logutil::replace_logger	25
-idle	tidb-logutil::with_session_alias	6
 idle	tidb-logutil::with_trace_fields	12
 idle	tidb-memory::await_free_pool_cap	6
 idle	tidb-memory::consume_quota_from_await_free_pool	5
@@ -383,7 +319,6 @@ idle	tidb-memory::count_all_children_mem_use	5
 idle	tidb-memory::create_budget	6
 idle	tidb-memory::remove_root_pool_by_id	15
 idle	tidb-memory::replace_child	26
-idle	tidb-memory::search_tracker_consumed_more_than_n_bytes	7
 idle	tidb-memory::set_runtime_mem_stats	4
 idle	tidb-memory::task_num_by_pattern	8
 idle	tidb-memory::wait_alloc	4
@@ -391,26 +326,17 @@ idle	tidb-meta::copy_to	19
 idle	tidb-meta::get_history_ddl_count	7
 idle	tidb-meta::get_masking_policy	8
 idle	tidb-meta::get_masking_policy_id	4
-idle	tidb-meta::get_table_info_with_attributes	12
 idle	tidb-meta::iter_all_tables	85
 idle	tidb-meta::iter_databases	7
 idle	tidb-meta::list_masking_policies	11
-idle	tidb-meta::list_simple_tables	7
-idle	tidb-meta::parse_auto_increment_id_key	9
-idle	tidb-meta::parse_auto_random_table_id_key	9
-idle	tidb-meta::parse_auto_table_id_key	9
-idle	tidb-meta::parse_sequence_key	9
 idle	tidb-meta::restart_sequence_value	24
 idle	tidb-meta::set_schema_cache_size	5
 idle	tidb-metaservice::resolve_etcd_dial_info	17
 idle	tidb-metrics::init_ruv2_metrics	9
-idle	tidb-model::find_index_column_by_name	9
-idle	tidb-model::find_index_info_by_id	6
 idle	tidb-model::find_next_non_touched_partition_id	15
 idle	tidb-model::get_name_by_id	11
 idle	tidb-model::get_rename_tables_args_from_v_1	22
 idle	tidb-model::get_state_by_id	9
-idle	tidb-model::has_analyzer_type_for_column	5
 idle	tidb-model::replace_with_overlapping_partition_idx	13
 idle	tidb-model::set_warnings	14
 idle	tidb-model::str_to_job_state	15
@@ -429,11 +355,9 @@ idle	tidb-parser-types::toggle_flag	4
 idle	tidb-parser-util::unescape_char	7
 idle	tidb-parser::parse_hint	18
 idle	tidb-placement::get_leader_dc	8
-idle	tidb-planner-cardinality::derive_stats_by_filter	13
 idle	tidb-planner-cardinality::get_pseudo_row_count_by_column_ranges	32
 idle	tidb-planner-core-joinorder::get_eq_edge_args_and_cols	8
 idle	tidb-planner-core-joinorder::try_annotate_ordered_leading	11
-idle	tidb-planner-core-operator-logicalop::build_key_info_portal	10
 idle	tidb-planner-core-operator-logicalop::copy_agg_hints	4
 idle	tidb-planner-core-operator-logicalop::equal_frame	25
 idle	tidb-planner-core-operator-logicalop::equal_order_by	8
@@ -443,37 +367,21 @@ idle	tidb-planner-core-operator-logicalop::get_join_child_stats_and_schema	13
 idle	tidb-planner-core-operator-logicalop::materialized_schema	7
 idle	tidb-planner-core-operator-logicalop::resolve_grouping_func_args_in_group_by	27
 idle	tidb-planner-core-operator-logicalop::try_substitute_expr_with_grouping_set_col	12
-idle	tidb-planner-core-operator-physicalop::build_final_mode_aggregation	19
-idle	tidb-planner-core-operator-physicalop::check_agg_can_push_cop_tikv	14
-idle	tidb-planner-core-operator-physicalop::convert_to_root_task	6
-idle	tidb-planner-core-operator-physicalop::convert_to_root_task_impl	6
-idle	tidb-planner-core-operator-physicalop::enforce_property	16
-idle	tidb-planner-core-operator-physicalop::exhaust_physical_plans_4_logical_projection	19
-idle	tidb-planner-core-operator-physicalop::exhaust_physical_plans_4_logical_selection	17
 idle	tidb-planner-core-operator-physicalop::get_est_row_count_for_display	6
 idle	tidb-planner-core-operator-physicalop::get_hash_aggs	8
 idle	tidb-planner-core-operator-physicalop::get_plan_cost_ver1	51
 idle	tidb-planner-core-rule-util::is_col_from_inner_table	5
-idle	tidb-planner-core-rule-util::is_cols_all_from_outer_table	6
-idle	tidb-planner-core-rule::collect_column_stats_usage	17
 idle	tidb-planner-property::all_cols_from_schema	8
 idle	tidb-planner-property::explain_partition_by	17
 idle	tidb-planner-property::get_all_possible_child_task_types	11
 idle	tidb-planner-property::new_physical_property	15
-idle	tidb-planner::build_projection	8
 idle	tidb-planner::check_group	15
 idle	tidb-planner::each	7
 idle	tidb-planner::extract_agg_funcs_in_by_items	8
-idle	tidb-planner::extract_correlated_agg_funcs	33
 idle	tidb-planner::for_each_ge	7
-idle	tidb-planner::optimize_by_shuffle	12
-idle	tidb-planner::rewrite_gby_exprs	12
 idle	tidb-planner::slice_recursive_flatten_iter	8
-idle	tidb-planner::table_has_public_fts_index_on_column	8
 idle	tidb-ppcpuusage::set_cpu_usages	6
 idle	tidb-queue::clear_and_expand_if_need	6
-idle	tidb-ranger::detach_cond_and_build_range_for_partition	15
-idle	tidb-ranger::extract_eq_and_in_condition	14
 idle	tidb-ranger::intersect_ranges	17
 idle	tidb-ranger::is_only_null	10
 idle	tidb-redact::init_redact	8
@@ -485,51 +393,35 @@ idle	tidb-resourcemanager-poolmanager::delete_task	7
 idle	tidb-rowcodec::column_is_null	7
 idle	tidb-rowcodec::remove_keyspace_prefix	16
 idle	tidb-server-internal-util::parse_length_encoded_bytes	18
-idle	tidb-server::parse_binary_params	18
-idle	tidb-server::start_status_listener	16
-idle	tidb-server::write_result_set	8
 idle	tidb-session::approx_compile_plan_token_cnt	37
 idle	tidb-session::approx_parse_sql_token_cnt	110
 idle	tidb-session::continue_	7
 idle	tidb-session::exec_with_context	6
-idle	tidb-session::execute_prepared_stmt	7
 idle	tidb-session::info_schema_version	6
-idle	tidb-session::prepare_stmt	8
-idle	tidb-session::publish_bootstrap	6
 idle	tidb-set::iterate_with	5
 idle	tidb-set::list_to_set	8
 idle	tidb-standby::prepare_for_activation	5
-idle	tidb-stats-handle-storage::statistics_table_from_json	7
 idle	tidb-stats-handle-usage::merge_raw_data	16
 idle	tidb-stats-handle-usage::reset_session_stats_list	8
-idle	tidb-stats-handle-util::exec_with_opts	8
 idle	tidb-stats::append_top_n	11
-idle	tidb-stats::check_empty_topns	5
 idle	tidb-stats::cm_sketch_and_top_n_from_proto	29
 idle	tidb-stats::column_by_name	7
 idle	tidb-stats::divide_all	5
 idle	tidb-stats::empty_column	21
-idle	tidb-stats::from_proto	7
 idle	tidb-stats::insert_row_value	8
 idle	tidb-stats::insert_value	8
 idle	tidb-stats::new_fm_sketch	4
 idle	tidb-stats::set_last_dump_time	7
-idle	tidb-stmtctx::format_for_explain	10
 idle	tidb-stmtsummary::update_metrics	4
 idle	tidb-store-driver-txn::new_tikv_txn	6
 idle	tidb-stringutil::convert_pos_in_utf8	9
-idle	tidb-stringutil::get_tail_space_count	16
 idle	tidb-stringutil::memoize_str	6
 idle	tidb-stringutil::trim_utf8_string	16
-idle	tidb-structure::encode_hash_auto_id_key_value	11
 idle	tidb-structure::h_get_len	8
 idle	tidb-structure::iterate_hash_with_bounded_key	17
 idle	tidb-structure::lindex	17
-idle	tidb-structure::new_hash_reverse_iter_begin_with_field	7
-idle	tidb-sys-linux::get_sock_uid	6
 idle	tidb-syssession::with_force_block_gc_session	21
 idle	tidb-table-router::fetch_extend_column	21
-idle	tidb-table::adjust_auto_increment_datum	15
 idle	tidb-table::get_add_record_opt	8
 idle	tidb-table::get_add_record_opt_keep_record_id	8
 idle	tidb-table::get_create_idx_opt	6
@@ -540,7 +432,6 @@ idle	tidb-tablecodec::cut_common_handle	15
 idle	tidb-tablecodec::decode_index_kv_ex	20
 idle	tidb-tablecodec::decode_temp_index_value	11
 idle	tidb-tablecodec::encode_handle_in_unique_index_value	11
-idle	tidb-tablecodec::filter_overwritten	5
 idle	tidb-terror-identity::register_error_class	11
 idle	tidb-terror::must_nil	13
 idle	tidb-terror::register_finish	5
@@ -563,8 +454,6 @@ idle	tidb-util-serviceurl::normalize_service_url	4
 idle	tidb-vardef::on_off_to_true_false	9
 idle	tidb-vardef::true_false_to_on_off	9
 idle	tidb-variable::collect_allow_func_name_4_expression_index	4
-idle	tidb-variable::tx_isolation_one_shot_matches_go	19
-idle	tidb-variable::valid_analyze_skip_column_types	20
 name	aggregation_to_pb	2
 name	all_of	2
 name	append_float	2
@@ -1380,7 +1269,6 @@ text	has already been registered	2
 text	ignore_plan_cache hint used in SQL query	2
 text	illegal base64 data at input byte	2
 text	in 'generated column function	2
-text	in-list is too long	2
 text	index value contains no handle	2
 text	infoSyncer is not initialized	2
 text	ingest parameter metadata is unavailable from this storage owner	2
@@ -1620,7 +1508,6 @@ tiny	tidb-table-rule-selector::read tidb-variable::read	21
 tiny	tidb-table-rule-selector::write tidb-variable::write	21
 tiny	tidb-table::global_partition_id tidb-tablecodec::handle_partition_id	26
 type	tidb-ast::AnalyzeIncrementalStmt tidb-ast::AnalyzeTableStmt	5
-type	tidb-config::FileLogConfig tidb-log::FileLogConfig	8
 type	tidb-datatype::PackedTimeParts tidb-expr::TimestampDiffDateTime	7
 type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5
 type	tidb-ddl-build::StorageClassDef tidb-model::StorageClassDef	5
