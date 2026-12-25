@@ -181,6 +181,25 @@ func (e *AnalyzeColumnsExec) markPartialIndexSamples(samples statistics.Weighted
 	return marks
 }
 
+// keepsSampledIndexNDV reports whether the index at the given offset of e.indexes keeps the
+// distinct value count and the NULL count that the samples of the table give, although the
+// index itself was read for them. It is so for a partial index whose condition can't be
+// evaluated on the samples: its histogram is built from every sampled row, and counts taken
+// from the index describe fewer rows than that histogram does. An index with a virtual or
+// prefix column has no such counts from the table, so it always takes those of the index.
+func (e *AnalyzeColumnsExec) keepsSampledIndexNDV(offset int) bool {
+	idx := e.indexes[offset]
+	if !idx.HasCondition() || e.partialIndexSamples[offset] != nil {
+		return false
+	}
+	for _, col := range idx.Columns {
+		if e.colsInfo[col.Offset].IsVirtualGenerated() || col.Length != types.UnspecifiedLength {
+			return false
+		}
+	}
+	return true
+}
+
 // decodeSampleDataWithVirtualColumn constructs the virtual column by evaluating from the decoded normal columns.
 func (e *AnalyzeColumnsExec) decodeSampleDataWithVirtualColumn(
 	collector statistics.RowSampleCollector,
@@ -435,6 +454,9 @@ func (e *AnalyzeColumnsExec) buildSamplingStats(
 		return 0, nil, nil, nil, indexPushedDownResult.err
 	}
 	for _, offset := range indexesWithVirtualColOffsets {
+		if e.keepsSampledIndexNDV(offset) {
+			continue
+		}
 		ret := indexPushedDownResult.results[e.indexes[offset].ID]
 		rootRowCollector.Base().NullCount[colLen+offset] = ret.Count
 		rootRowCollector.Base().FMSketches[colLen+offset] = ret.Ars[0].Fms[0]
@@ -938,9 +960,17 @@ workLoop:
 					} else {
 						collector.Count = int64(tableRows*float64(sampleInIndexCnt)/float64(sampleNum)) - collector.NullCount
 					}
+					// The rows with a key are at most the rows of the table without the
+					// rows of the index that have a NULL key, which are counted exactly:
+					// when the samples hold a larger share of the keys than the table
+					// does, the estimate above would add up to more rows than there are.
+					collector.Count = min(collector.Count, max(task.rootRowCollector.Base().Count-collector.NullCount, 0))
 					// Each sample with a key is a row of the index, and so is each distinct
-					// key that the scan of the index found, even when no sample has it:
-					// without rows the histogram would be saved with no distinct value.
+					// key that the scan of the index found: the histogram is not built with
+					// fewer rows than these. When no sample has a key there is nothing to
+					// build a histogram from, and the index is saved with its distinct
+					// value count only; estimates on it are then made as for an index
+					// that has no statistics.
 					collector.Count = max(collector.Count, int64(len(sampleItems)), collector.FMSketch.NDV())
 				}
 			}

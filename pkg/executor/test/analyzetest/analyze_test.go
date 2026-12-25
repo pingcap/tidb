@@ -2111,10 +2111,17 @@ func TestAnalyzePartialIndex(t *testing.T) {
 	tk.MustExec("insert into tj select id, a, if(b is null, null, json_object('v', b)) from t")
 	tk.MustExec("analyze table tj with 5 topn, 20 buckets")
 	require.Equal(t, "2000", indexStatsRows("tj", "iaj"))
+	// The distinct value count describes the same rows as the histogram: all of them.
+	indexNDV := func(table string) string {
+		return tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tables tb " +
+			"where h.is_index = 1 and h.table_id = tb.tidb_table_id and tb.table_name = '" + table + "'").Rows()[0][0].(string)
+	}
+	require.Equal(t, "1010", indexNDV("tj"))
 	tk.MustExec("create table tc(id int primary key, a int, b int, index iac(a) where b is not null)")
 	tk.MustExec("insert into tc select * from t")
 	tk.MustExec("analyze table tc columns a with 5 topn, 20 buckets")
 	require.Equal(t, "2000", indexStatsRows("tc", "iac"))
+	require.Equal(t, "1010", indexNDV("tc"))
 
 	// A column that is not analyzed sits before the column of the condition, so the position of
 	// that column in the samples is not its offset in the table.
@@ -2129,7 +2136,9 @@ func TestAnalyzePartialIndex(t *testing.T) {
 	require.Equal(t, "1000", indexStatsRows("tl", "ial"))
 
 	// One row of 2000 is in the index and 1 row in 100 is sampled. Whether or not the sample
-	// has that row, the index is not saved as empty: its distinct key comes from the index.
+	// has that row, the distinct value count is that of the index, as it comes from reading the
+	// index. Without the row there is no key to build a histogram from, so the index has no
+	// rows in its statistics and estimates on it are made as for an index without statistics.
 	tk.MustExec("create table tz(id int primary key, a int, b int, index iaz(a) where b is not null)")
 	tk.MustExec("insert into tz select id, a, if(id = 1000, 1, null) from t")
 	tk.MustExec("analyze table tz with 0.01 samplerate")
