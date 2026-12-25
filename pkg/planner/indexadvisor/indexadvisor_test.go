@@ -537,6 +537,13 @@ func TestIndexAdvisorRunFor(t *testing.T) {
 	tk.MustExec(`create table t1 (a int, b int, c int)`)
 	tk.MustExec(`create table t2 (a int, b int, c int)`)
 
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := indexadvisor.AdviseIndexesWithoutPersist(ctx, tk.Session(), []string{"select * from t1 where a=1"}, nil)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
 	r := tk.MustQuery(`recommend index run for "select * from t1 where a=1"`)
 	require.True(t, len(r.Rows()) == 1)
 	r = tk.MustQuery(`recommend index run for "select * from t1 where a=1;select * from t2 where b=1"`)

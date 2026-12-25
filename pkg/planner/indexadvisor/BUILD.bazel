@@ -42,6 +42,7 @@ go_test(
     name = "indexadvisor_test",
     timeout = "short",
     srcs = [
+        "algorithm_test.go",
         "indexadvisor_sql_test.go",
         "indexadvisor_test.go",
         "indexadvisor_tpch_test.go",
@@ -49,10 +50,10 @@ go_test(
         "options_test.go",
         "utils_test.go",
     ],
+    embed = [":indexadvisor"],
     flaky = True,
-    shard_count = 48,
+    shard_count = 49,
     deps = [
-        ":indexadvisor",
         "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/testkit",
