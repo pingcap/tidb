@@ -59,6 +59,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/disk"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
@@ -196,8 +197,9 @@ func (*globalPanicOnExceed) GetPriority() int64 {
 type SelectLockExec struct {
 	exec.BaseExecutor
 
-	Lock *ast.SelectLockInfo
-	keys []kv.Key
+	Lock        *ast.SelectLockInfo
+	keys        []kv.Key
+	lockOnFetch bool
 
 	// The children may be a join of multiple tables, so we need a map.
 	tblID2Handle map[int64][]plannerutil.HandleCols
@@ -281,6 +283,11 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 				}
 			}
 		}
+		// EXISTS may stop after the first nonempty chunk, before EOF.
+		if !e.lockOnFetch {
+			return nil
+		}
+	} else if e.lockOnFetch {
 		return nil
 	}
 	lockWaitTime := e.Ctx().GetSessionVars().LockWaitTimeout
@@ -298,11 +305,13 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	for id := range e.tblID2Handle {
 		e.UpdateDeltaForTableID(id)
 	}
-	lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, len(e.keys), false)
+	lockCtx, err := newSelectLockCtx(e.Ctx(), lockWaitTime, len(e.keys), e.Ctx().GetSessionVars().UseSelectForShare(e.Lock))
 	if err != nil {
 		return err
 	}
-	return doLockKeys(ctx, e.Ctx(), lockCtx, e.keys...)
+	err = doLockKeys(ctx, e.Ctx(), lockCtx, e.keys...)
+	e.keys = e.keys[:0]
+	return err
 }
 
 // getMaxExecutionDeadline derives the deadline from ProcessInfo's effective timeout.
@@ -334,6 +343,16 @@ func checkMaxExecutionTimeExceeded(sctx sessionctx.Context) error {
 	}
 
 	return nil
+}
+
+func newSelectLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShareMode bool) (*tikvstore.LockCtx, error) {
+	lockCtx, err := newLockCtx(sctx, lockWaitTime, numKeys, inShareMode)
+	if err != nil || !inShareMode {
+		return lockCtx, err
+	}
+	lockCtx.AllowSharedLockPrimary = true
+	lockCtx.AllowSharedLockUpgrade = true
+	return lockCtx, nil
 }
 
 func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inSharedMode bool) (*tikvstore.LockCtx, error) {
@@ -406,11 +425,33 @@ func doLockKeys(ctx context.Context, se sessionctx.Context, lockCtx *tikvstore.L
 	keys = filterTemporaryTableKeys(sessVars, keys)
 
 	keys = filterLockTableKeys(sessVars.StmtCtx, keys)
+	if lockCtx.InShareMode && len(keys) > 0 {
+		if sessVars.TxnCtx.UsedDeferredConstraintCheck.Load() {
+			// A write buffered before FOR SHARE was enabled may lack an exclusive lock.
+			buf := txn.GetMemBuffer()
+			for _, key := range keys {
+				buf.RLock()
+				flags, err := buf.GetFlags(key)
+				buf.RUnlock()
+				if err != nil && !kv.IsErrNotFound(err) {
+					return err
+				}
+				if flags.HasNeedConstraintCheckInPrewrite() {
+					return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("FOR SHARE on a write with deferred constraint checks; enable tidb_enable_select_for_share before the transaction")
+				}
+			}
+		}
+		sessVars.TxnCtx.UsedSelectForShare.Store(true)
+	}
 	var lockKeyStats *tikvutil.LockKeysDetails
 	ctx = context.WithValue(ctx, tikvutil.LockKeysDetailCtxKey, &lockKeyStats)
 	err = txn.LockKeys(tikvutil.SetSessionID(ctx, se.GetSessionVars().ConnectionID), lockCtx, keys...)
 	if lockKeyStats != nil {
-		sctx.MergeLockKeysExecDetails(lockKeyStats)
+		if lockCtx.InShareMode {
+			sctx.MergeSharedLockKeysExecDetails(lockKeyStats)
+		} else {
+			sctx.MergeLockKeysExecDetails(lockKeyStats)
+		}
 	}
 	return err
 }
@@ -643,14 +684,33 @@ func init() {
 			sc.RunawayChecker = &subqueryKeyCounter{}
 		}
 		e := newExecutorBuilder(ctx, sctx, is, nil)
+		e.evalSubqueryFirstRow = true
 		executor := e.build(p)
 		if e.err != nil {
 			return nil, e.err
 		}
+		// Partition pruning can replace a locking point get with TableDual.
+		if e.hasLock || sctx.GetSessionVars().StmtCtx.HasNativeSelectForShare {
+			sctx.GetSessionVars().StmtCtx.SetForcePlanCache(false)
+		}
+		// SET can execute a locking subquery before ExecStmt.buildExecutor.
+		if e.hasLock {
+			if err := validateNativeSelectForShareTxnMode(sctx, executor); err != nil {
+				return nil, err
+			}
+		}
+		// Planning bypasses handlePessimisticLockError. Map deadlocks before
+		// redaction so the session can still recognize a transaction abort.
+		subqueryError := func(err error) error {
+			if _, ok := errors.Cause(err).(*tikverr.ErrDeadlock); ok {
+				return exeerrors.ErrDeadlock
+			}
+			return pctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		}
 		err = exec.Open(ctx, executor)
 		defer func() { terror.Log(exec.Close(executor)) }()
 		if err != nil {
-			return nil, pctx.GetSessionVars().StmtCtx.RedactExecError(err)
+			return nil, subqueryError(err)
 		}
 		if pi, ok := sctx.(processinfoSetter); ok {
 			// Before executing the sub-query, we need update the processinfo to make the progress bar more accurate.
@@ -660,7 +720,7 @@ func init() {
 		chk := exec.TryNewCacheChunk(executor)
 		err = exec.Next(ctx, executor, chk)
 		if err != nil {
-			return nil, pctx.GetSessionVars().StmtCtx.RedactExecError(err)
+			return nil, subqueryError(err)
 		}
 		if chk.NumRows() == 0 {
 			return nil, nil

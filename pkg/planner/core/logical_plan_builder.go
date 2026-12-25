@@ -69,6 +69,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	h "github.com/pingcap/tidb/pkg/util/hint"
@@ -4571,7 +4572,7 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	)
 
 	// set for update read to true before building result set node
-	if isForUpdateReadSelectLock(sel.LockInfo) {
+	if isForUpdateReadSelectLock(b.ctx, sel.LockInfo) {
 		b.isForUpdateRead = true
 	}
 
@@ -4750,7 +4751,11 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 			if user := b.ctx.GetSessionVars().User; user != nil {
 				authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT with locking clause", user.AuthUsername, user.AuthHostname, tNameW.TableInfo.Name.L)
 			}
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			if l.IsForShare() {
+				b.forShareLockVisitInfo = appendVisitInfo(b.forShareLockVisitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			} else {
+				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			}
 		}
 		p, err = b.buildSelectLock(p, l)
 		if err != nil {
@@ -6005,6 +6010,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			terror.ErrorNotEqual(err, plannererrors.ErrFieldNotInGroupBy) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
+			terror.ErrorNotEqual(err, expression.ErrFunctionsNoopImpl) &&
+			terror.ErrorNotEqual(err, exeerrors.ErrDeadlock) &&
+			terror.ErrorNotEqual(err, kv.ErrSharedLockLost) &&
 			// A subquery denied by the pre-evaluation privilege check reports the
 			// same access-denied error the statement-level check would raise.
 			terror.ErrorNotEqual(err, plannererrors.ErrTableaccessDenied) &&

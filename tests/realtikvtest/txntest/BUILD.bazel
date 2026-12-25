@@ -4,6 +4,7 @@ go_test(
     name = "txntest_test",
     timeout = "moderate",
     srcs = [
+        "classic_select_for_share_test.go",
         "isolation_test.go",
         "main_test.go",
         "replica_read_test.go",

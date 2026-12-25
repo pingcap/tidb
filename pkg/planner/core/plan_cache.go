@@ -180,7 +180,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 			p.readOnlyDefaultDB = stmt.StmtDB
 		})
 		if err != nil {
-			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) || plannererrors.ErrNotSupportedYet.Equal(err) {
+			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) ||
+				plannererrors.ErrNotSupportedYet.Equal(err) || expression.ErrFunctionsNoopImpl.Equal(err) {
 				return err
 			}
 			return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
@@ -194,6 +195,11 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		// with zero allocations and no AST walk.
 		if err := revalidateSQLCalcFoundRows(sctx, stmtAst.Stmt); err != nil {
 			return err
+		}
+		if !isNonPrepared && stmt.hasForShare {
+			if err := checkForShareMode(vars); err != nil {
+				return err
+			}
 		}
 	}
 	// A privilege revocation or SET ROLE does not change the schema version.
@@ -227,7 +233,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	if isNonPrepared {
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
-	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
+	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.isForUpdateRead(vars) && IsReadOnly(stmtAst.Stmt, vars) {
 		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
 	}
 
@@ -443,7 +449,7 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 	base.Plan, bool, error) {
 	sessVars := sctx.GetSessionVars()
 	stmtCtx := sessVars.StmtCtx
-	if err := checkPreparedPriv(ctx, sctx, stmt, is); err != nil {
+	if err := CheckPreparedPriv(ctx, sctx, stmt, is); err != nil {
 		return nil, false, err
 	}
 	if cached, ok := sessVars.PlanCacheValue.(*PlanCacheValue); ok {
@@ -544,16 +550,16 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	return p, names, err
 }
 
-// checkPreparedPriv checks the privilege of the prepared statement
-func checkPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+// CheckPreparedPriv checks the privilege of the prepared statement.
+func CheckPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+	visitInfos := effectiveVisitInfos(sctx.GetSessionVars(), stmt.VisitInfos, stmt.PromotedVisitInfos)
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
-		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, stmt.VisitInfos)
+		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, visitInfos)
 		if err := CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo); err != nil {
 			return err
 		}
 	}
-	err := CheckTableLock(sctx, is, stmt.VisitInfos)
-	return err
+	return CheckTableLock(sctx, is, visitInfos)
 }
 
 // IsSafeToReusePointGetExecutor checks whether this is a PointGet Plan and safe to reuse its executor.

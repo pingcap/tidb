@@ -2762,7 +2762,10 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	}
 
 	if err != nil {
-		s.rollbackOnError(ctx)
+		// Compilation can execute locking subqueries and abort an explicit transaction.
+		if !sessVars.InTxn() || shouldRollbackTxnOnError(&s.txn, err) {
+			s.RollbackTxn(ctx)
+		}
 
 		// Only print log message when this SQL is from the user.
 		// Mute the warning for internal SQLs.
@@ -3471,6 +3474,10 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 			if cached.Stmt.SchemaVersion == is.SchemaMetaVersion() {
 				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql)
 				if rebuildErr == nil {
+					if err = plannercore.CheckPreparedPriv(ctx, s, newStmt, is); err != nil {
+						s.rollbackOnError(ctx)
+						return
+					}
 					stmtID = s.sessionVars.GetNextPreparedStmtID()
 					if err = s.sessionVars.AddPreparedStmt(stmtID, newStmt); err != nil {
 						s.rollbackOnError(ctx)
@@ -3491,7 +3498,9 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 	prepareExec := executor.NewPrepareExec(s, sql)
 	err = prepareExec.Next(ctx, nil)
 	// Rollback even if err is nil.
-	s.rollbackOnError(ctx)
+	if !s.sessionVars.InTxn() || (err != nil && shouldRollbackTxnOnError(&s.txn, err)) {
+		s.RollbackTxn(ctx)
+	}
 
 	if err != nil {
 		return
@@ -3566,6 +3575,7 @@ func (s *session) rebuildFromPrepareCache(
 		StmtDB:              cached.Stmt.StmtDB,
 		StmtText:            cached.Stmt.StmtText,
 		VisitInfos:          cached.Stmt.VisitInfos,
+		PromotedVisitInfos:  cached.Stmt.PromotedVisitInfos,
 		NormalizedSQL:       cached.Stmt.NormalizedSQL,
 		SQLDigest:           cached.Stmt.SQLDigest,
 		ForUpdateRead:       cached.Stmt.ForUpdateRead,

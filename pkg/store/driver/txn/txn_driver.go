@@ -20,8 +20,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/deadlock"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -51,6 +53,7 @@ type tikvTxn struct {
 	// columnMapsCache is a cache used for the mutation checker
 	columnMapsCache    any
 	isCommitterWorking atomic.Bool
+	upgradeAbortSeen   atomic.Bool
 	memBuffer          *memBuffer
 }
 
@@ -65,7 +68,7 @@ func NewTiKVTxn(txn *tikv.KVTxn) kv.Transaction {
 
 	return &tikvTxn{
 		txn, make(map[int64]*model.TableInfo), nil, nil,
-		atomic.Bool{},
+		atomic.Bool{}, atomic.Bool{},
 		newMemBuffer(txn.GetMemBuffer(), txn.IsPipelined()),
 	}
 }
@@ -87,16 +90,7 @@ func (txn *tikvTxn) CacheTableInfo(id int64, info *model.TableInfo) {
 }
 
 func (txn *tikvTxn) LockKeys(ctx context.Context, lockCtx *kv.LockCtx, keysInput ...kv.Key) error {
-	if intest.InTest {
-		txn.isCommitterWorking.Store(true)
-		defer txn.isCommitterWorking.Store(false)
-	}
-	keys := toTiKVKeys(keysInput)
-	err := txn.KVTxn.LockKeys(ctx, lockCtx, keys...)
-	if err != nil {
-		return txn.extractKeyErr(err)
-	}
-	return txn.generateWriteConflictForLockedWithConflict(lockCtx)
+	return txn.LockKeysFunc(ctx, lockCtx, nil, keysInput...)
 }
 
 func (txn *tikvTxn) LockKeysFunc(ctx context.Context, lockCtx *kv.LockCtx, fn func(), keysInput ...kv.Key) error {
@@ -107,7 +101,26 @@ func (txn *tikvTxn) LockKeysFunc(ctx context.Context, lockCtx *kv.LockCtx, fn fu
 	keys := toTiKVKeys(keysInput)
 	err := txn.KVTxn.LockKeysFunc(ctx, lockCtx, fn, keys...)
 	if err != nil {
-		return txn.extractKeyErr(err)
+		converted := txn.extractKeyErr(err)
+		// client-go replays the first shared-lock abort on subsequent lock calls.
+		if e, ok := errors.Cause(err).(*tikverr.ErrLockUpgradeConflict); ok &&
+			e.Reason == kvrpcpb.LockUpgradeConflict_SecondUpgrader &&
+			e.StartTs != 0 && e.OwnerStartTs != 0 && e.StartTs != e.OwnerStartTs &&
+			!txn.upgradeAbortSeen.Swap(true) && lockCtx != nil && lockCtx.OnDeadlock != nil {
+			tag := lockCtx.ResourceGroupTag
+			if tag == nil && lockCtx.ResourceGroupTagger != nil {
+				tag = lockCtx.ResourceGroupTagger(&kvrpcpb.PessimisticLockRequest{
+					Mutations: []*kvrpcpb.Mutation{{Key: e.Key}},
+				})
+			}
+			dl := errors.Cause(converted).(*tikverr.ErrDeadlock)
+			dl.WaitChain = []*deadlock.WaitForEntry{{
+				Txn: e.StartTs, WaitForTxn: e.OwnerStartTs, Key: e.Key,
+				KeyHash: farm.Fingerprint64(e.Key), ResourceGroupTag: tag,
+			}}
+			lockCtx.OnDeadlock(dl)
+		}
+		return converted
 	}
 	return txn.generateWriteConflictForLockedWithConflict(lockCtx)
 }

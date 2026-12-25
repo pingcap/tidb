@@ -120,6 +120,7 @@ type executorBuilder struct {
 	inDeleteStmt                  bool
 	inInsertStmt                  bool
 	inSelectLockStmt              bool
+	evalSubqueryFirstRow          bool
 	inMViewDeltaMergeStmt         bool
 	inMViewCompleteDeltaApplyStmt bool
 
@@ -826,6 +827,32 @@ func (b *executorBuilder) buildDeallocate(v *plannercore.Deallocate) exec.Execut
 	return e
 }
 
+// validateNativeSelectForShareTxnMode enforces transaction-mode restrictions even
+// when planning folds the query to TableDual (for example LIMIT 0) or skips locks
+// on temporary tables.
+func validateNativeSelectForShareTxnMode(sctx sessionctx.Context, e exec.Executor) error {
+	vars := sctx.GetSessionVars()
+	stmtCtx := vars.StmtCtx
+	if !stmtCtx.HasNativeSelectForShare {
+		return nil
+	}
+	switch x := e.(type) {
+	case *PrepareExec, *DDLExec:
+		return nil
+	case *ExplainExec:
+		if x.explain != nil && !x.explain.Analyze {
+			return nil
+		}
+	}
+	if !vars.PessimisticLockEligible(nil) {
+		return nil
+	}
+	if vars.TxnCtx == nil || !vars.TxnCtx.IsPessimistic || !(vars.IsIsolation(ast.ReadCommitted) || vars.IsIsolation(ast.RepeatableRead)) {
+		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SELECT FOR SHARE outside pessimistic READ COMMITTED or REPEATABLE READ transactions")
+	}
+	return nil
+}
+
 func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Executor {
 	if !b.inSelectLockStmt {
 		b.inSelectLockStmt = true
@@ -839,7 +866,7 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	if b.err != nil {
 		return nil
 	}
-	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
+	if !b.sctx.GetSessionVars().PessimisticLockEligible(v.Lock) {
 		// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
 		// is disabled (either by beginning transaction with START TRANSACTION or by setting
 		// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
@@ -851,6 +878,7 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	e := &SelectLockExec{
 		BaseExecutor:       exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID(), src),
 		Lock:               v.Lock,
+		lockOnFetch:        b.evalSubqueryFirstRow && b.sctx.GetSessionVars().UseSelectForShare(v.Lock),
 		tblID2Handle:       v.TblID2Handle,
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
@@ -6321,7 +6349,8 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		keepOrder:          plan.KeepOrder,
 		desc:               plan.Desc,
 		lock:               plan.Lock,
-		waitTime:           plan.LockWaitTime,
+		inShareMode:        plan.InShareMode,
+		waitTime:           physicalop.ResolveLockWaitTime(plan.LockWaitTime, b.sctx.GetSessionVars().LockWaitTimeout),
 		columns:            plan.Columns,
 		handles:            handles,
 		idxVals:            plan.IndexValues,

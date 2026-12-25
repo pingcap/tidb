@@ -1207,14 +1207,12 @@ func eliminateUnionScanAndLock(sctx base.PlanContext, p base.PhysicalPlan) base.
 		return p
 	}
 	if physLock != nil {
-		lock, waitTime := getLockWaitTime(sctx, physLock.Lock)
+		lock, waitTime, inShareMode := getPointGetLockInfo(sctx, physLock.Lock)
 		if lock {
 			if pointGet != nil {
-				pointGet.Lock = lock
-				pointGet.LockWaitTime = waitTime
+				pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = lock, waitTime, inShareMode
 			} else {
-				batchPointGet.Lock = lock
-				batchPointGet.LockWaitTime = waitTime
+				batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = lock, waitTime, inShareMode
 			}
 		}
 	}

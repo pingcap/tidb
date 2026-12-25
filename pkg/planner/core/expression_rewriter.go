@@ -1508,14 +1508,13 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 	}
 
 	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
-	hasCTE := hasCTEConsumerInSubPlan(np)
-	if b.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+	if b.disableSubQueryPreprocessing || hasCorrelatedCols || b.requiresSubqueryExecution(np) {
 		// When preprocessing is disabled (a DEFINER view body), an uncorrelated
 		// EXISTS subquery in a JOIN ON condition cannot be folded into a constant
 		// nor turned into an Apply over the whole join: the ON handler rejects a
 		// changed plan. Attach it to the join's right child instead, so the ON
 		// condition can reference the resulting boolean column as an expression.
-		if planCtx.curClause == onClause && b.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+		if planCtx.curClause == onClause && b.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTEConsumerInSubPlan(np) {
 			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
 				boolCol, err := b.attachExistsSubqueryToJoinRight(joinPlan, np, v.Not, semiJoinRewrite, noDecorrelate)
 				if err != nil {
@@ -2147,11 +2146,10 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	noDecorrelate := isNoDecorrelate(planCtx, correlatedColumn, hintFlags, handlingScalarSubquery)
 
 	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
-	hasCTE := hasCTEConsumerInSubPlan(np)
-	if planCtx.builder.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+	if planCtx.builder.disableSubQueryPreprocessing || hasCorrelatedCols || planCtx.builder.requiresSubqueryExecution(np) {
 		// See handleExistSubquery: attach an uncorrelated scalar subquery in a JOIN
 		// ON condition to the join's right child when preprocessing is disabled.
-		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTEConsumerInSubPlan(np) {
 			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
 				newCols := planCtx.builder.attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)
 				// See handleExistSubquery: refresh the cached schema and names pair
@@ -2287,6 +2285,21 @@ func hasCTEConsumerInSubPlan(p base.LogicalPlan) bool {
 		return true
 	}
 	return slices.ContainsFunc(p.Children(), hasCTEConsumerInSubPlan)
+}
+
+// CTE consumers depend on their producer. Keep locking reads in the outer query
+// block when there is one. SET and INSERT VALUES need the subquery value during
+// rewriting because they have no outer query plan to execute an Apply.
+func (b *PlanBuilder) requiresSubqueryExecution(p base.LogicalPlan) bool {
+	switch x := p.(type) {
+	case *logicalop.LogicalCTE:
+		return true
+	case *logicalop.LogicalLock:
+		if len(b.qbOffset) > 0 && b.ctx.GetSessionVars().UseSelectForShare(x.Lock) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(p.Children(), b.requiresSubqueryExecution)
 }
 
 func initConstantRepertoire(ctx expression.EvalContext, c *expression.Constant) {

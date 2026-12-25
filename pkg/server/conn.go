@@ -2038,7 +2038,7 @@ func (cc *clientConn) prefetchPointPlanKeys(ctx context.Context, stmts []ast.Stm
 			// TODO: to support READ-COMMITTED, we need to avoid getting new TS for each statement in the query.
 			return nil, nil
 		}
-		if vars.TxnCtx.GetForUpdateTS() != vars.TxnCtx.StartTS {
+		if vars.TxnCtx.GetForUpdateTS() != vars.TxnCtx.StartTS || vars.TxnCtx.UsedSelectForShare.Load() {
 			// Do not handle the case that ForUpdateTS is changed for simplicity.
 			return nil, nil
 		}
@@ -2108,6 +2108,10 @@ func (cc *clientConn) prefetchPointPlanKeys(ctx context.Context, stmts []ast.Stm
 			// If there is a "use db" statement, we shouldn't cache even if it's possible.
 			// Consider the scenario where there are statements that could execute on multiple
 			// schemas, but the schema is actually different.
+			return nil, nil
+		}
+		// An earlier SET can change FOR SHARE mode before this point plan executes.
+		if sel, ok := stmt.(*ast.SelectStmt); ok && sel.LockInfo.IsForShare() {
 			return nil, nil
 		}
 		// TODO: the preprocess is run twice, we should find some way to avoid do it again.
