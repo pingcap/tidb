@@ -17,6 +17,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1052,6 +1053,9 @@ func (sub *SubJob) ToProxyJob(parentJob *Job, seq int) Job {
 		reorgMeta.Stage = sub.ReorgStage
 		reorgMeta.AnalyzeState = sub.AnalyzeState
 	}
+	addsPrimaryKey := parentJob.MultiSchemaInfo != nil && slices.ContainsFunc(parentJob.MultiSchemaInfo.SubJobs, func(other *SubJob) bool {
+		return other != nil && other.Type == ActionAddPrimaryKey
+	})
 	return Job{
 		Version:             parentJob.Version,
 		ID:                  parentJob.ID,
@@ -1076,7 +1080,7 @@ func (sub *SubJob) ToProxyJob(parentJob *Job, seq int) Job {
 		Query:               parentJob.Query,
 		BinlogInfo:          parentJob.BinlogInfo,
 		ReorgMeta:           reorgMeta,
-		MultiSchemaInfo:     &MultiSchemaInfo{Revertible: sub.Revertible, Seq: int32(seq)},
+		MultiSchemaInfo:     &MultiSchemaInfo{Revertible: sub.Revertible, Seq: int32(seq), AddsPrimaryKey: addsPrimaryKey},
 		Priority:            parentJob.Priority,
 		SeqNum:              parentJob.SeqNum,
 		Charset:             parentJob.Charset,
@@ -1136,6 +1140,10 @@ type MultiSchemaInfo struct {
 
 	// SkipVersion is used to control whether generating a new schema version for a sub-job.
 	SkipVersion bool `json:"-"`
+
+	// AddsPrimaryKey is set in the proxy job of a sub-job when another sub-job of the
+	// statement adds a primary key.
+	AddsPrimaryKey bool `json:"-"`
 }
 
 // NewMultiSchemaInfo new a MultiSchemaInfo.

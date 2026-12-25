@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -94,6 +95,9 @@ type multiSchemaPlanner struct {
 	nodes                     []*mscNode
 	edges                     []mscEdge
 	nextNewID                 int64
+	// replacingPK is set when the statement drops the nonclustered primary key and
+	// adds a new one. See checkReplacePrimaryKeyInOneStatement.
+	replacingPK bool
 }
 
 func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
@@ -435,6 +439,11 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			}
 		}
 		for _, slot := range n.nameClaims {
+			if p.replacingPK && slot.kind == mscObjIndex && slot.name == strings.ToLower(mysql.PrimaryKeyName) {
+				// The new primary key is built under replacingPrimaryKeyName, and the owner
+				// swaps the names when it is published, so the clauses can run in any order.
+				continue
+			}
 			if r := releases[slot]; r != nil {
 				p.edges = append(p.edges, mscEdge{r.id, n.id, mscEdgeReleaseBeforeClaim})
 			}
