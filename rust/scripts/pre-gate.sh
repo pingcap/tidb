@@ -22,6 +22,7 @@ check go-failpoint-audit python3 scripts/go-failpoint-audit.py --check
 check go-vardef-audit python3 -I scripts/go-vardef-audit.py $master --check
 check go-blocking-audit python3 -I scripts/go-blocking-audit.py --check
 check go-lock-audit env -C crates python3 ../scripts/go-lock-audit.py --check
+check go-shape-audit python3 -I scripts/go-shape-audit.py $master
 
 test=(env CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
   cargo nextest run --cargo-profile gate --no-fail-fast)
