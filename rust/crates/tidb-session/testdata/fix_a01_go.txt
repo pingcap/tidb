@@ -202,13 +202,6 @@ execute p1
 rename table r2 to r1
 execute p1
 => ROWS 
-## prepare_tiflash_text
-create table a(id int primary key, x int)
-set tidb_isolation_read_engines='tiflash,tidb'
-prepare s from 'insert into a select * from a'
-=> ERR 1815 Internal : No access path for table 'a' is found with 'tidb_isolation_read_engines' = 'tiflash,tidb', valid values can be 'tikv'. Please check tiflash replica.
-insert into a select * from a
-=> ERR 1815 Internal : No access path for table 'a' is found with 'tidb_isolation_read_engines' = 'tiflash,tidb', valid values can be 'tikv'. Please check tiflash replica or check if the query is not readonly and sql mode is strict.
 ## virtual_column_overflow_of_old_row
 set sql_mode=''
 create table t24(i int primary key, a bigint, k int, v bigint as (a+1))

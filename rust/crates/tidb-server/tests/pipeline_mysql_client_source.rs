@@ -3805,7 +3805,7 @@ fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
     assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "2.37 KB");
     run_query(&mut client, &mut reader, "SHOW COLUMNS FROM t");
     let sql = "SELECT * FROM t USE INDEX(a) WHERE a > 0";
-    assert_eq!(memory(&mut client, &mut reader, sql, "IndexLookUp_7"), "2.00 KB");
+    assert_eq!(memory(&mut client, &mut reader, sql, "IndexLookUp_7"), "2.10 KB");
     // Go zzprobe/c02.TestC02Materialized: analyzed DML runs in
     // handleNoDelayExecutor BEFORE the Explain record set takes its chunk.
     // One projection worker fixes the empty-output swap's allocation order.

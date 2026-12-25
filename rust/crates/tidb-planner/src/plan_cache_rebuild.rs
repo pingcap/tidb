@@ -832,11 +832,6 @@ fn rebuild_point_ranges(
     rebuilt_range_info: &mut Option<String>,
 ) -> Result<(), PlanCacheRebuildError> {
     if let PointRangeRebuild::Constants(constants) = rebuild {
-        // Go `PrunePartitionsAndValues` keeps only the distinct handles in the
-        // plan, so a plan last run with a repeated handle is not reused.
-        if constants.handle_batch && ranges.len() != constants.rows.len() {
-            return Err(PlanCacheRebuildError::HandlesLengthDiff);
-        }
         return rebuild_point_constants_into(constants, plan_id, context, ranges);
     }
     let original = ranges.clone();
@@ -1135,6 +1130,17 @@ pub fn rebuild_ranges_for_cached_plan(
             let Some(rebuild) = batch.range_rebuild.as_mut() else {
                 return Ok(());
             };
+            // Go `PrunePartitionsAndValues` leaves only the distinct handles
+            // that have a partition in the plan (`p.Handles = handles`), so a
+            // plan last run with fewer is not reused. An execution whose
+            // handles had no partition at all returns before that and leaves
+            // the plan as it was.
+            if let PointRangeRebuild::Constants(constants) = &*rebuild {
+                let none_had_a_partition = batch.partition_ids.as_ref().is_some_and(Vec::is_empty);
+                if constants.handle_batch && !none_had_a_partition && batch.ranges.len() != constants.rows.len() {
+                    return Err(PlanCacheRebuildError::HandlesLengthDiff);
+                }
+            }
             rebuild_point_ranges(
                 plan_id,
                 &mut batch.ranges,

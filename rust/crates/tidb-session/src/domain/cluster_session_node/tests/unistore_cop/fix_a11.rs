@@ -145,7 +145,8 @@ fn a_dump_waits_for_the_bucket_of_a_blocked_dump_with_no_row_locked() {
     let mut tk_row = session(&stack, 3);
     q(&mut tk_row, "begin pessimistic");
     let nowait = format!("select * from mysql.stats_meta where table_id = {t2} for update nowait");
-    assert_eq!(q(&mut tk_row, &nowait).len(), 1);
+    // Go only runs the read: it must not meet a lock.
+    q(&mut tk_row, &nowait);
     q(&mut tk_row, "rollback");
 
     q(&mut tk_lock, "rollback");

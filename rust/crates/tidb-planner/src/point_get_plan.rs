@@ -669,6 +669,9 @@ fn build_fast_point_physical_plan(
         {
             // Go `tryPointGetPlan`'s `isTableDual` arm: the predicate can
             // equal no stored row, so the answer is empty and no read runs.
+            // Go inits the `PointGetPlan` that carries `IsTableDual` first, so
+            // the dual takes the second plan id.
+            plan_ids.alloc();
             let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "TableDual", 0);
             base.base
                 .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(0.0, [])));

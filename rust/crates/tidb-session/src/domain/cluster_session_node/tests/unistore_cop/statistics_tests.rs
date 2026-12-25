@@ -2578,6 +2578,9 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     rows(&mut tk, "set global tidb_stmt_summary_internal_query = 1");
     rows(&mut tk, "use test");
     rows(&mut tk, "create table t_lock (a int)");
+    // Go: "Skip a bucket of table IDs, so that the dump of t_other does not
+    // wait for the bucket that the blocked first dump holds."
+    rows(&mut tk, "create table t_gap (a int) partition by hash(a) partitions 128");
     rows(&mut tk, "create table t_other (a int)");
     rows(&mut tk, "insert into t_lock values (1)");
     rows(&mut tk, "insert into t_other values (1)");

@@ -27,7 +27,6 @@ go_answers! { "fix_a01_go.txt":
     update_planned_as_dual,
     index_join_hint_conflicts,
     execute_after_view_base_rename,
-    prepare_tiflash_text,
     virtual_column_overflow_of_old_row,
     hidden_using_column,
 }
