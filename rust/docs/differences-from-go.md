@@ -31,3 +31,4 @@ These do change what a user sees. Remove a row when it is ported.
 | Go behaviour | Where in Go | What Rust does | What it needs |
 | --- | --- | --- | --- |
 | ADD INDEX run by a NextGen service node reads through a session of the task's keyspace. | `backfillDistExecutor`, `TaskRuntime.SysSessionPool()` | Reads and writes the task's store, but takes the scan's start timestamp from a session of its own keyspace; timestamps are cluster-wide. | The task's session pool passed to the scan operator. |
+| Under `sql_select_limit`, an `IN` point read warns that its fast plan was discarded, and `sql_select_limit = 0` warns for an equality too. | `optimizeNoCache` calls `TryFastPlan` before `TryAddExtraLimit` | The session adds the `LIMIT` first, so the fast plan is never built and nothing warns. The rows are the same. | The extra `LIMIT` added after `TryFastPlan`. |

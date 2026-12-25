@@ -31,3 +31,61 @@ fn test_clustered_partition_point_get_prints_no_handle() {
     tk.must_query("explain format='plan_tree' select * from t where a = 1 and b = 1")
         .check(["Point_Get root table:t, partition:p1, clustered index:PRIMARY(a, b) "]);
 }
+
+/// Go `getNameValuePairs` keys only a literal or a parameter written without
+/// parentheses: any other constant is the ordinary planner's. The warning
+/// `sql_select_limit` raises when it discards a fast plan tells the two apart
+/// (captured from Go master).
+#[test]
+fn test_fast_point_plan_keys_only_literals() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t(id int primary key, a int, unique key(a))");
+    tk.must_exec("insert into t values (1, 1), (2, 2), (-1, -1)");
+    tk.must_exec("create table t2(a int, b int, c int, primary key(a, b) clustered)");
+    tk.must_exec("insert into t2 values (1, 2, 3)");
+    tk.must_exec("set sql_select_limit = 1");
+    for (query, row, fast) in [
+        ("select * from t where id = 2", "2 2", true),
+        ("select * from t where 2 = id", "2 2", true),
+        ("select * from t where id = true", "1 1", true),
+        ("select * from t where id = 1+1", "2 2", false),
+        ("select * from t where id = -1", "-1 -1", false),
+        ("select * from t where id = (2)", "2 2", false),
+        ("select * from t where (id) = 2", "2 2", false),
+        ("select * from t where (id = 2)", "2 2", false),
+        ("select * from t where a = (2)", "2 2", false),
+        ("select * from t2 where (a = 1) and (b = 2)", "1 2 3", false),
+    ] {
+        tk.must_query(query).check([row]);
+        let warnings = tk.must_query("show warnings");
+        assert_eq!(!warnings.rows().is_empty(), fast, "{query}: {:?}", warnings.rows());
+    }
+}
+
+/// Go `newBatchPointGetPlan` looks through one pair of parentheses around the
+/// column and around each item; every spelling reads the same rows.
+#[test]
+fn test_batch_point_get_parentheses() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t(id int primary key, a int, unique key(a))");
+    tk.must_exec("insert into t values (1, 1), (2, 2), (-1, -1)");
+    tk.must_exec("create table t2(a int, b int, c int, primary key(a, b) clustered)");
+    tk.must_exec("insert into t2 values (1, 2, 3)");
+    for (query, row) in [
+        ("select * from t where (id) in (1, 5)", "1 1"),
+        ("select * from t where id in ((1), 5)", "1 1"),
+        ("select * from t where id in (((1)), 5)", "1 1"),
+        ("select * from t where a in ((1), 5)", "1 1"),
+        ("select * from t where (id in (1, 5))", "1 1"),
+        ("select * from t where id in (0+1, 5)", "1 1"),
+        ("select * from t where id in (-1, 5)", "-1 -1"),
+        ("select * from t2 where (a, b) in ((1, (2)), (3, 4))", "1 2 3"),
+        ("select * from t2 where (a, b) in ((1, 2), (3, -4))", "1 2 3"),
+    ] {
+        tk.must_query(query).check([row]);
+    }
+    tk.must_query("explain format='plan_tree' select * from t where (id) in (1, 5)")
+        .check(["Batch_Point_Get root table:t handle:[1 5], keep order:false, desc:false"]);
+}

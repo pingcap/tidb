@@ -1249,6 +1249,13 @@ pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Resul
     }
 }
 
+/// An integer literal's value (Go `ast.NewValueExpr` over the lexer's `toInt`).
+pub(crate) fn int_literal_datum(text: &str) -> Result<Datum, EvalError> {
+    text.parse().map(Datum::Int).or_else(|_| text.parse().map(Datum::UInt)).map_err(|_| {
+        EvalError::Unsupported("integer literal outside the u64 domain")
+    })
+}
+
 /// [`rewrite_leaf`]'s arms for LITERALS and the single-value wrappers, in a function of their own.
 ///
 /// The split is about STACK, not structure. A debug build gives one frame a
@@ -1297,15 +1304,13 @@ fn rewrite_leaf_literal(
         // than u64 never reaches this arm: the lexer already turns it into a
         // `DecLit` (`toInt` -> `toDecimal` on `strconv.ErrRange`).
         Expr::Int(text) => {
-            let (datum, unsigned, printed_len) = match text.parse::<i64>() {
-                Ok(value) => (Datum::Int(value), false, value.to_string().len()),
-                Err(_) => {
-                    let value: u64 = text.parse().map_err(|_| {
-                        EvalError::Unsupported("integer literal outside the u64 domain")
-                    })?;
-                    (Datum::UInt(value), true, value.to_string().len())
-                }
+            let datum = int_literal_datum(text)?;
+            let (value, unsigned) = match datum {
+                Datum::UInt(value) => (value, true),
+                Datum::Int(value) => (value.unsigned_abs(), false),
+                _ => unreachable!("an integer literal's datum"),
             };
+            let printed_len = value.checked_ilog10().map_or(1, |digits| digits as usize + 1);
             Ok(Expression::Constant(Constant::new(
                 datum,
                 int_literal_type(printed_len, unsigned),
