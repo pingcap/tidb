@@ -15,7 +15,6 @@
 package sem
 
 import (
-	"net/url"
 	"strings"
 	"sync/atomic"
 
@@ -24,7 +23,6 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/sem/endpoint"
 	"go.uber.org/zap"
 )
 
@@ -90,15 +88,6 @@ func IsInvisibleStatusVar(varName string) bool {
 	return sem.isInvisibleStatusVar(varName)
 }
 
-// IsAllowedCloudStorageEndpoint applies the cloud defaults plus configured domains.
-func IsAllowedCloudStorageEndpoint(storage *url.URL) (bool, error) {
-	sem := globalSem.Load()
-	if sem == nil {
-		return true, nil
-	}
-	return endpoint.Allowed(storage, sem.cloudStorageDomains)
-}
-
 // IsRestrictedSQL checks if a SQL statement is restricted under SEM rules.
 func IsRestrictedSQL(stmt ast.StmtNode) bool {
 	sem := globalSem.Load()
@@ -161,7 +150,6 @@ type semImpl struct {
 	restrictedPrivileges      map[string]struct{}
 	restrictedStatusVariables map[string]struct{}
 	restrictedSQL             func(ast.StmtNode) bool
-	cloudStorageDomains       []string
 }
 
 type restrictedVariableAttr struct {
@@ -291,10 +279,12 @@ func buildSEMFromConfig(cfg *Config) *semImpl {
 	sem := &semImpl{
 		restrictedDatabases:       make(map[string]struct{}, len(cfg.RestrictedDatabases)),
 		restrictedTables:          make(map[string]map[string]restrictedTableAttr),
-		restrictedVariables:       make(map[string]restrictedVariableAttr, len(cfg.RestrictedVariables)),
+		restrictedVariables:       make(map[string]restrictedVariableAttr, len(cfg.RestrictedVariables)+1),
 		restrictedStatusVariables: make(map[string]struct{}, len(cfg.RestrictedStatusVar)),
 		restrictedPrivileges:      make(map[string]struct{}, len(cfg.RestrictedPrivileges)),
 	}
+	// Protect the endpoint allowlist when the SEM config omits it.
+	sem.restrictedVariables[vardef.TiDBCloudStorageAllowedEndpoints] = restrictedVariableAttr{hidden: true}
 
 	for _, db := range cfg.RestrictedDatabases {
 		sem.restrictedDatabases[db] = struct{}{}
@@ -322,10 +312,6 @@ func buildSEMFromConfig(cfg *Config) *semImpl {
 	for _, priv := range cfg.RestrictedPrivileges {
 		priv = strings.ToUpper(priv)
 		sem.restrictedPrivileges[priv] = struct{}{}
-	}
-
-	for _, pattern := range cfg.CloudStorageDomains {
-		sem.cloudStorageDomains = append(sem.cloudStorageDomains, strings.ToLower(pattern))
 	}
 
 	sem.restrictedSQL = buildSEMSqlValidateFunction(&cfg.RestrictedSQL)
