@@ -1056,6 +1056,27 @@ select a, c, sum(b) from t where a = 1 group by c;
 -- error 3029
 select a from t where a = 1 order by count(b);
 select a from t where a = 1 having count(b) > 0;
+## An aggregate function in ORDER BY is allowed if the query is already aggregated, see issue #74643.
+select a, count(b) from t where a = 1 order by count(b);
+select a from t where a = 1 having count(b) > 0 order by count(b);
+-- error 8123
+select a, max(b) from t order by max(b) limit 2;
+-- error 8123
+select a, min(b) from t order by min(b) limit 2;
+-- error 8123
+select a from t having max(b) > 0 order by max(b);
+-- error 8123
+select a, max(b) from t where a = 1 order by max(b), c;
+-- error 3029
+select a, any_value(b) from t order by max(b);
+## The table of the column is unknown, so only a column limited to a single value by WHERE is allowed.
+-- error 8123
+select d.a, max(d.b) from (select 1 as a, 2 as b union all select 3, 4) as d order by max(d.b);
+select d.a, max(d.b) from (select 1 as a, 2 as b union all select 3, 4) as d where d.a = 1 order by max(d.b);
+select d.a from (select 1 as a union all select 2) as d where d.a = 1;
+-- error 8123
+with d as (select a, b from t) select a, max(b) from d order by max(b);
+with d as (select a, b from t) select a, max(b) from d where a = 1 order by max(b);
 
 
 # TestIssue22040
