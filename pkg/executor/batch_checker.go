@@ -38,8 +38,9 @@ import (
 )
 
 type keyValueWithDupInfo struct {
-	newKey kv.Key
-	dupErr error
+	newKey     kv.Key
+	dupErr     error
+	tempKeyVer byte
 }
 
 type toBeCheckedRow struct {
@@ -223,16 +224,18 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 				continue
 			}
 			// If index is used ingest ways, then we should check key from temp index.
+			var tempKeyVer byte
 			if v.Meta().State != model.StatePublic && v.Meta().BackfillState != model.BackfillStateInapplicable {
-				_, key, _ = tables.GenTempIdxKeyByState(v.Meta(), key)
+				_, key, tempKeyVer = tables.GenTempIdxKeyByState(v.Meta(), key)
 			}
 			colStrVals, err1 := dataToStrings(colVals)
 			if err1 != nil {
 				return nil, err1
 			}
 			uniqueKeys = append(uniqueKeys, &keyValueWithDupInfo{
-				newKey: key,
-				dupErr: kv.GenKeyExistsErr(colStrVals, v.TableMeta().Name.String()+"."+v.Meta().Name.String()),
+				newKey:     key,
+				dupErr:     kv.GenKeyExistsErr(colStrVals, v.TableMeta().Name.String()+"."+v.Meta().Name.String()),
+				tempKeyVer: tempKeyVer,
 			})
 		}
 	}
