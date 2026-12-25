@@ -112,6 +112,9 @@ type LogicalJoin struct {
 	// allJoinLeaf is used to identify the table where the column is located during constant propagation.
 	allJoinLeaf []*expression.Schema
 
+	// innerJoinRegionCovered is set on descendants when an ancestor processes their region.
+	innerJoinRegionCovered bool
+
 	// FromDecorrelatedApply marks joins that come from decorrelating an Apply in the
 	// first logical round. It is only used to decide whether an equivalent same-order
 	// PhysicalIndexJoin candidate has already been generated.
@@ -175,6 +178,8 @@ func (p *LogicalJoin) ReplaceExprColumns(replace map[string]*expression.Column) 
 
 // PredicatePushDown implements the base.LogicalPlan.<1st> interface.
 func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret []expression.Expression, retPlan base.LogicalPlan, err error) {
+	innerJoinRegionCovered := p.innerJoinRegionCovered
+	p.innerJoinRegionCovered = false
 	switch p.JoinType {
 	case base.AntiLeftOuterSemiJoin, base.LeftOuterSemiJoin, base.AntiSemiJoin:
 		// For LeftOuterSemiJoin and AntiLeftOuterSemiJoin, we can actually generate
@@ -258,14 +263,25 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 		tempCond = append(tempCond, expression.ScalarFuncs2Exprs(p.EqualConditions)...)
 		tempCond = append(tempCond, p.OtherConditions...)
 		tempCond = append(tempCond, predicates...)
+		// LogicalApply embeds LogicalJoin but must not borrow across its correlated boundary.
+		var borrowed []expression.Expression
+		if _, isPlainJoin := p.Self().(*LogicalJoin); isPlainJoin && p.JoinType == base.InnerJoin && !innerJoinRegionCovered {
+			borrowed = p.borrowRegionConditions(tempCond)
+			tempCond = append(tempCond, borrowed...)
+		}
 		tempCond = expression.ExtractFiltersFromDNFs(p.SCtx().GetExprCtx(), tempCond)
 		tempCond = ruleutil.ApplyPredicateSimplificationForJoin(p.SCtx(), tempCond,
 			p.Children()[0].Schema(), p.Children()[1].Schema(),
 			true, p.isVaildConstantPropagationExpressionWithInnerJoinOrSemiJoin)
-		// Return table dual when filter is constant false or null.
+		// Return table dual when filter is constant false or null. The borrowed
+		// conditions are still present, so a contradiction anywhere in the region
+		// collapses the join here.
 		dual := Conds2TableDual(p, tempCond)
 		if dual != nil {
 			return ret, dual, nil
+		}
+		if len(borrowed) > 0 {
+			tempCond = removeBorrowedConditions(p.SCtx().GetExprCtx().GetEvalCtx(), tempCond, borrowed)
 		}
 		equalCond, leftPushCond, rightPushCond, otherCond = p.extractOnCondition(tempCond, true, true)
 		p.LeftConditions = nil
@@ -317,6 +333,131 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 	ruleutil.BuildKeyInfoPortal(p)
 	newnChild, err := p.SemiJoinRewrite()
 	return ret, newnChild, err
+}
+
+// borrowRegionConditions returns the conditions of the inner-join region below p
+// and marks the region's joins as covered. The solver skips propagation entirely
+// above MaxPropagateColsCnt columns, so when the region would push p past that
+// limit, p borrows nothing and the region's joins stay eligible to borrow from
+// their own regions.
+func (p *LogicalJoin) borrowRegionConditions(ownConditions []expression.Expression) []expression.Expression {
+	evalCtx := p.SCtx().GetExprCtx().GetEvalCtx()
+	var borrowed []expression.Expression
+	var regionJoins []*LogicalJoin
+	for _, child := range p.Children() {
+		borrowed, regionJoins = appendRegionConditions(evalCtx, borrowed, regionJoins, child, false)
+	}
+	if len(borrowed) > 0 {
+		columns := expression.ExtractColumnSet(ownConditions...)
+		columns.UnionWith(expression.ExtractColumnSet(borrowed...))
+		if columns.Len() > expression.MaxPropagateColsCnt {
+			return nil
+		}
+	}
+	for _, join := range regionJoins {
+		join.innerJoinRegionCovered = true
+	}
+	return borrowed
+}
+
+// appendRegionConditions collects comparisons from a contiguous inner-join region,
+// together with the region's joins. The root sees every descendant leaf, so one
+// solver pass covers the region.
+func appendRegionConditions(
+	evalCtx expression.EvalContext,
+	conditions []expression.Expression,
+	regionJoins []*LogicalJoin,
+	plan base.LogicalPlan,
+	insideInnerJoinRegion bool,
+) ([]expression.Expression, []*LogicalJoin) {
+	if selection, ok := plan.(*LogicalSelection); ok {
+		start, startJoins := len(conditions), len(regionJoins)
+		conditions = appendSafeConditions(evalCtx, conditions, selection.Conditions, selection.Schema())
+		conditions, regionJoins = appendRegionConditions(
+			evalCtx, conditions, regionJoins, selection.Children()[0], insideInnerJoinRegion,
+		)
+		if !insideInnerJoinRegion && len(regionJoins) == startJoins {
+			conditions = conditions[:start]
+		}
+		return conditions, regionJoins
+	}
+	join, ok := plan.(*LogicalJoin)
+	if !ok || join.JoinType != base.InnerJoin {
+		return conditions, regionJoins
+	}
+	if _, isPlainJoin := join.Self().(*LogicalJoin); !isPlainJoin {
+		return conditions, regionJoins
+	}
+	regionJoins = append(regionJoins, join)
+	conditions = appendSafeConditions(evalCtx, conditions, expression.ScalarFuncs2Exprs(join.EqualConditions), join.Schema())
+	conditions = appendSafeConditions(evalCtx, conditions, join.OtherConditions, join.Schema())
+	for _, child := range join.Children() {
+		conditions, regionJoins = appendRegionConditions(evalCtx, conditions, regionJoins, child, true)
+	}
+	return conditions, regionJoins
+}
+
+// appendSafeConditions keeps the comparisons the constant solver can use: a
+// column-to-column equality, or a column compared against a constant. Empty-aware
+// equalities from IN are excluded because they do not imply plain equality,
+// mutable expressions because the solver may copy what it borrows, and equalities
+// on types without transitive equality because the solver treats equal columns as
+// interchangeable.
+func appendSafeConditions(
+	evalCtx expression.EvalContext,
+	conditions, candidates []expression.Expression,
+	schema *expression.Schema,
+) []expression.Expression {
+	for _, condition := range candidates {
+		sf, ok := condition.(*expression.ScalarFunction)
+		if !ok || expression.IsEQCondFromIn(sf) {
+			continue
+		}
+		if left, right, isColOpCol := expression.IsColOpCol(sf); isColOpCol {
+			if sf.FuncName.L == ast.EQ && schema.Contains(left) && schema.Contains(right) &&
+				hasTransitiveEquality(left) && hasTransitiveEquality(right) {
+				conditions = append(conditions, sf)
+			}
+			continue
+		}
+		if len(sf.GetArgs()) != 2 || !expression.ValidCompareConstantPredicate(evalCtx, sf) ||
+			expression.IsMutableEffectsExpr(sf) {
+			continue
+		}
+		if column, _ := expression.ValidCompareConstantPredicateHelper(
+			evalCtx, sf, true); column != nil && schema.Contains(column) {
+			conditions = append(conditions, sf)
+			continue
+		}
+		if column, _ := expression.ValidCompareConstantPredicateHelper(
+			evalCtx, sf, false); column != nil && schema.Contains(column) {
+			conditions = append(conditions, sf)
+		}
+	}
+	return conditions
+}
+
+// hasTransitiveEquality reports whether equality on the column's type is
+// transitive. JSON equality is not: it compares an integer with a float within
+// an epsilon but two floats exactly, so 1.0 = 1 and 1 = 1.000000005 while
+// 1.0 <> 1.000000005.
+func hasTransitiveEquality(column *expression.Column) bool {
+	return column.GetStaticType().GetType() != mysql.TypeJSON
+}
+
+// removeBorrowedConditions drops the conditions borrowed from the region so this
+// join keeps only its own, leaving the predicates the solver newly derived.
+func removeBorrowedConditions(
+	evalCtx expression.EvalContext,
+	conditions, borrowed []expression.Expression,
+) []expression.Expression {
+	kept := conditions[:0]
+	for _, condition := range conditions {
+		if !expression.Contains(evalCtx, borrowed, condition) {
+			kept = append(kept, condition)
+		}
+	}
+	return kept
 }
 
 // simplifyOuterJoin transforms outer joins to simpler join types when predicates are null-rejected.

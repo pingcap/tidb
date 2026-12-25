@@ -15,6 +15,7 @@
 package rule
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -202,6 +203,7 @@ func TestPredicatePushdownSuite(t *testing.T) {
 		tk.MustQuery(strings.ReplaceAll(query, "t0.data_status=t1.c0", "t1.c0<=>t0.data_status")).Check(testkit.Rows("1 1"))
 	})
 	t.Run("TestConstantPropagateWithCollation", testConstantPropagateWithCollation)
+	t.Run("TestNestedInnerJoinPredicatePropagation", testNestedInnerJoinPredicatePropagation)
 	t.Run("TestPredicatePushDown", testPredicatePushDown)
 }
 
@@ -223,6 +225,62 @@ func testConstantPropagateWithCollation(t *testing.T) {
 		tk.MustExec("insert into t0 values (1, 10), (2, 20), (3, 30)")
 		tk.MustExec("insert into t2 values (1, 100), (3, 300), (4, 400)")
 		runPredicatePushdownTestDataWithResult(t, tk, cascades, "TestConstantPropagateWithCollation")
+	})
+}
+
+func testNestedInnerJoinPredicatePropagation(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("create table t1 (a int)")
+		tk.MustExec("create table t2 (a int)")
+		tk.MustExec("create table t3 (a int)")
+		tk.MustExec("create table t4 (a int)")
+		tk.MustExec("insert into t1 values (1), (2)")
+		tk.MustExec("insert into t2 values (1), (2)")
+		tk.MustExec("insert into t3 values (1), (2)")
+		tk.MustExec("insert into t4 values (1), (2)")
+		tk.MustExec("create view v1 as select a, count(*) as c from t1 group by a")
+		tk.MustExec("create view v2 as select a from t2 where a < 2")
+		plan := strings.Join(testdata.ConvertRowsToStrings(
+			tk.MustQuery("explain format = 'plan_tree' select * from v1 join v2 on v1.a = v2.a").Rows(),
+		), "\n")
+		require.NotContains(t, plan, "lt(test.t1.a, 2)")
+		tk.MustExec("create table t5 (a int, b varbinary(10))")
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery("explain format = 'plan_tree' "+
+			"select straight_join t3.a from t5 join t2 on t5.a = t2.a and get_lock(t5.b, 0) "+
+			"join t3 on t2.a = t3.a where t5.b = _binary'k'").Rows()), "\n")
+		require.Equal(t, 1, strings.Count(plan, "get_lock("), plan)
+		// The solver gives up above MaxPropagateColsCnt columns, so a wide region must
+		// neither cost the root its own propagation nor stop narrower regions below it.
+		cols := make([]string, 0, 50)
+		eqs := make([]string, 0, 50)
+		for i := 1; i <= 50; i++ {
+			cols = append(cols, fmt.Sprintf("c%d int", i))
+			eqs = append(eqs, fmt.Sprintf("w1.c%d = w2.c%d", i, i))
+		}
+		tk.MustExec("create table w1 (" + strings.Join(cols, ", ") + ")")
+		tk.MustExec("create table w2 (" + strings.Join(cols, ", ") + ")")
+		wide := "(w1 join w2 on " + strings.Join(eqs, " and ") + ")"
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery("explain format = 'plan_tree' "+
+			"select straight_join t3.a from "+wide+" join t3 on w2.c1 = t3.a where w2.c1 = 1").Rows()), "\n")
+		require.Contains(t, plan, "eq(test.t3.a, 1)")
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery("explain format = 'plan_tree' "+
+			"select straight_join t3.a from t1 join t2 on t1.a = t2.a join t3 on t2.a = t3.a "+
+			"join "+wide+" on t3.a = w1.c1 where t1.a = 1").Rows()), "\n")
+		require.Contains(t, plan, "eq(test.t3.a, 1)")
+		// JSON compares an integer with a float within an epsilon but two floats
+		// exactly, so 1.0 = 1 and 1 = 1.000000005 while 1.0 <> 1.000000005, and a
+		// borrowed j1.j = j2.j would let the solver derive j3.j <> j3.j. A hash join
+		// matches JSON keys without the epsilon, so a merge join exposes the rows.
+		tk.MustExec("create table j1 (j json)")
+		tk.MustExec("create table j2 (j json)")
+		tk.MustExec("create table j3 (j json)")
+		tk.MustExec("insert into j1 values ('1.0')")
+		tk.MustExec("insert into j2 values ('1')")
+		tk.MustExec("insert into j3 values ('1.000000005')")
+		tk.MustQuery("select /*+ merge_join(j1, j2, j3) */ straight_join count(*) from j1 join j2 on j1.j = j2.j " +
+			"join j3 on j2.j = j3.j and j1.j <> j3.j").Check(testkit.Rows("1"))
+		runPredicatePushdownTestDataWithResult(t, tk, cascades, "TestNestedInnerJoinPredicatePropagation")
 	})
 }
 
