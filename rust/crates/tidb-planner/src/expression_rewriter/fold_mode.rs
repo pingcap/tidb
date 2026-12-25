@@ -95,7 +95,7 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.resolve_column(path)
     }
 
-    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, tidb_exprctx::EvalError> {
         self.base.resolve_expression(path)
     }
 

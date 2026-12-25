@@ -115,7 +115,7 @@ use tidb_exprctx::Columns;
 use tidb_infoschema::table_source::TableSource;
 use super::marker::{self, MarkerKind, PlanMarker};
 use super::{
-    field_name_ambiguity, find_field_name, hide_rewrite_columns, snapshot_schema_and_names, PlanBuilder, ProjectionField,
+    find_field_name, hide_rewrite_columns, snapshot_schema_and_names, PlanBuilder, ProjectionField,
 };
 use crate::expression_rewriter::ClauseCode;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
@@ -286,12 +286,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let Expr::Column(path) = node else {
                     return false;
                 };
-                if find_field_name(names, path).is_some() {
+                if name_ends_search(names, path) {
                     has_inner = true;
                 } else if self
                     .outer_names
                     .iter()
-                    .any(|scope| find_field_name(scope, path).is_some())
+                    .any(|scope| name_ends_search(scope, path))
                 {
                     has_outer = true;
                 }
@@ -663,6 +663,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 }
 
+/// Whether Go `toColumn` looks no further out than `names` for `path`: a name
+/// matches, or several do, which is the error the block's own rewrite raises.
+fn name_ends_search(names: &[FieldName], path: &[tidb_ast::Name]) -> bool {
+    !matches!(find_field_name(names, path), Ok(None))
+}
+
 /// Go `extractCorrelatedAggFuncs`' test at every level up to the current
 /// block: the aggregate belongs to the innermost block that owns a column its
 /// ARGUMENTS read, by SQL's innermost-first rule. That is the current one,
@@ -691,7 +697,7 @@ fn belongs_to_the_current_block(
             let Expr::Column(path) = inner else {
                 return false;
             };
-            let resolves = |names: &std::sync::Arc<Vec<FieldName>>| find_field_name(names, path).is_some();
+            let resolves = |names: &std::sync::Arc<Vec<FieldName>>| name_ends_search(names, path);
             if nested.iter().any(resolves) {
                 reads_no_nested = false;
             } else if resolves(current) {
@@ -771,7 +777,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     // node is resolved against the source only.
                     return false;
                 };
-                let in_source = find_field_name(names, path).is_some();
+                let source = find_field_name(names, path);
+                let in_source = matches!(source, Ok(Some(_)));
                 if in_source && !top_level {
                     return true;
                 }
@@ -802,11 +809,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let Some(index) = index else {
                     // Go keeps `FindFieldName`'s error when the select list
                     // does not name the column either.
-                    if let Some(name) = field_name_ambiguity(names, path) {
-                        error = Some(PlanError::from(
-                            tidb_plannererrors::ERR_AMBIGUOUS
-                                .gen_with_stack_by_args(&[tidb_mysql::to_lowercase(&name).into(), "field list".into()]),
-                        ));
+                    if source.is_err() {
+                        error = Some(PlanError::from(super::ambiguous_column(&tidb_mysql::to_lowercase(&path.join(".")))));
                     }
                     return true;
                 };

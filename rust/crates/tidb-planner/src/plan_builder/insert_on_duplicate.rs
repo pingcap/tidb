@@ -180,7 +180,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // fields appended before it: `b.w` and `w` are one field.
         let mut appended: Vec<tidb_ast::NamePath> = Vec::new();
         for path in references.values.iter().chain(&references.columns) {
-            let in_target = super::find_field_name(&target_names, path).is_some();
+            let in_target = matches!(super::find_field_name(&target_names, path), Ok(Some(_)));
             let selected = |path: &[tidb_ast::Name]| {
                 select.fields.fields().iter().any(|field| {
                     matches!(field, SelectField::Expr { expr: Expr::Column(field_path), .. }
@@ -322,6 +322,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         };
         let written = assignment.col.last().map_or("", |name| name.as_str());
         let offset = super::find_field_name(target_names, &assignment.col)
+            .ok()
+            .flatten()
             .ok_or_else(|| {
                 // A hidden column is refused by its stored name.
                 let hidden = target
@@ -336,7 +338,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let same = match &assignment.value {
                 Expr::Default(None) => true,
                 Expr::Default(Some(path)) => {
-                    super::find_field_name(target_names, path) == Some(offset)
+                    super::find_field_name(target_names, path) == Ok(Some(offset))
                 }
                 _ => false,
             };
@@ -431,7 +433,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut references = References::default();
         collect_references(value, &mut references);
         for path in &references.values {
-            if super::find_field_name(&names[..target_len], path).is_none() {
+            if !matches!(super::find_field_name(&names[..target_len], path), Ok(Some(_))) {
                 return Err(PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[path.join(".").into(), "field list".into()])));
             }
         }

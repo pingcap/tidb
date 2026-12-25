@@ -515,7 +515,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .into_iter()
                 .filter(|part| !part.is_empty()),
             );
-            let Some(index) = find_field_name(names, &path) else {
+            let Ok(Some(index)) = find_field_name(names, &path) else {
                 return false;
             };
             if pinned.contains(&index) {
@@ -750,18 +750,12 @@ fn func_depend_col(
     let (Expr::Column(left), Expr::Column(right)) = (&**left, &**right) else {
         return Ok(None);
     };
-    for path in [left, right] {
-        if let Some(column) = super::field_name_ambiguity(names, path) {
-            return Err(PlanError::from(
-                tidb_plannererrors::ERR_AMBIGUOUS
-                    .gen_with_stack_by_args(&[column.into(), "field list".into()]),
-            ));
-        }
-    }
-    let (Some(left_offset), Some(right_offset)) =
-        (find_field_name(names, left), find_field_name(names, right))
-    else {
-        let unknown = if find_field_name(names, left).is_none() {
+    let find = |path: &[tidb_ast::Name]| {
+        find_field_name(names, path).map_err(|_| PlanError::from(super::ambiguous_column(&path.join("."))))
+    };
+    let (left_offset, right_offset) = (find(left)?, find(right)?);
+    let (Some(left_offset), Some(right_offset)) = (left_offset, right_offset) else {
+        let unknown = if left_offset.is_none() {
             left
         } else {
             right
@@ -862,7 +856,7 @@ fn collect_offenders(
         return;
     }
     for path in bare_columns(expr, with_group_clause) {
-        let offset = find_field_name(names, &path);
+        let offset = find_field_name(names, &path).ok().flatten();
         match offset {
             // Go's GROUP BY check (`allColFromExprNode`) skips a name the
             // plan does not resolve; the ordinary column resolver reports it.
@@ -882,7 +876,7 @@ fn collect_offenders(
 /// The output-name index a column expression resolves to.
 fn column_offset(expr: &Expr, names: &[FieldName]) -> Option<usize> {
     match inner_from_parentheses_and_unary_plus(expr) {
-        Expr::Column(path) => find_field_name(names, path),
+        Expr::Column(path) => find_field_name(names, path).ok().flatten(),
         _ => None,
     }
 }

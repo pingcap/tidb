@@ -210,7 +210,7 @@ fn column_name_match(written: &[tidb_ast::Name], resolved: (&str, &str, &str)) -
 /// `None` is Go's `-1`, a hidden column included.
 fn resolve_from_plan_name(plan: &LogicalPlan, path: &[tidb_ast::Name]) -> Option<FieldName> {
     let (schema, names) = snapshot_schema_and_names(plan);
-    let (column, name, full) = match find_field_name(&names, path) {
+    let (column, name, full) = match find_field_name(&names, path).ok()? {
         Some(index) => (
             schema.columns.get(index)?.clone(),
             names.get(index)?.clone(),
@@ -226,7 +226,7 @@ fn resolve_from_plan_name(plan: &LogicalPlan, path: &[tidb_ast::Name]) -> Option
             }
             LogicalPlan::Join(join) if !join.full_names.is_empty() => {
                 let full_schema = join.full_schema.as_ref()?;
-                let index = find_field_name(&join.full_names, path)?;
+                let index = find_field_name(&join.full_names, path).ok()??;
                 (
                     full_schema.columns.get(index)?.clone(),
                     join.full_names.get(index)?.clone(),
@@ -235,7 +235,7 @@ fn resolve_from_plan_name(plan: &LogicalPlan, path: &[tidb_ast::Name]) -> Option
             }
             LogicalPlan::Apply(apply) if !apply.join.full_names.is_empty() => {
                 let full_schema = apply.join.full_schema.as_ref()?;
-                let index = find_field_name(&apply.join.full_names, path)?;
+                let index = find_field_name(&apply.join.full_names, path).ok()??;
                 (
                     full_schema.columns.get(index)?.clone(),
                     apply.join.full_names.get(index)?.clone(),

@@ -20,7 +20,7 @@ insert into t select /*+ set_var(sql_mode='') */ length(@@sql_mode)+100, 3 from 
 select a from t where a>=100
 => ROWS 237
 select 1 from t where a=1 union all select /*+ no_such_hint() */ 2 from t where a=1
-=> ROWS 1;2
+=> RS 1;2
 show warnings
 => ROWS Warning|1064|Optimizer hint syntax error at line 1 column 61 near ") */" 
 ## set_var_restores_with_its_warnings

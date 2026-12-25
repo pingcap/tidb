@@ -755,6 +755,8 @@ impl From<EvalError> for PlanError {
                     clause.into(),
                 ]),
             ),
+            // A resolver's `ErrAmbiguous`: a planner error, not an evaluation's.
+            EvalError::Conversion(error) if error.equal(Some(&*tidb_plannererrors::ERR_AMBIGUOUS)) => Self::from(error),
             other => Self::eval(other),
         }
     }

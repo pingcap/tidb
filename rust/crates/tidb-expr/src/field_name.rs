@@ -63,6 +63,10 @@ pub fn find_field_name(
     find_field_name_in(names, column, 0..names.len())
 }
 
+/// A reference several non-redundant columns match (Go `errNonUniq`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmbiguousName;
+
 /// Go `findFieldName`: [`find_field_name`] over `positions`, every position
 /// of `names` or only those an index holds for the column's name. Both
 /// visit the matching positions in the same ascending order, and the full
@@ -73,19 +77,31 @@ fn find_field_name_in(
     column: &QualifiedColumnName,
     positions: impl Iterator<Item = usize>,
 ) -> Result<Option<usize>, NonUniqueFieldName> {
-    let mut index: Option<usize> = None;
+    find_matching_field_name(names, positions, |name| {
+        name.names.column.lower == column.column.lower
+            && (column.database.lower.is_empty() || column.database.lower == name.names.database.lower)
+            && (column.table.lower.is_empty() || column.table.lower == name.names.table.lower)
+    })
+    .map_err(|AmbiguousName| NonUniqueFieldName::new(column.display_name().to_string()))
+}
 
+/// The scan of Go `findFieldName` over any test of a name, for a caller that
+/// holds the reference in another form than [`QualifiedColumnName`].
+///
+/// # Errors
+///
+/// Several non-redundant names match.
+pub fn find_matching_field_name(
+    names: &[FieldName],
+    positions: impl Iterator<Item = usize>,
+    matches: impl Fn(&FieldName) -> bool,
+) -> Result<Option<usize>, AmbiguousName> {
+    let mut index: Option<usize> = None;
     for candidate_index in positions {
         let name = &names[candidate_index];
-        if name.not_explicit_usable
-            || name.names.column.lower != column.column.lower
-            || (!column.database.lower.is_empty()
-                && column.database.lower != name.names.database.lower)
-            || (!column.table.lower.is_empty() && column.table.lower != name.names.table.lower)
-        {
+        if name.not_explicit_usable || !matches(name) {
             continue;
         }
-
         if let Some(previous_index) = index {
             if names[previous_index].redundant || name.redundant {
                 if !name.redundant {
@@ -93,11 +109,10 @@ fn find_field_name_in(
                 }
                 continue;
             }
-            return Err(NonUniqueFieldName::new(column.display_name().to_string()));
+            return Err(AmbiguousName);
         }
         index = Some(candidate_index);
     }
-
     Ok(index)
 }
 

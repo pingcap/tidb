@@ -186,7 +186,7 @@ fn prepared_cursor_retains_its_statement_overlay() {
             &mut session,
             "SELECT @@tidb_init_chunk_size, @@tidb_max_chunk_size"
         ),
-        vec![vec![Datum::Int(32), Datum::Int(1024)]]
+        vec![vec![Datum::UInt(32), Datum::UInt(1024)]]
     );
 }
 

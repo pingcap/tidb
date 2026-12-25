@@ -1771,5 +1771,5 @@ fn a_prepared_statement_without_a_plan_binds_its_parameters() {
     let StmtOutput::Rows { rows, .. } = session.run_with_params("SELECT @a, @b, @c", &[]).unwrap() else {
         panic!("SELECT answers rows");
     };
-    assert_eq!(rows, vec![vec![Datum::Int(10), Datum::Int(1), Datum::Int(1)]]);
+    assert_eq!(rows, vec![vec![Datum::Int(10), Datum::Int(1), Datum::UInt(1)]]);
 }

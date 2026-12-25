@@ -1028,7 +1028,7 @@ fn rewrite_expr_resolved_inner(
             return Ok(constant);
         }
         return resolver
-            .resolve_expression(path)
+            .resolve_expression(path)?
             .ok_or_else(|| resolver.unknown_column_error(path));
     }
     let mut built = rewrite_leaf(expr, resolver)?;

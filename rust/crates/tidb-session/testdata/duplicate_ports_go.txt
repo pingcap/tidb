@@ -1,0 +1,85 @@
+## an_ambiguous_name_ends_the_search
+create table t1(x int, a int);
+create table t2(x int, b int);
+create table t3(x int, c int);
+insert into t1 values(1,1);
+insert into t2 values(1,1);
+insert into t3 values(1,1),(2,2);
+select * from t3 where exists (select 1 from t1, t2 where x = 1);
+=> ERR 1052 Column 'x' in field list is ambiguous
+select * from t3 where c in (select a from t1, t2 where x = 1);
+=> ERR 1052 Column 'x' in field list is ambiguous
+select (select a from t1, t2 where x = 1) from t3;
+=> ERR 1052 Column 'x' in field list is ambiguous
+update t3 set c = 9 where exists (select 1 from t1, t2 where x = 1);
+=> ERR 1052 Column 'x' in field list is ambiguous
+delete from t3 where exists (select 1 from t1, t2 where x = 1);
+=> ERR 1052 Column 'x' in field list is ambiguous
+select * from t3 where exists (select 1 from t1, t2 where exists (select 1 from t1 t4 where t4.a = x + b));
+=> ROWS 
+select * from t3 where exists (select 1 from t1 join t2 using (x) where x = 1);
+=> ROWS 1|1;2|2
+select * from t3 where exists (select 1 from t1 natural join t2 where x = 1 and t2.x = 1);
+=> ROWS 1|1;2|2
+select * from t3 where exists (select 1 from t1, t2 where c = 1);
+=> ROWS 1|1
+create table t5(z int);
+insert into t5 values(1);
+select * from t3 where exists (select 1 from t1, t2 where exists (select 1 from t5 where z = x));
+=> ERR 1052 Column 'x' in field list is ambiguous
+select * from t3 where exists (select 1 from t1, t2 where t2.x = (select z from t5 where z = c));
+=> ROWS 1|1
+select * from t3 order by x;
+=> ROWS 1|1;2|2
+select a from t1, t2 where x = 1;
+=> ERR 1052 Column 'x' in field list is ambiguous
+select a from t1, t2 group by x;
+=> ERR 1052 Column 'x' in field list is ambiguous
+select a from t1, t2 having x = 1;
+=> ERR 1054 Unknown column 'x' in 'having clause'
+select a from t1, t2 order by x;
+=> ERR 1052 Column 'x' in field list is ambiguous
+select sum(x) from t1, t2;
+=> ERR 1052 Column 'x' in field list is ambiguous
+select * from t3 where exists (select sum(x) from t1, t2);
+=> ERR 1052 Column 'x' in field list is ambiguous
+select a, (select max(x) from t1, t2) from t1;
+=> ERR 1052 Column 'x' in field list is ambiguous
+insert into t3 select a, b from t1, t2 where x = 1;
+=> ERR 1052 Column 'x' in field list is ambiguous
+insert into t1 select 1, 1 from t2, t3 on duplicate key update a = c;
+select * from t1 join t2 on x = 1;
+=> ERR 1052 Column 'x' in field list is ambiguous
+select * from t1 join t2 on t1.x = t2.x where x = 1;
+=> ERR 1052 Column 'x' in field list is ambiguous
+## an_unsigned_system_variable_is_an_unsigned_constant
+select @@tidb_max_chunk_size - 2000;
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1024 - 2000)'
+select @@global.max_allowed_packet - 9999999999;
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(67108864 - 9999999999)'
+select 0 - @@tidb_max_chunk_size;
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(0 - 1024)'
+select -@@tidb_max_chunk_size;
+=> ROWS -1024
+select @@tidb_max_chunk_size + 1, @@tidb_max_chunk_size = '1024', @@tidb_max_chunk_size > -1;
+=> ROWS 1025|1|1
+select cast(@@tidb_max_chunk_size as signed) - 2000;
+=> ROWS -976
+select @@autocommit - 2, @@autocommit = 'ON', @@autocommit = 1;
+=> ROWS -1|0|1
+select ~@@autocommit, ~@@tidb_max_chunk_size;
+=> ROWS 18446744073709551614|18446744073709550591
+select collation(@@tidb_max_chunk_size), collation(@@autocommit), collation(@@sql_mode), charset(@@sql_mode), coercibility(@@sql_mode), coercibility(@@autocommit);
+=> ROWS binary|binary|utf8mb4_bin|utf8mb4|4|5
+select if(@@tidb_max_chunk_size, 'y', 'n'), ifnull(@@tidb_max_chunk_size, 1), json_type(json_array(@@tidb_max_chunk_size)), json_extract(json_array(@@tidb_max_chunk_size, @@autocommit, @@tx_isolation), '$');
+=> ROWS y|1024|ARRAY|[1024, 1, "REPEATABLE-READ"]
+set @a = @@tidb_max_chunk_size;
+select @a - 2000;
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1024 - 2000)'
+set @b = @@sql_mode;
+select @b = @@sql_mode, length(@@tx_isolation), concat(@@tx_isolation, @@tidb_max_chunk_size);
+=> ROWS 1|15|REPEATABLE-READ1024
+set tidb_max_chunk_size = @@tidb_max_chunk_size * 2;
+select @@tidb_max_chunk_size;
+=> ROWS 2048
+set tidb_max_chunk_size = default;

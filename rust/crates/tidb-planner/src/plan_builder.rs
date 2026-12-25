@@ -225,6 +225,7 @@ use tidb_expr::constant::Constant;
 
 use tidb_expr::expr_util::normal_form::into_cnf_items_in;
 use tidb_expr::expression::Expression;
+use tidb_expr::AmbiguousName;
 use crate::expression_rewriter::leave::rewrite_expr_resolved;
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
@@ -1225,10 +1226,6 @@ pub struct PlanScopeResolver<'a> {
     /// The plan the rewrite resolves against is a `LogicalUnionAll` (Go
     /// `toColumn`'s `planCtx.plan.(*logicalop.LogicalUnionAll)`).
     over_union_all: bool,
-    /// Go `FindFieldName`'s errNonUniq side-channel: the Option-only resolve
-    /// contract cannot raise, so an ambiguous path records its written name
-    /// here and the rewrite caller swaps the 1054 fall-through for 1052.
-    ambiguous_column: std::cell::RefCell<Option<Vec<tidb_ast::Name>>>,
     /// Go `preserveMaskingDependencies` with `b.maskingSources`.
     masking_sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>,
     /// The builder's [`PlanBuilder::pending_state_writes`], which
@@ -1340,7 +1337,6 @@ impl<'a> PlanScopeResolver<'a> {
             warning_context: None,
             clause_message: "expression",
             over_union_all: false,
-            ambiguous_column: std::cell::RefCell::new(None),
             masking_sources: None,
             state_writes: None,
             allow_build_cast_array: false,
@@ -1384,7 +1380,6 @@ impl<'a> PlanScopeResolver<'a> {
             warning_context: None,
             clause_message: "expression",
             over_union_all: false,
-            ambiguous_column: std::cell::RefCell::new(None),
             masking_sources: None,
             state_writes: None,
             allow_build_cast_array: false,
@@ -1445,21 +1440,6 @@ impl<'a> PlanScopeResolver<'a> {
         self.connection_charset = info.0.into();
         self.connection_collation = info.1.into();
         self
-    }
-
-    /// Go `FindFieldName`'s errNonUniq side-channel: the Option-only resolve
-    /// contract cannot raise, so an ambiguous path records its written name
-    /// here; the rewrite caller swaps the 1054 fall-through for 1052.
-    fn record_ambiguity(&self, names: Option<&[FieldName]>, path: &[tidb_ast::Name]) {
-        let Some(names) = names else {
-            return;
-        };
-        if self.ambiguous_column.borrow().is_some() {
-            return;
-        }
-        if field_name_ambiguity(names, path).is_some() {
-            *self.ambiguous_column.borrow_mut() = Some(path.to_vec());
-        }
     }
 
     /// Attach the side vector `MarkerKind::Constant` markers select from.
@@ -1539,7 +1519,7 @@ impl<'a> PlanScopeResolver<'a> {
     /// it covers `names`, else the full scan. `first` marks a reference's
     /// first lookup, the one Go makes; the port's retries on the other name
     /// slices are not reported to the test hook.
-    fn find_field_name(&self, names: &[FieldName], path: &[tidb_ast::Name], first: bool) -> Option<usize> {
+    fn find_field_name(&self, names: &[FieldName], path: &[tidb_ast::Name], first: bool) -> Result<Option<usize>, AmbiguousName> {
         let index = self.name_index.filter(|index| index.covers(names));
         #[cfg(test)]
         if first {
@@ -1576,16 +1556,13 @@ impl<'a> PlanScopeResolver<'a> {
     }
 }
 
-/// Go `expression.FindFieldName(names, astCol)`: the unique index whose name
-/// matches, or `None` when none or several do.
+/// Go `expression.FindFieldName(names, astCol)`: the index whose name `path`
+/// writes, `None` when no name matches.
 ///
-/// Go raises `ErrAmbiguous` for the "several" case. [`ColumnResolver`] has no
-/// error channel, so an ambiguous name resolves to nothing and the caller
-/// reports the unresolved column; the clause resolvers in
-/// [`aggregation`] and [`only_full_group_by`] read this directly and take the
-/// same permissive arm.
-#[must_use]
-pub fn find_field_name(names: &[FieldName], path: &[tidb_ast::Name]) -> Option<usize> {
+/// # Errors
+///
+/// Several non-redundant names match (Go `errNonUniq`).
+pub fn find_field_name(names: &[FieldName], path: &[tidb_ast::Name]) -> Result<Option<usize>, AmbiguousName> {
     find_field_name_in(names, path, None)
 }
 
@@ -1596,45 +1573,31 @@ fn find_field_name_in(
     names: &[FieldName],
     path: &[tidb_ast::Name],
     index: Option<&tidb_expr::FieldNameIndex>,
-) -> Option<usize> {
+) -> Result<Option<usize>, AmbiguousName> {
     let (db, table, column) = match path {
         [column] => (None, None, column.as_str()),
         [table, column] => (None, Some(table.as_str()), column.as_str()),
         [db, table, column] => (Some(db.as_str()), Some(table.as_str()), column.as_str()),
-        _ => return None,
+        _ => return Ok(None),
     };
-    let lower_column = index.map(|_| tidb_mysql::to_lowercase(column));
-    let positions: Box<dyn Iterator<Item = usize>> = match (index, &lower_column) {
-        (Some(index), Some(lower_column)) => Box::new(index.positions(lower_column)),
-        _ => Box::new(0..names.len()),
-    };
-    let mut found = None;
-    for index in positions {
-        let name = &names[index];
-        if name.hidden || name.not_explicit_usable {
-            continue;
-        }
-        let matches = lower_name_matches(&name.names.column.lower, column)
+    let matches = |name: &FieldName| {
+        !name.hidden
+            && lower_name_matches(&name.names.column.lower, column)
             && table.is_none_or(|t| lower_name_matches(&name.names.table.lower, t))
-            && db.is_none_or(|d| lower_name_matches(&name.names.database.lower, d));
-        if matches {
-            if let Some(previous) = found {
-                // Go: "Do not allow multiple non-redundant columns with the
-                // same name" -- a redundant USING/NATURAL copy yields to the
-                // canonical one.
-                let previous: &FieldName = &names[previous];
-                if previous.redundant || name.redundant {
-                    if !name.redundant {
-                        found = Some(index);
-                    }
-                    continue;
-                }
-                return None;
-            }
-            found = Some(index);
+            && db.is_none_or(|d| lower_name_matches(&name.names.database.lower, d))
+    };
+    match index {
+        Some(index) => {
+            let lower_column = tidb_mysql::to_lowercase(column);
+            tidb_expr::find_matching_field_name(names, index.positions(&lower_column), matches)
         }
+        None => tidb_expr::find_matching_field_name(names, 0..names.len(), matches),
     }
-    found
+}
+
+/// Go `ErrAmbiguous.GenWithStackByArgs(name, clauseMsg[fieldList])`.
+fn ambiguous_column(name: &str) -> tidb_terror::TerrorError {
+    tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[name.into(), "field list".into()])
 }
 
 #[cfg(test)]
@@ -1692,41 +1655,52 @@ pub(crate) fn partition_name_matches(definition: &str, written: &str) -> bool {
     )
 }
 
-/// Whether `path` matches several NON-redundant names in `names` -- go
-/// `expression.FindFieldName`'s errNonUniq (1052) case, which the
-/// Option-only [`find_field_name`] cannot distinguish from an ordinary
-/// miss. Returns the path as written for the error text.
-#[must_use]
-pub(crate) fn field_name_ambiguity(names: &[FieldName], path: &[tidb_ast::Name]) -> Option<String> {
-    let (db, table, column) = match path {
-        [column] => (None, None, column.as_str()),
-        [table, column] => (None, Some(table.as_str()), column.as_str()),
-        [db, table, column] => (Some(db.as_str()), Some(table.as_str()), column.as_str()),
-        _ => return None,
-    };
-    let mut found: Option<usize> = None;
-    for (index, name) in names.iter().enumerate() {
-        if name.hidden || name.not_explicit_usable {
-            continue;
-        }
-        let matches = lower_name_matches(&name.names.column.lower, column)
-            && table.is_none_or(|t| lower_name_matches(&name.names.table.lower, t))
-            && db.is_none_or(|d| lower_name_matches(&name.names.database.lower, d));
-        if matches {
-            if let Some(previous) = found {
-                let previous: &FieldName = &names[previous];
-                if previous.redundant || name.redundant {
-                    if !name.redundant {
-                        found = Some(index);
+impl PlanScopeResolver<'_> {
+    /// The column of this rewrite's own scope that `path` names.
+    fn scope_column(&self, path: &[tidb_ast::Name]) -> Result<Option<Column>, AmbiguousName> {
+        // A marker is checked FIRST: a producing pass put it there in place of
+        // a node this scope's names know nothing about.
+        if let [name] = path {
+            if let Some(marker) = PlanMarker::decode(name) {
+                if let Some(column) = self
+                    .marker_columns
+                    .get(&marker.kind)
+                    .and_then(|columns| columns.get(marker.index))
+                {
+                    let mut column = column.clone();
+                    if marker.kind.index_is_schema_index() {
+                        // Spec rule 4: the marker index IS the producing
+                        // operator's schema index, which is also the evaluated
+                        // row position Go's `Column.Index` carries.
+                        column.index = marker.index as i64;
                     }
-                    continue;
+                    return Ok(Some(column));
                 }
-                return Some(path.join("."));
+                // Rule 6 / the collision note: an undecodable-to-a-column
+                // marker falls through to ordinary name resolution.
             }
-            found = Some(index);
         }
+        // Go `getExpressionRewriter`: a join with a `FullSchema` resolves
+        // against its full names, whose `Redundant` marks settle a common
+        // `USING`/`NATURAL` column even when the output kept both copies (the
+        // multi-table UPDATE/DELETE merged schema).
+        let full = self.full_schema.zip(self.full_names);
+        let found = match full.filter(|(_, names)| names.len() == self.names.len()) {
+            Some((schema, names)) => self.find_field_name(names, path, true)?.map(|index| (schema, index)),
+            None => match (self.find_field_name(self.names, path, true)?, full) {
+                (Some(index), _) => Some((self.schema, index)),
+                (None, Some((schema, names))) => {
+                    self.find_field_name(names, path, false)?.map(|index| (schema, index))
+                }
+                (None, None) => None,
+            },
+        };
+        let Some((schema, index)) = found else { return Ok(None) };
+        Ok(schema.columns.get(index).cloned().map(|mut column| {
+            column.index = index as i64;
+            column
+        }))
     }
-    None
 }
 
 impl ColumnResolver for PlanScopeResolver<'_> {
@@ -1744,7 +1718,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
 
     fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
         if let Some((target_len, schema, names)) = self.values_scope {
-            let index = find_field_name(&names[..target_len.min(names.len())], path)?;
+            let index = find_field_name(&names[..target_len.min(names.len())], path).ok()??;
             let field_type = schema.columns.get(index)?.ret_type.clone()?;
             return Some((index, field_type.into_inner()));
         }
@@ -1902,103 +1876,49 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     }
 
     fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
-        // A marker is checked FIRST: a producing pass put it there in place of
-        // a node this scope's names know nothing about.
-        if let [name] = path {
-            if let Some(marker) = PlanMarker::decode(name) {
-                if let Some(column) = self
-                    .marker_columns
-                    .get(&marker.kind)
-                    .and_then(|columns| columns.get(marker.index))
-                {
-                    let mut column = column.clone();
-                    if marker.kind.index_is_schema_index() {
-                        // Spec rule 4: the marker index IS the producing
-                        // operator's schema index, which is also the evaluated
-                        // row position Go's `Column.Index` carries.
-                        column.index = marker.index as i64;
-                    }
-                    return Some(column);
-                }
-                // Rule 6 / the collision note: an undecodable-to-a-column
-                // marker falls through to ordinary name resolution.
-            }
-        }
-        // Go `getExpressionRewriter`: a join with a `FullSchema` resolves
-        // against its full names, whose `Redundant` marks settle a common
-        // `USING`/`NATURAL` column even when the output kept both copies (the
-        // multi-table UPDATE/DELETE merged schema).
-        let full = self
-            .full_names
-            .filter(|full| full.len() == self.names.len());
-        let full_hit = full.and_then(|full| {
-            let index = match self.find_field_name(full, path, true) {
-                Some(index) => index,
-                None => {
-                    self.record_ambiguity(Some(full), path);
-                    return None;
-                }
-            };
-            Some((self.full_schema?, index))
-        });
-        let (schema, index) = if let Some(hit) = full_hit {
-            hit
-        } else if let Some(index) = self.find_field_name(self.names, path, full.is_none()) {
-            (self.schema, index)
-        } else {
-            self.record_ambiguity(Some(self.names), path);
-            let full_names = self.full_names?;
-            let index = match self.find_field_name(full_names, path, false) {
-                Some(index) => index,
-                None => {
-                    self.record_ambiguity(Some(full_names), path);
-                    return None;
-                }
-            };
-            (self.full_schema?, index)
-        };
-        let mut column = schema.columns.get(index)?.clone();
-        column.index = index as i64;
-        Some(column)
+        self.scope_column(path).ok().flatten()
     }
 
-    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
         if let [name] = path {
             if let Some(marker) = PlanMarker::decode(name) {
                 if marker.kind == MarkerKind::Constant {
-                    return self
+                    return Ok(self
                         .marker_constants
                         .and_then(|constants| constants.get(marker.index))
-                        .cloned();
+                        .cloned());
                 }
                 // Go `correlatedAggMapper`: an aggregate the enclosing block
                 // evaluates reads as its output column, correlated.
                 if marker.kind == MarkerKind::CorrelatedAgg {
-                    return self
+                    return Ok(self
                         .correlated_agg_columns
                         .get(marker.index)
                         .cloned()
-                        .map(Expression::CorrelatedColumn);
+                        .map(Expression::CorrelatedColumn));
                 }
             }
         }
-        if let Some(column) = self.resolve_column(path) {
-            return Some(Expression::Column(column));
+        // Go: `v.Name`, the name without its qualifier.
+        let ambiguous = |AmbiguousName| {
+            EvalError::Conversion(ambiguous_column(path.last().map_or("", |name| name.as_str())))
+        };
+        if let Some(column) = self.scope_column(path).map_err(ambiguous)? {
+            return Ok(Some(Expression::Column(column)));
         }
         for (schema, names) in self.outer_schemas.iter().zip(self.outer_names).rev() {
-            let Some(index) = find_field_name(names, path) else {
-                self.record_ambiguity(Some(names), path);
+            let Some(index) = find_field_name(names, path).map_err(ambiguous)? else {
                 continue;
             };
             let Some(mut column) = schema.columns.get(index).cloned() else {
                 continue;
             };
             column.index = index as i64;
-            return Some(Expression::CorrelatedColumn(
+            return Ok(Some(Expression::CorrelatedColumn(
                 tidb_expr::column::CorrelatedColumn::new(column),
-            ));
+            )));
         }
-        None
+        Ok(None)
     }
 
     fn time_zone(&self) -> SessionTimeZone {
@@ -2257,7 +2177,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         path: &[tidb_ast::Name],
         names: &[FieldName],
     ) -> Result<Expression, EvalError> {
-        let ambiguous = |path: &[tidb_ast::Name]| {
+        let ambiguous = |AmbiguousName| {
             EvalError::Conversion(tidb_terror::TerrorError::registered(
                 tidb_terror::TerrorClass::Expression,
                 tidb_terror::TerrorCode::new(1052),
@@ -2265,31 +2185,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             ))
         };
         let mut found = None;
-        for scope in self.all_names.iter().rev() {
-            if field_name_ambiguity(scope, path).is_some() {
-                return Err(ambiguous(path));
-            }
-            if let Some(index) = find_field_name(scope, path) {
+        for scope in self.all_names.iter().rev().map(|scope| scope.as_slice()).chain([names]) {
+            if let Some(index) = find_field_name(scope, path).map_err(ambiguous)? {
                 found = Some(&scope[index]);
                 break;
             }
         }
-        let name = match found {
-            Some(name) => name,
-            None => {
-                if field_name_ambiguity(names, path).is_some() {
-                    return Err(ambiguous(path));
-                }
-                match find_field_name(names, path) {
-                    Some(index) => &names[index],
-                    None => {
-                        return Err(EvalError::UnknownColumnInClause(
-                            path.join("."),
-                            "field list",
-                        ))
-                    }
-                }
-            }
+        let Some(name) = found else {
+            return Err(EvalError::UnknownColumnInClause(path.join("."), "field list"));
         };
         if name.names.original_table.original.is_empty() {
             // Go `table.ErrNoDefaultValue.GenWithStackByArgs(name.ColName)`:
@@ -2651,7 +2554,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// Go `ftsNativeViable` for one matched column: its table has an
     /// available TiFlash replica and a public FULLTEXT index on the column.
     fn fts_native_viable_column(&self, names: &[FieldName], path: &[tidb_ast::Name]) -> bool {
-        let Some(name) = find_field_name(names, path).and_then(|index| names.get(index)) else {
+        let Some(name) = find_field_name(names, path).ok().flatten().and_then(|index| names.get(index)) else {
             return false;
         };
         let name = &name.names;
@@ -2765,26 +2668,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if let Some(error) = window_error {
             return Err(error);
         }
-        // Go raises `FindFieldName`'s errNonUniq (1052) the moment a rewrite
-        // hits an ambiguous column; the Option-only resolve contract instead
-        // falls through to the 1054 miss, so swap it back when the resolver
-        // recorded this very column as ambiguous.
-        match rewrite_expr_resolved(expr, &resolver) {
-            Ok(rewritten) => Ok(rewritten),
-            Err(EvalError::UnknownColumnInClause(column, _))
-                if resolver.ambiguous_column.borrow().as_ref().is_some_and(|path| path.join(".") == column) =>
-            {
-                // Go `ErrAmbiguous.GenWithStackByArgs(v.Name, ...)`: the name
-                // without its qualifier.
-                let path = resolver.ambiguous_column.take().unwrap_or_default();
-                let name = path.last().map_or("", |name| name.as_str());
-                Err(PlanError::from(
-                    tidb_plannererrors::ERR_AMBIGUOUS
-                        .gen_with_stack_by_args(&[name.into(), "field list".into()]),
-                ))
-            }
-            Err(error) => Err(PlanError::from(error)),
-        }
+        Ok(rewrite_expr_resolved(expr, &resolver)?)
     }
 
     /// Go's `handleScalarSubquery` / `handleExistSubquery` tail

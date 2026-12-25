@@ -176,8 +176,13 @@ pub trait ColumnResolver {
     /// plan-aware rewriter produces. Ordinary scopes return a plain column;
     /// a nested-query scope may override this with a `CorrelatedColumn` that
     /// retains the outer binding identity.
-    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
-        self.resolve_column(path).map(Expression::Column)
+    ///
+    /// # Errors
+    ///
+    /// Go `toColumn`'s `ErrAmbiguous`: several columns of one scope match, and
+    /// no scope further out is asked.
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
+        Ok(self.resolve_column(path).map(Expression::Column))
     }
 
     /// Go `clauseMsg` (`planbuilder.go:132`): the clause an unknown-column
@@ -422,7 +427,7 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         (**self).resolve_column(path)
     }
-    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
         (**self).resolve_expression(path)
     }
     fn clause_message(&self) -> &'static str {

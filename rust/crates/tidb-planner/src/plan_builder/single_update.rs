@@ -110,6 +110,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 columns.iter().map(|column| source_name(column.read().name.original())).collect();
             let assignment = update.assignments.first().ok_or_else(not_updatable)?;
             return Err(find_field_name(&names, &assignment.col)
+                .ok()
+                .flatten()
                 .map_or_else(|| unknown_column(assignment), |_| not_updatable()));
         }
         let table = self.source.try_find_table(&database, &written)?.ok_or_else(|| {
@@ -155,7 +157,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         };
         let mut resolved = Vec::with_capacity(update.assignments.len());
         for assignment in &update.assignments {
-            let column = find_field_name(&names, &assignment.col).ok_or_else(|| unknown_column(assignment))?;
+            let column = find_field_name(&names, &assignment.col).ok().flatten().ok_or_else(|| unknown_column(assignment))?;
             // Go master `buildUpdateLists`: the assignment's table, by its
             // visible name.
             if let Some(info) = &table.table_info {
@@ -167,7 +169,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if columns.get(column).is_some_and(|column| column.read().is_generated()) {
                 let own_default = match &assignment.value {
                     Expr::Default(None) => true,
-                    Expr::Default(Some(path)) => find_field_name(&names, path) == Some(column),
+                    Expr::Default(Some(path)) => find_field_name(&names, path) == Ok(Some(column)),
                     _ => false,
                 };
                 if !own_default {

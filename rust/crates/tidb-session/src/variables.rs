@@ -25,7 +25,7 @@ use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::borrow::Cow;
 
 use tidb_ast::{DmlStmt, SessionStmt, Stmt, Visitable, Visitor};
-use tidb_datatype::Datum;
+use tidb_datatype::{Datum, FieldTypeFlags};
 use tidb_driver_error::DriverError;
 use tidb_hack::{GoCaseCompare, GoToLower};
 
@@ -41,31 +41,27 @@ enum ResourceGroupHintRejection {
     AccessDenied,
 }
 
-/// Go `SysVar.GetNativeValType` (`pkg/sessionctx/variable/variable.go:455`),
-/// which `rewriteSystemVariable` applies to every `@@var` it folds into a
-/// constant: the registry's `Type` -- not the variable's name -- decides the
-/// value's domain. `TypeBool` becomes the signed `1`/`0` of `TiDBOptOn`, so
-/// `SELECT @@autocommit` reports `1` and never the stored `ON`; `TypeUnsigned`
-/// becomes a number; every other type stays the stored string.
-///
-/// Go builds a `Uint` datum for `TypeUnsigned`, which this AST has no literal
-/// for: [`Expr::Int`] carries the digits, and `eval_in` settles the datum —
-/// `Int` below `i64::MAX`, `UInt` above — so the full unsigned domain renders
-/// as a number exactly as go's does.
-fn sysvar_native_expr(name: &str, value: String) -> tidb_ast::Expr {
-    use tidb_ast::Expr;
-    match sysvar::get_sys_var(name).map(|def| def.var_type) {
-        Some(sysvar::TypeFlag::Bool) => {
-            let on = value.eq_ignore_ascii_case("ON") || value == "1";
-            Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&i32::from(on)))
-        }
-        Some(sysvar::TypeFlag::Unsigned)
-            if value.parse::<i64>().is_ok() || value.parse::<u64>().is_ok() =>
-        {
-            Expr::Int(value.into())
-        }
-        _ => Expr::String(value),
+/// The constant Go `rewriteSystemVariable` puts in place of a `@@var`: the
+/// value in its variable's native type, a string in the connection's character
+/// set and collation and a number in `binary`.
+fn system_variable_constant(def: &sysvar::SysVarDef, value: &str, vars: &crate::SessionVars) -> tidb_ast::Expr {
+    let (datum, code, flags) = def.get_native_val_type(value);
+    let mut field_type = tidb_datatype::FieldType::new(code);
+    if flags.unsigned {
+        field_type.add_flags(FieldTypeFlags::UNSIGNED);
     }
+    if flags.binary {
+        field_type.add_flags(FieldTypeFlags::BINARY);
+    }
+    if code == tidb_datatype::FieldTypeCode::VarString {
+        let info = vars.charset_info();
+        field_type.set_charset_name(&info.0);
+        field_type.set_collation_name(&info.1);
+    } else {
+        field_type.set_charset_name("binary");
+        field_type.set_collation_name("binary");
+    }
+    tidb_expr::ValueExprDatum { datum, field_type }.into_expr()
 }
 
 /// One complete mutable AST pass for variable substitution.
@@ -779,7 +775,7 @@ impl Session {
                     _ => self.vars.get_system(name),
                 };
                 match result {
-                    Ok(value) => sysvar_native_expr(name, value),
+                    Ok(value) => system_variable_constant(def, &value, &self.vars),
                     Err(error) => return Err(var_error(error)),
                 }
             }
