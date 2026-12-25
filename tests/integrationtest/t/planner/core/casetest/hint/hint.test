@@ -245,3 +245,18 @@ explain format = 'brief' select /*+ INDEX_LOOKUP_PUSH_DOWN(t1, idx_a) */ * from 
 explain format = 'brief' select /*+ INDEX_LOOKUP_PUSH_DOWN(t1, idx_b) */ * from t1 where b=3;
 --disable_warnings
 
+
+# merge_join with use_index: the join keys fixed by equal conditions must not force a sort
+drop table if exists tmj;
+create table tmj (t bigint not null, s int not null, r int not null, c int not null, st tinyint not null, v int, primary key (t, s, r, c) clustered, key ist (t, s, st, c, r));
+insert into tmj with recursive n(i) as (select 1 union all select i + 1 from n where i < 1000) select 1 + (i % 2), 2 + (i % 3), i, 4, 1 + (i % 5), i from n;
+insert into tmj select t, s, r, 8, 1 + (r % 7), v from tmj;
+analyze table tmj all columns;
+explain format = 'plan_tree' select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) stream_agg() */ count(*) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+explain format = 'plan_tree' select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ a.r from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8 order by a.r limit 10;
+explain format = 'plan_tree' select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) stream_agg() */ count(*) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ count(*), sum(a.r) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+select /*+ hash_join(a, b) */ count(*), sum(a.r) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ a.r from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8 order by a.r limit 3;
+explain format = 'plan_tree' select /*+ merge_join(b@sel_2) stream_agg() */ count(*) from tmj a use index (ist) where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and exists (select 1 from tmj b use index (ist) where b.t = a.t and b.s = a.s and b.r = a.r and b.st = 5 and b.c = 8);
+select /*+ merge_join(b@sel_2) */ count(*), sum(a.r) from tmj a use index (ist) where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and exists (select 1 from tmj b use index (ist) where b.t = a.t and b.s = a.s and b.r = a.r and b.st = 5 and b.c = 8);

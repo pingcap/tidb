@@ -84,13 +84,31 @@ func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, sch
 	if hasNullEQ {
 		return nil
 	}
-	for _, lhsChildProperty := range p.LeftProperties {
+	// The FDs of a semi join do not keep the inner side, so its constant columns
+	// have to be read from the child.
+	var sideConstantCols intset.FastIntSet
+	sideConstantColsReady := false
+	getSideConstantCols := func() intset.FastIntSet {
+		if !sideConstantColsReady {
+			sideConstantCols = getConstantCols().Copy()
+			for _, child := range p.Children() {
+				sideConstantCols.UnionWith(child.ExtractFD().ConstantCols())
+			}
+			sideConstantColsReady = true
+		}
+		return sideConstantCols
+	}
+	tryChildProperty := func(lhsChildProperty []*expression.Column, allowConstantRest bool) {
 		offsets := util.GetMaxSortPrefix(lhsChildProperty, leftJoinKeys)
 		// If not all equal conditions hit properties. We ban merge join heuristically. Because in this case, merge join
 		// may get a very low performance. In executor, executes join results before other conditions filter it.
 		// And skip the cartesian join case, unless we force to use merge join.
-		if len(offsets) < len(leftJoinKeys) || len(leftJoinKeys) == 0 {
-			continue
+		if len(leftJoinKeys) == 0 || len(offsets) == 0 {
+			return
+		}
+		if len(offsets) < len(leftJoinKeys) &&
+			(!allowConstantRest || !joinKeysConstantExcept(leftJoinKeys, rightJoinKeys, offsets, getSideConstantCols())) {
+			return
 		}
 
 		leftKeys := lhsChildProperty[:len(offsets)]
@@ -103,14 +121,14 @@ func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, sch
 		prefixLen := findMaxPrefixLen(p.RightProperties, rightKeys)
 		// right side should also be full match.
 		if prefixLen < len(offsets) || prefixLen == 0 {
-			continue
+			return
 		}
 
 		leftKeys = leftKeys[:prefixLen]
 		rightKeys = rightKeys[:prefixLen]
 		newIsNullEQ = newIsNullEQ[:prefixLen]
 		if !checkJoinKeyCollation(leftKeys, rightKeys) {
-			continue
+			return
 		}
 		offsets = offsets[:prefixLen]
 		baseJoin := BasePhysicalJoin{
@@ -144,6 +162,21 @@ func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, sch
 			_, desc := prop.AllSameOrder()
 			mergeJoin.Desc = desc
 			joins = append(joins, mergeJoin)
+		}
+	}
+	for _, lhsChildProperty := range p.LeftProperties {
+		tryChildProperty(lhsChildProperty, false)
+	}
+	if len(joins) == 0 {
+		// No child order covers every join key. Accept an order that misses only
+		// join keys which are constant on both sides. For example, with
+		// `a.t = 1 and a.t = b.t` and `use_index(a, idx(t, c, r))` the only order
+		// left is (r), because the order (t, r) came from an access path that the
+		// hint removed. Those equal conditions hold for every pair of rows, so
+		// checking them as other conditions does not produce the extra join
+		// results that the ban above is about.
+		for _, lhsChildProperty := range p.LeftProperties {
+			tryChildProperty(lhsChildProperty, true)
 		}
 	}
 
@@ -481,6 +514,20 @@ func (p *PhysicalMergeJoin) tryToGetChildReqProp(prop *property.PhysicalProperty
 	}
 
 	return []*property.PhysicalProperty{lProp, rProp}, true
+}
+
+// joinKeysConstantExcept reports whether every join key pair outside offsets is
+// constant on both sides.
+func joinKeysConstantExcept(leftJoinKeys, rightJoinKeys []*expression.Column, offsets []int, constantCols intset.FastIntSet) bool {
+	for i := range leftJoinKeys {
+		if slices.Contains(offsets, i) {
+			continue
+		}
+		if !constantCols.Has(int(leftJoinKeys[i].UniqueID)) || !constantCols.Has(int(rightJoinKeys[i].UniqueID)) {
+			return false
+		}
+	}
+	return true
 }
 
 func findMaxPrefixLen(candidates [][]*expression.Column, keys []*expression.Column) int {
