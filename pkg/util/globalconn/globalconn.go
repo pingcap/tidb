@@ -19,8 +19,8 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync/atomic"
 
-	"github.com/ngaut/sync2"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -200,7 +200,7 @@ func (*SimpleAllocator) GetReservedConnID(reservedNo uint64) uint64 {
 
 // GlobalAllocator is global connection ID allocator.
 type GlobalAllocator struct {
-	is64bits       sync2.AtomicInt32 // !0: true, 0: false
+	is64bits       atomic.Bool
 	serverIDGetter func() uint64
 
 	local32 LockFreeCircularPool
@@ -209,17 +209,17 @@ type GlobalAllocator struct {
 
 // is64 indicates allocate 64bits global connection ID or not.
 func (g *GlobalAllocator) is64() bool {
-	return g.is64bits.Get() != 0
+	return g.is64bits.Load()
 }
 
 // upgradeTo64 upgrade allocator to 64bits.
 func (g *GlobalAllocator) upgradeTo64() {
-	g.is64bits.Set(1)
+	g.is64bits.Store(true)
 	logutil.BgLogger().Info("GlobalAllocator upgrade to 64 bits")
 }
 
 func (g *GlobalAllocator) downgradeTo32() {
-	g.is64bits.Set(0)
+	g.is64bits.Store(false)
 	logutil.BgLogger().Info("GlobalAllocator downgrade to 32 bits")
 }
 
@@ -234,13 +234,7 @@ func NewGlobalAllocator(serverIDGetter serverIDGetterFn, enable32Bits bool) *Glo
 	g.local32.InitExt(1<<LocalConnIDBits32, math.MaxUint32)
 	g.local64.InitExt((1<<LocalConnIDBits64)-ReservedCount, true, LocalConnIDAllocator64TryCount)
 
-	var is64 int32
-	if enable32Bits {
-		is64 = 0
-	} else {
-		is64 = 1
-	}
-	g.is64bits.Set(is64)
+	g.is64bits.Store(!enable32Bits)
 	return g
 }
 

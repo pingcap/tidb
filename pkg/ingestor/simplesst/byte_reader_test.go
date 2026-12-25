@@ -18,6 +18,7 @@ import (
 	"context"
 	goerrors "errors"
 	"io"
+	"math/rand"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -37,7 +38,6 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/objstore/s3store"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 )
 
 // mockExtStore is only used for test.
@@ -249,7 +249,7 @@ func TestEmptyContent(t *testing.T) {
 
 func TestSwitchMode(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	st := objstore.NewMemStorage()
 	// Prepare
@@ -266,13 +266,13 @@ func TestSwitchMode(t *testing.T) {
 	kvCnt := 1000000
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
-		randLen := rand.Intn(10) + 1
+		randLen := rng.Intn(10) + 1
 		kvs[i].Key = make([]byte, randLen)
-		_, err := rand.Read(kvs[i].Key)
+		_, err := rng.Read(kvs[i].Key)
 		require.NoError(t, err)
-		randLen = rand.Intn(10) + 1
+		randLen = rng.Intn(10) + 1
 		kvs[i].Val = make([]byte, randLen)
-		_, err = rand.Read(kvs[i].Val)
+		_, err = rng.Read(kvs[i].Val)
 		require.NoError(t, err)
 	}
 
@@ -284,14 +284,14 @@ func TestSwitchMode(t *testing.T) {
 	err := writer.Close(ctx)
 	require.NoError(t, err)
 	pool := membuf.NewPool()
-	ConcurrentReaderBufferSizePerConc = rand.Intn(100) + 1
+	ConcurrentReaderBufferSizePerConc = rng.Intn(100) + 1
 	kvReader, err := NewKVReader(context.Background(), kvAndStat[0], st, 0, 64*1024)
 	require.NoError(t, err)
 	kvReader.byteReader.enableConcurrentRead(st, kvAndStat[0], 100, ConcurrentReaderBufferSizePerConc, pool.NewBuffer())
 	modeUseCon := false
 	i := 0
 	for {
-		if rand.Intn(5) == 0 {
+		if rng.Intn(5) == 0 {
 			if modeUseCon {
 				kvReader.byteReader.switchConcurrentMode(false)
 				modeUseCon = false

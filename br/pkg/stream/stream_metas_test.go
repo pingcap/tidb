@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"os"
@@ -33,7 +34,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
-	"golang.org/x/exp/maps"
 )
 
 func requireMigrationsEqual(t *testing.T, miga, migb *backuppb.Migration) {
@@ -2610,7 +2610,7 @@ func TestBasicMigration(t *testing.T) {
 	requireMigrationsEqual(t, newBaseE, mg.NewBase)
 
 	efs := effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(efs.Deletions), []string{"foo.log", "bar.log", "00002.log", "00001.meta", "00003.meta", "3.log"})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(efs.Deletions)), []string{"foo.log", "bar.log", "00002.log", "00001.meta", "00003.meta", "3.log"})
 	var meta backuppb.Metadata
 	require.NoError(t, meta.Unmarshal(efs.Edits["00002.meta"]))
 	require.Equal(t, &meta, mt(mtGroup("00001.log", dsp(60, 1024-60))))
@@ -2763,7 +2763,7 @@ func TestMergeAndMigrateTo(t *testing.T) {
 	requireMigrationsEqual(t, mg.NewBase, mig(mLogDel(mN(1), spans(lN(4), 100, sp(42, 58)))))
 
 	effs := effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(effs.Deletions), []string{lN(2), lN(3), mig1p, mig2p})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(effs.Deletions)), []string{lN(2), lN(3), mig1p, mig2p})
 	require.NoError(t, bs.Commit(ctx))
 
 	migs, err = est.Load(ctx)
@@ -2779,7 +2779,7 @@ func TestMergeAndMigrateTo(t *testing.T) {
 	require.Empty(t, mg.Warnings)
 	requireMigrationsEqual(t, mg.NewBase, mig())
 	effs = effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(effs.Deletions), []string{mN(1), lN(1), lN(4), mig3p})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(effs.Deletions)), []string{mN(1), lN(1), lN(4), mig3p})
 }
 
 func TestRemoveCompaction(t *testing.T) {
@@ -2832,7 +2832,7 @@ func TestRemoveCompaction(t *testing.T) {
 	))
 
 	ops := effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(ops.Deletions), []string{ap[2], cp[2], ap[3]})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(ops.Deletions)), []string{ap[2], cp[2], ap[3]})
 }
 
 func TestRetry(t *testing.T) {

@@ -21,7 +21,6 @@ go_library(
         "//pkg/util",
         "//pkg/util/httputil",
         "//pkg/util/logutil",
-        "@com_github_alibabacloud_go_tea//tea",
         "@com_github_aliyun_alibabacloud_oss_go_sdk_v2//oss",
         "@com_github_aliyun_alibabacloud_oss_go_sdk_v2//oss/credentials",
         "@com_github_aliyun_alibabacloud_oss_go_sdk_v2//oss/retry",

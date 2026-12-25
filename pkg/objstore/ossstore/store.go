@@ -22,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alibabacloud-go/tea/tea"
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 	"github.com/aliyun/credentials-go/credentials/providers"
@@ -225,7 +224,7 @@ func NewOSSStorage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opt
 		return nil, errors.Annotatef(err, "failed to get location of bucket %s", qs.Bucket)
 	}
 
-	detectedBucketRegion := trimOSSRegionID(tea.StringValue(resp.LocationConstraint))
+	detectedBucketRegion := trimOSSRegionID(oss.ToString(resp.LocationConstraint))
 	if qs.Region != "" && detectedBucketRegion != qs.Region {
 		return nil, errors.Trace(fmt.Errorf("bucket and region are not matched, bucket=%s, input region=%s, real region=%s",
 			qs.Bucket, qs.Region, detectedBucketRegion))
