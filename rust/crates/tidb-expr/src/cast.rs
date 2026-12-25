@@ -22,7 +22,7 @@ use crate::Decimal;
 use crate::{Datum, EvalError};
 use tidb_ast::CastType;
 use tidb_datatype::{
-    number_to_duration, ConversionFlags, DatumValueError, EvalType, FieldType, FieldTypeCode,
+    number_to_duration, ConversionFlags, Converted, DatumValueError, EvalType, FieldType, FieldTypeCode,
     ScalarConversionEvent, JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION,
     JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_TIMESTAMP,
 };
@@ -191,8 +191,12 @@ pub(crate) fn eval_numeric_cast_with_type(
                         .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text)),
                     DecimalError::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
                     DecimalError::BadNumber => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
+                    // Go `MyDecimal.FromString` names what follows the sign.
                     DecimalError::TruncatedWrongValue => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                        .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text)),
+                        .generate(tidb_datatype::types_errors::truncated_wrong_value_text(
+                            "DECIMAL",
+                            text.strip_prefix(['-', '+']).unwrap_or(text),
+                        )),
                 });
                 handle(error)?;
                 Decimal::from_my_decimal(&decimal)
@@ -875,7 +879,28 @@ pub(crate) fn cast_to_duration_in(
             Datum::UInt(value) => *value as i64,
             _ => return Err(EvalError::Unsupported("CAST AS TIME integer datum")),
         };
-        number_to_duration(number, fsp)
+        let converted = number_to_duration(number, fsp);
+        match &converted {
+            Ok(Converted { event: Some(ScalarConversionEvent::Overflow(_)), .. }) => {
+                ctx.handle_truncate_error(
+                    tidb_datatype::types_errors::ERR_OVERFLOW.generate(
+                        tidb_datatype::types_errors::overflow_text("Duration", number),
+                    ),
+                )?;
+                return Ok(Datum::Null);
+            }
+            // Go `NumberToDuration` makes the number positive before it reads
+            // the clock fields.
+            Ok(Converted { event: Some(ScalarConversionEvent::Truncated), .. }) => {
+                crate::expression_errors::handle_truncate(
+                    ctx,
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("time", number.unsigned_abs()),
+                )?;
+                return Ok(Datum::Null);
+            }
+            _ => {}
+        }
+        converted
             .map(|converted| (Datum::new_duration(converted.value), converted.event))
             .map_err(|error| DatumValueError::Comparison(error.to_string()))
     } else if matches!(v, Datum::Time(_) | Datum::Duration(_)) {
@@ -1231,22 +1256,14 @@ fn real_to_u64_saturating(f: f64, ctx: &dyn crate::Columns) -> u64 {
 /// replicate that, saturating to `i64::MAX` instead — a principled,
 /// documented divergence for a value nobody writes intentionally, not an
 /// oversight).
-/// Go `types.getValidIntPrefix`'s `isFuncCast` arm, reporting ONLY whether
-/// the scan consumed the whole string. Go scans BYTES and advances the valid
-/// length only on a digit, so a lone sign leaves length zero:
-/// `[+-]?` at offset 0 is skipped without counting, every following ASCII
-/// digit sets the length to `i + 1`, and the first other byte stops the scan.
+/// Go `types.getValidIntPrefix` of a trimmed text for a cast: the sign and
+/// digits it starts with, or nothing when no digit follows the sign.
 ///
-/// Returned separately from [`str_int_prefix`] because the two answers have
-/// different lifetimes in Go too: the prefix VALUE is returned to the caller
-/// unconditionally, while the truncation event goes through
+/// Separate from [`str_int_prefix`] because the truncation goes through
 /// `Context.HandleTruncate` and may be discarded, warned, or raised.
-pub(crate) fn int_prefix_consumed_all(s: &str) -> bool {
-    // Go `StrToInt`/`StrToUint` trim BOTH ends before scanning, so trailing
-    // space is not a truncation; `CAST('  12  ' AS SIGNED)` is exact.
-    let trimmed = s.trim();
+fn valid_int_prefix(text: &str) -> &str {
     let mut valid_len = 0;
-    for (i, byte) in trimmed.bytes().enumerate() {
+    for (i, byte) in text.bytes().enumerate() {
         if (byte == b'+' || byte == b'-') && i == 0 {
             continue;
         }
@@ -1256,7 +1273,7 @@ pub(crate) fn int_prefix_consumed_all(s: &str) -> bool {
         }
         break;
     }
-    valid_len != 0 && valid_len == trimmed.len()
+    &text[..valid_len]
 }
 
 /// Applies the statement's truncation level when `CAST(<string> AS
@@ -1318,14 +1335,11 @@ fn report_signed_overflow(v: &Datum, ctx: &dyn crate::Columns) {
 }
 
 fn report_positive_string_signed_complement(text: &str, ctx: &dyn crate::Columns) {
-    if !int_prefix_consumed_all(text) {
+    let prefix = valid_int_prefix(text.trim());
+    if prefix.starts_with('-') {
         return;
     }
-    let trimmed = text.trim();
-    if trimmed.starts_with('-') {
-        return;
-    }
-    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let digits = prefix.strip_prefix('+').unwrap_or(prefix);
     if digits
         .parse::<u64>()
         .is_ok_and(|value| value > i64::MAX as u64)
@@ -1361,39 +1375,43 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
         }
         _ => string_text(v),
     };
-    match text.as_deref() {
-        // Go `StrToInt`/`StrToUint` report an out-of-range operand as
-        // `ErrOverflow` (1690) naming the integer type, not as a truncation;
-        // a read statement downgrades it to the same warning, while a strict
-        // write refuses it.
-        Some(text)
-            if signed_string_integer_parse_overflows(text)
-                && ctx.truncate_level() == crate::ErrorLevel::Error =>
-        {
-            let trimmed = text.trim();
-            Err(EvalError::DataOutOfRange {
-                value: if trimmed.starts_with('-') {
-                    "BIGINT"
-                } else {
-                    "BIGINT UNSIGNED"
-                },
-                expression: trimmed.strip_prefix('+').unwrap_or(trimmed).to_owned(),
-            })
-        }
-        Some(text)
-            if !int_prefix_consumed_all(text) || signed_string_integer_parse_overflows(text) =>
-        {
-            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", text.trim()))
-        }
-        _ => Ok(()),
+    let Some(text) = text.as_deref() else {
+        return Ok(());
+    };
+    let text = text.trim();
+    let prefix = valid_int_prefix(text);
+    let handle_truncate = || {
+        crate::expression_errors::handle_truncate(
+            ctx,
+            &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", text),
+        )
+    };
+    let truncated = if prefix.is_empty() || prefix.len() != text.len() {
+        handle_truncate()
+    } else {
+        Ok(())
+    };
+    if !int_prefix_overflows(prefix) {
+        return truncated;
     }
+    // Go `StrToInt`/`StrToUint` report an out-of-range prefix as `ErrOverflow`
+    // (1690) naming the integer type, in place of the prefix's truncation. A
+    // strict write refuses it; `handleOverflow` has a read warn with the
+    // truncation's text.
+    if ctx.truncate_level() == crate::ErrorLevel::Error {
+        return Err(EvalError::DataOutOfRange {
+            value: if prefix.starts_with('-') { "BIGINT" } else { "BIGINT UNSIGNED" },
+            expression: prefix.strip_prefix('+').unwrap_or(prefix).to_owned(),
+        });
+    }
+    handle_truncate()
 }
 
 /// Reports Go's `ErrCastNegIntAsUnsigned` for a negative integer string.
 ///
-/// `builtinCastStringAsIntSig` emits this advisory only after `StrToInt`
-/// succeeds. A malformed or out-of-range prefix therefore keeps the normal
-/// truncation/overflow warning and does not add a second 8031 event.
+/// `builtinCastStringAsIntSig` emits this advisory after `StrToInt` succeeds,
+/// which it does for a text it cut with a warning but not for an out-of-range
+/// prefix.
 fn report_negative_string_unsigned(v: &Datum, ctx: &dyn crate::Columns) {
     let Some(text) = string_text(v) else {
         return;
@@ -1401,8 +1419,7 @@ fn report_negative_string_unsigned(v: &Datum, ctx: &dyn crate::Columns) {
     let trimmed = text.trim();
     if trimmed.len() <= 1
         || !trimmed.starts_with('-')
-        || !int_prefix_consumed_all(trimmed)
-        || trimmed.parse::<i64>().is_err()
+        || int_prefix_overflows(valid_int_prefix(trimmed))
     {
         return;
     }
@@ -1412,19 +1429,15 @@ fn report_negative_string_unsigned(v: &Datum, ctx: &dyn crate::Columns) {
     );
 }
 
-fn signed_string_integer_parse_overflows(text: &str) -> bool {
-    if !int_prefix_consumed_all(text) {
-        return false;
-    }
-    let trimmed = text.trim();
-    if trimmed.starts_with('-') {
-        trimmed.parse::<i64>().is_err()
+/// Whether a [`valid_int_prefix`] is out of the range Go parses it in: BIGINT
+/// with a minus sign, BIGINT UNSIGNED without. An empty prefix is Go's `0`.
+fn int_prefix_overflows(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        false
+    } else if prefix.starts_with('-') {
+        prefix.parse::<i64>().is_err()
     } else {
-        trimmed
-            .strip_prefix('+')
-            .unwrap_or(trimmed)
-            .parse::<u64>()
-            .is_err()
+        prefix.strip_prefix('+').unwrap_or(prefix).parse::<u64>().is_err()
     }
 }
 
@@ -1886,6 +1899,7 @@ fn cast_to_time_value_in(
         Err(Some(tidb_datatype::TimeError::Syntax(_)))
             if matches!(v, Datum::String(_) | Datum::Bytes(_)) =>
         {
+            report_datetime_truncation(&s, false, ctx);
             handle_invalid_time_error(
                 ctx,
                 tidb_errno::errcode::ErrIncorrectDatetimeValue,
@@ -1901,6 +1915,7 @@ fn cast_to_time_value_in(
             if is_float
                 || matches!(v, Datum::String(_) | Datum::Bytes(_) | Datum::Enum(..) | Datum::Set(..))
             {
+                report_datetime_truncation(&s, is_float, ctx);
                 let message = tidb_datatype::parse_time_error_text(
                     s.as_ref(),
                     kind,
@@ -1964,6 +1979,18 @@ fn cast_to_time_value_in(
         return Ok(None);
     }
     Ok(Some(truncate_clock_for_date(time, kind)))
+}
+
+/// The warning Go's `parseDatetime` appends for a text it cut, before it
+/// refuses what is left.
+#[cold]
+pub(crate) fn report_datetime_truncation(text: &[u8], is_float: bool, ctx: &dyn crate::Columns) {
+    if tidb_datatype::truncates_datetime(text, is_float, ctx.type_flags(), &ctx.time_zone()) {
+        ctx.append_go_warning(
+            &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
+            &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", String::from_utf8_lossy(text)),
+        );
+    }
 }
 
 pub(crate) fn parse_computed_time(
@@ -2438,19 +2465,14 @@ pub(crate) fn handle_invalid_time_error(
 /// pivot the `YEAR` COLUMN TYPE applies at storage time, a genuinely separate
 /// rule this scalar CAST does not share).
 ///
-/// A DURATION operand is the one exception to the datum-kind fallback. Go's
+/// A DURATION operand is the one exception to the datum-kind fallback: Go's
 /// `builtinCastDurationAsIntSig` calls `Duration.ConvertToYear`, which mixes
-/// the elapsed time into the statement clock's local calendar date. The
-/// previous Rust path treated the duration as its packed integer (`125959`),
-/// so it never observed either `ctx.now()` or the session time zone.
+/// the elapsed time into today's date in the session's time zone.
 fn cast_to_year(v: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
     if let Datum::Duration(duration) = v {
-        let (utc_secs, nanos, _) = ctx
-            .now()
-            .ok_or(EvalError::Unsupported("no statement clock for a YEAR cast"))?;
-        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(utc_secs, nanos)
-            .ok_or(EvalError::Unsupported("statement clock is out of range"))?
-            .with_timezone(&ctx.time_zone());
+        // Go `Duration.ConvertToYear`: today by the clock, whatever
+        // `@@timestamp` says.
+        let now = chrono::Utc::now().with_timezone(&ctx.time_zone());
         let year = duration
             .convert_to_year(now, ctx.cast_time_to_year_through_concat())
             .map_err(|_| EvalError::Unsupported("duration to YEAR conversion"))?;

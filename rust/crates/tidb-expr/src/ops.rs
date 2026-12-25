@@ -991,19 +991,26 @@ fn decimal_binary(
     Ok(match op {
         Plus => {
             let (sum, warning) = a.add_mysql(&b);
-            if warning == Some(tidb_datatype::DecimalCodecWarning::Overflow) {
-                return Err(EvalError::DecimalOverflow);
+            match warning {
+                Some(tidb_datatype::DecimalCodecWarning::Overflow) => return Err(EvalError::DecimalOverflow),
+                Some(tidb_datatype::DecimalCodecWarning::Truncated) => {
+                    return Err(crate::constant::constant_decimal_error(tidb_datatype::DecimalError::Truncated));
+                }
+                None => Datum::Decimal(sum),
             }
-            Datum::Decimal(sum)
         }
         Minus => {
             let (difference, warning) = a.sub_mysql(&b);
-            if warning == Some(tidb_datatype::DecimalCodecWarning::Overflow) {
-                return Err(EvalError::DecimalOverflow);
+            match warning {
+                Some(tidb_datatype::DecimalCodecWarning::Overflow) => return Err(EvalError::DecimalOverflow),
+                Some(tidb_datatype::DecimalCodecWarning::Truncated) => {
+                    return Err(crate::constant::constant_decimal_error(tidb_datatype::DecimalError::Truncated));
+                }
+                None => Datum::Decimal(difference),
             }
-            Datum::Decimal(difference)
         }
         Mul => {
+            // Go `builtinArithmeticMultiplyDecimalSig` ignores `ErrTruncated`.
             let (product, warning) = a.mul_mysql(&b);
             if warning == Some(tidb_datatype::DecimalCodecWarning::Overflow) {
                 return Err(EvalError::DecimalOverflow);

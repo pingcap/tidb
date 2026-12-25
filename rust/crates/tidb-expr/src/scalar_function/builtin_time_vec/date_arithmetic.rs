@@ -322,11 +322,18 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
                     let integer = text.split('.').next().unwrap_or("");
                     match integer.parse() {
                         Ok(integer) => wrong_number(integer),
-                        Err(_) => tidb_datatype::types_errors::wrong_value_text("time", integer),
+                        // Go `ParseTimeFromDecimal` returns the error of
+                        // `MyDecimal.ToInt` as it is.
+                        Err(_) => {
+                            return Err(crate::constant::constant_decimal_error(
+                                tidb_datatype::DecimalError::Overflow,
+                            ))
+                        }
                     }
                 }
                 _ => {
                     let text = crate::arg_eval_type::eval_string(&value)?.expect("date string");
+                    crate::cast::report_datetime_truncation(&text, false, ctx);
                     tidb_datatype::parse_time_error_text(
                         &text,
                         TimeType::DateTime,

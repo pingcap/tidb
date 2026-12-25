@@ -1,0 +1,324 @@
+## decimal_scale_beyond_nine_words
+create table d(a decimal(65,0), b decimal(40,30), c decimal(65,30))
+insert into d values(12345678901234567890123456789012345678901234567890123456789012345,1.234567890123456789012345678901,1.234567890123456789012345678901)
+select a+b from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select a-b from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select b-a from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select -a+b from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select a*b from d
+=> ROWS 15241578753238836750342935775034293577503429356651425097777625363.000000000
+select round(a,30) from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select round(a,1) from d
+=> ROWS 12345678901234567890123456789012345678901234567890123456789012345.0
+select truncate(a,30) from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select round(12345678901234567890123456789012345678901234567890123456789012345,30)
+=> ERR 1265 Data truncated for column '%s' at row %d
+select a from d where round(a,30)>1
+=> ERR 1265 Data truncated for column '%s' at row %d
+create table s(x decimal(65,30))
+insert into s select a+b from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+insert into s values(12345678901234567890123456789012345678901234567890123456789012345+1.234567890123456789012345678901)
+=> ERR 1265 Data truncated for column '%s' at row %d
+update d set c=a+b
+=> ERR 1265 Data truncated for column '%s' at row %d
+set sql_mode=''
+select a+b from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+update d set c=a+b
+=> ERR 1265 Data truncated for column '%s' at row %d
+set sql_mode=default
+set tidb_enable_vectorized_expression=0
+select a+b from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+select round(a,30) from d
+=> ERR 1265 Data truncated for column '%s' at row %d
+## regexp_integer_arguments
+create table q(id int primary key, bt bit(10), s varchar(60))
+insert into q values(1,2,'x')
+update q set s=regexp_substr('abc','.',bt)
+select s from q
+=> ROWS b
+update q set s=regexp_substr('abc','.',1,bt)
+select s from q
+=> ROWS b
+update q set s=regexp_instr('abc','.',bt)
+select s from q
+=> ROWS 2
+update q set s=regexp_instr('abcabc','a',1,bt,bt-1)
+select s from q
+=> ROWS 5
+update q set s=regexp_replace('abc','.','z',1,bt)
+select s from q
+=> ROWS azc
+select regexp_instr('a','a',18446744073709551615)
+=> ERR 1139 Got error 'Index out of bounds in regular expression search' from regexp
+select regexp_substr('a','a',18446744073709551615)
+=> ERR 1139 Got error 'Index out of bounds in regular expression search' from regexp
+select regexp_replace('a','a','b',18446744073709551615)
+=> ERR 1139 Got error 'Index out of bounds in regular expression search' from regexp
+select regexp_replace('a','a','b',1,18446744073709551615)
+=> ROWS b
+select regexp_substr('a','a',1,18446744073709551615)
+=> ROWS a
+set tidb_enable_vectorized_expression=0
+select regexp_substr('abc','.',bt),regexp_instr('abc','.',bt),regexp_replace('abc','.','z',1,bt) from q
+=> ROWS b|2|azc
+## regexp_argument_errors
+create table k(s varchar(10), n int)
+insert into k values('abc',5)
+select regexp_instr('a','a',1,1,5)
+=> ERR 1139 Got error 'Incorrect arguments to regexp_instr: return_option must be 1 or ' from regexp
+select regexp_instr(s,'a',1,1,n) from k
+=> ERR 1139 Got error 'Incorrect arguments to regexp_instr: return_option must be 1 or ' from regexp
+set tidb_enable_vectorized_expression=0
+select regexp_replace(s,'(b)','\\3') from k
+=> ERR 1139 Got error 'Substitution number is out of range' from regexp
+select regexp_instr(s,'a',1,1,n) from k
+=> ERR 1139 Got error 'Incorrect arguments to regexp_instr: return_option must be 1 or ' from regexp
+## regexp_repetition_errors
+select regexp_like('a','a{3,1}')
+=> ERR 1139 Got error 'error parsing regexp: invalid repeat count: `{3,1}`' from regexp
+select regexp_like('a','a**')
+=> ERR 1139 Got error 'error parsing regexp: invalid nested repetition operator: `**`' from regexp
+select regexp_like('a','a+*?')
+=> ERR 1139 Got error 'error parsing regexp: invalid nested repetition operator: `+*?`' from regexp
+select regexp_like('a','a{1001}')
+=> ERR 1139 Got error 'error parsing regexp: invalid repeat count: `{1001}`' from regexp
+select regexp_like('a','(a{500}){500}')
+=> ERR 1139 Got error 'error parsing regexp: invalid repeat count: `{500}`' from regexp
+select regexp_like('a','*')
+=> ERR 1139 Got error 'error parsing regexp: missing argument to repetition operator: `' from regexp
+select regexp_like('a','a|*')
+=> ERR 1139 Got error 'error parsing regexp: missing argument to repetition operator: `' from regexp
+select regexp_like('a','a{,3}')
+=> ROWS 0
+## json_quote_of_enum_and_set
+create table q(id int primary key, en enum('a','b','"c"'), st set('x','y'), s varchar(60))
+insert into q values(1,'a','x,y','x')
+update q set s=json_quote(en)
+select s from q
+=> ROWS "a"
+update q set s=json_unquote(en)
+select s from q
+=> ROWS a
+update q set s=json_quote(st)
+select s from q
+=> ROWS "x,y"
+update q set s=json_unquote(st)
+select s from q
+=> ROWS x,y
+update q set en='"c"'
+update q set s=json_quote(en)
+select s from q
+=> ROWS "\"c\""
+update q set s=json_unquote(en)
+select s from q
+=> ROWS c
+set tidb_enable_vectorized_expression=0
+select json_quote(en),json_unquote(en),json_quote(st),json_unquote(st) from q
+=> ROWS "\"c\""|c|"x,y"|x,y
+select json_quote(1)
+=> ERR 3064 Incorrect type for argument 1 in function json_quote.
+## date_arithmetic_on_a_wide_decimal
+create table k(d decimal(65,0), s varchar(30))
+insert into k values(99999999999999999999999999999,'')
+select date_add(d,interval 1 day) from k
+=> ERR 1690 %s value is out of range in '%s'
+select date_sub(d,interval 1 day) from k
+=> ERR 1690 %s value is out of range in '%s'
+select date_add(d,interval 1 hour) from k
+=> ERR 1690 %s value is out of range in '%s'
+select date_add(-d,interval 1 day) from k
+=> ERR 1690 %s value is out of range in '%s'
+select date_add(99999999999999999999999999999,interval 1 day)
+=> ERR 1690 %s value is out of range in '%s'
+update k set s=date_add(d,interval 1 day)
+=> ERR 1690 %s value is out of range in '%s'
+## integer_out_of_time_range
+create table k(id int primary key, v bigint, tm time)
+insert into k values(1,9223372036854775807,null)
+select cast(9223372036854775807 as time), cast(8395959 as time)
+=> ROWS NULL|NULL
+show warnings
+=> ROWS Warning|1690|Duration value is out of range in '9223372036854775807';Warning|1690|Duration value is out of range in '8395959'
+select cast(8385959 as time), cast(8385960 as time)
+=> ROWS 838:59:59|NULL
+show warnings
+=> ROWS Warning|1690|Duration value is out of range in '8385960'
+select cast(-8395959 as time)
+=> ROWS NULL
+show warnings
+=> ROWS Warning|1690|Duration value is out of range in '-8395959'
+select cast(1236161 as time), cast(-1236161 as time)
+=> ROWS NULL|NULL
+show warnings
+=> ROWS Warning|1292|Truncated incorrect time value: '1236161';Warning|1292|Truncated incorrect time value: '1236161'
+select cast(v as time) from k
+=> ROWS NULL
+show warnings
+=> ROWS Warning|1690|Duration value is out of range in '9223372036854775807'
+select cast('8395959' as time)
+=> ROWS 838:59:59
+show warnings
+=> ROWS Warning|1292|Truncated incorrect time value: '8395959'
+update k set tm=cast(v as time)
+=> ERR 1690 Duration value is out of range in '9223372036854775807'
+update k set tm=cast(-8395959 as time)
+=> ERR 1690 Duration value is out of range in '-8395959'
+update k set tm=cast(1236161 as time)
+=> ERR 1292 Truncated incorrect time value: '1236161'
+update k set tm=8395959 where id=1
+=> ERR 1690 Duration value is out of range in '8395959'
+select tm from k
+=> ROWS NULL
+## invalid_utf8_arguments
+select time(x'ff')
+=> ROWS 00:00:00
+select unix_timestamp(x'ff')
+=> ROWS NULL
+select timestamp('2020-01-01',x'ff')
+=> ROWS NULL
+select addtime(x'ff','1:0:0')
+=> ROWS NULL
+select tidb_encode_sql_digest(x'ff')
+=> ROWS e9b4a3414971a4742f9fce32c1241c824e7a71d9306b3dd4ea965527caba5cdf
+select tidb_encode_sql_digest(x'73656c65637420ff')
+=> ROWS 3660af5689ac5782fb401333896ae240cc11a769c69dffc989d6cb90539cf006
+create table b(b varbinary(10), s varchar(100))
+insert into b values(x'ff','')
+update b set s=tidb_encode_sql_digest(b)
+select s from b
+=> ROWS e9b4a3414971a4742f9fce32c1241c824e7a71d9306b3dd4ea965527caba5cdf
+select hex(time_format('1:2:3',x'e4b8'))
+=> ROWS EFBFBDEFBFBD
+select hex(time_format('1:2:3',x'e4b84825'))
+=> ROWS EFBFBDEFBFBD48
+## datetime_text_cut_and_refused
+select cast('-12.5abc' as datetime)
+=> ROWS NULL
+show warnings
+=> ROWS Warning|1292|Truncated incorrect datetime value: '-12.5abc';Warning|1292|Incorrect time value: '-12.5abc'
+select cast('abc' as datetime)
+=> ROWS NULL
+show warnings
+=> ROWS Warning|1292|Incorrect datetime value: 'abc'
+select cast('-12.5abc' as date)
+=> ROWS NULL
+show warnings
+=> ROWS Warning|1292|Truncated incorrect datetime value: '-12.5abc';Warning|1292|Incorrect time value: '-12.5abc'
+select date_add('-12.5abc', interval 1 day)
+=> ROWS NULL
+show warnings
+=> ROWS Warning|1292|Truncated incorrect datetime value: '-12.5abc';Warning|1292|Incorrect time value: '-12.5abc'
+create table e(s varchar(30))
+insert into e values('-12.5abc')
+select cast(s as datetime), date_add(s, interval 1 day) from e
+=> ROWS NULL|NULL
+show warnings
+=> ROWS Warning|1292|Truncated incorrect datetime value: '-12.5abc';Warning|1292|Incorrect time value: '-12.5abc';Warning|1292|Truncated incorrect datetime value: '-12.5abc';Warning|1292|Incorrect time value: '-12.5abc'
+## negative_text_as_unsigned
+create table e(s varchar(30), u bigint unsigned)
+insert into e values('-10:11:12',0)
+select cast('-5abc' as unsigned)
+=> ROWS 18446744073709551611
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '-5abc';Warning|8031|Cast to unsigned converted negative integer to it's positive complement
+select cast('-abc' as unsigned)
+=> ROWS 0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '-abc';Warning|8031|Cast to unsigned converted negative integer to it's positive complement
+select cast('-5.6' as unsigned)
+=> ROWS 18446744073709551611
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '-5.6';Warning|8031|Cast to unsigned converted negative integer to it's positive complement
+select cast('-5' as unsigned)
+=> ROWS 18446744073709551611
+show warnings
+=> ROWS Warning|8031|Cast to unsigned converted negative integer to it's positive complement
+select cast('-' as unsigned)
+=> ROWS 0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '-'
+select cast('-99999999999999999999' as unsigned)
+=> ROWS 9223372036854775808
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '-99999999999999999999'
+select cast('-99999999999999999999x' as unsigned)
+=> ROWS 9223372036854775808
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '-99999999999999999999x';Warning|1292|Truncated incorrect INTEGER value: '-99999999999999999999x'
+select cast('99999999999999999999x' as unsigned)
+=> ROWS 18446744073709551615
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '99999999999999999999x';Warning|1292|Truncated incorrect INTEGER value: '99999999999999999999x'
+select cast('9223372036854775808x' as signed)
+=> ROWS -9223372036854775808
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '9223372036854775808x';Warning|8030|Cast to signed converted positive out-of-range integer to its negative complement
+select cast(s as unsigned) from e
+=> ROWS 18446744073709551606
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '-10:11:12';Warning|8031|Cast to unsigned converted negative integer to it's positive complement
+update e set u=cast('99999999999999999999x' as unsigned)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '99999999999999999999'
+update e set u=cast('-99999999999999999999x' as signed)
+=> ERR 1690 BIGINT value is out of range in '-99999999999999999999'
+update e set u=cast('-5abc' as unsigned)
+=> ERR 1292 Truncated incorrect INTEGER value: '-5abc'
+## ignored_argument_errors
+create table z(u bigint unsigned, i bigint)
+insert into z values(0,9223372036854775807)
+create table q(id int primary key, s varchar(20), i int)
+insert into q values(1,'a,B',null)
+update q set i=hour(s)
+update q set i=minute(s)
+update q set i=second(s)
+update q set i=microsecond(s)
+insert into q(id,i) values(8,hour('a'))
+select id,i from q order by id
+=> ROWS 1|NULL;8|NULL
+select hour(u-1),minute(u-1),second(u-1),microsecond(u-1),bit_count(u-1) from z
+=> ROWS NULL|NULL|NULL|NULL|64
+select minute(9223372036854775807+1),bit_count(9223372036854775807+1),bit_count(exp(1000))
+=> ROWS NULL|64|64
+select hour(json_extract('{','$'))
+=> ROWS NULL
+select bit_count(json_extract('{','$'))
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+select time_to_sec(u-1) from z
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.z.u - 1)'
+select count(*) from z where minute(u-1) is null
+=> ROWS 1
+update q set i=bit_count(99999999999999999999999999999) where id=1
+select i from q where id=1
+=> ROWS 64
+update q set i=time_to_sec(s) where id=1
+=> ERR 1292 Truncated incorrect time value: 'a,B'
+set tidb_enable_vectorized_expression=0
+select hour(u-1),bit_count(u-1) from z
+=> ROWS NULL|64
+## time_as_year_is_by_the_clock
+set timestamp=1706666666
+select cast(time'10:0:0' as year)=year(sysdate()), year(now())
+=> ROWS 1|2024
+set timestamp=default
+## decimal_text_without_digits
+select cast('--5' as decimal)
+=> ROWS 0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '-5'
+select cast('-x' as decimal)
+=> ROWS 0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: 'x'
+select cast('-5x' as decimal)
+=> ROWS -5
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '-5x'

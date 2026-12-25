@@ -260,6 +260,7 @@ pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
         "session_user" => &i::UserFunctionClass { func_name: "session_user" },
         "system_user" => &i::UserFunctionClass { func_name: "system_user" },
         "version" => &i::VersionFunctionClass { func_name: "version" },
+        "version_with_update" => &i::VersionWithUpdateFunctionClass { func_name: "version_with_update" },
         "found_rows" => &i::FoundRowsFunctionClass { func_name: "found_rows" },
         "connection_id" => &i::ConnectionIdFunctionClass { func_name: "connection_id" },
         "tidb_version" => &i::TidbVersionFunctionClass { func_name: "tidb_version" },

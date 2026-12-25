@@ -238,23 +238,7 @@ impl Constant {
                 if let Some(error) = error {
                     return Err(EvalError::Conversion(error));
                 }
-                Ok(Datum::Decimal(
-                    if i64::from(value.precision_and_frac().1) < field.decimal() {
-                        // Go adjusts the fixed MyDecimal buffer in place. Adding
-                        // scale can itself truncate an 81-digit value; this error
-                        // is returned directly after any conversion warning.
-                        let mut decimal = value.to_my_decimal().map_err(constant_decimal_error)?;
-                        if let Some(error) = decimal.round_in_place(
-                            field.decimal() as i32,
-                            tidb_datatype::RoundMode::HalfUp,
-                        ) {
-                            return Err(constant_decimal_error(error));
-                        }
-                        tidb_datatype::Decimal::from_my_decimal(&decimal)
-                    } else {
-                        value
-                    },
-                ))
+                adjust_decimal(Datum::Decimal(value), Some(&field))
             }
             EvalType::Datetime | EvalType::Timestamp if matches!(value, Datum::Time(_)) => {
                 Ok(value)
@@ -330,7 +314,7 @@ impl Constant {
         match self.deferred_expr.as_deref() {
             Some(deferred) if self.param_marker.is_none() => deferred
                 .eval_arg(ctx, row)
-                .map(|value| adjust_decimal(value, self.ret_type.as_deref())),
+                .and_then(|value| adjust_decimal(value, self.ret_type.as_deref())),
             _ => self
                 .eval_on_row_with_error_value(ctx, row)
                 .map_err(|(_, error)| error),
@@ -359,7 +343,7 @@ impl Constant {
                 .ret_type
                 .as_deref()
                 .filter(|target| target.code() == tidb_datatype::FieldTypeCode::NewDecimal);
-            return Ok(adjust_decimal(self.value.clone(), target));
+            return adjust_decimal(self.value.clone(), target).map_err(|error| (self.value.clone(), error));
         };
         if self.deferred_expr.is_none() || value.is_null() {
             return Ok(value);
@@ -371,7 +355,7 @@ impl Constant {
             )
         })?;
         if matches!(value, Datum::Decimal(_)) {
-            return Ok(adjust_decimal(value, Some(target)));
+            return adjust_decimal(value, Some(target)).map_err(|error| (self.value.clone(), error));
         }
         let warnings = ConversionWarnings(ctx);
         let zone = ctx.time_zone();
@@ -483,13 +467,25 @@ pub(crate) fn constant_decimal_error(error: tidb_datatype::DecimalError) -> Eval
 /// Go `Constant.adjustDecimal`: a decimal whose fraction is shorter than its
 /// result type's scale is padded to it. It neither narrows precision nor
 /// rounds away existing fractional digits.
-fn adjust_decimal(value: Datum, target: Option<&FieldType>) -> Datum {
+fn adjust_decimal(value: Datum, target: Option<&FieldType>) -> Result<Datum, EvalError> {
     match (value, target) {
         (Datum::Decimal(value), Some(target)) if i64::from(value.precision_and_frac().1) < target.decimal() => {
-            Datum::Decimal(value.round_to_scale(target.decimal() as i32))
+            round_decimal(&value, target.decimal() as i32, true).map(Datum::Decimal)
         }
-        (value, _) => value,
+        (value, _) => Ok(value),
     }
+}
+
+/// Go `MyDecimal.Round`: half up, or truncated without `round`. A scale that
+/// the nine words cannot hold beside the integer digits is `ErrTruncated`.
+pub(crate) fn round_decimal(value: &tidb_datatype::Decimal, scale: i32, round: bool) -> Result<tidb_datatype::Decimal, EvalError> {
+    use tidb_datatype::{DecimalCodecWarning, DecimalError};
+    value.round_with_error(scale, round).map_err(|error| {
+        constant_decimal_error(match error {
+            DecimalCodecWarning::Truncated => DecimalError::Truncated,
+            DecimalCodecWarning::Overflow => DecimalError::Overflow,
+        })
+    })
 }
 
 /// Borrow the active evaluator's warning sink; no per-conversion warning store.

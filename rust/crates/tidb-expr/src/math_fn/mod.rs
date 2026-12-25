@@ -808,11 +808,7 @@ pub(crate) fn round_or_truncate_with_result_decimal(
                 .filter(|decimal| *decimal >= 0)
                 .map_or(target_scale, |decimal| target_scale.min(decimal))
                 as i32;
-            Datum::Decimal(if round {
-                dec.round_to_scale(target_scale)
-            } else {
-                dec.truncate_to_scale(target_scale)
-            })
+            Datum::Decimal(crate::constant::round_decimal(dec, target_scale, round)?)
         }
         Datum::Real(f) => Datum::Real(if round {
             go_round_float(*f, d)

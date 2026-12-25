@@ -32,12 +32,10 @@ use tidb_datatype::FieldType;
 /// `encoding/json` encoder with HTML escaping off, which also escapes U+2028
 /// and U+2029 and reads an invalid UTF-8 byte as U+FFFD.
 pub(super) fn json_quote(v: &Datum) -> Result<Datum, EvalError> {
-    let bytes = match v {
-        Datum::Null => return Ok(Datum::Null),
-        Datum::String(text) => text.bytes(),
-        Datum::Bytes(bytes) => bytes.as_slice(),
-        Datum::BinaryLiteral(literal) => literal.as_bytes(),
-        _ => {
+    let bytes = match crate::arg_eval_type::eval_string_bytes(v) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(Datum::Null),
+        Err(_) => {
             return Err(EvalError::Json(JsonError::IncorrectType {
                 argument: 1,
                 function: "json_quote",
@@ -64,11 +62,8 @@ pub(super) fn json_unquote(v: &Datum) -> Result<Datum, EvalError> {
             None => Ok(Datum::new_string_datum(document.to_string())),
         };
     }
-    let bytes = match v {
-        Datum::Null => return Ok(Datum::Null),
-        Datum::String(text) => text.bytes(),
-        Datum::Bytes(bytes) => bytes,
-        _ => return Err(EvalError::Unsupported("JSON_UNQUOTE requires string")),
+    let Some(bytes) = crate::arg_eval_type::eval_string_bytes(v)? else {
+        return Ok(Datum::Null);
     };
     if !matches!(bytes, [b'"', .., b'"']) {
         return Ok(Datum::new_string_datum(bytes));

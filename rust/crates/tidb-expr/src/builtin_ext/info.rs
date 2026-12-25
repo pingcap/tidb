@@ -21,13 +21,12 @@ use crate::{Datum, EvalError};
 /// `TIDB_ENCODE_SQL_DIGEST(sql)`: the digest of the parser-normalized SQL,
 /// using the same normalizer and SHA-256 representation as `parser.DigestHash`.
 pub(crate) fn encode_sql_digest(value: &Datum) -> Result<Datum, EvalError> {
-    let Some(sql) = crate::arg_eval_type::eval_string(value)? else {
+    let Some(sql) = crate::arg_eval_type::eval_string_bytes(value)? else {
         return Ok(Datum::Null);
     };
-    let sql = std::str::from_utf8(&sql)
-        .map_err(|_| EvalError::Unsupported("non-UTF-8 SQL digest input"))?;
+    // Go's normalizer writes a byte that is not UTF-8 as U+FFFD.
     Ok(Datum::new_string_datum(
-        tidb_parser::normalize_digest(sql).1.to_string(),
+        tidb_parser::normalize_digest(&tidb_goruntime::go_utf8_text(sql)).1.to_string(),
     ))
 }
 

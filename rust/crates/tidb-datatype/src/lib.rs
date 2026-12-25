@@ -229,7 +229,7 @@ pub use time_parse::{
     parse_time_error_text, parse_time_from_int64, parse_time_from_num, parse_time_from_year,
     numeric_dst_clock_text, parse_time_num_error_text, parse_time_with_flags,
     parse_year, time_from_days,
-    timestamp_diff, ParsedInterval, ParsedTime,
+    timestamp_diff, truncates_datetime, ParsedInterval, ParsedTime,
 };
 pub use truncate::{is_truncation_error_code, TruncationPolicy};
 pub use vector::{

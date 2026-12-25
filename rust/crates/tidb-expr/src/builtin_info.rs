@@ -67,6 +67,28 @@ function_class!(
 );
 
 function_class!(
+    /// Go `versionWithUpdateFunctionClass`.
+    VersionWithUpdateFunctionClass, String, [], Unspecified => crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::version_with_update), |bf, _ctx| {
+        // VERSION() uses 64; leave room for the extra ".0" update component.
+        bf.tp.set_flen(66);
+    }
+);
+
+/// Go `versionWithUpdate`: `8.0.11-TiDB-v9.0.0` as `8.0.11.0-TiDB-v9.0.0`. A
+/// version without a numeric part, or with four components already, is
+/// returned as is.
+pub(crate) fn version_with_update(server_version: &str) -> String {
+    let end = server_version
+        .find(|c: char| c != '.' && !c.is_ascii_digit())
+        .unwrap_or(server_version.len());
+    let (number, suffix) = server_version.split_at(end);
+    if number.is_empty() || number.matches('.').count() >= 3 {
+        return server_version.to_owned();
+    }
+    format!("{number}.0{suffix}")
+}
+
+function_class!(
     /// Go `foundRowsFunctionClass`.
     FoundRowsFunctionClass, Int, [], Unspecified => crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::found_rows), |bf, _ctx| {
         bf.tp.add_flags(FieldTypeFlags::UNSIGNED);

@@ -37,11 +37,7 @@ pub(super) fn eval(
         if let Err(error) =
             vec_eval::eval_into(&function.args[0], EvalType::Int, ctx, input, result)
         {
-            if matches!(
-                error,
-                EvalError::DataOutOfRange { .. } | EvalError::IntOverflow
-            ) || matches!(&error, EvalError::Conversion(error) if error.code() == tidb_terror::TerrorCode::new(1690))
-            {
+            if super::class_kernels::is_overflow(&error) {
                 return super::builtin_control_vec::fallback(function, ctx, input, result);
             }
             return Err(error);

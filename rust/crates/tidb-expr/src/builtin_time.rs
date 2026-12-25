@@ -52,13 +52,14 @@ const MAX_DATETIME_WIDTH_WITH_FSP: i64 = 26;
 /// Go `mysql.MaxDatetimeFullWidth`.
 const MAX_DATETIME_FULL_WIDTH: i64 = 29;
 
-/// Go `Constant.EvalString` on an empty row: `None` is NULL.
+/// Go `Constant.EvalString` on an empty row: `None` is NULL. A byte that is not
+/// UTF-8 reads as U+FFFD.
 fn eval_string(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<String>, EvalError> {
     match ctx.eval_constant(arg)? {
         Datum::Null => Ok(None),
         value => value
-            .sql_string()
-            .map(Some)
+            .sql_bytes()
+            .map(|text| Some(tidb_goruntime::go_utf8_text(&text).into_owned()))
             .map_err(|_| EvalError::Unsupported("the constant has no string form")),
     }
 }
@@ -66,7 +67,14 @@ fn eval_string(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<String
 /// Go `getExpressionFsp`.
 fn get_expression_fsp(ctx: &dyn BuildContext, expression: &Expression) -> Result<i64, EvalError> {
     if matches!(expression, Expression::Constant(_)) {
-        return Ok(eval_string(ctx, expression)?.map_or(0, |value| i64::from(get_fsp(&value))));
+        let value = ctx.eval_constant(expression)?;
+        if value.is_null() {
+            return Ok(0);
+        }
+        let text = value
+            .sql_bytes()
+            .map_err(|_| EvalError::Unsupported("the constant has no string form"))?;
+        return Ok(i64::from(get_fsp(&text)));
     }
     let wrapped =
         wrap_with_cast_as_time(ctx, expression.clone(), FieldType::new(FieldTypeCode::Datetime))?;

@@ -30,7 +30,6 @@ pub(crate) mod session_tz;
 pub(crate) mod time_diff;
 
 use self::calendar::{civil_from_days, days_from_civil, week_core};
-use crate::coerce::coerce_str;
 use crate::{Columns, Datum, EvalError};
 
 /// `TIDB_CURRENT_TSO()`: the active transaction's start timestamp, or zero
@@ -268,15 +267,6 @@ pub(crate) fn utc_time(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Eval
         fsp.unwrap_or(0),
         fsp.is_some(),
     )))
-}
-
-/// `builtinMicroSecondSig.evalInt`: read the fractional component of the
-/// ETDuration argument. Go deliberately suppresses a duration-cast error and
-/// returns NULL, unlike `TIME()` which reports the same truncation through the
-/// statement context.
-pub(crate) fn microsecond(vals: &[Datum]) -> Result<Datum, EvalError> {
-    let duration = crate::arg_eval_type::eval_duration(&vals[0])?;
-    Ok(duration.map_or(Datum::Null, |duration| Datum::Int(duration.microsecond().into())))
 }
 
 /// Go `builtinTimeSig.evalDuration`: `types.ParseDuration` at the text's
@@ -988,13 +978,13 @@ pub(crate) fn time_format(vals: &[Datum]) -> Result<Datum, EvalError> {
     let Some(duration) = crate::arg_eval_type::eval_duration(&vals[0])? else {
         return Ok(Datum::Null);
     };
-    let Some(mask) = coerce_str(&vals[1])? else {
+    let Some(mask) = crate::coerce::borrow_str_bytes(&vals[1])? else {
         return Ok(Datum::Null);
     };
     if mask.is_empty() {
         return Ok(Datum::Null);
     }
-    Ok(Datum::new_string_datum(duration.duration_format(&mask)))
+    Ok(Datum::new_string_datum(duration.duration_format(&tidb_goruntime::go_utf8_text(&mask))))
 }
 
 #[cfg(test)]
