@@ -97,6 +97,10 @@ type visitInfo struct {
 	column        string
 	err           error
 	alterWritable bool
+	// ignoreLocalTempTable is true if the statement does not read the table by name.
+	// Thus a local temporary table with the same name must not skip the check.
+	// For example, SHOW STATS_META requires SELECT on mysql.stats_meta, but it reads the statistics cache.
+	ignoreLocalTempTable bool
 	// if multiple privileges is provided, user should
 	// have at least one privilege to pass the check.
 	dynamicPrivs     []string
@@ -110,6 +114,7 @@ func (v *visitInfo) Equals(other *visitInfo) bool {
 		v.column == other.column &&
 		v.err == other.err &&
 		v.alterWritable == other.alterWritable &&
+		v.ignoreLocalTempTable == other.ignoreLocalTempTable &&
 		reflect.DeepEqual(v.dynamicPrivs, other.dynamicPrivs) &&
 		v.dynamicWithGrant == other.dynamicWithGrant
 }
@@ -3981,6 +3986,8 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 		}
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
+		// These statements read the statistics cache or the normal table, not a local temporary table.
+		b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = true
 		if show.Tp == ast.ShowStatsMeta {
 			if extractor := newShowBaseExtractor(*show); extractor.Extract() {
 				p.Extractor = extractor
