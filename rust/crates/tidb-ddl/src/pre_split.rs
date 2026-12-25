@@ -33,9 +33,6 @@ use tidb_model::TableInfo;
 
 /// Go `GlobalScatterGroupID`.
 const GLOBAL_SCATTER_GROUP_ID: i64 = -1;
-/// Go `autoid.RowIDBitLength`.
-const ROW_ID_BIT_LENGTH: u64 = 64;
-
 /// Go `getScatterConfig`: whether to scatter, and the scatter group.
 fn scatter_config(scope: &str, table_id: i64) -> (bool, i64) {
     match scope {
@@ -407,20 +404,13 @@ fn pre_split_physical_table_by_shard_row_id(
         tidb_mysql::has_unsigned_flag(column.read().get_flag() as usize)
     });
     let shard_bits = sharding_bits(table);
-    let mut incremental_bits = if table.auto_random_range_bits == 0 {
-        ROW_ID_BIT_LENGTH - shard_bits
-    } else {
-        table.auto_random_range_bits - shard_bits
-    };
-    if !unsigned {
-        incremental_bits -= 1;
-    }
+    let format = tidb_autoid::shard_id_format::ShardIdFormat::new(unsigned, shard_bits, table.auto_random_range_bits);
     let step = 1_i64 << (shard_bits - table.pre_split_regions);
     let max = 1_i64 << shard_bits;
     let mut keys = vec![gen_table_prefix(physical_id)];
     let mut shard = step;
     while shard < max {
-        let record_id = shard << incremental_bits;
+        let record_id = shard << format.incremental_bits;
         keys.push(encode_row_key_with_handle(
             physical_id,
             &RecordHandle::Int(record_id),

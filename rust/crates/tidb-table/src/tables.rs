@@ -960,29 +960,8 @@ fn skips_null_without_default(column: &tidb_model::ColumnInfo, value: &Datum) ->
     value.is_null() && column.get_default_value().is_nil() && column.get_origin_default_value().is_nil()
 }
 pub use error::KvTableError;
+use tidb_autoid::shard_id_format::{ShardIdFormat, ROW_ID_BIT_LENGTH};
 use tidb_kv::staged_writes::{StagedWrites, TxnStaging};
-
-/// Go `ShardIDFormat.Compose` for a SIGNED `BIGINT` handle, which is what
-/// `_tidb_rowid` always is.
-///
-/// `NewShardIDFormat` computes `incrementalBits = RowIDBitLength - shardBits`
-/// and then subtracts one more for the sign bit, so with
-/// `SHARD_ROW_ID_BITS = 15` the shard occupies the top 15 value bits and the
-/// counter keeps the low 48 -- which is why the corpus reads a row's shard as
-/// `_tidb_rowid >> 48`.
-///
-/// Zero shard bits leave the id alone: an unsharded table's handle is the
-/// counter itself.
-fn compose_row_id_shard(shard_bits: u64, shard: i64, id: i64) -> i64 {
-    if shard_bits == 0 {
-        return id;
-    }
-    let incremental_bits = ROW_ID_BIT_LENGTH - shard_bits - 1;
-    ((shard & ((1 << shard_bits) - 1)) << incremental_bits) | id
-}
-
-/// Go `autoid.RowIDBitLength`.
-const ROW_ID_BIT_LENGTH: u64 = 64;
 
 /// Go `tables.OverflowShardBits`: whether `record_id` reaches the shard bits
 /// of a `type_bits_length`-bit id, `reserved_sign_bit` leaving the sign alone.
@@ -2530,10 +2509,24 @@ impl TableCommon {
             )));
         }
         let shard = ctx.map_or(0, |ctx| ctx.next_row_id_shard(n) as i64);
-        Ok((
-            compose_row_id_shard(shard_bits, shard, base),
-            compose_row_id_shard(shard_bits, shard, max),
-        ))
+        let format = ShardIdFormat::of_row_id(shard_bits);
+        Ok((format.compose(shard, base), format.compose(shard, max)))
+    }
+
+    /// Go `rebaseImplicitRowID`: a written `_tidb_rowid` lifts the counter by
+    /// its incremental part, without the shard bits; a negative one never.
+    fn rebase_implicit_row_id(
+        &self,
+        record_id: i64,
+        ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Result<(), KvTableError> {
+        if record_id < 0 {
+            return Ok(());
+        }
+        let format = ShardIdFormat::of_row_id(self.shard_row_id_bits());
+        self.row_id_allocator_in(ctx)
+            .rebase_allocating((format.incremental_mask() & record_id) as u64)
+            .map_err(|error| KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0)))
     }
 
     /// The handle a row's values produce.
@@ -4251,11 +4244,7 @@ impl TableCommon {
                 // ascending run of explicit row ids crosses to the counter's
                 // home once per reserved window.
                 if rebase_written_id {
-                    self.row_id_allocator_in(stats_ctx)
-                        .rebase_allocating(value as u64)
-                        .map_err(|error| {
-                            KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0))
-                        })?;
+                    self.rebase_implicit_row_id(value, stats_ctx)?;
                 }
                 Some(TableHandle::Int(value))
             }

@@ -1132,17 +1132,12 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     if new_shard_bits == 0 {
         return Ok(());
     }
-    // Go `autoid.NewShardIDFormat` over the table's range bits, an unset
-    // (zero) one meaning BIGINT's `RowIDBitLength`, in unsigned arithmetic.
-    let range_bits = match info.auto_random_range_bits {
-        0 => 64,
-        bits => bits,
-    };
-    let incremental_bits = if new.field_type.is_unsigned() {
-        range_bits.wrapping_sub(new_shard_bits)
-    } else {
-        range_bits.wrapping_sub(new_shard_bits).wrapping_sub(1)
-    };
+    let incremental_bits = tidb_autoid::shard_id_format::ShardIdFormat::new(
+        new.field_type.is_unsigned(),
+        new_shard_bits,
+        info.auto_random_range_bits,
+    )
+    .incremental_bits;
     let converted = old.field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT);
     let counter_key = if !converted {
         key::auto_random_table_id_kv_key(database_id, info.id)

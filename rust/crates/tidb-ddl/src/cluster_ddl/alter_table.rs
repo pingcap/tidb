@@ -634,15 +634,13 @@ pub(crate) fn rebase_auto_random_id<S: MetaSnapshot>(
             ));
         }
         let unsigned = stored.is_auto_random_bit_col_unsigned();
-        let range_bits = if stored.auto_random_range_bits == 0 {
-            64
-        } else {
-            stored.auto_random_range_bits
-        };
-        let incremental_bits = range_bits - stored.auto_random_bits - u64::from(!unsigned);
-        let maximum = (1_u64 << incremental_bits) - 1;
-        let requested = *next as u64;
-        if *next < 0 || requested & maximum != requested {
+        let maximum = tidb_autoid::shard_id_format::ShardIdFormat::new(
+            unsigned,
+            stored.auto_random_bits,
+            stored.auto_random_range_bits,
+        )
+        .incremental_mask();
+        if maximum & *next != *next {
             return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
                     "alter auto_random_base to {next} overflows the incremental bits, max allowed base is {maximum}"
                 )).into()])));

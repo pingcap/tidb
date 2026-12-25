@@ -49,9 +49,6 @@ const MLOG_PURGE_ADAPTIVE_MAX_RANGE_COUNT: i64 = 16;
 /// Go master `mlogPurgeAdaptiveMaxBudget`: the source MV service's default
 /// budget less `mlogPurgeAdaptiveDeadlineBuffer`.
 const MLOG_PURGE_ADAPTIVE_MAX_BUDGET: Duration = Duration::from_secs(10 * 60 - 10);
-/// Go `autoid.RowIDBitLength`.
-const ROW_ID_BIT_LENGTH: u64 = 64;
-
 /// Go master `mvTaskHistStatusRunning` / `Success` / `Failed`.
 const MV_TASK_HIST_STATUS_RUNNING: &str = "running";
 const MV_TASK_HIST_STATUS_SUCCESS: &str = "success";
@@ -681,7 +678,7 @@ fn build_sharded_mlog_purge_delete_row_id_ranges(
     if range_count <= 1 {
         return whole;
     }
-    let incremental_bits = ROW_ID_BIT_LENGTH - shard_row_id_bits - 1;
+    let incremental_bits = tidb_autoid::shard_id_format::ShardIdFormat::of_row_id(shard_row_id_bits).incremental_bits;
     let buckets_per_range = shard_bucket_count / range_count;
     if buckets_per_range <= 0 {
         return whole;

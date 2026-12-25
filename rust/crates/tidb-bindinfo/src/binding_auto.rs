@@ -60,10 +60,6 @@ pub trait PlanExploreSession: InternalSqlRunner {
     fn current_db(&self) -> String;
     /// Sets `SessionVars.CurrentDB`.
     fn set_current_db(&mut self, db: &str);
-    /// Go `SessionVars.UsePlanBaselines`.
-    fn use_plan_baselines(&self) -> bool;
-    /// Sets `SessionVars.UsePlanBaselines`.
-    fn set_use_plan_baselines(&mut self, enabled: bool);
     /// Sets `SessionVars.CostModelVersion`.
     fn set_cost_model_version(&mut self, version: i64);
     /// Go `SessionVars.EnableRedactLog`.

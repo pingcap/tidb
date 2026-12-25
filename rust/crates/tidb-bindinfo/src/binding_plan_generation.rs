@@ -133,7 +133,7 @@ where
         tidb_hint::parse_hints_set(&binding.bind_sql, &binding.charset, &binding.collation, db_name)
             .map_err(plain_error)?;
     if !is_cross_db && !has_param(&stmt) {
-        sctx.check_binding_validation(&binding.bind_sql)?;
+        check_binding_validation(sctx, &binding.bind_sql)?;
     }
     // A totally invalid hint escalates its warning to an error.
     if hints_set.restore().is_empty() {
@@ -148,6 +148,19 @@ where
     binding.no_db_digest = crate::binding::no_db_digest(&stmt);
     binding.table_names = table_names;
     Ok(())
+}
+
+/// Go `checkBindingValidation` (`binding.go`): `EXPLAIN FORMAT='hint'` of the
+/// bind SQL, an internal statement planned without bindings.
+fn check_binding_validation<R>(sctx: &mut R, binding_sql: &str) -> Result<(), DriverError>
+where
+    R: crate::binding_utils::InternalSqlRunner + ?Sized,
+{
+    let use_plan_baselines = sctx.use_plan_baselines();
+    sctx.set_use_plan_baselines(false);
+    let explained = crate::binding_utils::exec(sctx, &format!("EXPLAIN FORMAT='hint' {binding_sql}"), &[]);
+    sctx.set_use_plan_baselines(use_plan_baselines);
+    explained.map(|_| ())
 }
 
 /// Go `hasParam`: whether the statement holds a `?` parameter marker.

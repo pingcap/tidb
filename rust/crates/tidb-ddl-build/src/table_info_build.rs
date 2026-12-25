@@ -640,7 +640,7 @@ fn build_table_info_with_column_types(
         table.auto_random_range_bits = spec.range_bits;
         context.append_note(WarnErr::Message(format!(
             "Available implicit allocation times: {}",
-            spec.incremental_mask()
+            spec.format().incremental_mask()
         )));
     }
     // Go `buildTableInfoWithCheck` validates the table comment right after

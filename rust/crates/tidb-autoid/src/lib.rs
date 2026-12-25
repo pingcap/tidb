@@ -52,6 +52,7 @@ mod scripted_store;
 
 pub mod cluster_sequence;
 pub mod sequence;
+pub mod shard_id_format;
 pub mod autoid_errors;
 pub mod service_rpc;
 pub mod cluster_auto_id;

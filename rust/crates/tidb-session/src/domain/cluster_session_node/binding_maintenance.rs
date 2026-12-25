@@ -149,13 +149,18 @@ impl InternalSqlRunner for PooledBindingRunner<'_> {
         tidb_stats_handle_util::StatsSessionContext::affected_rows(self.context)
     }
 
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
-        let unknown = |message: String| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
-        let hinted = tidb_parser::parse(bind_sql).map_err(|error| unknown(error.message))?;
+    fn use_plan_baselines(&self) -> bool {
+        let state = &super::sessions::cluster_stats_session(self.context).state;
+        let slot = state.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref().is_some_and(|session| session.vars().use_plan_baselines())
+    }
+
+    fn set_use_plan_baselines(&mut self, enabled: bool) {
         let state = &super::sessions::cluster_stats_session(self.context).state;
         let mut slot = state.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = slot.as_mut().ok_or_else(|| unknown("the session is closed".to_owned()))?;
-        session.validate_binding_statement(&hinted)
+        if let Some(session) = slot.as_mut() {
+            session.vars.set_use_plan_baselines(enabled);
+        }
     }
 }
 
@@ -181,10 +186,12 @@ impl InternalSqlRunner for BindingRunner {
         self.0.affected_rows()
     }
 
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
-        let hinted = tidb_parser::parse(bind_sql)
-            .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error.message)))?;
-        self.0.with_session(|session| session.validate_binding_statement(&hinted))
+    fn use_plan_baselines(&self) -> bool {
+        self.0.with_session(|session| session.vars().use_plan_baselines())
+    }
+
+    fn set_use_plan_baselines(&mut self, enabled: bool) {
+        self.0.with_session(|session| session.vars.set_use_plan_baselines(enabled));
     }
 }
 
@@ -219,17 +226,6 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
 
     fn set_current_db(&mut self, db: &str) {
         self.0.with_session(|session| db.clone_into(&mut session.vars.current_db));
-    }
-
-    fn use_plan_baselines(&self) -> bool {
-        self.0.with_session(|session| session.vars().use_plan_baselines())
-    }
-
-    fn set_use_plan_baselines(&mut self, enabled: bool) {
-        let value = if enabled { "ON" } else { "OFF" };
-        let _ = self.0.with_session(|session| {
-            session.set_session_sys_var(tidb_vardef::tidb_vars::TIDB_USE_PLAN_BASELINES, value.to_owned())
-        });
     }
 
     fn enable_redact_log(&self) -> String {

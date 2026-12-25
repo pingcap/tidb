@@ -4815,3 +4815,48 @@ explain format='brief' select * from ts1 tablesample regions() where id>1
 => ROWS Projection|8000.00|root||test.ts1.id, test.ts1.a;└─Selection|8000.00|root||gt(test.ts1.id, 1);  └─TableSample|1.00|root||
 select * from ts1 tablesample regions() where id=1 and a>5
 => ROWS 
+## written_row_ids_under_shard_bits
+set @@tidb_opt_write_row_id = true
+create table rw (a int) shard_row_id_bits = 5
+insert into rw values (1)
+insert into rw (a, _tidb_rowid) values (2, (1<<62)+5)
+insert into rw values (3)
+select *, ((1 << (64-5-1)) - 1) & _tidb_rowid from rw order by a
+=> ROWS 1|1;2|5;3|6
+insert into rw (a, _tidb_rowid) values (4, -7)
+insert into rw values (5)
+select *, ((1 << (64-5-1)) - 1) & _tidb_rowid from rw order by a
+=> ROWS 1|1;2|5;3|6;4|288230376151711737;5|7
+create table rn (a int)
+insert into rn values (1)
+insert into rn (a, _tidb_rowid) values (2, -7)
+insert into rn values (3)
+select *, _tidb_rowid from rn order by a
+=> ROWS 1|1;2|-7;3|2
+insert into rn (a, _tidb_rowid) values (4, 1000)
+insert into rn values (5)
+select *, _tidb_rowid from rn order by a
+=> ROWS 1|1;2|-7;3|2;4|1000;5|1001
+## global_bindings_of_writes
+create table bd(a int, b int, c int, key idx_b(b), key idx_c(c))
+create table bd2(a int, b int, c int, key idx_b(b), key idx_c(c))
+explain format='plan_tree' delete from bd where b = 1 and c > 1
+=> ROWS Delete|root||N/A;└─IndexLookUp|root||;  ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_b(b)|range:[1,1], keep order:false, stats:pseudo;  └─Selection(Probe)|cop[tikv]||gt(test.bd.c, 1);    └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo
+=> NEXTGEN ROWS Delete|root||N/A;└─SelectLock|root||for update 0;  └─IndexLookUp|root||;    ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_b(b)|range:[1,1], keep order:false, stats:pseudo;    └─Selection(Probe)|cop[tikv]||gt(test.bd.c, 1);      └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo
+create global binding for delete from bd where b = 1 and c > 1 using delete from bd use index(idx_c) where b = 1 and c > 1
+explain format='plan_tree' delete from bd where b = 1 and c > 1
+=> ROWS Delete|root||N/A;└─IndexLookUp|root||;  ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_c(c)|range:(1,+inf], keep order:false, stats:pseudo;  └─Selection(Probe)|cop[tikv]||eq(test.bd.b, 1);    └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo
+=> NEXTGEN ROWS Delete|root||N/A;└─SelectLock|root||for update 0;  └─IndexLookUp|root||;    ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_c(c)|range:(1,+inf], keep order:false, stats:pseudo;    └─Selection(Probe)|cop[tikv]||eq(test.bd.b, 1);      └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo
+create global binding for update bd set a = 1 where b = 1 and c > 1 using update /*+ use_index(bd, idx_c) */ bd set a = 1 where b = 1 and c > 1
+explain format='plan_tree' update bd set a = 1 where b = 1 and c > 1
+=> ROWS Update|root||N/A;└─IndexLookUp|root||;  ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_c(c)|range:(1,+inf], keep order:false, stats:pseudo;  └─Selection(Probe)|cop[tikv]||eq(test.bd.b, 1);    └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo
+=> NEXTGEN ROWS Update|root||N/A;└─SelectLock|root||for update 0;  └─IndexLookUp|root||;    ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_c(c)|range:(1,+inf], keep order:false, stats:pseudo;    └─Selection(Probe)|cop[tikv]||eq(test.bd.b, 1);      └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo
+create global binding for insert into bd select * from bd2 where bd2.b = 2 and bd2.c > 2 using insert into bd select /*+ use_index(bd2, idx_c) */ * from bd2 where bd2.b = 2 and bd2.c > 2
+explain format='plan_tree' insert into bd select * from bd2 where bd2.b = 2 and bd2.c > 2
+=> ROWS Insert|root||N/A;└─IndexLookUp|root||;  ├─IndexRangeScan(Build)|cop[tikv]|table:bd2, index:idx_c(c)|range:(2,+inf], keep order:false, stats:pseudo;  └─Selection(Probe)|cop[tikv]||eq(test.bd2.b, 2);    └─TableRowIDScan|cop[tikv]|table:bd2|keep order:false, stats:pseudo
+select original_sql, status from mysql.bind_info where original_sql like '%bd%' order by original_sql
+=> ROWS delete from `test` . `bd` where `b` = ? and `c` > ?|enabled;insert into `test` . `bd` select * from `test` . `bd2` where `bd2` . `b` = ? and `bd2` . `c` > ?|enabled;update `test` . `bd` set `a` = ? where `b` = ? and `c` > ?|enabled
+drop global binding for delete from bd where b = 1 and c > 1
+explain format='plan_tree' delete from bd where b = 1 and c > 1
+=> ROWS Delete|root||N/A;└─IndexLookUp|root||;  ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_b(b)|range:[1,1], keep order:false, stats:pseudo;  └─Selection(Probe)|cop[tikv]||gt(test.bd.c, 1);    └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo
+=> NEXTGEN ROWS Delete|root||N/A;└─SelectLock|root||for update 0;  └─IndexLookUp|root||;    ├─IndexRangeScan(Build)|cop[tikv]|table:bd, index:idx_b(b)|range:[1,1], keep order:false, stats:pseudo;    └─Selection(Probe)|cop[tikv]||gt(test.bd.c, 1);      └─TableRowIDScan|cop[tikv]|table:bd|keep order:false, stats:pseudo

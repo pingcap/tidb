@@ -10505,6 +10505,7 @@ version = "0.0.0"
 dependencies = [
  "hex",
  "serde_json",
+ "tidb-autoid",
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",

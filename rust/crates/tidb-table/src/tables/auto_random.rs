@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_autoid::shard_id_format::ShardIdFormat;
 use tidb_autoid::{AutoIdError, AutoIdStoreError};
 use super::{TableCommon, TableAutoId};
 use tidb_datatype::Datum;
@@ -30,21 +31,10 @@ pub struct AutoRandomSpec {
 }
 
 impl AutoRandomSpec {
-    /// Bits occupied by the monotonically increasing portion.
+    /// Go `NewShardIDFormat` over the column's type and the table's bits.
     #[must_use]
-    pub const fn incremental_bits(self) -> u64 {
-        self.range_bits - self.shard_bits - (!self.unsigned as u64)
-    }
-
-    /// The mask that extracts the increasing portion from a complete ID.
-    #[must_use]
-    pub const fn incremental_mask(self) -> u64 {
-        (1_u64 << self.incremental_bits()) - 1
-    }
-
-    fn compose(self, shard: u64, id: u64) -> u64 {
-        let shard_mask = (1_u64 << self.shard_bits) - 1;
-        ((shard & shard_mask) << self.incremental_bits()) | id
+    pub const fn format(self) -> ShardIdFormat {
+        ShardIdFormat::new(self.unsigned, self.shard_bits, self.range_bits)
     }
 }
 
@@ -159,7 +149,7 @@ impl TableCommon {
                 // The insert arm (`insert_common.go:1141`) rebases with
                 // allocIDs=true, reserving a window on the store crossing.
                 self.auto_random_id
-                    .rebase_allocating(current & spec.incremental_mask())
+                    .rebase_allocating(current & spec.format().incremental_mask() as u64)
                     .map_err(|error| AutoRandomError::AutoId(AutoIdError::Store(error)))?;
             }
             return Ok(AutoRandom::Given(current));
@@ -173,10 +163,10 @@ impl TableCommon {
             .auto_random_id
             .alloc(increment, offset)
             .map_err(AutoRandomError::AutoId)?;
-        if incremental > spec.incremental_mask() {
+        if incremental > spec.format().incremental_mask() as u64 {
             return Err(AutoRandomError::AutoId(AutoIdError::Exhausted));
         }
-        let id = spec.compose(shard, incremental);
+        let id = spec.format().compose(shard as i64, incremental as i64) as u64;
         *value = if spec.unsigned {
             Datum::UInt(id)
         } else {
@@ -202,7 +192,7 @@ impl TableCommon {
         // A write arm in Go (`updateRecord` through `Rebase(..., true)`):
         // reserve a window on the one store crossing.
         self.auto_random_id
-            .rebase_allocating(value & spec.incremental_mask())
+            .rebase_allocating(value & spec.format().incremental_mask() as u64)
             .map_err(|error| {
                 super::KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0))
             })

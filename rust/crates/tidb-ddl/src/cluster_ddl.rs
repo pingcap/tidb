@@ -1596,9 +1596,12 @@ fn verify_no_overflow_shard_bits<S: MetaSnapshot>(
         None => 0,
     };
     let next_global = counter.wrapping_add(1);
-    const ROW_ID_BIT_LENGTH: u64 = 64;
-    let mask = ((1u64 << shard_row_id_bits) - 1) << (ROW_ID_BIT_LENGTH - shard_row_id_bits - 1);
-    if next_global & (mask as i64) > 0 {
+    if tidb_table::tables::overflow_shard_bits(
+        next_global,
+        shard_row_id_bits,
+        tidb_autoid::shard_id_format::ROW_ID_BIT_LENGTH,
+        true,
+    ) {
         return Err(coded_refusal(
             &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED,
             format!(

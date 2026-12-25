@@ -1,6 +1,7 @@
 //! Go `base.go`: `BaseKVEncoder`, which turns one input row into the
 //! table's record through the table layer.
 
+use tidb_autoid::shard_id_format::ShardIdFormat;
 use tidb_datatype::{Datum, FieldType, FieldTypeFlags};
 use tidb_expr::EvalErrorSql as _;
 use tidb_lightning_backend_encode::EncodingConfig;
@@ -12,9 +13,6 @@ use tidb_terror::TerrorError;
 
 use crate::allocator::{AllocatorType, PanickingAllocators};
 use crate::session::Session;
-
-/// Go `RowIDBitLength`.
-const ROW_ID_BIT_LENGTH: u64 = 64;
 
 /// Why a row did not encode: Go's error, as `Error()` prints it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,38 +58,6 @@ impl AutoIdFn {
     }
 }
 
-/// Go `autoid.ShardIDFormat`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ShardIdFormat {
-    shard_bits: u64,
-    incremental_bits: u64,
-}
-
-impl ShardIdFormat {
-    /// Go `NewShardIDFormat`.
-    pub(crate) fn new(field_type: &FieldType, shard_bits: u64, range_bits: u64) -> Self {
-        let mut incremental_bits = if range_bits == 0 {
-            ROW_ID_BIT_LENGTH - shard_bits
-        } else {
-            range_bits - shard_bits
-        };
-        if field_type.flags() & FieldTypeFlags::UNSIGNED == 0 {
-            incremental_bits -= 1;
-        }
-        Self { shard_bits, incremental_bits }
-    }
-
-    /// Go `IncrementalMask`.
-    pub(crate) fn incremental_mask(self) -> i64 {
-        ((1_u64 << self.incremental_bits) - 1) as i64
-    }
-
-    /// Go `Compose`.
-    fn compose(self, shard: i64, id: i64) -> i64 {
-        ((shard & ((1_i64 << self.shard_bits) - 1)) << self.incremental_bits) | id
-    }
-}
-
 /// Go `BaseKVEncoder`.
 pub struct BaseKVEncoder {
     pub(crate) session: Session,
@@ -126,7 +92,7 @@ impl BaseKVEncoder {
                     let col = col.read();
                     auto_random_col_id = col.id;
                     let format = ShardIdFormat::new(
-                        &col.field_type,
+                        col.field_type.is_unsigned(),
                         meta.auto_random_bits,
                         meta.auto_random_range_bits,
                     );
@@ -137,7 +103,7 @@ impl BaseKVEncoder {
                 auto_id_fn = AutoIdFn::ShardRowId {
                     rand: Box::new(tidb_go_rand::Rand::new(config.session_options.auto_random_seed)),
                     mask: (1_i64 << meta.shard_row_id_bits) - 1,
-                    shift: ROW_ID_BIT_LENGTH - meta.shard_row_id_bits - 1,
+                    shift: ShardIdFormat::of_row_id(meta.shard_row_id_bits).incremental_bits,
                 };
             }
         }
@@ -229,7 +195,7 @@ impl BaseKVEncoder {
         if self.is_auto_random_col(&info) {
             let meta = self.table.meta();
             let meta = meta.read();
-            let format = ShardIdFormat::new(&info.field_type, meta.auto_random_bits, meta.auto_random_range_bits);
+            let format = ShardIdFormat::new(info.field_type.is_unsigned(), meta.auto_random_bits, meta.auto_random_range_bits);
             self.allocators
                 .get(AllocatorType::AutoRandom)
                 .rebase(value.get_int64() & format.incremental_mask());

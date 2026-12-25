@@ -140,13 +140,11 @@ pub trait InternalSqlRunner {
     /// Go `GetSessionVars().StmtCtx.AffectedRows()` of the last statement.
     fn affected_rows(&self) -> u64;
 
-    /// Go `checkBindingValidation(sctx, bindingSQL)`: `EXPLAIN FORMAT='hint'`
-    /// of the statement, planned without bindings.
-    ///
-    /// # Errors
-    ///
-    /// The statement does not plan.
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError>;
+    /// Go `SessionVars.UsePlanBaselines`.
+    fn use_plan_baselines(&self) -> bool;
+
+    /// Sets `SessionVars.UsePlanBaselines`.
+    fn set_use_plan_baselines(&mut self, enabled: bool);
 }
 
 /// Go `kv.WithInternalSourceType(context.Background(), kv.InternalTxnBindInfo)`.
@@ -676,12 +674,11 @@ mod tests {
             1
         }
 
-        fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError> {
-            if bind_sql.contains("nosuch") {
-                return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown("no such table")));
-            }
-            Ok(())
+        fn use_plan_baselines(&self) -> bool {
+            true
         }
+
+        fn set_use_plan_baselines(&mut self, _enabled: bool) {}
     }
 
     impl SqlExecutor for RecordingRunner {
@@ -699,6 +696,9 @@ mod tests {
             sql: &str,
             arguments: &[SqlArg<'_>],
         ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
+            if sql.starts_with("EXPLAIN FORMAT='hint'") {
+                return if sql.contains("nosuch") { Err("no such table".into()) } else { Ok(None) };
+            }
             if sql.starts_with("UPDATE mysql.bind_info USE INDEX(digest_index) SET last_used_date") {
                 let mut updates = self.usage_updates.lock().unwrap();
                 *updates += 1;

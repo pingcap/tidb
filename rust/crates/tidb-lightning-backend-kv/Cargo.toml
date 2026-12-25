@@ -11,6 +11,7 @@ description = "Go pkg/lightning/backend/kv: Lightning's row-to-KV encoder over t
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-autoid = { path = "../tidb-autoid" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-go-rand = { path = "../tidb-go-rand" }
