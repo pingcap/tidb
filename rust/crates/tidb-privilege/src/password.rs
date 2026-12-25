@@ -240,8 +240,8 @@ pub fn encode_password_for_plugin(
 
 /// Go `pkg/parser/auth.NewHashPassword` for `caching_sha2_password`: a
 /// SHA256-crypt-family hash (<https://www.akkadia.org/drepper/SHA-crypt.txt>)
-/// with a random 20-byte salt and 5000 iterations, stored
-/// `$A$005$<20-byte salt><43-char digest>` -- 70 bytes total,
+/// with a random 20-byte salt and 10,000 iterations, stored
+/// `$A$00A$<20-byte salt><43-char digest>` -- 70 bytes total,
 /// `SHAPWDHashLen`. The salt comes from the system's secure generator and
 /// excludes NUL and `$`.
 pub(super) fn hash_caching_sha2(password: &str) -> String {

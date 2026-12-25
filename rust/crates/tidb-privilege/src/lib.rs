@@ -789,7 +789,7 @@ mod tests {
     fn caching_sha2_hash_is_70_bytes_shaped_like_go_and_round_trips_its_own_check() {
         let hash = hash_caching_sha2("hunter2");
         assert_eq!(hash.len(), SHAPWDHashLen as usize);
-        assert!(hash.starts_with("$A$005$"));
+        assert!(hash.starts_with("$A$00A$"));
         // Two hashes of the same password differ (random salt), the same
         // way two `CREATE USER ... IDENTIFIED WITH caching_sha2_password
         // BY` calls never store the same bytes twice.
