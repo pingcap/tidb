@@ -96,8 +96,10 @@ def go_functions(tree):
 
 
 def without_tests(code):
-    """Blank the bodies of `#[cfg(test)]` items and test modules."""
-    for m in list(re.finditer(r'#\[cfg\((?:all\()?test\b[^\]]*\][^;{}]*\{|^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w*tests?\w*\s*\{', code, re.M)):
+    """Blank the bodies of `#[cfg(test)]` items, `#[test]` functions and test modules."""
+    for m in list(re.finditer(r'#\[(?:cfg\((?:all\()?test\b[^\]]*|test)\][^;{}]*\{|^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w*tests?\w*\s*\{', code, re.M)):
+        if code[m.end() - 1] != '{':  # inside a block already blanked
+            continue
         end = close(code, m.end() - 1)
         code = code[:m.start()] + re.sub(r'[^\n]', ' ', code[m.start():end]) + code[end:]
     return code

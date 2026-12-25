@@ -259,9 +259,22 @@ def called_in_go(tree):
     return {name.lower() for name, count in defined.items() if mentions[name] > count}
 
 
+STATEMENT = re.compile(r';|\b(?:let|if|for|while|loop|match)\b')
+CALL = re.compile(r'\b([a-z]\w*_\w+)(?:::<[^()]*>)?\(')
+
+
+def forwards(code, start, end, mentions, defined):
+    """Whether the function is one call of a function product code also uses:
+    it holds no second implementation."""
+    body = code[code.index('{', start) + 1:end - 1]
+    return not STATEMENT.search(body) and any(
+        name in defined and mentions[name] > 1 for name in CALL.findall(body))
+
+
 def idle_ports(tree):
     """(function, place, code lines, live functions that cite the same Go
-    function) of the ports no product code mentions."""
+    function) of the ports no product code mentions, but for those that only
+    forward to code it does."""
     go, mentions, inside = called_in_go(tree), collections.Counter(), {}
     for path, text, code in product_sources():
         inside[path] = [(m.start(), shape.close(code, m.end() - 1)) for m in TRAIT_IMPL.finditer(code)]
@@ -270,7 +283,9 @@ def idle_ports(tree):
         for m in SERDE.finditer(text):
             mentions.update(re.findall(r'\w+', m.group(0)))
     ports, citing = [], collections.defaultdict(list)
-    for path, text, code, start, name, _, end in shape.product_functions(CRATES):
+    functions = list(shape.product_functions(CRATES))
+    defined = {name for _, _, _, _, name, _, _ in functions}
+    for path, text, code, start, name, _, end in functions:
         doc = shape.doc_start(text, start)
         claim = shape.CLAIM.match(text, doc)
         flat, claimed = name.replace('_', '').lower(), claim.group(1).lower() if claim else None
@@ -279,7 +294,8 @@ def idle_ports(tree):
         if mentions[name]:
             for cited in {flat, claimed} | {c.group(2).lower() for c in shape.CITE.finditer(text, doc, start)}:
                 citing[cited].append(f"{place}:{name}")
-        elif lines >= IDLE_LINES and name != "main" and "no_mangle" not in text[doc:start]:
+        elif lines >= IDLE_LINES and name != "main" and "no_mangle" not in text[doc:start] \
+                and not forwards(code, start, end, mentions, defined):
             source = claimed if claimed in go else flat if flat in go else None
             if source and not any(first < start < last for first, last in inside[path]):
                 ports.append((f"{path.split(os.sep)[0]}::{name}", place, lines, source))

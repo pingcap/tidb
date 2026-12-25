@@ -120,6 +120,11 @@ class GoCopyAudit(unittest.TestCase):
         test = "#[cfg(test)]\nmod tests {\n    fn t() { super::pick_name(1); }\n}\n"
         rust = {"a/src/lib.rs": "pub use one::pick_name;\n" + port.format(name="pick_name") + test}
         self.assertEqual(self.found(rust, called), {("idle", "a::pick_name")})
+        # A test in the module does not hide the product code after it.
+        after = test.replace("    fn t", "    #[test]\n    fn t") + "fn run() { pick_name(1); }\n"
+        self.assertEqual(self.found({"a/src/lib.rs": port.format(name="pick_name") + after}, called), set())
+        loose = "#[test]\nfn t() { pick_name(1); }\n"
+        self.assertEqual(self.found({"a/src/lib.rs": port.format(name="pick_name") + loose}, called), {("idle", "a::pick_name")})
         # Under another name, a comment that opens with Go's name tells it.
         self.assertEqual(self.found({"a/src/lib.rs": port.format(name="choose")}, called), {("idle", "a::choose")})
         # Go only tests it too.
@@ -129,6 +134,12 @@ class GoCopyAudit(unittest.TestCase):
         self.assertEqual(self.found(rust, called), set())
         rust = {"a/src/lib.rs": "impl Pick for It {\n" + port.format(name="pick_name") + "}\n"}
         self.assertEqual(self.found(rust, called), set())
+        # One call of code the product uses is no second implementation.
+        rust = {"a/src/lib.rs": port.format(name="pick_name_in") + "fn run() { pick_name_in(1); pick_name_in(2); }\n"
+                + "/// Go `pickName`.\nfn pick_name(\n    a: i64,\n    b: i64,\n    c: i64,\n) -> i64 {\n    pick_name_in(\n        a,\n    )\n}\n"}
+        self.assertEqual(self.found(rust, called), set())
+        rust["a/src/lib.rs"] = rust["a/src/lib.rs"].replace("    pick_name_in(\n", "    let a = a + b;\n    pick_name_in(\n")
+        self.assertEqual(self.found(rust, called), {("idle", "a::pick_name")})
 
     def test_different_code_is_no_copy(self):
         self.assertEqual(self.found({"a/src/lib.rs": ADD, "b/src/lib.rs": COMPARE.format(
