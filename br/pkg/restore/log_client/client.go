@@ -17,6 +17,7 @@ package logclient
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"math"
 	"slices"
@@ -1566,9 +1567,7 @@ func (rc *LogClient) GenGlobalIDs(ctx context.Context, n int) ([]int64, error) {
 	return utils.GenGlobalIDs(ctx, n, rc.GetDomain().Store())
 }
 
-// UpdateSchemaVersionFullReload updates schema version to trigger a full reload in transaction way.
-func (rc *LogClient) UpdateSchemaVersionFullReload(ctx context.Context) error {
-	storage := rc.GetDomain().Store()
+func writeFullReloadDiff(ctx context.Context, storage kv.Storage) (int64, error) {
 	var schemaVersion int64
 
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBR)
@@ -1592,9 +1591,19 @@ func (rc *LogClient) UpdateSchemaVersionFullReload(ctx context.Context) error {
 				SchemaID:            -1,
 				TableID:             -1,
 				RegenerateSchemaMap: true,
+				RefreshMetaBatch:    &model.RefreshMetaBatch{ID: rand.Text(), Size: 1},
 			})
 		},
 	); err != nil {
+		return 0, errors.Trace(err)
+	}
+	return schemaVersion, nil
+}
+
+// UpdateSchemaVersionFullReload publishes the schema diff before notifying TiDB nodes.
+func (rc *LogClient) UpdateSchemaVersionFullReload(ctx context.Context) error {
+	schemaVersion, err := writeFullReloadDiff(ctx, rc.GetDomain().Store())
+	if err != nil {
 		return errors.Trace(err)
 	}
 
@@ -2340,6 +2349,33 @@ func PutRawKvWithRetry(ctx context.Context, client *rawkv.RawKVBatchClient, key,
 // - DELETE operations: tables first, then databases
 // - ADD/UPDATE operations: databases first, then tables (to ensure parent exists)
 func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *stream.SchemasReplace) error {
+	// A checkpoint retry reuses the rewrite TS, but must start a fresh batch.
+	batchID := rand.Text()
+	var size int
+	var pending *model.RefreshMetaArgs
+	// Hold just one job so we can mark the last diff without duplicating the
+	// selection logic or buffering all tables. A nil next flushes the batch.
+	refresh := func(next *model.RefreshMetaArgs) error {
+		args := pending
+		pending = next
+		if args == nil {
+			return nil
+		}
+		size++
+		args.Batch = &model.RefreshMetaBatch{ID: batchID}
+		if next == nil {
+			args.Batch.Size = size
+		}
+		log.Info("refreshing schema meta",
+			zap.Int64("schemaID", args.SchemaID), zap.String("dbName", args.InvolvedDB),
+			zap.Int64("tableID", args.TableID), zap.String("tableName", args.InvolvedTable))
+		if err := rc.unsafeSession.RefreshMeta(ctx, args); err != nil {
+			return errors.Annotatef(err, "failed to refresh meta for schemaID=%d, tableID=%d, dbName=%s, tableName=%s",
+				args.SchemaID, args.TableID, args.InvolvedDB, args.InvolvedTable)
+		}
+		return nil
+	}
+
 	deletedTablesMap := schemasReplace.GetDeletedTables()
 
 	// Step 1: Process DELETIONS in dependency-safe order (tables first, then databases)
@@ -2368,15 +2404,8 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 					InvolvedTable: tableReplace.Name,
 				}
 
-				log.Info("refreshing deleted table meta",
-					zap.Int64("schemaID", targetDBID),
-					zap.String("dbName", targetDBName),
-					zap.Any("tableID", tableReplace.TableID),
-					zap.String("tableName", tableReplace.Name))
-				if err := rc.unsafeSession.RefreshMeta(ctx, args); err != nil {
-					return errors.Annotatef(err,
-						"failed to refresh meta for deleted table with schemaID=%d, tableID=%d, dbName=%s, tableName=%s",
-						targetDBID, tableReplace.TableID, targetDBName, tableReplace.Name)
+				if err := refresh(args); err != nil {
+					return err
 				}
 				deletedTableCount++
 			}
@@ -2403,17 +2432,10 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 			InvolvedTable: model.InvolvingAll,
 		}
 
-		log.Info("refreshing potential deleted database meta",
-			zap.Int64("schemaID", dbReplace.DbID),
-			zap.String("dbName", dbReplace.Name))
-		if err := rc.unsafeSession.RefreshMeta(ctx, args); err != nil {
-			return errors.Annotatef(err, "failed to refresh meta for deleted database with schemaID=%d, dbName=%s",
-				dbReplace.DbID, dbReplace.Name)
+		if err := refresh(args); err != nil {
+			return err
 		}
 	}
-
-	log.Info("refreshed metadata for deleted items",
-		zap.Int("deletedTableCount", deletedTableCount))
 
 	// Step 2: Process ADD/UPDATE operations in dependency-safe order (databases first, then tables)
 	regularCount := 0
@@ -2435,12 +2457,8 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 			InvolvedDB:    dbReplace.Name,
 			InvolvedTable: model.InvolvingAll,
 		}
-		log.Info("refreshing database-only meta",
-			zap.Int64("schemaID", dbReplace.DbID),
-			zap.String("dbName", dbReplace.Name))
-		if err := rc.unsafeSession.RefreshMeta(ctx, args); err != nil {
-			return errors.Annotatef(err, "failed to refresh meta for database with schemaID=%d, dbName=%s",
-				dbReplace.DbID, dbReplace.Name)
+		if err := refresh(args); err != nil {
+			return err
 		}
 	}
 
@@ -2471,21 +2489,19 @@ func (rc *LogClient) RefreshMetaForTables(ctx context.Context, schemasReplace *s
 					InvolvedDB:    targetDBName,
 					InvolvedTable: tableReplace.Name,
 				}
-				log.Info("refreshing regular table meta",
-					zap.Int64("schemaID", targetDBID),
-					zap.String("dbName", targetDBName),
-					zap.Any("tableID", tableReplace.TableID),
-					zap.String("tableName", tableReplace.Name))
-				if err := rc.unsafeSession.RefreshMeta(ctx, args); err != nil {
-					return errors.Annotatef(err, "failed to refresh meta for table with schemaID=%d, tableID=%d, dbName=%s, tableName=%s",
-						targetDBID, tableReplace.TableID, targetDBName, tableReplace.Name)
+				if err := refresh(args); err != nil {
+					return err
 				}
 				regularCount++
 			}
 		}
 	}
 
-	log.Info("refreshed metadata for add/update operations",
+	if err := refresh(nil); err != nil {
+		return err
+	}
+	log.Info("refreshed schema metadata",
+		zap.Int("deletedTableCount", deletedTableCount),
 		zap.Int("regularTableCount", regularCount))
 	return nil
 }

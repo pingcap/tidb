@@ -34,6 +34,7 @@ import (
 
 var (
 	FilterFilesByRegion = filterFilesByRegion
+	WriteFullReloadDiff = writeFullReloadDiff
 )
 
 func (metaname *MetaName) Meta() Meta {

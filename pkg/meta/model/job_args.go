@@ -2051,14 +2051,25 @@ func GetFinishedModifyColumnArgs(job *Job) (*ModifyColumnArgs, error) {
 	return getOrDecodeArgsV2[*ModifyColumnArgs](job)
 }
 
+// RefreshMetaBatch groups the schema diffs of one PiTR metadata refresh.
+// ID is unique per attempt, including checkpoint retries. Only the final diff
+// carries the total Size so consumers can detect an incomplete batch. Its commit
+// TS marks metadata publication, even if a later restore stage fails. A full
+// reload publishes a single diff with Size 1.
+type RefreshMetaBatch struct {
+	ID   string `json:"id"`
+	Size int    `json:"size,omitempty"`
+}
+
 // RefreshMetaArgs is the argument for RefreshMeta.
 // InvolvedDB/InvolvedTable used for setting InvolvingSchemaInfo to
 // indicates the schema info involved in the DDL job.
 type RefreshMetaArgs struct {
-	SchemaID      int64  `json:"schema_id,omitempty"`
-	TableID       int64  `json:"table_id,omitempty"`
-	InvolvedDB    string `json:"involved_db,omitempty"`
-	InvolvedTable string `json:"involved_table,omitempty"`
+	SchemaID      int64             `json:"schema_id,omitempty"`
+	TableID       int64             `json:"table_id,omitempty"`
+	InvolvedDB    string            `json:"involved_db,omitempty"`
+	InvolvedTable string            `json:"involved_table,omitempty"`
+	Batch         *RefreshMetaBatch `json:"batch,omitempty"`
 }
 
 func (a *RefreshMetaArgs) getArgsV1(*Job) []any {
