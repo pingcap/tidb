@@ -2781,11 +2781,23 @@ func InitSnapshotWithSessCtx(snapshot kv.Snapshot, ctx sessionctx.Context, txnRe
 	} else {
 		txnReplicaReadType = *txnReplicaReadTypePtr
 	}
-	snapshot.SetOption(kv.ReadReplicaScope, txnReplicaReadType)
-	snapshot.SetOption(kv.TaskID, sessVars.StmtCtx.TaskID)
-	snapshot.SetOption(kv.TiKVClientReadTimeout, sessVars.GetTiKVClientReadTimeout())
-	snapshot.SetOption(kv.ResourceGroupName, sessVars.StmtCtx.ResourceGroupName)
-	snapshot.SetOption(kv.ExplicitRequestSourceType, sessVars.ExplicitRequestSourceType)
+	if snap, ok := snapshot.(interface {
+		SetSessionOptions(readReplicaScope string, taskID uint64, readTimeoutMS uint64, resourceGroupName, explicitReqSourceType string)
+	}); ok {
+		snap.SetSessionOptions(
+			txnReplicaReadType,
+			sessVars.StmtCtx.TaskID,
+			sessVars.GetTiKVClientReadTimeout(),
+			sessVars.StmtCtx.ResourceGroupName,
+			sessVars.ExplicitRequestSourceType,
+		)
+	} else {
+		snapshot.SetOption(kv.ReadReplicaScope, txnReplicaReadType)
+		snapshot.SetOption(kv.TaskID, sessVars.StmtCtx.TaskID)
+		snapshot.SetOption(kv.TiKVClientReadTimeout, sessVars.GetTiKVClientReadTimeout())
+		snapshot.SetOption(kv.ResourceGroupName, sessVars.StmtCtx.ResourceGroupName)
+		snapshot.SetOption(kv.ExplicitRequestSourceType, sessVars.ExplicitRequestSourceType)
+	}
 
 	if replicaReadType.IsClosestRead() && txnReplicaReadType != kv.GlobalTxnScope {
 		snapshot.SetOption(kv.MatchStoreLabels, []*metapb.StoreLabel{
@@ -6586,7 +6598,12 @@ func (b *executorBuilder) loadCTEStorages(storageID int) (*CTEStorages, error) {
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		if raw == nil {
+			ok = true
+			return
+		}
+		storageMap, castOK := raw.(map[int]*CTEStorages)
 		ok = castOK
 		if !castOK {
 			return
@@ -6603,10 +6620,17 @@ func (b *executorBuilder) loadOrStoreCTEStorages(storageID int) (*CTEStorages, e
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
-		ok = castOK
-		if !castOK {
-			return
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		var storageMap map[int]*CTEStorages
+		if raw == nil {
+			storageMap = make(map[int]*CTEStorages)
+			b.sctx.GetSessionVars().StmtCtx.CTEStorageMap = storageMap
+			ok = true
+		} else {
+			storageMap, ok = raw.(map[int]*CTEStorages)
+			if !ok {
+				return
+			}
 		}
 		storages = storageMap[storageID]
 		if storages == nil {

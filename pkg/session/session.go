@@ -151,7 +151,6 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/trace"
-	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -243,6 +242,8 @@ type session struct {
 
 	// indexUsageCollector collects index usage information.
 	idxUsageCollector *indexusage.SessionIndexUsageCollector
+
+	memDBFootprintHook func(uint64)
 
 	functionUsageMu struct {
 		syncutil.RWMutex
@@ -1104,12 +1105,7 @@ func (s *session) setLastTxnInfoBeforeTxnEnd() {
 		return
 	}
 
-	lastTxnInfo, err := json.Marshal(transaction.TxnInfo{
-		TxnScope: txnCtx.TxnScope,
-		StartTS:  txnCtx.StartTS,
-	})
-	terror.Log(err)
-	s.GetSessionVars().LastTxnInfo = string(lastTxnInfo)
+	s.GetSessionVars().SetPendingLastTxnInfo(txnCtx.TxnScope, txnCtx.StartTS)
 }
 
 func (s *session) GetClient() kv.Client {
@@ -2813,7 +2809,11 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		memPriority := memory.ArbitrationPriorityMedium
 
 		// A cross keyspace session has no domain, use its own info schema.
-		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
+		rgCIStr := ast.CIStr{O: sessVars.StmtCtx.ResourceGroupName, L: sessVars.StmtCtx.ResourceGroupName}
+		if rgCIStr.O != "default" {
+			rgCIStr = ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)
+		}
+		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(rgCIStr); ok {
 			switch sg.Priority {
 			case ast.LowPriorityValue:
 				memPriority = memory.ArbitrationPriorityLow
@@ -3118,6 +3118,14 @@ func (s stmtLabelAlias) stmtLabelDumpTriggerCheck(config *traceevent.DumpTrigger
 // resetStmtTraceID generates a new trace ID for the current statement,
 // injects it into the session context for cross-statement correlation, and returns the previous trace ID.
 func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte) {
+	if !traceevent.IsAnyEnabled() {
+		se.currentCtx = ctx
+		if se.sessionVars.PrevTraceID != nil {
+			se.sessionVars.PrevTraceID = nil
+		}
+		return ctx, nil
+	}
+
 	// Capture previous trace ID from session variables (for statement chaining)
 	// We store it in session variables instead of context because the context
 	// is recreated for each statement and doesn't persist across executions
@@ -6011,6 +6019,23 @@ func (s *session) GetStmtStats() *stmtstats.StatementStats {
 	return s.stmtStats
 }
 
+// onMemDBFootprintChange tracks memory consumption of MemDB without allocating a per-call closure.
+func (s *session) onMemDBFootprintChange(mem uint64) {
+	if s.sessionVars.MemDBFootprint == nil {
+		tracker := memory.NewTracker(memory.LabelForMemDB, -1)
+		tracker.AttachTo(s.sessionVars.MemTracker)
+		s.sessionVars.MemDBFootprint = tracker
+	}
+	if s.txn.inStmtBufCleanup {
+		// ART can report previously unaccounted node allocations during cleanup.
+		// Keep the footprint accurate without interrupting this cleanup; later
+		// statements must still use the live hook and normal memory enforcement.
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
+	} else {
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
+	}
+}
+
 // SetMemoryFootprintChangeHook sets the hook that is called when the memdb changes its size.
 // Call this after s.txn becomes valid, since TxnInfo is initialized when the txn becomes valid.
 func (s *session) SetMemoryFootprintChangeHook() {
@@ -6022,22 +6047,10 @@ func (s *session) SetMemoryFootprintChangeHook() {
 		// work as before.
 		return
 	}
-	hook := func(mem uint64) {
-		if s.sessionVars.MemDBFootprint == nil {
-			tracker := memory.NewTracker(memory.LabelForMemDB, -1)
-			tracker.AttachTo(s.sessionVars.MemTracker)
-			s.sessionVars.MemDBFootprint = tracker
-		}
-		if s.txn.inStmtBufCleanup {
-			// ART can report previously unaccounted node allocations during cleanup.
-			// Keep the footprint accurate without interrupting this cleanup; later
-			// statements must still use the live hook and normal memory enforcement.
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
-		} else {
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
-		}
+	if s.memDBFootprintHook == nil {
+		s.memDBFootprintHook = s.onMemDBFootprintChange
 	}
-	s.txn.SetMemoryFootprintChangeHook(hook)
+	s.txn.SetMemoryFootprintChangeHook(s.memDBFootprintHook)
 }
 
 func (s *session) EncodeStates(ctx context.Context,
