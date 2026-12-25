@@ -567,6 +567,7 @@ pub(super) fn session_context_with_identity_from(
 }
 
 pub(super) fn rows(session: &mut Session, sql: &str) -> Vec<Vec<Datum>> {
+    crate::testkit::commits_land_before_analyze(session, sql);
     let mut result = session.node_conn().execute(sql).expect("the query runs");
     let source = result.source();
     let mut rows = Vec::new();

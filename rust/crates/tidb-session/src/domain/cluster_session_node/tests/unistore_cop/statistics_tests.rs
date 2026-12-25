@@ -3442,9 +3442,6 @@ fn global_stats_merge_combined_matches_go() {
     rows(&mut session, "INSERT INTO t (a) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)");
     // increase by 10 ^ 5 rows
     rows(&mut session, "INSERT INTO t (a) SELECT NULL FROM t, t t2, t t3, t t4, t t5");
-    // The bulk insert's background secondaries must land before ANALYZE
-    // reads at MaxUint64 (Go wins this race by timing only).
-    session.commit_wait_group().wait();
     rows(&mut session, "ANALYZE TABLE t WITH 1 TOPN, 3 BUCKETS");
 
     let mut topn = displayed(rows(&mut session, "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'global'"));

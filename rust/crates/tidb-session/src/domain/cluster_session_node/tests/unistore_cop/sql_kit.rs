@@ -118,6 +118,7 @@ pub(super) fn field_names(tk: &mut Session, sql: &str) -> Vec<String> {
 /// connection's does, so SHOW WARNINGS then has the error's row.
 pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
     let failed = |code: u16, message: String| format!("ERR {code} {message}");
+    crate::testkit::commits_land_before_analyze(tk, sql);
     let stmt = match tk.parse_at_statement_boundary(sql) {
         Ok(stmt) => stmt,
         Err(error) => {
@@ -163,8 +164,8 @@ fn mask_timestamps(text: &str) -> String {
 }
 
 /// Replays the section `## name` of `recorded`, statements each followed by
-/// Go's `=> RS rows` or `=> ERR code message`; one without an answer line
-/// succeeds. A `=> NEXTGEN ` line gives the answer of Go's NextGen build where
+/// Go's `=> RS rows` (in any order), `=> ROWS rows` (in this order) or
+/// `=> ERR code message`; one without an answer line succeeds. A `=> NEXTGEN ` line gives the answer of Go's NextGen build where
 /// it is another one. Timestamps in an error's text are not compared.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     let (stack, _users) = cop_backed_stack();
@@ -191,6 +192,7 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
                 };
                 rows(&expected["=> RS ".len()..]) == rows(&got)
             }
+            Some(expected) if expected.starts_with("=> ROWS ") => expected["=> ROWS ".len()..] == got,
             Some(expected) => expected[3..] == got,
             None => !got.starts_with("ERR "),
         };

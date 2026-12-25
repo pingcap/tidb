@@ -4151,7 +4151,6 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
     ] {
         rows(&mut tk, sql);
     }
-    tk.commit_wait_group().wait();
     rows(&mut tk, "analyze table t, s");
 
     let mut plan_cost = |query: &str, ratio: &str| -> f64 {
@@ -4262,7 +4261,6 @@ fn test_lateral_join_cardinality() {
     ] {
         rows(&mut tk, &sql);
     }
-    tk.commit_wait_group().wait();
     rows(&mut tk, "analyze table tl_inner all columns");
     rows(&mut tk, "analyze table tl_outer all columns");
     let mut apply_row_counts = |sql: &str| -> (f64, f64) {
@@ -4311,7 +4309,6 @@ fn test_clustered_primary_key_statistics_estimate_the_table_rows() {
     ] {
         rows(&mut tk, sql);
     }
-    tk.commit_wait_group().wait();
     rows(&mut tk, "analyze table ct1 all columns with 2 topn, 3 buckets");
     for (sql, est) in [
         ("explain format = 'brief' select * from ct1 where pk>='1' and pk <='4'", "3.00"),
