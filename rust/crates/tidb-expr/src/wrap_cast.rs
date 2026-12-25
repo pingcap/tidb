@@ -97,25 +97,25 @@ pub fn set_bin_chs_cln_flag(field_type: &mut FieldType) {
 
 /// The argument's static type, defaulting to the `NULL` type when the node
 /// carries none (Go's nil `RetType`, which is unreachable for a built node).
-pub fn type_of(expr: &Expression) -> FieldType {
-    expr.static_type()
-        .cloned()
-        .unwrap_or_else(|| FieldType::new(FieldTypeCode::Null))
+pub fn type_of(expr: &Expression) -> &FieldType {
+    static NULL: std::sync::LazyLock<FieldType> =
+        std::sync::LazyLock::new(|| FieldType::new(FieldTypeCode::Null));
+    expr.static_type().unwrap_or_else(|| &NULL)
 }
 
 /// Go `expr.GetType(ctx.GetEvalCtx())` as the `WrapWithCastAs*` helpers read
 /// it: a prepared parameter's type is its CURRENT value's
 /// (`InferParamTypeFromDatum`), not the type it was planned with, so a
 /// binary-literal argument compared as an INT gets its cast.
-pub(crate) fn type_in(ctx: &dyn BuildContext, expr: &Expression) -> FieldType {
+pub(crate) fn type_in<'a>(ctx: &dyn BuildContext, expr: &'a Expression) -> std::borrow::Cow<'a, FieldType> {
     if let (Expression::Constant(constant), Some(columns)) = (expr, ctx.columns()) {
         if constant.param_marker.is_some() {
             if let Ok(field_type) = constant.get_type(columns) {
-                return field_type.into_owned();
+                return std::borrow::Cow::Owned(field_type.into_owned());
             }
         }
     }
-    type_of(expr)
+    std::borrow::Cow::Borrowed(type_of(expr))
 }
 
 /// Replaces the expression's own result type in place, which is how Go

@@ -137,7 +137,7 @@ impl FunctionClass for TidbToBinaryFunctionClass {
         ctx: &dyn BuildContext,
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
-        let arg_tp = crate::wrap_cast::type_of(&args[0]);
+        let arg_tp = crate::wrap_cast::type_of(&args[0]).clone();
         if arg_tp.eval_type() != EvalType::String {
             return Err(EvalError::Unsupported("to_binary: unexpected argTp"));
         }

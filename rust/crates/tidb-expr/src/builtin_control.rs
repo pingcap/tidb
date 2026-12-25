@@ -194,7 +194,7 @@ fn add_collate_and_charset_and_flag_from_args(
             }
         }
         "coalesce" => {
-            let arg_types: Vec<FieldType> = args.iter().map(type_of).collect();
+            let arg_types: Vec<FieldType> = args.iter().map(type_of).cloned().collect();
             let non_binary_str_exist = arg_types.iter().any(is_non_binary_str);
             let binary_str_exist = arg_types.iter().any(is_binary_str);
             if !binary_str_exist && non_binary_str_exist {
@@ -242,6 +242,7 @@ pub fn infer_type_4_control_funcs(
     let (null_fields, not_null_fields): (Vec<FieldType>, Vec<FieldType>) = args
         .iter()
         .map(type_of)
+        .cloned()
         .partition(|tp| tp.code() == FieldTypeCode::Null);
     if null_fields.len() == args_num {
         // Every field is TypeNull.
@@ -320,7 +321,7 @@ impl FunctionClass for CaseWhenFunctionClass {
         for i in (0..l - 1).step_by(2) {
             let condition = std::mem::replace(&mut args[i], Expression::Constant(Default::default()));
             args[i] = wrap_with_is_true(ctx, true, condition, false)?;
-            arg_tps.push(type_of(&args[i]));
+            arg_tps.push(type_of(&args[i]).clone());
             arg_tps.push(field_tp.clone());
         }
         if l % 2 == 1 {
@@ -367,7 +368,7 @@ impl FunctionClass for IfFunctionClass {
         let eval_tps = ret_tp.eval_type();
         let condition = std::mem::replace(&mut args[0], Expression::Constant(Default::default()));
         args[0] = wrap_with_is_true(ctx, true, condition, false)?;
-        let arg_tps = [type_of(&args[0]), ret_tp.clone(), ret_tp.clone()];
+        let arg_tps = [type_of(&args[0]).clone(), ret_tp.clone(), ret_tp.clone()];
         let bf = new_base_builtin_func_with_field_types(ctx, "if", args, eval_tps, &arg_tps)?;
         ret_tp.add_flags(bf.tp.flags());
         Ok(BaseBuiltinFunc {

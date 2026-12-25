@@ -700,7 +700,7 @@ impl FunctionClass for ArithmeticModFunctionClass {
     ) -> Result<BaseBuiltinFunc, EvalError> {
         const FUNC_NAME: &str = "mod";
         // The types of the arguments as given, before their casts.
-        let (lhs_tp, rhs_tp) = (type_of(&args[0]), type_of(&args[1]));
+        let (lhs_tp, rhs_tp) = (type_of(&args[0]).clone(), type_of(&args[1]).clone());
         let (lhs_eval_tp, rhs_eval_tp) =
             (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
         if lhs_eval_tp == EvalType::Real || rhs_eval_tp == EvalType::Real {

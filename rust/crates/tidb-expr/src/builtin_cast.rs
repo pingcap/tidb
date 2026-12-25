@@ -66,7 +66,7 @@ impl FunctionClass for CastAsIntFunctionClass {
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let mut bf = new_base_builtin_func(ctx, "cast", args, self.tp.clone())?;
-        let arg_tp = type_of(&bf.args[0]);
+        let arg_tp = type_of(&bf.args[0]).clone();
         if arg_tp.is_hybrid() || is_binary_literal(&bf.args[0]) {
             bf.pb_code = ScalarFuncSig::CastIntAsInt;
             return Ok(bf);

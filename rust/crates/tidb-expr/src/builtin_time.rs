@@ -377,7 +377,7 @@ string_class!(
         } else {
             (EvalType::Datetime, &[EvalType::Decimal])
         };
-        let arg0_tp = type_of(&args[0]);
+        let arg0_tp = type_of(&args[0]).clone();
         let is_arg0_str = arg0_tp.eval_type() == EvalType::String;
         let mut bf = new_base_builtin_func_with_tp(ctx, func_name, args, ret_tp, arg_tps)?;
 
@@ -913,7 +913,7 @@ fn get_bf_4_time_add_sub(
     func_name: &str,
     args: Vec<Expression>,
 ) -> Result<(FieldType, FieldType, BaseBuiltinFunc), EvalError> {
-    let (tp1, tp2) = (type_of(&args[0]), type_of(&args[1]));
+    let (tp1, tp2) = (type_of(&args[0]).clone(), type_of(&args[1]).clone());
     let (arg_tp1, ret_tp) = match tp1.code() {
         FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
             (EvalType::Datetime, EvalType::Datetime)

@@ -85,7 +85,7 @@ pub(crate) struct MaskFullFunctionClass {
 
 impl FunctionClass for MaskFullFunctionClass {
     fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
-        let arg_type = type_of(&args[0]);
+        let arg_type = type_of(&args[0]).clone();
         let eval_tp = arg_type.eval_type();
         let mut bf = new_base_builtin_func_with_tp(ctx, self.func_name, args, eval_tp, &[eval_tp])?;
         bf.tp = arg_type.clone();
@@ -137,7 +137,7 @@ pub(crate) struct MaskNullFunctionClass {
 
 impl FunctionClass for MaskNullFunctionClass {
     fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
-        let arg_type = type_of(&args[0]);
+        let arg_type = type_of(&args[0]).clone();
         let eval_tp = arg_type.eval_type();
         let mut bf = new_base_builtin_func_with_field_types(ctx, self.func_name, args, eval_tp, &[arg_type.clone()])?;
         bf.tp = arg_type.clone();
@@ -167,7 +167,7 @@ impl FunctionClass for MaskPartialFunctionClass {
         // mask_partial is a string operation: partial redaction (preserve
         // left/right characters) has no well-defined meaning for non-string
         // types.
-        let arg_type = type_of(&args[0]);
+        let arg_type = type_of(&args[0]).clone();
         if arg_type.eval_type() != EvalType::String {
             return Err(incorrect_args("mask_partial"));
         }
@@ -237,7 +237,7 @@ pub(crate) struct MaskDateFunctionClass {
 
 impl FunctionClass for MaskDateFunctionClass {
     fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
-        let arg_type = type_of(&args[0]);
+        let arg_type = type_of(&args[0]).clone();
         if !is_type_time(arg_type.code()) {
             return Err(incorrect_args("mask_date"));
         }

@@ -280,7 +280,7 @@ impl BaseFuncDesc {
     fn arg0_type(&self, who: &'static str) -> Result<FieldType, AggDescError> {
         self.args
             .first()
-            .map(type_of)
+            .map(|arg| type_of(arg).clone())
             .ok_or(AggDescError::MissingArgument(who))
     }
 
@@ -522,7 +522,7 @@ impl BaseFuncDesc {
         // `WrapWithCastAsString`; the separator (the last argument) is never
         // wrapped.
         for i in 0..self.args.len().saturating_sub(1) {
-            let tp = type_of(&self.args[i]);
+            let tp = type_of(&self.args[i]).clone();
             if tp.code() == FieldTypeCode::NewDecimal {
                 let arg = std::mem::replace(
                     &mut self.args[i],

@@ -360,7 +360,7 @@ impl FunctionClass for UnaryMinusFunctionClass {
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
         const FUNC_NAME: &str = "unaryminus";
-        let arg_expr_tp = type_of(&args[0]);
+        let arg_expr_tp = type_of(&args[0]).clone();
         let int_overflow = Self::type_infer_overflow(&args[0]);
         let is_column = matches!(
             args[0],

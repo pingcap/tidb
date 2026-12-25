@@ -277,8 +277,8 @@ impl AggFuncDesc {
                         self.base
                             .args
                             .first()
-                            .map(tidb_expr::wrap_cast::type_of)
-                            .unwrap_or_else(|| self.base.ret_type.clone())
+                            .map_or(&self.base.ret_type, tidb_expr::wrap_cast::type_of)
+                            .clone()
                     } else {
                         self.base.ret_type.clone()
                     };

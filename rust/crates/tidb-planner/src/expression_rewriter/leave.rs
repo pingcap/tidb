@@ -366,10 +366,11 @@ fn between_to_expression(
 ) -> Result<Expression, EvalError> {
     // Go `betweenToExpression`.
     ensure_single_column(&[&value, &low, &high])?;
-    let [value, low, high] = wrap_between_arguments(
+    let cmp_type = resolve_type4_between([&value, &low, &high]);
+    let operands = wrap_between_arguments(
         &tidb_expr::builtin::ResolverBuildContext(resolver),
-        [&value, &low, &high],
-        resolve_type4_between([&value, &low, &high]),
+        [value, low, high],
+        cmp_type,
     )?;
     // Go `betweenToExpression`: one collation over all three
     // operands, each cast to it, so `a BETWEEN binary_col AND
@@ -378,8 +379,9 @@ fn between_to_expression(
     let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
         "BETWEEN",
         EvalType::Int,
-        &[value.clone(), low.clone(), high.clone()],
+        &operands,
     )?;
+    let [value, low, high] = operands;
     let accurate = |left: &Expression, right: &Expression| match (
         left.static_type(),
         right.static_type(),
@@ -847,63 +849,28 @@ fn resolve_type4_between(args: [&Expression; 3]) -> EvalType {
     cmp_type
 }
 
-/// Applies Go's `wrapExpWithCast` to all three BETWEEN operands. The common
-/// type is deliberately chosen once, rather than allowing the lower and upper
-/// comparisons to infer independently from their two arms.
+/// Go `wrapExpWithCast` over all three BETWEEN operands. The common type is
+/// chosen once, rather than allowing the lower and upper comparisons to
+/// infer independently from their two arms.
 fn wrap_between_arguments(
     ctx: &dyn tidb_expr::builtin::BuildContext,
-    args: [&Expression; 3],
+    [expr, low, high]: [Expression; 3],
     cmp_type: EvalType,
 ) -> Result<[Expression; 3], EvalError> {
-    let [expr, low, high] = args;
-    match cmp_type {
-        EvalType::Int => Ok([
-            wrap_with_cast_as_int(ctx, expr.clone(), None)?,
-            wrap_with_cast_as_int(ctx, low.clone(), None)?,
-            wrap_with_cast_as_int(ctx, high.clone(), None)?,
-        ]),
-        EvalType::Real => Ok([
-            wrap_with_cast_as_real(ctx, expr.clone())?,
-            wrap_with_cast_as_real(ctx, low.clone())?,
-            wrap_with_cast_as_real(ctx, high.clone())?,
-        ]),
-        EvalType::Decimal => Ok([
-            wrap_with_cast_as_decimal(ctx, expr.clone())?,
-            wrap_with_cast_as_decimal(ctx, low.clone())?,
-            wrap_with_cast_as_decimal(ctx, high.clone())?,
-        ]),
-        EvalType::String => {
-            // A string kind, which JSON is, needs no cast: each bound is then
-            // compared by its own type.
-            let cast = |operand: &Expression| {
-                if operand.static_type().is_some_and(|tp| tp.eval_type().is_string_kind()) {
-                    return Ok(operand.clone());
-                }
-                wrap_with_cast_as_string(ctx, operand.clone())
-            };
-            Ok([cast(expr)?, cast(low)?, cast(high)?])
-        }
-        EvalType::Duration => Ok([
-            wrap_with_cast_as_duration(ctx, expr.clone())?,
-            wrap_with_cast_as_duration(ctx, low.clone())?,
-            wrap_with_cast_as_duration(ctx, high.clone())?,
-        ]),
-        EvalType::Datetime => {
-            let target = FieldType::new(FieldTypeCode::Datetime);
-            Ok([
-                wrap_with_cast_as_time(ctx, expr.clone(), target.clone())?,
-                wrap_with_cast_as_time(ctx, low.clone(), target.clone())?,
-                wrap_with_cast_as_time(ctx, high.clone(), target)?,
-            ])
-        }
-        // ResolveType4Between returns one of the six cases above for all
-        // currently supported scalar field types. Preserve the source shape
-        // if a future type reaches this narrow adapter before its Go cast is
-        // transcreated.
-        EvalType::Timestamp | EvalType::Json | EvalType::VectorFloat32 => {
-            Ok([expr.clone(), low.clone(), high.clone()])
-        }
-    }
+    let cast = |operand: Expression| match cmp_type {
+        EvalType::Int => wrap_with_cast_as_int(ctx, operand, None),
+        EvalType::Real => wrap_with_cast_as_real(ctx, operand),
+        EvalType::Decimal => wrap_with_cast_as_decimal(ctx, operand),
+        // A string kind, which JSON is, needs no cast: each bound is then
+        // compared by its own type.
+        EvalType::String if operand.static_type().is_some_and(|tp| tp.eval_type().is_string_kind()) => Ok(operand),
+        EvalType::String => wrap_with_cast_as_string(ctx, operand),
+        EvalType::Duration => wrap_with_cast_as_duration(ctx, operand),
+        EvalType::Datetime => wrap_with_cast_as_time(ctx, operand, FieldType::new(FieldTypeCode::Datetime)),
+        // `resolve_type4_between` answers none of these.
+        EvalType::Timestamp | EvalType::Json | EvalType::VectorFloat32 => Ok(operand),
+    };
+    Ok([cast(expr)?, cast(low)?, cast(high)?])
 }
 
 /// Go `expressionRewriter.constructBinaryOpFunction`: a comparison of two
