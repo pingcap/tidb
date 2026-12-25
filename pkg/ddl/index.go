@@ -2577,10 +2577,11 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist", idxArg.IndexName)
 		}
 
-		// Check that drop primary index will not cause invisible implicit primary index.
-		if err := checkInvisibleIndexesOnPK(tblInfo, []*model.IndexInfo{indexInfo}, job); err != nil {
-			job.State = model.JobStateCancelled
-			return nil, nil, false, errors.Trace(err)
+		if !job.IsRollingback() && indexInfo.State == model.StatePublic {
+			if err := checkInvisibleIndexesOnPK(tblInfo, indexInfo); err != nil {
+				job.State = model.JobStateCancelled
+				return nil, nil, false, errors.Trace(err)
+			}
 		}
 
 		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
@@ -2669,28 +2670,12 @@ func checkBaseTableDependentMViewMinMaxIndexConstraintsInOwner(
 	return nil
 }
 
-func checkInvisibleIndexesOnPK(tblInfo *model.TableInfo, indexInfos []*model.IndexInfo, job *model.Job) error {
-	newIndices := make([]*model.IndexInfo, 0, len(tblInfo.Indices))
-	for _, oidx := range tblInfo.Indices {
-		needAppend := true
-		for _, idx := range indexInfos {
-			if idx.Name.L == oidx.Name.L {
-				needAppend = false
-				break
-			}
-		}
-		if needAppend {
-			newIndices = append(newIndices, oidx)
-		}
-	}
+func checkInvisibleIndexesOnPK(tblInfo *model.TableInfo, dropped *model.IndexInfo) error {
 	newTbl := tblInfo.Clone()
-	newTbl.Indices = newIndices
-	if err := checkInvisibleIndexOnPK(newTbl); err != nil {
-		job.State = model.JobStateCancelled
-		return err
-	}
-
-	return nil
+	newTbl.Indices = slices.DeleteFunc(newTbl.Indices, func(idx *model.IndexInfo) bool {
+		return idx.State != model.StatePublic || idx.ID == dropped.ID
+	})
+	return checkInvisibleIndexOnPK(newTbl)
 }
 
 func checkRenameIndex(t *meta.Mutator, job *model.Job) (tblInfo *model.TableInfo, from, to ast.CIStr, err error) {

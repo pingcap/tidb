@@ -28,22 +28,99 @@ import (
 func TestMultiSchemaPlannerGraph(t *testing.T) {
 	t.Run("MSC owner checks renamed parent key", func(t *testing.T) {
 		b, b2 := ast.NewCIStr("b"), ast.NewCIStr("b2")
-		parent := &model.TableInfo{ID: 42, Name: ast.NewCIStr("parent"), Columns: []*model.ColumnInfo{{ID: 1, Name: b, State: model.StatePublic}}}
+		parent := &model.TableInfo{
+			ID:   42,
+			Name: ast.NewCIStr("parent"),
+			Columns: []*model.ColumnInfo{{
+				ID:    1,
+				Name:  b,
+				State: model.StatePublic,
+			}},
+		}
 		is := &recoverTableForeignKeyInfoSchema{
 			InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{parent}),
-			referred:   []*model.ReferredFKInfo{{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("child"), Cols: []ast.CIStr{b}}},
+			referred: []*model.ReferredFKInfo{{
+				ChildSchema: ast.NewCIStr("test"),
+				ChildTable:  ast.NewCIStr("child"),
+				Cols:        []ast.CIStr{b},
+			}},
 		}
 		cache := infoschema.NewCache(nil, 1)
 		cache.Insert(is, 1)
 		// The earlier rename is visible in the owner's transaction but not in InfoSchema.
 		current := parent.Clone()
 		current.Columns[0].Name = b2
-		idx := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("idx_b"), Columns: []*model.IndexColumn{{Name: b2}}}
+		idx := &model.IndexInfo{
+			ID:      1,
+			Name:    ast.NewCIStr("idx_b"),
+			Columns: []*model.IndexColumn{{Name: b2}},
+		}
 		current.Indices = []*model.IndexInfo{idx}
-		job := &model.Job{Type: model.ActionDropIndex, MultiSchemaInfo: &model.MultiSchemaInfo{Seq: 1}}
+		job := &model.Job{
+			Type:            model.ActionDropIndex,
+			MultiSchemaInfo: &model.MultiSchemaInfo{Seq: 1},
+		}
 		err := checkIndexNeededInForeignKeyInOwner(cache, job, "test", current, idx)
 		require.True(t, dbterror.ErrDropIndexNeededInForeignKey.Equal(err), err)
 		require.Equal(t, b, is.referred[0].Cols[0])
+	})
+
+	t.Run("self referenced index", func(t *testing.T) {
+		schema, name := ast.NewCIStr("test"), ast.NewCIStr("t")
+		id, a := ast.NewCIStr("id"), ast.NewCIStr("a")
+		const add = "add constraint fk_self foreign key(id) references t(a)"
+		for _, clauses := range []string{add + ", drop index idx_a", "drop index idx_a, " + add, "rename column a to b, drop index idx_a"} {
+			tbl := &model.TableInfo{
+				ID:   42,
+				Name: name,
+				Columns: []*model.ColumnInfo{
+					{
+						ID:    1,
+						Name:  id,
+						State: model.StatePublic,
+					},
+					{
+						ID:     2,
+						Offset: 1,
+						Name:   a,
+						State:  model.StatePublic,
+					},
+				},
+				Indices: []*model.IndexInfo{{
+					ID:    1,
+					Name:  ast.NewCIStr("idx_a"),
+					State: model.StatePublic,
+					Columns: []*model.IndexColumn{{
+						Name:   a,
+						Offset: 1,
+					}},
+				}},
+			}
+			fk := &model.FKInfo{
+				Name:      ast.NewCIStr("fk_self"),
+				Version:   model.FKVersion1,
+				Cols:      []ast.CIStr{id},
+				RefSchema: schema,
+				RefTable:  name,
+				RefCols:   []ast.CIStr{a},
+			}
+			if clauses == "rename column a to b, drop index idx_a" {
+				tbl.ForeignKeys = []*model.FKInfo{fk}
+			}
+			stmt, err := parser.New().ParseOneStmt("alter table t "+clauses, "", "")
+			require.NoError(t, err)
+			p := newMultiSchemaPlanner("test", tbl)
+			require.NoError(t, p.prepare(stmt.(*ast.AlterTableStmt).Specs))
+			b := newMultiSchemaBuildCtx(p)
+			if len(tbl.ForeignKeys) == 0 {
+				require.NoError(t, b.collect(NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddForeignKey}, &model.AddForeignKeyArgs{FkInfo: fk}, false)))
+			} else {
+				require.Equal(t, "b", p.projectedTable.ForeignKeys[0].RefCols[0].L)
+				require.Equal(t, a, fk.RefCols[0])
+			}
+			err = p.validate(b.info, infoschema.MockInfoSchema([]*model.TableInfo{tbl}), nil, schema, tbl)
+			require.True(t, dbterror.ErrDropIndexNeededInForeignKey.Equal(err), "%s: %v", clauses, err)
+		}
 	})
 
 	orig := &model.TableInfo{Name: ast.NewCIStr("t"), Columns: []*model.ColumnInfo{{ID: 1, Name: ast.NewCIStr("b"), State: model.StatePublic}}}
@@ -51,7 +128,7 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		t.Helper()
 		stmt, err := parser.New().ParseOneStmt("alter table t "+sql, "", "")
 		require.NoError(t, err)
-		p := newMultiSchemaPlanner(orig)
+		p := newMultiSchemaPlanner("test", orig)
 		require.NoError(t, p.bindSpecs(stmt.(*ast.AlterTableStmt).Specs))
 		return p
 	}
@@ -149,7 +226,7 @@ func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 	parts[0].Expr = nil
 	parts[0].Column = &ast.ColumnName{Name: hidden.Name}
 	arg := &model.IndexArg{IndexName: ast.NewCIStr("iexpr"), IndexPartSpecifications: parts, HiddenCols: []*model.ColumnInfo{hidden}}
-	b := newMultiSchemaBuildCtx(newMultiSchemaPlanner(&model.TableInfo{}))
+	b := newMultiSchemaBuildCtx(newMultiSchemaPlanner("test", &model.TableInfo{}))
 	w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
 	require.NoError(t, b.collect(w))
 	require.Empty(t, b.planner.projectedTable.Indices)
@@ -188,7 +265,7 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 		Columns: []*model.ColumnInfo{{ID: 1, Name: a, State: model.StatePublic}, {ID: 2, Name: b, Offset: 1, State: model.StatePublic}},
 		Indices: []*model.IndexInfo{{ID: 1, Name: ia, State: model.StatePublic, Columns: []*model.IndexColumn{{Name: a, Length: -1}}}},
 	}
-	p := newMultiSchemaPlanner(orig)
+	p := newMultiSchemaPlanner("test", orig)
 	stmt, err := parser.New().ParseOneStmt("alter table t add c int, drop index ia", "", "")
 	require.NoError(t, err)
 	require.NoError(t, p.bindSpecs(stmt.(*ast.AlterTableStmt).Specs))
@@ -216,14 +293,29 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 	for _, version := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
 		for _, sub := range []*model.SubJob{
 			info.SubJobs[1],
-			{Type: model.ActionAlterIndexVisibility, JobArgs: &model.AlterIndexVisibilityArgs{IndexName: ia, Invisible: true}},
+			{
+				Type: model.ActionAlterIndexVisibility,
+				JobArgs: &model.AlterIndexVisibilityArgs{
+					IndexName: ia,
+					Invisible: true,
+				},
+			},
 		} {
-			proxy := &model.Job{Type: sub.Type, Version: version}
+			proxy := &model.Job{
+				Type:    sub.Type,
+				Version: version,
+			}
 			proxy.FillArgs(sub.JobArgs)
 			_, err := proxy.Encode(true)
 			require.NoError(t, err)
-			parent := &model.Job{Version: version, MultiSchemaInfo: model.NewMultiSchemaInfo()}
-			parent.MultiSchemaInfo.SubJobs = []*model.SubJob{{Type: sub.Type, RawArgs: proxy.RawArgs}}
+			parent := &model.Job{
+				Version:         version,
+				MultiSchemaInfo: model.NewMultiSchemaInfo(),
+			}
+			parent.MultiSchemaInfo.SubJobs = []*model.SubJob{{
+				Type:    sub.Type,
+				RawArgs: proxy.RawArgs,
+			}}
 			err = checkMViewMinMaxIndexes(is, nil, ast.NewCIStr("test"), base, p.projectedTable, parent.MultiSchemaInfo, parent)
 			require.ErrorContains(t, err, "index ia required by materialized view mv")
 		}
@@ -241,7 +333,7 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 		t.Run(tc.key, func(t *testing.T) {
 			tbl := base.Clone()
 			tbl.Columns[0].FieldType = *ddl.(*ast.CreateTableStmt).Cols[0].Tp
-			planner := newMultiSchemaPlanner(tbl)
+			planner := newMultiSchemaPlanner("test", tbl)
 			alter, err := parser.New().ParseOneStmt("alter table t add c int, add index j("+tc.key+"), drop index ia", "", "")
 			require.NoError(t, err)
 			specs := alter.(*ast.AlterTableStmt).Specs
@@ -265,12 +357,12 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 	ib.ID, ib.Name = 2, ast.NewCIStr("ib")
 	before.Indices = append(before.Indices, ib)
 	t.Run("concurrent drop of covering index", func(t *testing.T) {
-		planner := newMultiSchemaPlanner(before)
+		planner := newMultiSchemaPlanner("test", before)
 		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
 		require.ErrorContains(t, planner.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
 	})
 	t.Run("covering index transitioning to write only", func(t *testing.T) {
-		planner := newMultiSchemaPlanner(before)
+		planner := newMultiSchemaPlanner("test", before)
 		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
 		refreshed := before.Clone()
 		refreshed.FindIndexByID(ib.ID).State = model.StateWriteOnly
@@ -278,7 +370,7 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 		require.Equal(t, model.StateWriteOnly, planner.projectedTable.FindIndexByID(ib.ID).State)
 	})
 	t.Run("concurrent visibility change of covering index", func(t *testing.T) {
-		planner := newMultiSchemaPlanner(before)
+		planner := newMultiSchemaPlanner("test", before)
 		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
 		refreshed := before.Clone()
 		refreshed.FindIndexByID(ib.ID).Invisible = true

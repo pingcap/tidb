@@ -542,9 +542,13 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 		if fk.Version < model.FKVersion1 {
 			continue
 		}
-		err := checkFn(fk.Cols)
-		if err != nil {
+		if err := checkFn(fk.Cols); err != nil {
 			return err
+		}
+		if fk.RefSchema.L == dbName && fk.RefTable.L == tbInfo.Name.L {
+			if err := checkFn(fk.RefCols); err != nil {
+				return err
+			}
 		}
 	}
 	// A proxy job does not carry its siblings. Match cached FK columns by ID
@@ -558,9 +562,8 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 		}
 	}
 	for _, referredFK := range referredFKs {
-		// An earlier DROP FOREIGN KEY is already reflected in the altered table.
-		if referredFK.ChildSchema.L == dbName && referredFK.ChildTable.L == tbInfo.Name.L &&
-			model.FindFKInfoByName(tbInfo.ForeignKeys, referredFK.ChildFKName.L) == nil {
+		// Only the altered table reflects all self-referencing FK changes.
+		if referredFK.ChildSchema.L == dbName && referredFK.ChildTable.L == tbInfo.Name.L {
 			continue
 		}
 		cols := referredFK.Cols

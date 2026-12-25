@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -247,29 +248,65 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexes(t *testing.
 }
 
 func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcurrentDrop(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	for _, tc := range []struct {
-		name, index, change, remaining string
-		wantErr                        bool
+		name      string
+		index     string
+		change    string
+		remaining string
+		wantErr   bool
 	}{
-		{"single drop", "index idx_ab(a, b)", "drop index idx_ab", "idx_ab", true},
-		{"drop", "index idx_ab(a, b)", "drop index idx_ab, add column d int", "idx_ab", true},
-		{"invisible", "index idx_ab(a, b)", "alter index idx_ab invisible, add column d int", "idx_ab", true},
-		{"primary", "primary key(a, b, c) nonclustered", "drop primary key, add column d int", "PRIMARY", true},
-		{"replacement", "index idx_ab(a, b)", "add index idx_new(a, b, c), drop index idx_ab", "idx_new", false},
+		{
+			name:      "single drop",
+			index:     "index idx_ab(a, b)",
+			change:    "drop index idx_ab",
+			remaining: "idx_ab",
+			wantErr:   true,
+		},
+		{
+			name:      "drop",
+			index:     "index idx_ab(a, b)",
+			change:    "drop index idx_ab, add column d int",
+			remaining: "idx_ab",
+			wantErr:   true,
+		},
+		{
+			name:      "invisible",
+			index:     "index idx_ab(a, b)",
+			change:    "alter index idx_ab invisible, add column d int",
+			remaining: "idx_ab",
+			wantErr:   true,
+		},
+		{
+			name:      "primary",
+			index:     "primary key(a, b, c) nonclustered",
+			change:    "drop primary key, add column d int",
+			remaining: "PRIMARY",
+			wantErr:   true,
+		},
+		{
+			name:      "replacement",
+			index:     "index idx_ab(a, b)",
+			change:    "add index idx_new(a, b, c), drop index idx_ab",
+			remaining: "idx_new",
+			wantErr:   false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testConcurrentMinMaxIndexChange(t, tc.index, tc.change, tc.remaining, tc.wantErr)
+			testConcurrentMinMaxIndexChange(t, store, dom, tc.index, tc.change, tc.remaining, tc.wantErr)
 		})
 	}
 }
 
-func testConcurrentMinMaxIndexChange(t *testing.T, index, change, remaining string, wantErr bool) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
+func testConcurrentMinMaxIndexChange(t *testing.T, store kv.Storage, dom *domain.Domain, index, change, remaining string, wantErr bool) {
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t_concurrent_drop_idx (a int not null, b int not null, c int not null, " + index + ", index idx_ba(b, a))")
+	defer tk.MustExec("drop table t_concurrent_drop_idx")
 	tk.MustExec("create materialized view log on t_concurrent_drop_idx (a, b, c)")
+	defer tk.MustExec("drop materialized view log on t_concurrent_drop_idx")
 	tk.MustExec("create materialized view mv_concurrent_drop_idx (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from t_concurrent_drop_idx group by a, b")
+	defer tk.MustExec("drop materialized view mv_concurrent_drop_idx")
 
 	// Hold the first drop until the second statement has validated against both indexes.
 	var pausedJobID atomic.Int64
@@ -280,6 +317,8 @@ func testConcurrentMinMaxIndexChange(t *testing.T, index, change, remaining stri
 			close(pauseCh)
 		})
 	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	defer resume()
 	blockedCh := make(chan struct{}, 1)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
@@ -304,7 +343,6 @@ func testConcurrentMinMaxIndexChange(t *testing.T, index, change, remaining stri
 	var (
 		err1 error
 		err2 error
-		wg   sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {

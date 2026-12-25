@@ -97,8 +97,9 @@ type multiSchemaPlanner struct {
 	nextNewID                 int64
 }
 
-func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
+func newMultiSchemaPlanner(schema string, t *model.TableInfo) *multiSchemaPlanner {
 	p := &multiSchemaPlanner{
+		schema:         schema,
 		origTable:      t,
 		projectedTable: t.Clone(),
 		objects:        make(map[mscObjKey]*mscObjEntry),
@@ -230,6 +231,9 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 	})
 	for _, fk := range t.ForeignKeys {
 		p.projectForeignKeyColumns(fk.Cols)
+		if fk.RefSchema.L == p.schema && fk.RefTable.L == t.Name.L {
+			p.projectForeignKeyColumns(fk.RefCols)
+		}
 	}
 }
 

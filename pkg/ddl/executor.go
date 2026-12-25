@@ -2249,8 +2249,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	}
 	var planner *multiSchemaPlanner
 	if len(validSpecs) > 1 {
-		planner = newMultiSchemaPlanner(tb.Meta())
-		planner.schema = ident.Schema.L
+		planner = newMultiSchemaPlanner(ident.Schema.L, tb.Meta())
 		if err := planner.prepare(validSpecs); err != nil {
 			return err
 		}
@@ -6386,7 +6385,7 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
-			localPlanner = newMultiSchemaPlanner(t.Meta())
+			localPlanner = newMultiSchemaPlanner(ti.Schema.L, t.Meta())
 			bctx = newMultiSchemaBuildCtx(localPlanner)
 		}
 		indexPartSpecifications := make([]*ast.IndexPartSpecification, 0, len(fkInfo.Cols))
