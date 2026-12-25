@@ -602,15 +602,11 @@ fn tidb_index_usage_reads_the_shared_collector_for_every_catalog_index() {
         tidb_stats_handle_usage_indexusage::new_sample(7, 11, 13, 20),
     );
     pending.flush();
-    for _ in 0..100 {
-        if collector
-            .get_index_usage(table_id, secondary_id)
-            .query_total
-            == 7
-        {
-            break;
-        }
-        std::thread::yield_now();
+    // The collector's worker merges the flushed sample on its own thread.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while collector.get_index_usage(table_id, secondary_id).query_total != 7 {
+        assert!(std::time::Instant::now() < deadline, "the worker merges the sample");
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     session.set_index_usage_collector(std::sync::Arc::clone(&collector));
 
