@@ -722,6 +722,21 @@ func (t *Tracker) SearchTrackerWithoutLock(label int) *Tracker {
 	return nil
 }
 
+// SearchTracker searches the specific tracker under this tracker with mutex protection.
+func (t *Tracker) SearchTracker(label int) *Tracker {
+	if t.label == label {
+		return t
+	}
+	t.mu.Lock()
+	children := t.mu.children[label]
+	var child *Tracker
+	if len(children) > 0 {
+		child = children[0]
+	}
+	t.mu.Unlock()
+	return child
+}
+
 // SearchTrackerConsumedMoreThanNBytes searches the specific tracker that consumes more than NBytes.
 func (t *Tracker) SearchTrackerConsumedMoreThanNBytes(limit int64) (res []*Tracker) {
 	t.mu.Lock()
