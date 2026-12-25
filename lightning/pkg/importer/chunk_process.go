@@ -374,7 +374,8 @@ func (cr *chunkProcessor) encodeLoop(
 					}
 					filteredColumns = columnNames
 					ignoreColsMap := ignoreColumns.ColumnsMap()
-					if len(ignoreColsMap) > 0 || len(cr.chunk.FileMeta.ExtendData.Columns) > 0 {
+					if len(ignoreColsMap) > 0 || len(cr.chunk.FileMeta.ExtendData.Columns) > 0 ||
+						(len(columnNames) == 0 && hasGeneratedColumns(t.tableInfo.Core)) {
 						filteredColumns, extendVals = filterColumns(columnNames, cr.chunk.FileMeta.ExtendData, ignoreColsMap, t.tableInfo.Core)
 					}
 					lastRow := cr.parser.LastRow()
