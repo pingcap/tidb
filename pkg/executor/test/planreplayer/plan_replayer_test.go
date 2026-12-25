@@ -670,6 +670,30 @@ func TestPlanReplayerSecurity(t *testing.T) {
 		require.NoError(t, info.Update(archive(t, "stats/t.json", "null")))
 		root.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
 	})
+	t.Run("only matching partition stats disable auto analyze", func(t *testing.T) {
+		root := testkit.NewTestKit(t, store)
+		root.MustExec("create table test.replay_part(a int) partition by hash(a) partitions 2")
+		root.MustExec("grant select, insert on test.replay_part to replay")
+		tk.MustExec("use test")
+		root.MustExec("set global tidb_enable_auto_analyze=on")
+		for _, parts := range []string{`{}`, `{"other":{}}`, `{"p0":null}`, `{"global":null}`} {
+			require.NoError(t, info.Update(archive(t, "stats/p.json", `{"database_name":"test","table_name":"replay_part","partitions":`+parts+`}`)))
+			root.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
+		}
+	})
+	t.Run("later denial keeps earlier statistics protected", func(t *testing.T) {
+		root := testkit.NewTestKit(t, store)
+		root.MustExec("create table test.replay_first(a int)")
+		root.MustExec("grant select, insert on test.replay_first to replay")
+		tk.MustExec("use test")
+		root.MustExec("set global tidb_enable_auto_analyze=on")
+		err := info.Update(archive(t,
+			"stats/first.json", `{"database_name":"test","table_name":"replay_first","count":42,"version":1}`,
+			"stats/denied.json", `{"database_name":"test","table_name":"replay_stats","version":1}`))
+		require.ErrorContains(t, err, "SELECT")
+		root.MustQuery("select count from mysql.stats_meta where table_id = (select tidb_table_id from information_schema.tables where table_schema='test' and table_name='replay_first')").Check(testkit.Rows("42"))
+		root.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("0"))
+	})
 	t.Run("SEM blocks server archives", func(t *testing.T) {
 		semv1.Enable()
 		t.Cleanup(semv1.Disable)
@@ -760,6 +784,22 @@ sql_select_limit = "45"`, "schema/test.t.schema.txt", "set @replay_nested=1")))
 			_, err := plannercore.LoadPlanReplayerForExplainExplore(root.Session(), file, nil)
 			require.ErrorContains(t, err, expected)
 		}
+		t.Run("corrupt restore entries", func(t *testing.T) {
+			for _, entry := range []string{"schema/x.schema.txt", "variables.toml", "stats/x.json"} {
+				data := archive(t, entry, "x", "sql/sql0.sql", "select 1")
+				data[0] = 0 // Corrupt only the first local header.
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "restore.zip"), data, 0600))
+				_, err := plannercore.LoadPlanReplayerForExplainExplore(root.Session(), "restore.zip", func(string) error { return nil })
+				require.EqualError(t, err, "plan replayer: cannot load server archive")
+			}
+		})
+		t.Run("reject target before DDL", func(t *testing.T) {
+			data := archive(t, "sql/sql0.sql", "select 1", "schema/x.schema.txt", "create database replay_side_effect;")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "target.zip"), data, 0600))
+			_, err := plannercore.LoadPlanReplayerForExplainExplore(root.Session(), "target.zip", func(string) error { return fmt.Errorf("target denied") })
+			require.EqualError(t, err, "target denied")
+			testkit.NewTestKit(t, store).MustQuery("select schema_name from information_schema.schemata where schema_name='replay_side_effect'").Check(testkit.Rows())
+		})
 		valid := filepath.Join(dir, "valid.zip")
 		require.NoError(t, os.WriteFile(valid, archive(t, "sql/sql0.sql", "select 1"), 0600))
 		canonical, err := filepath.EvalSymlinks(valid)

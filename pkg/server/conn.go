@@ -533,8 +533,19 @@ func (cc *clientConn) writeInitialHandshake(ctx context.Context) error {
 }
 
 func (cc *clientConn) readPacket() ([]byte, error) {
-	if cc.getCtx() != nil {
-		cc.pkt.SetMaxAllowedPacket(cc.ctx.GetSessionVars().MaxAllowedPacket)
+	return cc.readPacketWithLimit(0)
+}
+
+func (cc *clientConn) readPacketWithLimit(limit int) ([]byte, error) {
+	if ctx := cc.getCtx(); ctx != nil {
+		maxPacket := ctx.GetSessionVars().MaxAllowedPacket
+		if limit > 0 {
+			maxPacket = min(maxPacket, uint64(limit))
+		}
+		cc.pkt.SetMaxAllowedPacket(maxPacket)
+	} else if limit > 0 {
+		cc.pkt.SetMaxAllowedPacket(min(config.GetMaxAllowedPacket(), uint64(limit)))
+		defer cc.pkt.SetMaxAllowedPacket(config.GetMaxAllowedPacket())
 	}
 	data, err := cc.pkt.ReadPacket()
 	if err == nil && cc.getCtx() != nil {
@@ -1875,8 +1886,10 @@ func (cc *clientConn) readFilePackets(limit int) ([]byte, error) {
 	var data []byte
 	var sizeErr error
 	for {
-		packet, err := cc.readPacket()
-		if err != nil && terror.ErrorNotEqual(err, io.EOF) {
+		packet, err := cc.readPacketWithLimit(limit)
+		if err != nil {
+			// A packet error may leave unread payload. Never dispatch it as a command.
+			cc.CompareAndSwapStatus(connStatusDispatching, connStatusWaitShutdown)
 			return nil, err
 		}
 		if len(packet) == 0 {

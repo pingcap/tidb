@@ -3045,6 +3045,27 @@ func TestAuthSessionTokenPlugin(t *testing.T) {
 	require.ErrorContains(t, err, "Access denied")
 }
 
+func TestReplayerUploadReadError(t *testing.T) {
+	t.Run("limit logical packet before reading payload", func(t *testing.T) {
+		var in bytes.Buffer
+		in.Write([]byte{2, 0, 0, 0})
+		cc := &clientConn{pkt: packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: in}))}
+		_, err := cc.readFilePackets(1)
+		require.ErrorIs(t, err, servererr.ErrNetPacketTooLarge)
+	})
+	for _, packet := range [][]byte{
+		{1, 0, 0, 0, 'a'}, // EOF without a terminating packet.
+		{1, 0},            // Truncated header.
+		{1, 0, 0, 0, 'a', 1, 0, 0, 1, 'b', 1, 0, 0, 3, 'c'}, // Sequence error while draining.
+	} {
+		cc := &clientConn{pkt: packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: *bytes.NewBuffer(packet)}))}
+		data, err := cc.readFilePackets(1)
+		require.Error(t, err)
+		require.Nil(t, data)
+		require.Equal(t, int32(connStatusWaitShutdown), cc.getStatus())
+	}
+}
+
 func TestReplayerUploadLimit(t *testing.T) {
 	for _, limit := range []int{0, 3, 4} {
 		var in bytes.Buffer

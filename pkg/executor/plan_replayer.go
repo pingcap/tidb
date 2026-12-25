@@ -412,6 +412,29 @@ func loadPlanReplayerForExplainExplore(ctx sessionctx.Context, path string, chec
 	if checkTarget == nil {
 		return "", errors.New("missing replayer privilege check")
 	}
+	// Reject known denials before executing archive DDL. A fresh cluster may
+	// need the archive to supply the database or tables. Always check again
+	// against the restored schema before writing statistics.
+	if err := checkTarget(targetSQL); err != nil && !infoschema.ErrTableNotExists.Equal(err) &&
+		!infoschema.ErrDatabaseNotExists.Equal(err) && !plannererrors.ErrNoDB.Equal(err) {
+		return "", err
+	}
+	// Verify local headers and checksums before restore can change any state.
+	// Keep SQL, TOML and privilege errors distinct from ZIP read failures.
+	for _, entry := range z.File {
+		if !entry.Mode().IsRegular() {
+			continue
+		}
+		r, err := entry.Open()
+		if err != nil {
+			return "", errInvalidServerArchive
+		}
+		_, readErr := io.Copy(io.Discard, r)
+		closeErr := r.Close()
+		if readErr != nil || closeErr != nil {
+			return "", errInvalidServerArchive
+		}
+	}
 	info := &PlanReplayerLoadInfo{Path: path, Ctx: ctx}
 	if err := info.restore(z, func() error {
 		return checkTarget(targetSQL)
@@ -722,12 +745,12 @@ func createSchemaAndItems(ctx sessionctx.Context, f *zip.File) error {
 	return nil
 }
 
-// loadStats reports whether statistics were imported. Null and skipped entries do not count.
-func loadStats(ctx sessionctx.Context, f *zip.File) (bool, error) {
+// loadStats calls beforeWrite only for an authorized, non-empty import.
+func loadStats(ctx sessionctx.Context, f *zip.File, beforeWrite func() error) error {
 	jsonTbl := &util.JSONTable{}
 	r, err := f.Open()
 	if err != nil {
-		return false, errors.AddStack(err)
+		return errors.AddStack(err)
 	}
 	//nolint: errcheck
 	defer r.Close()
@@ -739,16 +762,16 @@ func loadStats(ctx sessionctx.Context, f *zip.File) (bool, error) {
 		} else {
 			ctx.GetSessionVars().StmtCtx.AppendWarning(errors.Join(fmt.Errorf("fail to read stats file %s", f.Name), err))
 		}
-		return false, nil
+		return nil
 	}
 	if err := json.Unmarshal(buf.Bytes(), jsonTbl); err != nil {
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.Join(fmt.Errorf("fail to unmarshal stats JSON for file %s", f.Name), err))
-		return false, nil
+		return nil
 	}
 	// Keep plan replayer consistent with LOAD STATS: a dumped stats file can be
 	// null when the source table has no stats, and loading it should be a no-op.
 	if jsonTbl.TableName == "" && jsonTbl.Version == 0 {
-		return false, nil
+		return nil
 	}
 	// The storage layer uses internal sessions. Authorize the table named in the JSON.
 	pm := privilege.GetPrivilegeManager(ctx)
@@ -756,18 +779,41 @@ func loadStats(ctx sessionctx.Context, f *zip.File) (bool, error) {
 	for _, priv := range []mysql.PrivilegeType{mysql.SelectPriv, mysql.InsertPriv} {
 		if pm == nil || !pm.RequestVerification(vars.ActiveRoles, jsonTbl.DatabaseName, jsonTbl.TableName, "", priv) {
 			if vars.User == nil {
-				return false, plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("PLAN REPLAYER LOAD")
+				return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("PLAN REPLAYER LOAD")
 			}
-			return false, plannererrors.ErrTableaccessDenied.GenWithStackByArgs(strings.ToUpper(mysql.Priv2Str[priv]), vars.User.AuthUsername, vars.User.AuthHostname, jsonTbl.TableName)
+			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs(strings.ToUpper(mysql.Priv2Str[priv]), vars.User.AuthUsername, vars.User.AuthHostname, jsonTbl.TableName)
 		}
 	}
 	do := domain.GetDomain(ctx)
 	h := do.StatsHandle()
 	if h == nil {
-		return false, errors.New("plan replayer: handle is nil")
+		return errors.New("plan replayer: handle is nil")
 	}
-	err = h.Storage().LoadStatsFromJSON(context.Background(), ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
-	return err == nil, err
+	is := ctx.GetInfoSchema().(infoschema.InfoSchema)
+	tbl, err := is.TableByName(context.Background(), ast.NewCIStr(jsonTbl.DatabaseName), ast.NewCIStr(jsonTbl.TableName))
+	if err != nil {
+		return err
+	}
+	// Match LoadStatsFromJSONNoUpdate: a nil partition map loads table stats,
+	// while a non-nil map must contain at least one applicable task.
+	if pi := tbl.Meta().GetPartitionInfo(); pi != nil && jsonTbl.Partitions != nil && jsonTbl.Partitions[util.TiDBGlobalStats] == nil {
+		// Storage treats the presence of the global key as a task, even for null.
+		delete(jsonTbl.Partitions, util.TiDBGlobalStats)
+		matched := false
+		for _, def := range pi.Definitions {
+			if jsonTbl.Partitions[def.Name.L] != nil {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil
+		}
+	}
+	if err := beforeWrite(); err != nil {
+		return err
+	}
+	return h.Storage().LoadStatsFromJSON(context.Background(), is, jsonTbl, 0)
 }
 
 // Both entry points must authorize the global write before restoring any state.
@@ -831,23 +877,34 @@ func (e *PlanReplayerLoadInfo) restore(z *zip.Reader, checkTarget func() error) 
 			return err
 		}
 	}
-	hasStats := false
+	autoAnalyzeDisabled := false
+	beforeWrite := func() error {
+		if !autoAnalyzeDisabled {
+			if err := disableAutoAnalyzeForPlanReplayerLoad(e.Ctx); err != nil {
+				return err
+			}
+			autoAnalyzeDisabled = true
+		}
+		return nil
+	}
+	// Nested SQL resets StmtCtx. Also warn if a subsequent restore step fails.
+	defer func() {
+		if autoAnalyzeDisabled {
+			e.Ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
+				"`PLAN REPLAYER LOAD` sets @@global.%s=OFF to keep restored statistics stable; re-enable it manually if needed",
+				vardef.TiDBEnableAutoAnalyze,
+			))
+		}
+	}()
 	for _, zipFile := range z.File {
 		path := strings.Split(zipFile.Name, "/")
 		if len(path) == 2 && strings.Compare(path[0], "stats") == 0 && zipFile.Mode().IsRegular() {
-			loaded, err := loadStats(e.Ctx, zipFile)
-			hasStats = hasStats || loaded
-			if err != nil {
+			if err := loadStats(e.Ctx, zipFile, beforeWrite); err != nil {
 				return err
 			}
 		}
 	}
 
-	if hasStats {
-		if err := disableAutoAnalyzeForPlanReplayerLoad(e.Ctx); err != nil {
-			return err
-		}
-	}
 	err = loadAllBindings(e.Ctx, z, databaseSets)
 	if err != nil {
 		e.Ctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf("load bindings failed, err:%v", err))
@@ -857,14 +914,6 @@ func (e *PlanReplayerLoadInfo) restore(z *zip.Reader, checkTarget func() error) 
 	if len(unLoadVars) > 0 {
 		e.Ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("variables set failed:%s", strings.Join(unLoadVars, ",")))
 	}
-	if !hasStats {
-		return nil
-	}
-	e.Ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
-		"`PLAN REPLAYER LOAD` sets @@global.%s=OFF to keep restored statistics stable; re-enable it manually if needed",
-		vardef.TiDBEnableAutoAnalyze,
-	))
-
 	return nil
 }
 
