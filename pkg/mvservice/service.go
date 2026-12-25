@@ -158,7 +158,8 @@ const (
 	mvRunEventFetchByInterval    = "fetch_meta_by_interval"
 	mvRunEventGetTSOErr          = "get_tso_error"
 
-	mvHistoryGCOwnerKey = "gc-mv-op-hist"
+	mvHistoryGCOwnerKey      = "gc-mv-op-hist"
+	mvScheduleRepairOwnerKey = "repair-mv-schedule"
 	// A single hash-ring owner performs stale refresh-alert cleanup to avoid
 	// repeating the same global delete on every TiDB node.
 	mvRefreshAlertCleanupOwnerKey = "gc-mv-refresh-alert"
@@ -417,7 +418,7 @@ func (t *MVService) maybeLogRefreshAlertTasks(now time.Time) {
 }
 
 func (t *MVService) refreshAllMVRefreshAlertTasks() error {
-	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool)
+	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool, true)
 	if err != nil {
 		fields := append(t.runtimeLogFields(), zap.Error(err))
 		logutil.BgLogger().Warn("fetch all materialized view refresh alert tasks failed", fields...)
@@ -1347,7 +1348,7 @@ func (t *MVService) fetchAllTiDBMVRefresh() (map[int64]*mviewTask, error) {
 		t.mh.observeTaskDuration(mvFetchTypeMViewRefresh, result, mvsSince(start))
 	}()
 
-	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool)
+	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool, false)
 	if err != nil {
 		result = mvDurationResultFailed
 		fields := append(t.runtimeLogFields(), zap.Error(err))
@@ -1536,6 +1537,8 @@ func (t *MVService) Run() {
 		t.mh.reportMetrics(t)
 	}()
 
+	var nextScheduleRepair time.Time
+	var repairing atomic.Bool
 	lastSrvRefresh := time.Time{}
 	sawInitialServerRefresh := false
 	for {
@@ -1556,6 +1559,17 @@ func (t *MVService) Run() {
 		if maintenanceTick {
 			t.mh.reportMetrics(t)
 			t.maybeGCOperationHistory(now)
+			// DDL-driven reloads reset the metadata fetch timer. Keep a separate
+			// deadline so frequent, unrelated DDL cannot starve schedule repairs.
+			if !now.Before(nextScheduleRepair) && t.sch.AvailableString(mvScheduleRepairOwnerKey) && repairing.CompareAndSwap(false, true) {
+				nextScheduleRepair = now.Add(t.fetchInterval())
+				go basic.WithRecovery(func() {
+					defer repairing.Store(false)
+					if err := t.mh.RepairPendingMVSchedules(t.ctx, t.sysSessionPool); err != nil {
+						logutil.BgLogger().Warn("retry pending materialized view schedules failed", zap.Error(err))
+					}
+				}, nil)
+			}
 			t.maybeLogRefreshAlertTasks(now)
 			t.maybeScanMVLogAccumulationAlerts(now)
 			t.maybeScanMLogAnalyze(now)

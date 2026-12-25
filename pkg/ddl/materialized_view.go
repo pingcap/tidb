@@ -57,14 +57,13 @@ import (
 )
 
 const (
-	maxMaterializedViewNestingDepth                       = 16
-	mviewAttrAlertWarning                                 = "mview_alert_warning"
-	mviewAttrAlertOverdue                                 = "mview_alert_overdue"
-	mviewAttrAlertRefreshFailed                           = "mview_alert_refresh_failed"
-	alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec = int64(10)
-	mviewCutoverPurgeLockWaitTimeoutSec                   = int64(5)
-	mviewCutoverPurgeLockTimeout                          = time.Minute
-	mviewShadowTableRetention                             = 7 * 24 * time.Hour
+	maxMaterializedViewNestingDepth     = 16
+	mviewAttrAlertWarning               = "mview_alert_warning"
+	mviewAttrAlertOverdue               = "mview_alert_overdue"
+	mviewAttrAlertRefreshFailed         = "mview_alert_refresh_failed"
+	mviewCutoverPurgeLockWaitTimeoutSec = int64(5)
+	mviewCutoverPurgeLockTimeout        = time.Minute
+	mviewShadowTableRetention           = 7 * 24 * time.Hour
 )
 
 // InferMaterializedViewSchema derives SELECT output types against a private
@@ -1269,25 +1268,7 @@ func (e *executor) alterMaterializedViewLogPurge(ctx sessionctx.Context, schemaI
 		PurgeScheduleSQLMode: sessionVars.SQLMode,
 		UpdatePurgeSchedule:  updatePurgeSchedule,
 	}
-	if err := e.doDDLJob2(ctx, job, args); err != nil {
-		return errors.Trace(err)
-	}
-
-	// Keep the DDL metadata update and the runtime schedule-info update deliberately
-	// decoupled. Metadata is the source of truth and must not depend on schedule
-	// evaluation or acquiring an info-table row lock held by a running purge. Errors
-	// below therefore do not roll back the completed DDL job; lock contention becomes
-	// a warning.
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess := sess.NewSession(ctx)
-	nextPurgeUnixSeconds, shouldUpdateNextPurgeUnixSeconds, err := deriveMaterializedScheduleNextUnixSecondsForDDL(kctx, ddlSess, schemaName.O, mlogName.O, purgeStartWith, purgeNext, sessionVars.SQLMode, logAlterMaterializedViewLogPurgeNextUnixSecondsUpdateNull)
-	if err != nil {
-		return err
-	}
-	if !shouldUpdateNextPurgeUnixSeconds {
-		return nil
-	}
-	return errors.Trace(e.updateMaterializedViewLogPurgeInfoNextUnixSeconds(ctx, mlogID, nextPurgeUnixSeconds))
+	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
 func (e *executor) alterMaterializedViewRefresh(ctx sessionctx.Context, schemaID int64, schemaName, viewName ast.CIStr, mviewID int64, refresh *ast.MViewRefreshClause) error {
@@ -1316,34 +1297,7 @@ func (e *executor) alterMaterializedViewRefresh(ctx sessionctx.Context, schemaID
 		RefreshScheduleSQLMode: sessionVars.SQLMode,
 		UpdateRefreshSchedule:  updateRefreshSchedule,
 	}
-	if err := e.doDDLJob2(ctx, job, args); err != nil {
-		return errors.Trace(err)
-	}
-
-	// Keep the DDL metadata update and the runtime schedule-info update deliberately
-	// decoupled. Metadata is the source of truth and must not depend on schedule
-	// evaluation or acquiring an info-table row lock held by a running refresh. Errors
-	// below therefore do not roll back the completed DDL job; lock contention becomes
-	// a warning.
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess := sess.NewSession(ctx)
-	nextRefreshUnixSeconds, shouldUpdateNextRefreshUnixSeconds, err := deriveMaterializedScheduleNextUnixSecondsForDDL(kctx, ddlSess, schemaName.O, viewName.O, refreshStartWith, refreshNext, sessionVars.SQLMode, logAlterMaterializedViewRefreshNextUnixSecondsUpdateNull)
-	if err != nil {
-		return err
-	}
-	if !shouldUpdateNextRefreshUnixSeconds {
-		return nil
-	}
-	updated, err := e.updateMaterializedViewRefreshInfoNextUnixSeconds(ctx, mviewID, nextRefreshUnixSeconds)
-	if err != nil {
-		return err
-	}
-	if updated && nextRefreshUnixSeconds == nil {
-		if err := e.deleteMaterializedViewRefreshAlert(ctx, mviewID); err != nil {
-			logutil.DDLLogger().Warn("alter materialized view refresh: failed to delete refresh alert after disabling schedule", zap.String("schemaName", schemaName.O), zap.String("tableName", viewName.O), zap.Int64("mviewID", mviewID), zap.Error(err))
-		}
-	}
-	return nil
+	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
 func (e *executor) alterMaterializedViewAttributes(ctx sessionctx.Context, schemaID int64, schemaName, viewName ast.CIStr, mviewID int64, attrs string) error {
@@ -1368,8 +1322,9 @@ func (e *executor) alterMaterializedViewAttributes(ctx sessionctx.Context, schem
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
-func (e *executor) updateMaterializedViewRefreshInfoNextUnixSeconds(ctx sessionctx.Context, mviewID int64, nextRefreshUnixSeconds *int64) (bool, error) {
-	return e.bestEffortUpdateMaterializedScheduleInfoNextUnixSeconds(ctx, alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+func refreshScheduleSpec(mviewID int64) alterMaterializedScheduleInfoUnixSecondsUpdateSpec {
+	return alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+		objectType:                 pendingMV,
 		operation:                  "alter materialized view refresh",
 		infoTable:                  "mysql.tidb_mview_refresh_info",
 		idColumn:                   "MVIEW_ID",
@@ -1377,19 +1332,12 @@ func (e *executor) updateMaterializedViewRefreshInfoNextUnixSeconds(ctx sessionc
 		scheduleColumn:             "NEXT_REFRESH_UNIX_SECONDS",
 		rowMissingErr:              "alter materialized view refresh: refresh info row missing in mysql.tidb_mview_refresh_info",
 		tableNotExistsErrConverter: convertAlterMaterializedViewRefreshInfoTableNotExistsErr,
-	}, nextRefreshUnixSeconds)
+	}
 }
 
-func (e *executor) deleteMaterializedViewRefreshAlert(ctx sessionctx.Context, mviewID int64) error {
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess, releaseInternalSession, err := e.newInternalMaterializedScheduleInfoUpdateSession(ctx)
-	if err != nil {
-		return err
-	}
-	defer releaseInternalSession()
-
+func clearDisabledMVRefreshAlert(kctx context.Context, ddlSess *sess.Session, mviewID int64) error {
 	clearSQL := sqlescape.MustEscapeSQL("UPDATE mysql.tidb_mview_refresh_alert SET ALERT_LEVEL = NULL, UPDATE_TIME = NOW(6) WHERE MVIEW_ID = %? AND ALERT_LEVEL IS NOT NULL", mviewID)
-	_, err = ddlSess.Execute(kctx, clearSQL, "alter-materialized-view-refresh-clear-alert-level")
+	_, err := ddlSess.Execute(kctx, clearSQL, "alter-materialized-view-refresh-clear-alert-level")
 	failpoint.Inject("mockDeleteMaterializedViewRefreshAlertTableNotExists", func(val failpoint.Value) {
 		if val.(bool) {
 			err = infoschema.ErrTableNotExists.GenWithStackByArgs("mysql", "tidb_mview_refresh_alert")
@@ -1431,8 +1379,9 @@ func logAlterMaterializedViewRefreshNextUnixSecondsUpdateNull(mvSchemaName, mvTa
 	logutil.DDLLogger().Warn("alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL", zap.String("schemaName", mvSchemaName), zap.String("tableName", mvTableName), zap.String("nullExprClause", nullExprClause), zap.String("refreshStartWith", startExpr), zap.String("refreshNext", nextExpr))
 }
 
-func (e *executor) updateMaterializedViewLogPurgeInfoNextUnixSeconds(ctx sessionctx.Context, mlogID int64, nextPurgeUnixSeconds *int64) error {
-	_, err := e.bestEffortUpdateMaterializedScheduleInfoNextUnixSeconds(ctx, alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+func purgeScheduleSpec(mlogID int64) alterMaterializedScheduleInfoUnixSecondsUpdateSpec {
+	return alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+		objectType:                 pendingMLog,
 		operation:                  "alter materialized view log purge",
 		infoTable:                  "mysql.tidb_mlog_purge_info",
 		idColumn:                   "MLOG_ID",
@@ -1440,11 +1389,11 @@ func (e *executor) updateMaterializedViewLogPurgeInfoNextUnixSeconds(ctx session
 		scheduleColumn:             "NEXT_PURGE_UNIX_SECONDS",
 		rowMissingErr:              "alter materialized view log purge: purge info row missing in mysql.tidb_mlog_purge_info",
 		tableNotExistsErrConverter: convertAlterMaterializedViewLogPurgeInfoTableNotExistsErr,
-	}, nextPurgeUnixSeconds)
-	return errors.Trace(err)
+	}
 }
 
 type alterMaterializedScheduleInfoUnixSecondsUpdateSpec struct {
+	objectType                 string
 	operation                  string
 	infoTable                  string
 	idColumn                   string
@@ -1452,81 +1401,6 @@ type alterMaterializedScheduleInfoUnixSecondsUpdateSpec struct {
 	scheduleColumn             string
 	rowMissingErr              string
 	tableNotExistsErrConverter func(error) error
-}
-
-func (e *executor) newInternalMaterializedScheduleInfoUpdateSession(fallbackCtx sessionctx.Context) (*sess.Session, func(), error) {
-	if e.sessPool == nil {
-		return sess.NewSession(fallbackCtx), func() {}, nil
-	}
-	internalCtx, err := e.sessPool.Get()
-	if err != nil {
-		return nil, nil, errors.Trace(err)
-	}
-	return sess.NewSession(internalCtx), func() {
-		e.sessPool.Put(internalCtx)
-	}, nil
-}
-
-func (e *executor) bestEffortUpdateMaterializedScheduleInfoNextUnixSeconds(ctx sessionctx.Context, spec alterMaterializedScheduleInfoUnixSecondsUpdateSpec, nextUnixSeconds *int64) (bool, error) {
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess, releaseInternalSession, err := e.newInternalMaterializedScheduleInfoUpdateSession(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer releaseInternalSession()
-	if err := ddlSess.BeginPessimistic(kctx); err != nil {
-		return false, errors.Trace(err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			ddlSess.Rollback()
-		}
-	}()
-
-	lockSQL := fmt.Sprintf("SELECT 1 FROM %s WHERE %s = %%? LIMIT 1 FOR UPDATE WAIT %d", spec.infoTable, spec.idColumn, alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec)
-	rows, err := ddlSess.Execute(kctx, lockSQL, spec.operation+"-lock-info-row", spec.objectID)
-	if err != nil {
-		if isAlterMaterializedScheduleInfoUpdateLockContentionErr(err) {
-			appendAlterMaterializedScheduleInfoUpdateWarning(ctx, spec)
-			return false, nil
-		}
-		return false, errors.Trace(spec.tableNotExistsErrConverter(err))
-	}
-	if len(rows) == 0 {
-		return false, errors.New(spec.rowMissingErr)
-	}
-
-	var nextUnixSecondsArg any
-	if nextUnixSeconds != nil {
-		nextUnixSecondsArg = *nextUnixSeconds
-	}
-	updateSQL := fmt.Sprintf("UPDATE %s SET %s = %%? WHERE %s = %%?", spec.infoTable, spec.scheduleColumn, spec.idColumn)
-	if _, err := ddlSess.Execute(kctx, updateSQL, spec.operation+"-update-schedule-unix-seconds", nextUnixSecondsArg, spec.objectID); err != nil {
-		if isAlterMaterializedScheduleInfoUpdateLockContentionErr(err) {
-			appendAlterMaterializedScheduleInfoUpdateWarning(ctx, spec)
-			return false, nil
-		}
-		return false, errors.Trace(spec.tableNotExistsErrConverter(err))
-	}
-	if err := ddlSess.Commit(kctx); err != nil {
-		if isAlterMaterializedScheduleInfoUpdateLockContentionErr(err) {
-			appendAlterMaterializedScheduleInfoUpdateWarning(ctx, spec)
-			return false, nil
-		}
-		return false, errors.Trace(err)
-	}
-	committed = true
-	return true, nil
-}
-
-func isAlterMaterializedScheduleInfoUpdateLockContentionErr(err error) bool {
-	return storeerr.ErrLockWaitTimeout.Equal(err) || exeerrors.ErrDeadlock.Equal(err) || kv.ErrWriteConflict.Equal(err)
-}
-
-func appendAlterMaterializedScheduleInfoUpdateWarning(ctx sessionctx.Context, spec alterMaterializedScheduleInfoUnixSecondsUpdateSpec) {
-	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
-	sessionVars.StmtCtx.AppendWarning(errors.NewNoStackErrorf("%s: metadata updated but failed to update %s.%s within %ds due to row lock contention; please retry later if immediate reschedule is needed", spec.operation, spec.infoTable, spec.scheduleColumn, alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec))
 }
 
 func convertAlterMaterializedViewLogPurgeInfoTableNotExistsErr(err error) error {

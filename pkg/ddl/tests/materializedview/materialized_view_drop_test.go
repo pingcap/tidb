@@ -424,11 +424,19 @@ func TestDropMaterializedViewAndDatabaseCleanMViewState(t *testing.T) {
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mlog_purge_info where mlog_id = %d", mlogID)).Check(testkit.Rows("1"))
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_refresh_alert where mview_id = %d", mvID)).Check(testkit.Rows("1"))
 
+	// Hold notifications until both individual DROP and DROP DATABASE have
+	// committed. Late ALTER events must not leave rows for retired IDs.
+	dom.DDLNotifier().Stop()
+	tk.MustExec("alter materialized view mv refresh next date_add(now(), interval 2 hour)")
+	tk.MustExec("alter materialized view log on t purge next date_add(now(), interval 2 hour)")
+	tk.MustQuery("select count(*) from mysql.tidb_mvservice_schedule_sync_state where STATE='APPLIED'").Check(testkit.Rows("2"))
 	tk.MustExec("drop materialized view mv")
+	tk.MustQuery("select OBJECT_TYPE from mysql.tidb_mvservice_schedule_sync_state").Check(testkit.Rows("MLOG"))
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_refresh_info where mview_id = %d", mvID)).Check(testkit.Rows("0"))
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_fast_refresh_source_info where mview_id = %d", mvID)).Check(testkit.Rows("0"))
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_refresh_alert where mview_id = %d", mvID)).Check(testkit.Rows("0"))
 	tk.MustExec("drop materialized view log on t")
+	tk.MustQuery("select OBJECT_TYPE from mysql.tidb_mvservice_schedule_sync_state").Check(testkit.Rows())
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mlog_purge_info where mlog_id = %d", mlogID)).Check(testkit.Rows("0"))
 
 	tk.MustExec("create materialized view log on t (a, b)")
@@ -448,6 +456,8 @@ func TestDropMaterializedViewAndDatabaseCleanMViewState(t *testing.T) {
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_fast_refresh_source_info where mview_id = %d", mvID)).Check(testkit.Rows("1"))
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_refresh_alert where mview_id = %d", mvID)).Check(testkit.Rows("1"))
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mlog_purge_info where mlog_id = %d", mlogID)).Check(testkit.Rows("1"))
+	tk.MustExec("alter materialized view mv refresh")
+	tk.MustExec("alter materialized view log on t purge")
 	tk.MustExec("drop database " + dbName)
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_refresh_info where mview_id = %d", mvID)).Check(testkit.Rows("0"))
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mview_fast_refresh_source_info where mview_id = %d", mvID)).Check(testkit.Rows("0"))
@@ -455,6 +465,12 @@ func TestDropMaterializedViewAndDatabaseCleanMViewState(t *testing.T) {
 	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_mlog_purge_info where mlog_id = %d", mlogID)).Check(testkit.Rows("0"))
 	_, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr(dbName))
 	require.False(t, ok)
+	dom.DDLNotifier().OnBecomeOwner()
+	defer dom.DDLNotifier().Stop()
+	require.Eventually(t, func() bool {
+		return len(tk.MustQuery("select 1 from mysql.tidb_ddl_notifier limit 1").Rows()) == 0
+	}, 10*time.Second, 100*time.Millisecond)
+	tk.MustQuery("select OBJECT_ID from mysql.tidb_mvservice_schedule_sync_state").Check(testkit.Rows())
 }
 
 func TestDropMaterializedViewCleansRefreshAlert(t *testing.T) {

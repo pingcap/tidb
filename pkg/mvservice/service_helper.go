@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
@@ -73,6 +74,10 @@ type StatsHandle interface {
 }
 
 type serviceHelper struct {
+	// The single active repair batch advances this cursor.
+	repairAfterType string
+	repairAfterID   int64
+
 	durationObserverCache durationObserverCache
 	runEventCounterCache  runEventCounterCache
 	statsHandleGetter     func() StatsHandle
@@ -982,6 +987,13 @@ func (*serviceHelper) PurgeMVLog(ctx context.Context, sysSessionPool basic.Sessi
 	return nextPurge, nil
 }
 
+const (
+	lockRefreshNextSQL   = `SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT`
+	lockPurgeNextSQL     = `SELECT NEXT_PURGE_UNIX_SECONDS FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID = %? FOR UPDATE NOWAIT`
+	updateRefreshNextSQL = `UPDATE mysql.tidb_mview_refresh_info SET NEXT_REFRESH_UNIX_SECONDS = %? WHERE MVIEW_ID = %?`
+	updatePurgeNextSQL   = `UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?`
+)
+
 func (*serviceHelper) TryBackoffRefreshManualCancel(
 	ctx context.Context,
 	sysSessionPool basic.SessionPool,
@@ -991,8 +1003,8 @@ func (*serviceHelper) TryBackoffRefreshManualCancel(
 	return tryBackoffMVTaskManualCancel(
 		ctx,
 		sysSessionPool,
-		`SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT`,
-		`UPDATE mysql.tidb_mview_refresh_info SET NEXT_REFRESH_UNIX_SECONDS = %? WHERE MVIEW_ID = %?`,
+		lockRefreshNextSQL,
+		updateRefreshNextSQL,
 		mviewID,
 		nextRefresh,
 		deriveMVRefreshManualCancelNextTime,
@@ -1008,8 +1020,8 @@ func (*serviceHelper) TryBackoffPurgeManualCancel(
 	return tryBackoffMVTaskManualCancel(
 		ctx,
 		sysSessionPool,
-		`SELECT NEXT_PURGE_UNIX_SECONDS FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID = %? FOR UPDATE NOWAIT`,
-		`UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?`,
+		lockPurgeNextSQL,
+		updatePurgeNextSQL,
 		mlogID,
 		nextPurge,
 		deriveMLogPurgeManualCancelNextTime,
@@ -1157,9 +1169,6 @@ func tryBackoffMVTaskManualCancel(
 	if nextTime.IsZero() {
 		return false, time.Time{}, errors.New("mv service manual cancel backoff target time is invalid")
 	}
-	nextTimeLoc := nextTime.Location()
-	nextTimeUTC := nextTime.UTC()
-
 	se, err := sysSessionPool.Get()
 	if err != nil {
 		return false, time.Time{}, err
@@ -1168,6 +1177,15 @@ func tryBackoffMVTaskManualCancel(
 
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMViewMaintenance)
 	sctx := se.(sessionctx.Context)
+	return withLockedMVSchedule(ctx, sctx, objectID, lockSQL, func(row chunk.Row) (time.Time, error) {
+		if row.IsNull(0) {
+			return time.Time{}, nil
+		}
+		return backoffMVSchedule(ctx, sctx, objectID, updateSQL, nextTime, resolveExpectedNext)
+	})
+}
+
+func withLockedMVSchedule(ctx context.Context, sctx sessionctx.Context, objectID int64, lockSQL string, apply func(chunk.Row) (time.Time, error)) (bool, time.Time, error) {
 	sqlExec := sctx.GetSQLExecutor()
 	if _, err := sqlExec.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
 		return false, time.Time{}, err
@@ -1176,7 +1194,8 @@ func tryBackoffMVTaskManualCancel(
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = sqlExec.ExecuteInternal(ctx, "ROLLBACK")
+			// Cancellation must not leave a transaction open on the pooled session.
+			_, _ = sqlExec.ExecuteInternal(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
 
@@ -1190,14 +1209,20 @@ func tryBackoffMVTaskManualCancel(
 	if len(rows) == 0 {
 		return false, time.Time{}, nil
 	}
-	if rows[0].IsNull(0) {
-		if _, err := sqlExec.ExecuteInternal(ctx, "COMMIT"); err != nil {
-			return false, time.Time{}, err
-		}
-		committed = true
-		return true, time.Time{}, nil
+	next, err := apply(rows[0])
+	if err != nil {
+		return false, time.Time{}, err
 	}
+	if _, err := sqlExec.ExecuteInternal(ctx, "COMMIT"); err != nil {
+		return false, time.Time{}, err
+	}
+	committed = true
+	return true, next, nil
+}
 
+func backoffMVSchedule(ctx context.Context, sctx sessionctx.Context, objectID int64, updateSQL string, nextTime time.Time, resolveExpectedNext mviewTaskManualCancelNextResolver) (time.Time, error) {
+	nextTimeLoc := nextTime.Location()
+	nextTimeUTC := nextTime.UTC()
 	appliedNextUTC := nextTimeUTC
 	var appliedNextArg any = nextTimeUTC.Unix()
 	clearAppliedNext := false
@@ -1226,16 +1251,12 @@ func tryBackoffMVTaskManualCancel(
 		)
 	}
 	if _, err := execRCRestrictedSQLWithSession(ctx, sctx, updateSQL, []any{appliedNextArg, objectID}); err != nil {
-		return false, time.Time{}, err
+		return time.Time{}, err
 	}
-	if _, err := sqlExec.ExecuteInternal(ctx, "COMMIT"); err != nil {
-		return false, time.Time{}, err
-	}
-	committed = true
 	if clearAppliedNext {
-		return true, time.Time{}, nil
+		return time.Time{}, nil
 	}
-	return true, appliedNextUTC.In(nextTimeLoc), nil
+	return appliedNextUTC.In(nextTimeLoc), nil
 }
 
 // GetCurrentTSO fetches current cluster TSO from TiDB.
@@ -1449,6 +1470,52 @@ func purgeMVHistoryByCountLimitInBatches(
 			return nil
 		}
 		remainingDelete -= affectedRows
+	}
+	return nil
+}
+
+// RepairPendingMVSchedules processes a page in primary key order. Advance past
+// locked or broken rows too, so they cannot starve later pages. The cursor is
+// only an optimization. The notifier persists work independently of polling.
+func (h *serviceHelper) RepairPendingMVSchedules(ctx context.Context, sysSessionPool basic.SessionPool) error {
+	const batchSize = 64
+	const sql = `SELECT OBJECT_TYPE, OBJECT_ID, DDL_JOB_ID, SCHEMA_VERSION
+FROM mysql.tidb_mvservice_schedule_sync_state
+WHERE STATE = 'PENDING' AND (OBJECT_TYPE > %? OR (OBJECT_TYPE = %? AND OBJECT_ID > %?))
+ORDER BY OBJECT_TYPE, OBJECT_ID LIMIT %?`
+	se, err := sysSessionPool.Get()
+	if err != nil {
+		return err
+	}
+	defer sysSessionPool.Put(se)
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMViewMaintenance)
+	sctx := se.(sessionctx.Context)
+	rows, err := execRCRestrictedSQLWithSession(ctx, sctx, sql, []any{h.repairAfterType, h.repairAfterType, h.repairAfterID, batchSize})
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		kind, id, jobID := row.GetString(0), row.GetInt64(1), row.GetInt64(2)
+		h.repairAfterType, h.repairAfterID = kind, id
+		// Do not arm a schedule while its DDL is still synchronizing schemas.
+		active, err := execRCRestrictedSQLWithSession(ctx, sctx, "SELECT 1 FROM mysql.tidb_ddl_job WHERE JOB_ID = %?", []any{jobID})
+		if err != nil {
+			return err
+		}
+		if len(active) != 0 {
+			continue
+		}
+		err = ddl.RepairMaterializedViewSchedule(ctx, sctx, kind, id, jobID, row.GetInt64(3))
+		if err != nil && !storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) {
+			logutil.BgLogger().Warn("repair materialized view schedule failed",
+				zap.Int64("object_id", id), zap.Int64("job_id", jobID), zap.Error(err))
+		}
+	}
+	if len(rows) < batchSize {
+		h.repairAfterType, h.repairAfterID = "", 0
 	}
 	return nil
 }
@@ -1781,12 +1848,15 @@ func (h *serviceHelper) AnalyzeMVLog(ctx context.Context, sysSessionPool basic.S
 	return err
 }
 
-// LoadAllTiDBMVRefresh loads all scheduled MV refresh tasks from metadata.
-func (*serviceHelper) LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mviewTask, error) {
-	const sql = `SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
+// LoadAllTiDBMVRefresh loads scheduled refreshes, including persisted alert state only for alert scans.
+func (*serviceHelper) LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool, loadAlerts bool) (map[int64]*mviewTask, error) {
+	sql := `SELECT NEXT_REFRESH_UNIX_SECONDS, MVIEW_ID, LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+	if loadAlerts {
+		sql = `SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
 FROM mysql.tidb_mview_refresh_info AS i
 LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
 WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+	}
 	se, err := sysSessionPool.Get()
 	if err != nil {
 		return nil, err
@@ -1823,11 +1893,13 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
 			lastSuccessReadTSO: lastSuccessReadTSO,
 			lastSuccessTime:    lastSuccessTime,
 		}
-		if !row.IsNull(3) {
-			m.persistedAlertLevel = row.GetString(3)
-		}
-		if !row.IsNull(4) && !lastSuccessTime.IsZero() {
-			m.persistedAlertSnapshotMatches = row.GetTime(4).CoreTime() == types.FromGoTime(lastSuccessTime)
+		if loadAlerts {
+			if !row.IsNull(3) {
+				m.persistedAlertLevel = row.GetString(3)
+			}
+			if !row.IsNull(4) && !lastSuccessTime.IsZero() {
+				m.persistedAlertSnapshotMatches = row.GetTime(4).CoreTime() == types.FromGoTime(lastSuccessTime)
+			}
 		}
 		schemaName, mviewName, alertWarningSec, alertOverdueSec, found, resolveErr := resolveMVIdentityByID(ctx, sctx, mviewID)
 		if resolveErr == nil && found {
@@ -1888,7 +1960,7 @@ func execRestrictedSQLWithSession(ctx context.Context, sctx sessionctx.Context, 
 
 // RegisterMVService constructs MVService and registers a local DDL handler for
 // MV-related create/drop events.
-// onDDLHandled is invoked on the DDL owner when such an event is observed, and
+// onDDLHandled is invoked on the stats owner when such an event is observed, and
 // callers may use it to fan out the metadata change to other TiDB nodes.
 // isAutoAnalyzeStopped prevents queued analysis from starting during domain shutdown.
 func RegisterMVService(
@@ -1915,12 +1987,19 @@ func RegisterMVService(
 	mvService := NewMVService(ctx, se, helper, cfg)
 	mvService.NotifyDDLChange() // Trigger one startup refresh so in-memory state catches up with metadata.
 
-	// The notifier callback runs on the DDL owner only.
+	// The notifier callback runs on the stats owner only.
 	// Other nodes should be notified through the domain-side registry path.
-	registerHandler(notifier.MVServiceHandlerID, func(_ context.Context, _ sessionctx.Context, event *notifier.SchemaChangeEvent) error {
-		if shouldHandleMVCreateEvent(event) {
-			onDDLHandled()
+	registerHandler(notifier.MVServiceHandlerID, func(ctx context.Context, sctx sessionctx.Context, event *notifier.SchemaChangeEvent) error {
+		if event != nil && event.GetType() == meta.ActionDropSchema {
+			return ddl.HandleMVScheduleEvent(ctx, sctx, event)
 		}
+		if !shouldHandleMVCreateEvent(event) {
+			return nil
+		}
+		if err := ddl.HandleMVScheduleEvent(ctx, sctx, event); err != nil {
+			return err
+		}
+		onDDLHandled()
 		return nil
 	})
 

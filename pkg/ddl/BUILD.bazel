@@ -65,6 +65,7 @@ go_library(
         "mview_recover.go",
         "mview_refresh_source.go",
         "mview_schedule_expr.go",
+        "mview_schedule_pending.go",
         "mview_worker.go",
         "options.go",
         "owner_mgr.go",

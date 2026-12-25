@@ -560,6 +560,9 @@ const (
 
 	// version324 preserves access to custom storage endpoints on classic clusters without SEM.
 	version324 = 324
+
+	// version325 creates mysql.tidb_mvservice_schedule_sync_state.
+	version325 = 325
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -573,7 +576,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version324
+var currentBootstrapVersion int64 = version325
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -772,6 +775,7 @@ var (
 		{version: version322, fn: upgradeToVer322},
 		{version: version323, fn: upgradeToVer323},
 		{version: version324, fn: upgradeToVer324},
+		{version: version325, fn: upgradeToVer325},
 	}
 )
 
@@ -2439,4 +2443,8 @@ func upgradeToVer324(s sessionapi.Session, _ int64) {
 		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
 		initGlobalVariableIfNotExists(s, vardef.TiDBCloudStorageAllowedEndpoints, "*")
 	}
+}
+
+func upgradeToVer325(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, metadef.CreateTiDBMVServiceScheduleSyncStateTable)
 }

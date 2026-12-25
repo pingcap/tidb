@@ -208,7 +208,7 @@ func TestAlterMaterializedViewLogPurgeBestEffortInfoUpdateWarning(t *testing.T) 
 	tkLock.MustExec(fmt.Sprintf("update mysql.tidb_mlog_purge_info set NEXT_PURGE_UNIX_SECONDS = NEXT_PURGE_UNIX_SECONDS where MLOG_ID = %d", mlogTable.Meta().ID))
 
 	tk.MustExec("alter materialized view log on t_mlog_info_lock purge next date_add(now(), interval 25 minute)")
-	tk.MustQuery("show warnings").CheckContain("alter materialized view log purge: metadata updated but failed to update mysql.tidb_mlog_purge_info.NEXT_PURGE_UNIX_SECONDS within 10s due to row lock contention")
+	tk.MustQuery("show warnings").CheckContain("alter materialized view log purge: metadata updated but failed to update mysql.tidb_mlog_purge_info.NEXT_PURGE_UNIX_SECONDS due to row lock contention")
 	mlogTable, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("$mlog$t_mlog_info_lock"))
 	require.NoError(t, err)
 	require.Equal(t, "DATE_ADD(NOW(), INTERVAL 25 MINUTE)", mlogTable.Meta().MaterializedViewLog.PurgeNext)

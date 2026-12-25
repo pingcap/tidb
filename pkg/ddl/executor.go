@@ -8635,6 +8635,9 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 					}
 				}
 			}
+			if historyJob.Warning != nil && (historyJob.Type == model.ActionAlterMaterializedViewRefresh || historyJob.Type == model.ActionAlterMaterializedViewLogPurge) {
+				sessVars.StmtCtx.AppendWarning(historyJob.Warning)
+			}
 			appendMultiChangeWarningsToOwnerCtx(ctx, historyJob)
 
 			logutil.DDLLogger().Info("DDL job is finished", zap.Int64("jobID", jobID))

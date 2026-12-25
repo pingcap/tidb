@@ -19,7 +19,9 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -60,6 +62,7 @@ func (w *worker) recoverSchemaMaterializedViewInfos(jobCtx *jobContext, tables [
 		{"tidb_mview_refresh_info", "MVIEW_ID", []string{"MVIEW_ID", "LAST_SUCCESS_READ_TSO", "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS", "NEXT_REFRESH_UNIX_SECONDS"}, mviewIDs},
 		{"tidb_mlog_purge_info", "MLOG_ID", []string{"MLOG_ID", "NEXT_PURGE_UNIX_SECONDS", "LAST_PURGED_TSO"}, mlogIDs},
 		{"tidb_mview_fast_refresh_source_info", "MVIEW_ID", []string{"MVIEW_ID", "MLOG_ID"}, mviewIDs},
+		{metadef.TiDBMVServiceScheduleSyncStateTableName, "OBJECT_ID", []string{"OBJECT_ID", "OBJECT_TYPE", "DDL_JOB_ID", "SCHEMA_VERSION", "STATE"}, append(mviewIDs, mlogIDs...)},
 	} {
 		for start := 0; start < len(info.ids); start += materializedViewInfoDeleteBatchSize {
 			batch := info.ids[start:min(start+materializedViewInfoDeleteBatchSize, len(info.ids))]
@@ -69,10 +72,19 @@ func (w *worker) recoverSchemaMaterializedViewInfos(jobCtx *jobContext, tables [
 				readArgs = append(readArgs, id)
 			}
 			readArgs = append(readArgs, info.idColumn)
+			schedule := info.tableName == metadef.TiDBMVServiceScheduleSyncStateTableName
 			/* #nosec G202: columns are fixed above; identifiers and values are escaped via placeholders. */
-			query := "SELECT " + strings.Join(info.columns, ", ") + " FROM mysql.%n WHERE %n IN (" + strings.Repeat("%?,", len(batch)-1) + "%?) ORDER BY %n"
+			query := "SELECT " + strings.Join(info.columns, ", ") + " FROM mysql.%n WHERE %n IN (" + strings.Repeat("%?,", len(batch)-1) + "%?)"
+			if schedule {
+				query += " AND OBJECT_TYPE IN ('MV', 'MLOG')"
+			}
+			query += " ORDER BY %n"
 			rows, fields, err := readCtx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx,
 				[]sqlexec.OptionFuncAlias{sqlexec.ExecOptionWithSnapshot(snapshotTS)}, query, readArgs...)
+			// Only altered objects have schedule state. Older snapshots can lack the table.
+			if schedule && infoschema.ErrTableNotExists.Equal(err) {
+				break
+			}
 			if err != nil {
 				return errors.Annotatef(err, "flashback database: read mysql.%s at TSO %d", info.tableName, snapshotTS)
 			}
@@ -85,12 +97,19 @@ func (w *worker) recoverSchemaMaterializedViewInfos(jobCtx *jobContext, tables [
 					writeArgs = append(writeArgs, value.GetValue())
 				}
 			}
-			if len(seen) != len(batch) {
+			if !schedule && len(seen) != len(batch) {
 				return dbterror.ErrInvalidDDLJob.GenWithStack("flashback database: maintenance records missing from mysql.%s at TSO %d", info.tableName, snapshotTS)
+			}
+			if len(rows) == 0 {
+				continue
 			}
 			values := "(" + strings.Repeat("%?,", len(info.columns)-1) + "%?)"
 			/* #nosec G202: columns are fixed above; identifiers and values are escaped by sqlescape. */
 			insertSQL := "INSERT INTO mysql.%n (" + strings.Join(info.columns, ", ") + ") VALUES " + strings.Repeat(values+",", len(rows)-1) + values
+			if schedule {
+				// ALTER delivery may have recreated the key since DROP.
+				insertSQL += mergeMVScheduleSQL
+			}
 			_, err = w.sess.Execute(ctx, sqlescape.MustEscapeSQL(insertSQL, append([]any{info.tableName}, writeArgs...)...), "recover-schema-mview-info")
 			failpoint.Inject("mockRecoverSchemaMaterializedViewInfoError", func(val failpoint.Value) {
 				err = errors.New(val.(string))
