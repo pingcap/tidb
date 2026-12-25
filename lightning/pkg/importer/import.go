@@ -2164,13 +2164,15 @@ func filterColumns(columnNames []string, extendData mydump.ExtendColumnData, ign
 		} else {
 			filteredColumns = columnNames
 		}
-	} else if len(ignoreColsMap) > 0 || len(extendCols) > 0 {
+	} else if len(ignoreColsMap) > 0 || len(extendCols) > 0 || hasGeneratedColumns(tableInfo) {
 		// init column names by table schema
-		// after filtered out some columns, we must explicitly set the columns for TiDB backend
+		// after filtered out some columns, we must explicitly set the columns for TiDB backend.
+		// Generated columns are skipped by the encoder too, so without an explicit column list
+		// the TiDB backend would send fewer values than the table has columns.
 		for _, col := range tableInfo.Columns {
 			_, ok := ignoreColsMap[col.Name.L]
 			// ignore all extend row values specified by users
-			if !col.Hidden && !ok && !extendColsSet.Exist(col.Name.O) {
+			if !col.Hidden && !col.IsGenerated() && !ok && !extendColsSet.Exist(col.Name.O) {
 				filteredColumns = append(filteredColumns, col.Name.O)
 			}
 		}
@@ -2181,6 +2183,16 @@ func filterColumns(columnNames []string, extendData mydump.ExtendColumnData, ign
 		extendValueDatums = append(extendValueDatums, types.NewStringDatum(extendVal))
 	}
 	return filteredColumns, extendValueDatums
+}
+
+// hasGeneratedColumns reports whether the table has any generated column.
+func hasGeneratedColumns(tableInfo *model.TableInfo) bool {
+	for _, col := range tableInfo.Columns {
+		if col.IsGenerated() {
+			return true
+		}
+	}
+	return false
 }
 
 // check store liveness of tikv client-go requires GlobalConfig to work correctly, so we need to init it,
