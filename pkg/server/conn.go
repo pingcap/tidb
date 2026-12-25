@@ -1701,7 +1701,7 @@ func (cc *clientConn) flush(ctx context.Context) error {
 				var warn *errors.Error
 				if ok := goerr.As(err.Err, &warn); ok {
 					code := uint16(warn.Code())
-					errno.IncrementWarning(code, cc.user, cc.peerHost)
+					errno.IncrementWarning(code, cc.userForErrorStats(), cc.peerHost)
 				}
 			}
 		}
@@ -1778,6 +1778,16 @@ func (cc *clientConn) writeOkWith(ctx context.Context, header byte, flush bool, 
 	return nil
 }
 
+// userForErrorStats returns the user that errors and warnings are counted for.
+// cc.user may not be an existing user before the authentication succeeds, so the errors before that are counted for
+// the empty user.
+func (cc *clientConn) userForErrorStats() string {
+	if ctx := cc.getCtx(); ctx != nil && ctx.GetSessionVars().User != nil {
+		return cc.user
+	}
+	return ""
+}
+
 func (cc *clientConn) writeError(ctx context.Context, e error) error {
 	var (
 		m  *mysql.SQLError
@@ -1799,7 +1809,7 @@ func (cc *clientConn) writeError(ctx context.Context, e error) error {
 	errmsg.Extend(m)
 
 	cc.lastCode = m.Code
-	defer errno.IncrementError(m.Code, cc.user, cc.peerHost)
+	defer errno.IncrementError(m.Code, cc.userForErrorStats(), cc.peerHost)
 	data := cc.alloc.AllocWithLen(4, 16+len(m.Message))
 	data = append(data, mysql.ErrHeader)
 	data = append(data, byte(m.Code), byte(m.Code>>8))
