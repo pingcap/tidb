@@ -959,15 +959,10 @@ func SyncTableSchemaToTiFlash(statusAddress string, keyspaceID tikv.KeyspaceID, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	logutil.BgLogger().Info("TiFlash schema sync response",
-		zap.Int64("tableID", tableID), zap.Int("statusCode", resp.StatusCode))
 
 	err = resp.Body.Close()
 	if err != nil {
 		logutil.BgLogger().Error("close body failed", zap.Error(err))
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return errors.Errorf("TiFlash schema sync for table %d returned status %d", tableID, resp.StatusCode)
 	}
 	return nil
 }
