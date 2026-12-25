@@ -99,6 +99,7 @@ func TestSEMMethods(t *testing.T) {
 
 	// Test restricted variables
 	require.True(t, sem.isInvisibleSysVar(vardef.SuperReadOnly))
+	require.True(t, sem.isInvisibleSysVar(vardef.TiDBCloudStorageAllowedEndpoints))
 	require.False(t, sem.isInvisibleSysVar(vardef.TiDBEnableEnhancedSecurity))
 
 	// Test overrideRestrictedVariable
@@ -144,6 +145,7 @@ func TestEnableSEM(t *testing.T) {
 
 	// Test restricted variables
 	require.True(t, IsInvisibleSysVar(vardef.SuperReadOnly))
+	require.True(t, IsInvisibleSysVar(vardef.TiDBCloudStorageAllowedEndpoints))
 	require.False(t, IsInvisibleSysVar(vardef.TiDBEnableEnhancedSecurity))
 
 	// Test overrideRestrictedVariable

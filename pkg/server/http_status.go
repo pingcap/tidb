@@ -757,9 +757,15 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 
 // SetCNChecker set the CN checker for server.
 func (s *Server) SetCNChecker(tlsConfig *tls.Config) *tls.Config {
-	if tlsConfig != nil && len(s.cfg.Security.ClusterVerifyCN) != 0 {
+	return SetClusterCNChecker(tlsConfig, s.cfg.Security.ClusterVerifyCN)
+}
+
+// SetClusterCNChecker makes tlsConfig accept only the client certificates whose Common Name is in clusterVerifyCN.
+// It does nothing if TLS is disabled or clusterVerifyCN is empty.
+func SetClusterCNChecker(tlsConfig *tls.Config, clusterVerifyCN []string) *tls.Config {
+	if tlsConfig != nil && len(clusterVerifyCN) != 0 {
 		checkCN := make(map[string]struct{})
-		for _, cn := range s.cfg.Security.ClusterVerifyCN {
+		for _, cn := range clusterVerifyCN {
 			cn = strings.TrimSpace(cn)
 			checkCN[cn] = struct{}{}
 		}
@@ -771,7 +777,7 @@ func (s *Server) SetCNChecker(tlsConfig *tls.Config) *tls.Config {
 					}
 				}
 			}
-			return errors.Errorf("client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: %s", s.cfg.Security.ClusterVerifyCN)
+			return errors.Errorf("client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: %s", clusterVerifyCN)
 		}
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	}

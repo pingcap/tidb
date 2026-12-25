@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	"github.com/pingcap/tidb/pkg/meta/masking"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -88,6 +89,11 @@ func WithPreprocessorReturn(ret *PreprocessorReturn) PreprocessOpt {
 // by the caller instead of upgrading table metadata through MDL.
 func useProvidedInfoSchemaAsIs(p *preprocessor) {
 	p.useInfoSchemaAsIs = true
+}
+
+func forMViewSchemaInference(proc *preprocessor) {
+	useProvidedInfoSchemaAsIs(proc)
+	proc.flag |= inMViewSchemaInference
 }
 
 // TryAddExtraLimit trys to add an extra limit for SELECT or UNION statement when sql_select_limit is set.
@@ -188,6 +194,7 @@ const (
 	inImportInto
 	// inAnalyze is set when visiting an analyze statement.
 	inAnalyze
+	inMViewSchemaInference
 )
 
 // PreprocessorReturn is used to retain information obtained in the preprocessor.
@@ -263,6 +270,10 @@ type preprocessor struct {
 	err error
 
 	resolveCtx *resolve.Context
+
+	// Skip sequence name resolution in unsupported masking expressions. DDL
+	// validation rejects them after the implicit commit.
+	skipMaskingPolicyExpr ast.ExprNode
 
 	// useInfoSchemaAsIs keeps table resolution on the infoschema selected by the
 	// caller, instead of upgrading table metadata to the latest domain schema.
@@ -627,6 +638,9 @@ func (p *preprocessor) checkSchemaReadOnly(dbName ast.CIStr) {
 }
 
 func (p *preprocessor) Enter(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		return true
+	}
 	switch node := in.(type) {
 	case *ast.AdminStmt:
 		p.checkAdminCheckTableGrammar(node)
@@ -666,6 +680,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.flag |= inCreateOrDropTable
 		p.resolveCreateTableStmt(node)
 		p.checkCreateTableGrammar(node)
+	case *ast.CreateMaskingPolicyStmt:
+		if masking.CheckExpressionSyntax(node.Expr) != nil {
+			p.skipMaskingPolicyExpr = node.Expr
+		}
 	case *ast.CreateViewStmt:
 		p.stmtTp = TypeCreate
 		p.flag |= inCreateOrDropTable
@@ -703,6 +721,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		}
 		p.resolveAlterTableStmt(node)
 		p.checkAlterTableGrammar(node)
+	case *ast.AlterTableSpec:
+		if node.MaskingPolicyExpr != nil && masking.CheckExpressionSyntax(node.MaskingPolicyExpr) != nil {
+			p.skipMaskingPolicyExpr = node.MaskingPolicyExpr
+		}
 	case *ast.AlterMaterializedViewStmt:
 		p.stmtTp = TypeAlter
 		// ALTER MATERIALIZED VIEW validates its target during DDL handling; do not
@@ -1058,6 +1080,10 @@ func (p *preprocessor) checkBindGrammar(originNode, hintedNode ast.StmtNode, def
 }
 
 func (p *preprocessor) Leave(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		p.skipMaskingPolicyExpr = nil
+		return p.err == nil
+	}
 	switch x := in.(type) {
 	case *ast.CreateTableStmt:
 		p.flag &= ^inCreateOrDropTable
@@ -1983,6 +2009,9 @@ func checkUnsupportedTableOptions(options []*ast.TableOption) error {
 			err = dbterror.ErrTableOptionInsertMethodUnsupported
 		case ast.TableOptionEngine:
 			err = checkTableEngine(option.StrValue)
+		case ast.TableOptionAffinityTableGroup:
+			// TODO: remove this case when DDL handles the AFFINITY TABLE GROUP option.
+			err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("AFFINITY TABLE GROUP")
 		}
 		if err != nil {
 			return err
@@ -2252,7 +2281,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		return
 	}
 
-	if p.stmtTp == TypeSelect {
+	if p.stmtTp == TypeSelect && p.flag&inMViewSchemaInference == 0 {
 		if p.err = p.staleReadProcessor.OnSelectTable(tn); p.err != nil {
 			return
 		}

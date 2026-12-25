@@ -105,6 +105,15 @@ func cancelAtStateNone(_ *worker, _ *jobContext, job *model.Job) (int64, error) 
 	return cancelOnlyNotHandledJob(job, model.StateNone)
 }
 
+func cancelAddForeignKey(_ *worker, _ *jobContext, job *model.Job) (int64, error) {
+	// MSC rolls back in reverse order. Remove the staged FK before its supporting index.
+	if job.MultiSchemaInfo != nil && (job.SchemaState == model.StateWriteOnly || job.SchemaState == model.StateWriteReorganization) {
+		job.State = model.JobStateRollingback
+		return 0, dbterror.ErrCancelledDDLJob
+	}
+	return cancelOnlyNotHandledJob(job, model.StateNone)
+}
+
 func cancelAtStatePublic(_ *worker, _ *jobContext, job *model.Job) (int64, error) {
 	return cancelOnlyNotHandledJob(job, model.StatePublic)
 }
@@ -219,7 +228,7 @@ func buildActionSpecs() *[256]actionSpec {
 		},
 		model.ActionAddForeignKey: {
 			runStep:    (*worker).onCreateForeignKey,
-			cancelStep: cancelAtStateNone,
+			cancelStep: cancelAddForeignKey,
 			gc:         noActionGC,
 		},
 		model.ActionDropForeignKey: {
@@ -295,7 +304,7 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionModifyTableCharsetAndCollate: {
-			runStep:    statelessStep(onModifyTableCharsetAndCollate),
+			runStep:    (*worker).onModifyTableCharsetAndCollate,
 			cancelStep: cancelAtStateNone,
 			gc:         noActionGC,
 		},
@@ -504,6 +513,16 @@ func buildActionSpecs() *[256]actionSpec {
 		model.ActionAlterTTLRemove: {
 			runStep:    statelessStep(onTTLInfoRemove),
 			cancelStep: cancelDirectly,
+			gc:         noActionGC,
+		},
+		model.ActionCreateAffinityTableGroup: {
+			runStep:    statelessStep(onCreateAffinityTableGroup),
+			cancelStep: statelessStep(rollingbackCreateAffinityTableGroup),
+			gc:         noActionGC,
+		},
+		model.ActionDropAffinityTableGroup: {
+			runStep:    statelessStep(onDropAffinityTableGroup),
+			cancelStep: cancelAtStatePublic,
 			gc:         noActionGC,
 		},
 		model.ActionCreateResourceGroup: {

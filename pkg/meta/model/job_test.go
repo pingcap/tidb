@@ -464,6 +464,8 @@ func TestJobCheckInvolvingSchemaInfo(t *testing.T) {
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "p"}}}},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "*"}}}},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{ResourceGroup: "r"}}}},
+		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{AffinityTableGroup: "g"}}}},
+		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{ResourceGroup: "r", AffinityTableGroup: "g"}}}, errStr: "must involve only one type of object"},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{ResourceGroup: "*"}}}},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "p", ResourceGroup: "r"}}}, errStr: "must involve only one type of object"},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "p", Database: "d"}}}, errStr: "must involve only one type of object"},
@@ -505,6 +507,7 @@ func TestJobCheckInvolvingSchemaInfo(t *testing.T) {
 				{Database: InvolvingNone, Table: InvolvingNone},
 				{Policy: "PolicyName"},
 				{ResourceGroup: "ResourceGroupName"},
+				{AffinityTableGroup: "GroupName"},
 			},
 		}
 
@@ -519,6 +522,7 @@ func TestJobCheckInvolvingSchemaInfo(t *testing.T) {
 			{Database: InvolvingNone, Table: InvolvingNone},
 			{Policy: "policyname"},
 			{ResourceGroup: "resourcegroupname"},
+			{AffinityTableGroup: "groupname"},
 		}, job.InvolvingSchemaInfo)
 	})
 }

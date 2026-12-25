@@ -238,7 +238,10 @@ func NewHashPassword(pwd string, hash string) string {
 
 	switch hash {
 	case mysql.AuthCachingSha2Password:
-		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sha256Hash, sha256.New)
+		// 10,000 rounds matches the caching_sha2_password_digest_rounds default
+		// of MySQL 9.5 and later (WL#16974). The round count is stored in the
+		// hash, so hashes with other counts are still verified.
+		return hashCrypt(pwd, salt, 10*ITERATION_MULTIPLIER, Sha256Hash, sha256.New)
 	case mysql.AuthTiDBSM3Password:
 		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sm3Hash, NewSM3)
 	default:

@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
-	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -111,8 +110,13 @@ func ParseAffinityGroupID(codec tikv.Codec, groupID string) (tableID, partitionI
 }
 
 func buildAffinityGroupKeyRange(codec tikv.Codec, physicalID int64) pdhttp.AffinityGroupKeyRange {
-	startKey := tablecodec.EncodeTablePrefix(physicalID)
-	endKey := tablecodec.EncodeTablePrefix(physicalID + 1)
+	return buildAffinityGroupIDRange(codec, physicalID, physicalID+1)
+}
+
+// buildAffinityGroupIDRange covers the physical IDs [startID, endID).
+func buildAffinityGroupIDRange(codec tikv.Codec, startID, endID int64) pdhttp.AffinityGroupKeyRange {
+	startKey := tablecodec.EncodeTablePrefix(startID)
+	endKey := tablecodec.EncodeTablePrefix(endID)
 	if codec != nil {
 		startKey, endKey = codec.EncodeRegionRange(startKey, endKey)
 	}
@@ -439,10 +443,10 @@ func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *
 	}
 	// After the GC safe point, any earlier truncated partition of a dropped table
 	// has also passed the GC window and is safe to sweep by parent table ID.
-	return resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, true)
+	return resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs)
 }
 
-func matchDropSchemaAffinityGroupID(codec tikv.Codec, groupID string, droppedIDs map[int64]struct{}, matchParentTable bool) bool {
+func matchDropSchemaAffinityGroupID(codec tikv.Codec, groupID string, droppedIDs map[int64]struct{}) bool {
 	tblID, partID, isPart, ok := ParseAffinityGroupID(codec, groupID)
 	if !ok {
 		return false
@@ -450,9 +454,6 @@ func matchDropSchemaAffinityGroupID(codec tikv.Codec, groupID string, droppedIDs
 	if isPart {
 		if _, dropped := droppedIDs[partID]; dropped {
 			return true
-		}
-		if !matchParentTable {
-			return false
 		}
 	}
 	_, dropped := droppedIDs[tblID]
@@ -463,7 +464,6 @@ func resolveDropSchemaAffinityGroupIDs(
 	ctx context.Context,
 	codec tikv.Codec,
 	allDroppedTableIDs []int64,
-	matchParentTable bool,
 ) ([]string, error) {
 	pdGroups, err := affinity.GetGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
 	if err != nil {
@@ -478,109 +478,12 @@ func resolveDropSchemaAffinityGroupIDs(
 	}
 	var ids []string
 	for groupID := range pdGroups {
-		if matchDropSchemaAffinityGroupID(codec, groupID, droppedIDs, matchParentTable) {
+		if matchDropSchemaAffinityGroupID(codec, groupID, droppedIDs) {
 			ids = append(ids, groupID)
 		}
 	}
 	slices.Sort(ids)
 	return ids, nil
-}
-
-// gcAffinityTopology classifies what the TiDB server topology indicates about
-// GC-based cleanup of retired affinity groups.
-type gcAffinityTopology int
-
-const (
-	// gcAffinityTopologyUnknown means the server topology could not be read or
-	// contains no complete set of eligible serving TiDB entries.
-	gcAffinityTopologyUnknown gcAffinityTopology = iota
-	// gcAffinityTopologyAllSupported means every eligible serving TiDB server
-	// advertises gc_affinity_groups.
-	gcAffinityTopologyAllSupported
-	// gcAffinityTopologyHasIncompatible means at least one eligible serving TiDB
-	// server does not advertise gc_affinity_groups and could hold GC leadership.
-	gcAffinityTopologyHasIncompatible
-)
-
-func checkGCAffinityTopology(ctx context.Context) (gcAffinityTopology, error) {
-	servers, err := infosync.GetAllServerInfo(ctx)
-	if err != nil {
-		return gcAffinityTopologyUnknown, err
-	}
-	hasEligibleServer := false
-	hasNilServer := false
-	for _, server := range servers {
-		if server == nil {
-			hasNilServer = true
-			continue
-		}
-		if server.IsAssumed() || server.IsDisableRPC() {
-			continue
-		}
-		hasEligibleServer = true
-		if !server.GCAffinityGroups {
-			return gcAffinityTopologyHasIncompatible, nil
-		}
-	}
-	if hasNilServer || !hasEligibleServer {
-		return gcAffinityTopologyUnknown, nil
-	}
-	return gcAffinityTopologyAllSupported, nil
-}
-
-// cleanupRetiredAffinityGroupsForMixedCluster deletes retired affinity groups
-// post-commit when the topology confirms a serving TiDB server that has not yet
-// upgraded to support GC-based affinity cleanup, preventing an older GC leader
-// from completing delete-range rows without removing their PD affinity groups.
-// An unknown topology keeps the groups for GC so RECOVER and FLASHBACK retain
-// the groups and their PD balance policies within the GC window.
-func cleanupRetiredAffinityGroupsForMixedCluster(jobCtx *jobContext, job *model.Job) {
-	cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, checkGCAffinityTopology)
-}
-
-func cleanupRetiredAffinityGroupsWithCheck(
-	jobCtx *jobContext,
-	job *model.Job,
-	checkTopology func(context.Context) (gcAffinityTopology, error),
-) {
-	codec := jobCtx.store.GetCodec()
-	groupIDs, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
-	if err != nil {
-		logutil.DDLLogger().Warn("failed to inspect job args for post-commit affinity cleanup",
-			zap.Int64("jobID", job.ID), zap.Error(err))
-		return
-	}
-	if len(groupIDs) == 0 && len(droppedSchemaIDs) == 0 {
-		return
-	}
-	topoCtx, cancelTopo := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
-	topology, topoErr := checkTopology(topoCtx)
-	cancelTopo()
-	switch topology {
-	case gcAffinityTopologyAllSupported:
-		return
-	case gcAffinityTopologyUnknown:
-		logutil.DDLLogger().Warn("unknown TiDB topology, keep retired affinity groups for GC after the safe point",
-			zap.Int64("jobID", job.ID), zap.Error(topoErr))
-		return
-	}
-	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
-	defer cancel()
-	if len(droppedSchemaIDs) > 0 {
-		// Scope post-commit DROP DATABASE cleanup strictly to physical IDs retired
-		// by this drop so earlier truncated partitions still inside the GC window
-		// retain their groups for FLASHBACK/RECOVER.
-		groupIDs, err = resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, false)
-		if err != nil {
-			logutil.DDLLogger().Warn("failed to resolve retired affinity groups during rolling upgrade",
-				zap.Int64("jobID", job.ID), zap.Error(err))
-			return
-		}
-	}
-	if err := affinity.DeleteGroupsWithRetry(ctx, groupIDs); err != nil {
-		logutil.DDLLogger().Warn("failed to delete retired affinity groups during rolling upgrade",
-			zap.Int64("jobID", job.ID), zap.Error(err))
-	}
 }
 
 // BuildAffinityGroupDefinitionsForTest is exported for testing.
@@ -915,7 +818,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 		} else {
 			loadedPDPrefix = true
 			for groupID, state := range pdPrefixGroups {
-				if state != nil && matchDropSchemaAffinityGroupID(codec, groupID, lostDropSchemaIDs, true) {
+				if state != nil && matchDropSchemaAffinityGroupID(codec, groupID, lostDropSchemaIDs) {
 					lost = append(lost, groupID)
 				}
 			}
@@ -998,7 +901,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 				if _, ok := covered[gid]; ok {
 					continue
 				}
-				if !matchDropSchemaAffinityGroupID(codec, gid, droppedSet, true) {
+				if !matchDropSchemaAffinityGroupID(codec, gid, droppedSet) {
 					continue
 				}
 				// A recovered DROP DATABASE still covers pre-flashbackTS leftover

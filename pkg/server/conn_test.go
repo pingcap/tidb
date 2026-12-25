@@ -70,8 +70,11 @@ import (
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	tlsutil "github.com/pingcap/tidb/pkg/util/tls"
 	"github.com/prometheus/client_golang/prometheus"
@@ -82,6 +85,8 @@ import (
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestMatchIdentityWithVariantsStarter(t *testing.T) {
@@ -447,6 +452,12 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	require.NoError(t, changeUser("u_rg", ""))
 	requireCounter(1, 0)
 
+	for range 2 {
+		require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+		require.Equal(t, "rg_test", cc.currentResourceGroupName())
+		requireCounter(1, 0)
+	}
+
 	// Authentication succeeds and binds the group, then useDB fails and the old session is restored.
 	require.Error(t, changeUser("u_rg", "no_such_db"))
 	require.Equal(t, "u_rg", cc.user)
@@ -456,8 +467,224 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	require.Equal(t, "u_rg", cc.user)
 	requireCounter(1, 0)
 
+	// Restore the database while the privilege cache still references a dropped group.
+	tk.MustExec("grant select on test.* to u_rg")
+	require.NoError(t, changeUser("u_rg", "test"))
+	tk.MustExec("update mysql.user set user_attributes = json_remove(user_attributes, '$.resource_group') where user = 'u_rg'")
+	tk.MustExec("drop resource group rg_test")
+	require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+	require.Equal(t, resourcegroup.DefaultResourceGroupName, cc.currentResourceGroupName())
+	requireCounter(0, 1)
+
 	require.NoError(t, changeUser("root", ""))
 	requireCounter(0, 1)
+}
+
+func newResetTestConn(t *testing.T, store kv.Storage, user string) MockConn {
+	t.Helper()
+	server := CreateMockServer(t, store)
+	t.Cleanup(server.Close)
+	conn := CreateMockConn(t, server)
+	metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName).Inc()
+	t.Cleanup(conn.Close)
+	require.NoError(t, conn.Context().Auth(&auth.UserIdentity{Username: user, Hostname: "localhost"}, nil, nil, nil))
+	return conn
+}
+
+func TestFailedResetConnectionDoesNotBypassPrivilege(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE TABLE test.reset_priv(id INT)")
+	tk.MustExec("CREATE USER 'reset_priv'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_priv")
+	old := conn.Context()
+	checkDenied := func() {
+		testkit.NewTestKitWithSession(t, store, conn.Context().Session).MustGetErrCode("SELECT * FROM test.reset_priv", mysql.ErrTableaccessDenied)
+	}
+	checkDenied()
+	tk.MustExec("DROP USER 'reset_priv'@'localhost'")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.Same(t, old, conn.Context())
+	checkDenied()
+}
+
+func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_host'@'%'")
+	conn := newResetTestConn(t, store, "reset_host")
+	tk.MustExec("CREATE USER 'reset_host'@'localhost'")
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.Equal(t, "%", conn.Context().GetSessionVars().User.AuthHostname)
+
+	tk.MustExec("DROP USER 'reset_host'@'%'")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+}
+
+func TestResetConnectionKeepsAuthPluginPrivileges(t *testing.T) {
+	extension.Reset()
+	t.Cleanup(extension.Reset)
+	plugin := &extension.AuthPlugin{
+		Name:               "reset_plugin",
+		AuthenticateUser:   func(extension.AuthenticateRequest) error { return nil },
+		GenerateAuthString: func(string) (string, bool) { return "", true },
+		ValidateAuthString: func(string) bool { return true },
+		VerifyPrivilege: func(req extension.VerifyStaticPrivRequest) bool {
+			return req.StaticPriv != mysql.SelectPriv
+		},
+		VerifyDynamicPrivilege: func(req extension.VerifyDynamicPrivRequest) bool {
+			return req.DynamicPriv != "RESTRICTED_TABLES_ADMIN"
+		},
+	}
+	require.NoError(t, extension.Register("reset", extension.WithCustomAuthPlugins([]*extension.AuthPlugin{plugin})))
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE TABLE test.reset_plugin (id INT)")
+	tk.MustExec("CREATE USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'reset_plugin'")
+	tk.MustExec("GRANT SELECT, RESTRICTED_TABLES_ADMIN ON *.* TO 'reset_plugin'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_plugin")
+	ctx := context.Background()
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "metrics_schema"...)))
+	// Changing the login plugin only affects future logins.
+	tk.MustExec("ALTER USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'mysql_native_password'")
+
+	// Under SEM, restoring metrics_schema must consult the plugin's dynamic privilege check.
+	sem.Enable()
+	t.Cleanup(sem.Disable)
+	old := conn.Context()
+	err := conn.Dispatch(ctx, []byte{mysql.ComResetConnection})
+	require.True(t, exeerrors.ErrDBaccessDenied.Equal(err), "unexpected reset result: %v", err)
+	require.Same(t, old, conn.Context())
+
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
+	require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	client := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+	client.MustGetErrCode("SELECT * FROM reset_plugin", mysql.ErrTableaccessDenied)
+	client.MustGetErrCode("USE metrics_schema", mysql.ErrDBaccessDenied)
+}
+
+func TestResetConnectionKeepsMemoryPool(t *testing.T) {
+	memory.SetupGlobalMemArbitratorForTest(t.TempDir())
+	t.Cleanup(memory.CleanupGlobalMemArbitratorForTest)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_pool'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_pool")
+	arb := memory.GlobalMemArbitrator()
+	require.NotNil(t, arb)
+	id := conn.ID()
+	_, pool, err := arb.EmplaceRootPool(id)
+	require.NoError(t, err)
+
+	// Check the original entry directly, even if asynchronous cleanup has already removed it.
+	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT LOCK")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.True(t, arb.RestartEntryByContext(pool, nil))
+	arb.ResetRootPoolByID(id, 0, false)
+
+	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT UNLOCK")
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.True(t, arb.RestartEntryByContext(pool, nil))
+	arb.ResetRootPoolByID(id, 0, false)
+
+	conn.Close()
+	require.False(t, arb.RestartEntryByContext(pool, nil))
+}
+
+func TestResetConnectionRejectsLockedAccount(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_lock'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_lock")
+	old := conn.Context()
+	tk.MustExec("ALTER USER 'reset_lock'@'localhost' ACCOUNT LOCK")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.Same(t, old, conn.Context())
+}
+
+func TestResetConnectionChecksAutoLock(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_auto'@'%' FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME UNBOUNDED")
+	// Re-matching the authenticated host '%' as a client address would select '_'.
+	tk.MustExec("CREATE USER 'reset_auto'@'_'")
+	conn := newResetTestConn(t, store, "reset_auto")
+
+	// Update storage without refreshing the privilege cache to simulate a delayed notification.
+	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.failed_login_count', 1) WHERE user = 'reset_auto' AND host = '%'")
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	tk.MustQuery("SELECT user_attributes->>'$.Password_locking.failed_login_count' FROM mysql.user WHERE user = 'reset_auto' AND host = '%'").Check(testkit.Rows("1"))
+	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_account_locked', 'Y') WHERE user = 'reset_auto' AND host = '%'")
+	old := conn.Context()
+	checkResetFailure := func(cause string) {
+		t.Helper()
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		require.EqualError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}), "Could not reset connection")
+		require.Same(t, old, conn.Context())
+		entries := logs.FilterMessage("account verification failed during connection reset").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, "reset_auto", fields["user"])
+		require.Equal(t, "%", fields["host"])
+		require.Contains(t, fields["error"], cause)
+		require.NotContains(t, fmt.Sprint(fields), "secret-lock-value")
+	}
+	checkResetFailure("Account is blocked")
+
+	// A timestamp parse error includes the raw value from mysql.user.
+	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_locked_last_changed', 'secret-lock-value') WHERE user = 'reset_auto' AND host = '%'")
+	checkResetFailure("invalid password lock timestamp")
+}
+
+func TestResetConnectionWithLockedUserRow(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("SET GLOBAL innodb_lock_wait_timeout = 1")
+	tk.MustExec("CREATE USER 'reset_txn'@'localhost' FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 1")
+	tk.MustExec("GRANT SELECT, UPDATE ON mysql.user TO 'reset_txn'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_txn")
+	tk.SetSession(conn.Context().Session)
+	tk.MustExec("BEGIN PESSIMISTIC")
+	tk.MustQuery("SELECT user FROM mysql.user WHERE user = 'reset_txn' AND host = 'localhost' FOR UPDATE").Check(testkit.Rows("reset_txn"))
+
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.False(t, conn.Context().GetSessionVars().InTxn())
+	// A new login needs the row lock that the old transaction held.
+	newResetTestConn(t, store, "reset_txn")
+}
+
+func TestResetConnectionRestoresPasswordSandbox(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_pwd'@'localhost'")
+	tk.MustExec("GRANT SELECT ON test.* TO 'reset_pwd'@'localhost'")
+	originSandbox := vardef.IsSandBoxModeEnabled.Swap(true)
+	t.Cleanup(func() { vardef.IsSandBoxModeEnabled.Store(originSandbox) })
+
+	conn := newResetTestConn(t, store, "reset_pwd")
+	ctx := context.Background()
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
+	tk.MustExec("ALTER USER 'reset_pwd'@'localhost' PASSWORD EXPIRE")
+	require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	require.True(t, conn.Context().InSandBoxMode())
+	require.Equal(t, "test", conn.Context().GetSessionVars().CurrentDB)
+	require.True(t, servererr.ErrMustChangePassword.Equal(conn.HandleQuery(ctx, "SELECT 1")))
+	require.True(t, servererr.ErrMustChangePassword.Equal(conn.HandleQuery(ctx, "USE test")))
+}
+
+func TestResetConnectionRestoreDBFailure(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_db'@'localhost'")
+	tk.MustExec("GRANT SELECT ON test.* TO 'reset_db'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_db")
+	ctx := context.Background()
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
+	old := conn.Context()
+	tk.MustExec("REVOKE SELECT ON test.* FROM 'reset_db'@'localhost'")
+	require.Error(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	require.Same(t, old, conn.Context())
 }
 
 func TestMalformHandshakeHeader(t *testing.T) {
@@ -1031,6 +1258,83 @@ func testDispatch(t *testing.T, inputs []dispatchInput, capability uint32) {
 			_ = cc.flush(context.TODO())
 		}
 		outBuffer.Reset()
+	}
+}
+
+func TestConnectionEventLogFields(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	se, err := session.CreateSession4Test(store)
+	require.NoError(t, err)
+	// Enable the log after bootstrap, which loads the global variable's default value.
+	originalEnableConnectionEventLog := vardef.EnableConnectionEventLog.Swap(true)
+	t.Cleanup(func() {
+		vardef.EnableConnectionEventLog.Store(originalEnableConnectionEventLog)
+	})
+	se.GetSessionVars().User = &auth.UserIdentity{Username: "root", Hostname: "localhost"}
+	tc := &TiDBContext{
+		Session: se,
+		stmts:   make(map[int]*TiDBStatement),
+	}
+	conn, peerConn := net.Pipe()
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+		require.NoError(t, peerConn.Close())
+	})
+
+	for _, tt := range []struct {
+		name         string
+		isUnixSocket bool
+		tlsState     *tls.ConnectionState
+		connType     string
+		tlsVersion   string
+		cipherSuite  string
+	}{
+		{name: "tcp", connType: variable.ConnTypeSocket},
+		{name: "unix socket", isUnixSocket: true, connType: variable.ConnTypeUnixSocket},
+		{
+			// In Starter mode the gateway forwards its TLS state over a Unix socket.
+			name:         "unix socket with forwarded tls",
+			isUnixSocket: true,
+			tlsState:     &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_256_GCM_SHA384},
+			connType:     variable.ConnTypeUnixSocket,
+			tlsVersion:   "TLSv1.3",
+			cipherSuite:  "TLS_AES_256_GCM_SHA384",
+		},
+		{
+			name:        "tls 1.3",
+			tlsState:    &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256},
+			connType:    variable.ConnTypeTLS,
+			tlsVersion:  "TLSv1.3",
+			cipherSuite: "TLS_AES_128_GCM_SHA256",
+		},
+		{
+			name:        "tls 1.2",
+			tlsState:    &tls.ConnectionState{Version: tls.VersionTLS12, CipherSuite: tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+			connType:    variable.ConnTypeTLS,
+			tlsVersion:  "TLSv1.2",
+			cipherSuite: "ECDHE-RSA-AES256-GCM-SHA384",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &clientConn{
+				connectionID: 1,
+				bufReadConn:  serverutil.NewBufferedReadConn(conn),
+				isUnixSocket: tt.isUnixSocket,
+				tlsConnState: tt.tlsState,
+			}
+			cc.SetCtx(tc)
+			core, recorded := observer.New(zap.InfoLevel)
+			cc.logConnectionEvent(logutil.WithLogger(context.Background(), zap.New(core)), "login_success")
+
+			entries := recorded.FilterMessage("connection event").All()
+			require.Len(t, entries, 1)
+			fields := entries[0].ContextMap()
+			require.Equal(t, "login_success", fields["event"])
+			require.Equal(t, "root@localhost", fields["user"])
+			require.Equal(t, tt.connType, fields["connectionType"])
+			require.Equal(t, tt.tlsVersion, fields["tlsVersion"])
+			require.Equal(t, tt.cipherSuite, fields["cipherSuite"])
+		})
 	}
 }
 
@@ -1763,6 +2067,33 @@ func TestTiFlashFallback(t *testing.T) {
 
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErrtiflash0", "return(\"tiflash0\")"))
 	testFallbackWork(t, tk, cc, "select count(*) from t")
+	if kerneltype.IsClassic() {
+		t.Run("write accounting", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set sql_mode='', tidb_allow_fallback_to_tikv='tiflash', tidb_allow_batch_cop=1, tidb_allow_mpp=0, tidb_allow_tiflash_cop=on")
+			tk.MustExec("create table keysrc(id int primary key)")
+			tk.MustExec("insert into keysrc with recursive s(n) as (select 1 union all select n+1 from s where n < 30) select n from s")
+			tk.MustExec("create table dst(id int)")
+			tk.MustExec("create resource group key_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)")
+			tk.MustExec("set resource group key_rg")
+			conn := &clientConn{
+				alloc:      arena.NewAllocator(1024),
+				chunkAlloc: chunk.NewAllocator(),
+				pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+			}
+			conn.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
+			// The scalar subquery scans 30 keys before the timeout. Fallback
+			// scans those 30 again and another 50 from t.
+			sql := "insert into dst select /*+ read_from_storage(tiflash[t]) */ sum(a)+(select sum(id) from keysrc) from t"
+			require.ErrorContains(t, conn.handleQuery(t.Context(), sql), "ProcessedKeys = 110(100)")
+			stmt, _, _, err := conn.ctx.Prepare(sql)
+			require.NoError(t, err)
+			require.ErrorContains(t, conn.executePlanCacheStmt(t.Context(), stmt, nil, false), "ProcessedKeys = 110(100)")
+			tk.MustQuery("select * from dst").Check(testkit.Rows())
+			testWriteFallbackRUReporting(t, tk, conn)
+		})
+	}
 	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErrtiflash0"))
 
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/batchCopRecvTimeout", "return(true)"))
@@ -3179,40 +3510,127 @@ func TestCloseConn(t *testing.T) {
 }
 
 func TestConnAddMetrics(t *testing.T) {
+	// Test env setup
 	store := testkit.CreateMockStore(t)
-	re := require.New(t)
 	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table query_total_test (id int primary key)")
+
+	srv, err := NewServer(serverutil.NewTestConfig(), NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	var response bytes.Buffer
 	cc := &clientConn{
+		server:     srv,
 		alloc:      arena.NewAllocator(1024),
 		chunkAlloc: chunk.NewAllocator(),
-		pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		pkt:        packetio.NewForTest(bufio.NewWriter(&response)),
 	}
-	tk.MustExec("use test")
-	cc.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
+	tc := &TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)}
+	cc.SetCtx(tc)
+	vars := tk.Session().GetSessionVars()
+	tc.SetClientCapability(vars.ClientCapability | mysql.ClientMultiStatements)
+	ctx := context.Background()
+	metricGroup := resourcegroup.DefaultResourceGroupName
 
-	// default
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
-	counter := metrics.QueryTotalCounter
-	v := promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "default"))
-	require.Equal(t, 1.0, v)
+	// checkOutcome dispatches a command and checks its result and counter changes.
+	checkOutcome := func(command packetio.Command, cmdLabel, result, sqlType string) {
+		t.Helper()
+		total := metrics.QueryTotalCounter.WithLabelValues(cmdLabel, result, metricGroup)
+		typed := metrics.QueryBySQLTypeTotalCounter.WithLabelValues(cmdLabel, result, metricGroup, sqlType)
+		totalBefore, typedBefore := promtestutils.ToFloat64(total), promtestutils.ToFloat64(typed)
+		defaultTotal := metrics.QueryTotalCounter.WithLabelValues(cmdLabel, result, resourcegroup.DefaultResourceGroupName)
+		defaultTyped := metrics.QueryBySQLTypeTotalCounter.WithLabelValues(cmdLabel, result, resourcegroup.DefaultResourceGroupName, sqlType)
+		defaultTotalBefore, defaultTypedBefore := promtestutils.ToFloat64(defaultTotal), promtestutils.ToFloat64(defaultTyped)
+		start := time.Now()
+		err := cc.dispatch(ctx, command)
+		if result == "Error" {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+		cc.addQueryMetrics(command.Type, start, err)
+		require.Equal(t, totalBefore+1, promtestutils.ToFloat64(total), "%s/%s/%s", cmdLabel, result, metricGroup)
+		require.Equal(t, typedBefore+1, promtestutils.ToFloat64(typed), "%s/%s/%s/%s", cmdLabel, result, metricGroup, sqlType)
+		if metricGroup != resourcegroup.DefaultResourceGroupName {
+			require.Equal(t, defaultTotalBefore, promtestutils.ToFloat64(defaultTotal), "%s/%s/default", cmdLabel, result)
+			require.Equal(t, defaultTypedBefore, promtestutils.ToFloat64(defaultTyped), "%s/%s/default/%s", cmdLabel, result, sqlType)
+		}
+	}
 
-	// rg1
-	cc.getCtx().GetSessionVars().ResourceGroupName = "test_rg1"
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "default")), 1.0)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "test_rg1")), 1.0)
-	/// inc the counter again
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "test_rg1")), 2.0)
+	// checkQuery checks the result and counters for a text SQL command.
+	checkQuery := func(sql, result, sqlType string) {
+		t.Helper()
+		checkOutcome(packetio.Command{Type: mysql.ComQuery, Data: []byte(sql)}, "Query", result, sqlType)
+	}
 
-	// rg2
-	cc.getCtx().GetSessionVars().ResourceGroupName = "test_rg2"
-	// error
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), errors.New("unknown error"))
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "Error", "test_rg2")), 1.0)
-	// ok
-	cc.addQueryMetrics(mysql.ComStmtExecute, time.Now(), nil)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("StmtExecute", "OK", "test_rg2")), 1.0)
+	prepareBinary := func(sql string) packetio.Command {
+		t.Helper()
+		response.Reset()
+		checkOutcome(packetio.Command{Type: mysql.ComStmtPrepare, Data: []byte(sql)}, "StmtPrepare", "OK", "Other")
+		// The prepare response contains the statement ID after the packet header and status byte.
+		const statementIDOffset = 5
+		require.GreaterOrEqual(t, response.Len(), statementIDOffset+4)
+		stmtID := binary.LittleEndian.Uint32(response.Bytes()[statementIDOffset:])
+		stmt := tc.GetStatement(int(stmtID))
+		require.NotNil(t, stmt)
+		t.Cleanup(func() { require.NoError(t, stmt.Close()) })
+
+		payload := make([]byte, 9)
+		binary.LittleEndian.PutUint32(payload, stmtID)
+		payload[5] = 1 // Iteration count.
+		return packetio.Command{Type: mysql.ComStmtExecute, Data: payload}
+	}
+
+	const setOperation = "select 1 union all select 2"
+	// Check default resource group counters
+	require.Equal(t, resourcegroup.DefaultResourceGroupName, vars.ResourceGroupName)
+	checkQuery("select id from query_total_test", "OK", "Select")
+	checkQuery(setOperation, "OK", "Select")
+	checkQuery("select 1 intersect select 1", "OK", "Select")
+	checkQuery("select 1 except select 2", "OK", "Select")
+	checkQuery("select missing_col from query_total_test", "Error", "Select")
+	checkQuery("select from", "Error", "Other")
+	checkQuery("select 1; insert into query_total_test values (1)", "OK", "Other")
+	checkQuery("insert into query_total_test values (3)", "OK", "Insert")
+
+	// Check that an empty resource group uses the same counters as the default group.
+	vars.ResourceGroupName = ""
+	checkQuery("select 1", "OK", "Select")
+	checkQuery("select from", "Error", "Other")
+	// An uncached command still uses the empty resource group label.
+	metricGroup = ""
+	checkOutcome(packetio.Command{Type: mysql.ComEnd}, fmt.Sprint(mysql.ComEnd), "Error", "Other")
+	vars.ResourceGroupName = resourcegroup.DefaultResourceGroupName
+	metricGroup = resourcegroup.DefaultResourceGroupName
+
+	// Check counters not in cache
+	checkOutcome(packetio.Command{Type: mysql.ComCreateDB}, fmt.Sprint(mysql.ComCreateDB), "Error", "Other")
+	checkOutcome(packetio.Command{Type: mysql.ComEnd}, fmt.Sprint(mysql.ComEnd), "Error", "Other")
+
+	// Check that prepare/execute statements are counted correctly
+	execute := prepareBinary("insert into query_total_test values (2)")
+	checkOutcome(execute, "StmtExecute", "OK", "Insert")
+	checkOutcome(execute, "StmtExecute", "Error", "Insert")
+	checkOutcome(packetio.Command{Type: mysql.ComStmtExecute, Data: make([]byte, 9)}, "StmtExecute", "Error", "Other")
+	checkOutcome(prepareBinary(setOperation), "StmtExecute", "OK", "Select")
+
+	// Check non-default resource groups
+	tk.MustExec("create resource group query_total_test RU_PER_SEC = UNLIMITED")
+	tk.MustExec("set resource group query_total_test")
+	metricGroup = "query_total_test"
+	tk.MustExec("prepare query_total_read from 'select id from query_total_test'")
+	checkQuery("execute query_total_read", "OK", "Select")
+	tk.MustExec(fmt.Sprintf("prepare query_total_set_operation from '%s'", setOperation))
+	checkQuery("execute query_total_set_operation", "OK", "Select")
+	checkQuery("execute missing_statement", "Error", "Other")
+	// The earlier execution inserted this key, so it still fails in the named group.
+	checkOutcome(execute, "StmtExecute", "Error", "Insert")
+
+	count, err := promtestutils.GatherAndCount(prometheus.DefaultGatherer, "tidb_server_query_by_sql_type_total")
+	require.NoError(t, err)
+	require.Positive(t, count)
 }
 
 func TestConnIACacheMetrics(t *testing.T) {

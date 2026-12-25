@@ -95,6 +95,8 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 		return nil, applyCreateOrAlterResourceGroup(b, m, diff)
 	case model.ActionDropResourceGroup:
 		return applyDropResourceGroup(b, m, diff), nil
+	case model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup:
+		return nil, applyAffinityTableGroup(b, m, diff)
 	case model.ActionCreateMaskingPolicy, model.ActionAlterMaskingPolicy, model.ActionDropMaskingPolicy:
 		return applyMaskingPolicyChange(b, m, diff)
 	case model.ActionTruncateTablePartition, model.ActionTruncateTable:
@@ -1184,6 +1186,7 @@ func (b *Builder) InitWithOldInfoSchema(oldSchema InfoSchema) error {
 	b.infoSchema.ruleBundleMap = maps.Clone(oldIS.ruleBundleMap)
 	b.infoSchema.policyMap = oldIS.ClonePlacementPolicies()
 	b.infoSchema.resourceGroupMap = oldIS.CloneResourceGroups()
+	b.infoSchema.affinityTableGroupMap = maps.Clone(oldIS.affinityTableGroupMap)
 	oldIS.maskingPolicyMutex.RLock()
 	b.infoSchema.maskingPolicyTableColumnMap = make(map[int64]map[int64]*model.MaskingPolicyInfo, len(oldIS.maskingPolicyTableColumnMap))
 	for tableID, colMap := range oldIS.maskingPolicyTableColumnMap {
@@ -1427,10 +1430,53 @@ func (b *Builder) WithStore(s kv.Storage) *Builder {
 	return b
 }
 
+// WithAffinityTableGroups sets the affinity table groups of a full load. Call it
+// before InitWithDBInfos.
+func (b *Builder) WithAffinityTableGroups(groups []*model.AffinityTableGroupInfo) *Builder {
+	for _, group := range groups {
+		b.infoSchema.affinityTableGroupMap[group.Name.L] = group
+	}
+	return b
+}
+
 // WithCrossKS marks whether this builder is used to build I_S for cross keyspace.
 func (b *Builder) WithCrossKS(crossKS bool) *Builder {
 	b.crossKS = crossKS
 	return b
+}
+
+// TableWithDB is a table and its database, as the meta stores them.
+type TableWithDB struct {
+	DB    *model.DBInfo
+	Table *model.TableInfo
+}
+
+// BuildForTables builds an info schema of only the given tables, read from the meta at schemaVersion
+// and ts. It has no virtual tables, because a session of another keyspace cannot read them. It edits
+// the infos and adds each table to its DB info, so give infos read for this call only. A cached table
+// becomes a normal table, because this builder has no session factory to load the cache.
+func BuildForTables(parent InfoSchema, schemaVersion int64, ts uint64, tables ...TableWithDB) (InfoSchema, error) {
+	dbByID := make(map[int64]*model.DBInfo, 1)
+	dbs := make([]*model.DBInfo, 0, 1)
+	for _, t := range tables {
+		db, ok := dbByID[t.DB.ID]
+		if !ok {
+			db = t.DB
+			dbByID[db.ID] = db
+			dbs = append(dbs, db)
+		}
+		tbl := t.Table
+		ConvertOldVersionUTF8ToUTF8MB4IfNeed(tbl)
+		ConvertCharsetCollateToLowerCaseIfNeed(tbl)
+		tbl.DBID = db.ID
+		tbl.TableCacheStatusType = model.TableCacheStatusDisable
+		db.Deprecated.Tables = append(db.Deprecated.Tables, tbl)
+	}
+	b := NewBuilder(parent.GetAutoIDRequirement(), 0, nil, NewData(), false).WithCrossKS(true)
+	if err := b.InitWithDBInfos(dbs, parent.AllPlacementPolicies(), nil, nil, schemaVersion); err != nil {
+		return nil, err
+	}
+	return b.Build(ts), nil
 }
 
 func tableBucketIdx(tableID int64) int {

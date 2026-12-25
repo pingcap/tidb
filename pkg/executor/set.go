@@ -141,8 +141,8 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		}
 	}
 
-	// Check read-only system variables in SEM mode.
-	if semv2.IsEnabled() && semv2.IsReadOnlyVariable(v.Name) {
+	// Check read-only system variables and the cloud storage endpoint allowlist in SEM mode.
+	if semv2.IsEnabled() && (semv2.IsReadOnlyVariable(v.Name) || sysVar.Name == vardef.TiDBCloudStorageAllowedEndpoints) {
 		// Internal sessions (for example the sessions of the TTL job manager)
 		// have no privilege manager bound. They must not be blocked here, and
 		// the missing manager must not be dereferenced.
@@ -159,6 +159,11 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		sessionVars.StmtCtx.AppendWarning(exeerrors.ErrSettingNoopVariable.FastGenByArgs(sysVar.Name))
 	}
 	if sysVar.HasInstanceScope() && !v.IsGlobal && sessionVars.EnableLegacyInstanceScope {
+		// The planner checks explicit SET INSTANCE, but the implicit instance write is only known here.
+		pm := privilege.GetPrivilegeManager(e.Ctx())
+		if !v.IsInstance && pm != nil && !pm.RequestDynamicVerification(sessionVars.ActiveRoles, "SYSTEM_VARIABLES_ADMIN", false) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+		}
 		// For backward compatibility we will change the v.IsInstance to true,
 		// and append a warning saying this will not be supported in future.
 		v.IsInstance = true

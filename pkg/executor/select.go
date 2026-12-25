@@ -634,6 +634,14 @@ func init() {
 			return nil, err
 		}
 
+		// Share one counter across subqueries evaluated before prepareRunaway
+		// installs the write checker. Keep an existing execution checker intact.
+		vars := sctx.GetSessionVars()
+		sc := vars.StmtCtx
+		if sc.RunawayChecker == nil && (sc.InInsertStmt || sc.InUpdateStmt || sc.InDeleteStmt) &&
+			vars.IsAutocommit() && !vars.InTxn() && vardef.EnableResourceControl.Load() {
+			sc.RunawayChecker = &subqueryKeyCounter{}
+		}
 		e := newExecutorBuilder(ctx, sctx, is, nil)
 		executor := e.build(p)
 		if e.err != nil {
@@ -1138,29 +1146,35 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		sc.MemSensitive = true
 		ResetDeleteStmtCtx(sc, stmt, vars)
 		errLevels = sc.ErrLevels()
-	case *ast.InsertStmt:
+	case *ast.InsertStmt, *ast.RefreshMaterializedViewImplementStmt:
+		// FAST and COMPLETE DELTA APPLY evaluate a source query and write its
+		// results directly. Use INSERT ... SELECT semantics, including pushdown flags.
+		var ignoreErr, isSingleInsert bool
+		if insert, ok := stmt.(*ast.InsertStmt); ok {
+			ignoreErr = insert.IgnoreErr
+			isSingleInsert = len(insert.Lists) == 1
+			sc.Priority = insert.Priority
+		}
 		sc.MemSensitive = true
 		sc.InInsertStmt = true
 		// For insert statement (not for update statement), disabling the StrictSQLMode
 		// should make TruncateAsWarning and DividedByZeroAsWarning,
 		// but should not make DupKeyAsWarning.
-		if stmt.IgnoreErr {
+		if ignoreErr {
 			errLevels[errctx.ErrGroupDupKey] = errctx.LevelWarn
 			errLevels[errctx.ErrGroupAutoIncReadFailed] = errctx.LevelWarn
 			errLevels[errctx.ErrGroupNoMatchedPartition] = errctx.LevelWarn
 		}
 		// For single-row INSERT statements, ignore non-strict mode
 		// See https://dev.mysql.com/doc/refman/5.7/en/constraint-invalid-data.html
-		isSingleInsert := len(stmt.Lists) == 1
 		enableStrictNotNullCheck := vars.EnableStrictNotNullCheck
-		errLevels[errctx.ErrGroupBadNull] = errctx.ResolveErrLevel(false, !((strictSQLMode || isSingleInsert) && enableStrictNotNullCheck) || stmt.IgnoreErr)
-		errLevels[errctx.ErrGroupNoDefault] = errctx.ResolveErrLevel(false, !strictSQLMode || stmt.IgnoreErr)
+		errLevels[errctx.ErrGroupBadNull] = errctx.ResolveErrLevel(false, !((strictSQLMode || isSingleInsert) && enableStrictNotNullCheck) || ignoreErr)
+		errLevels[errctx.ErrGroupNoDefault] = errctx.ResolveErrLevel(false, !strictSQLMode || ignoreErr)
 		errLevels[errctx.ErrGroupDividedByZero] = errctx.ResolveErrLevel(
 			!vars.SQLMode.HasErrorForDivisionByZeroMode(),
-			!strictSQLMode || stmt.IgnoreErr,
+			!strictSQLMode || ignoreErr,
 		)
-		sc.Priority = stmt.Priority
-		sc.SetTypeFlags(util.GetTypeFlagsForInsert(sc.TypeFlags(), vars.SQLMode, stmt.IgnoreErr))
+		sc.SetTypeFlags(util.GetTypeFlagsForInsert(sc.TypeFlags(), vars.SQLMode, ignoreErr))
 	case *ast.CreateTableStmt, *ast.AlterTableStmt:
 		sc.InCreateOrAlterStmt = true
 		sc.SetTypeFlags(sc.TypeFlags().

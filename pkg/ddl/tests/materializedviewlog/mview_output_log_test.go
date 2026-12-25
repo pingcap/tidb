@@ -222,29 +222,36 @@ func TestAlterMaterializedViewLogAddColumnRefreshLockLifetime(t *testing.T) {
 				tk.MustExec("create table t_alter_mlog_lock (a int not null, b int not null)")
 				tk.MustExec("create materialized view log on t_alter_mlog_lock (a, b)")
 				tk.MustExec("create materialized view mv_alter_mlog_lock (a, s, cnt) refresh fast as select a, sum(b), count(1) from t_alter_mlog_lock group by a")
+
+				isAddColumnJob := func(job *model.Job) bool {
+					return job.TableName == "$mlog$mv_alter_mlog_lock" &&
+						(job.Type == model.ActionAddColumn || job.Type == model.ActionMultiSchemaChange)
+				}
+				// Register before CREATE to exercise the same-named job on every run.
+				// Its final schema sync callback can run after CREATE returns.
+				if rollback {
+					cancelTK := newMViewTestKit(t, store)
+					var cancelled atomic.Bool
+					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+						if !isAddColumnJob(job) || !job.IsRunning() || !cancelled.CompareAndSwap(false, true) {
+							return
+						}
+						errs, err := ddl.CancelJobs(context.Background(), cancelTK.Session(), []int64{job.ID})
+						if err != nil || len(errs) != 1 || errs[0] != nil {
+							t.Errorf("failed to cancel %s job %d: err=%v, job errors=%v", job.Type, job.ID, err, errs)
+						}
+					})
+				}
 				tk.MustExec("create materialized view log on mv_alter_mlog_lock (a)")
 				mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_alter_mlog_lock"))
 				require.NoError(t, err)
 				lockName := fmt.Sprintf("mv_refresh_%d_%d", mv.Meta().DBID, mv.Meta().ID)
 
-				if rollback {
-					cancelTK := newMViewTestKit(t, store)
-					var cancelled atomic.Bool
-					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
-						if job.TableName != "$mlog$mv_alter_mlog_lock" || !cancelled.CompareAndSwap(false, true) {
-							return
-						}
-						errs, err := ddl.CancelJobs(context.Background(), cancelTK.Session(), []int64{job.ID})
-						require.NoError(t, err)
-						require.Len(t, errs, 1)
-						require.NoError(t, errs[0])
-					})
-				}
 				paused := make(chan struct{})
 				resume := make(chan struct{})
 				var signalled atomic.Bool
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
-					if job.TableName == "$mlog$mv_alter_mlog_lock" &&
+					if isAddColumnJob(job) &&
 						(job.IsDone() || job.IsRollbackDone()) && signalled.CompareAndSwap(false, true) {
 						close(paused)
 						<-resume
@@ -436,18 +443,31 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 			// OOP would wait on shadow DDL while holding the lock needed by resume.
 			const beforeHistFailpoint = "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist"
 			testfailpoint.Enable(t, beforeHistFailpoint, `return("OOP passed the intermediate MLog schema")`)
-			if tc.stale {
-				dom.InfoCache().Upsert(oldIS, 0)
-			}
-			err = tkCtl.ExecToErr("refresh materialized view mv_paused_mlog complete out of place")
-			require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
-			require.ErrorContains(t, err, "materialized view log schema change is in progress")
-			require.False(t, shadowCreated.Load())
+			func() {
+				const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
+				testfailpoint.Enable(t, reloadFailure, "return(true)")
+				defer testfailpoint.Disable(t, reloadFailure)
+				require.ErrorContains(t, dom.Reload(), "mock reload failed")
+				if tc.stale {
+					dom.InfoCache().Upsert(oldIS, 0)
+				}
+				var reloadCalls atomic.Int32
+				const beforeReload = "github.com/pingcap/tidb/pkg/domain/beforeDomainReload"
+				testfailpoint.EnableCall(t, beforeReload, func() {
+					reloadCalls.Add(1)
+				})
+				defer testfailpoint.Disable(t, beforeReload)
+				err = tkCtl.ExecToErr("refresh materialized view mv_paused_mlog complete out of place")
+				require.Zero(t, reloadCalls.Load(), "precheck must not attempt a synchronous Domain reload")
+				require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
+				require.ErrorContains(t, err, "materialized view log schema change is in progress")
+				require.False(t, shadowCreated.Load())
+				if tc.stale {
+					require.Equal(t, oldIS.SchemaMetaVersion(), dom.InfoSchema().SchemaMetaVersion(), "precheck must not reload the Domain schema")
+				}
+			}()
 			testfailpoint.Disable(t, shadowFailpoint)
 			testfailpoint.Disable(t, beforeHistFailpoint)
-			if tc.stale {
-				require.Greater(t, dom.InfoSchema().SchemaMetaVersion(), oldIS.SchemaMetaVersion())
-			}
 			require.NoError(t, tkCtl.Session().GetAdvisoryLock(lockName, 1), "rejected refresh must release its lock")
 			require.True(t, tkCtl.Session().ReleaseAdvisoryLock(lockName))
 			tkCtl.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
