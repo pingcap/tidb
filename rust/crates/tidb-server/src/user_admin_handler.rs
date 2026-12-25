@@ -663,13 +663,8 @@ fn audit_user_from_request(
 
 /// Go `splitHostPort`.
 fn split_host_port(addr: &str) -> (String, String) {
-    if addr.is_empty() {
-        return (String::new(), String::new());
-    }
-    match addr.parse::<std::net::SocketAddr>() {
-        Ok(addr) => (addr.ip().to_string(), addr.port().to_string()),
-        Err(_) => (addr.to_owned(), String::new()),
-    }
+    let (host, port) = tidb_go_net::split_host_port(addr).unwrap_or((addr, ""));
+    (host.to_owned(), port.to_owned())
 }
 
 /// Go `userAdminStmtEventInfo`.
@@ -731,6 +726,20 @@ impl tidb_extension::StmtEventInfo for UserAdminStmtEventInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `splitHostPort` keeps a named zone and returns a text it cannot
+    /// split as the host.
+    #[test]
+    fn a_remote_address_splits_as_go() {
+        for (addr, host, port) in [
+            ("", "", ""),
+            ("127.0.0.1:4000", "127.0.0.1", "4000"),
+            ("[fe80::1%en0]:4000", "fe80::1%en0", "4000"),
+            ("@", "@", ""),
+        ] {
+            assert_eq!(super::split_host_port(addr), (host.to_owned(), port.to_owned()), "{addr}");
+        }
+    }
 
     /// Go's audit text carries `******`, never the password.
     #[test]

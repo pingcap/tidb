@@ -103,7 +103,10 @@ impl Datum {
         let bytes = object
             .get("b")
             .and_then(serde_json::Value::as_str)
-            .map(decode_base64)
+            .map(|text| {
+                tidb_goruntime::go_base64::decode_string(text.as_bytes())
+                    .map_err(|error| DatumValueError::Comparison(error.to_string()))
+            })
             .transpose()?
             .unwrap_or_default();
         let collation = object
@@ -205,7 +208,7 @@ fn insert_bytes(object: &mut serde_json::Map<String, serde_json::Value>, value: 
     if !value.is_empty() {
         object.insert(
             "b".to_owned(),
-            serde_json::Value::String(encode_base64(value)),
+            serde_json::Value::String(tidb_goruntime::go_base64::encode_to_string(value)),
         );
     }
 }
@@ -215,75 +218,6 @@ fn insert_collation(object: &mut serde_json::Map<String, serde_json::Value>, col
         "collation".to_owned(),
         serde_json::Value::String(collation.name().to_owned()),
     );
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let value = (u32::from(chunk[0]) << 16)
-            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
-            | u32::from(chunk.get(2).copied().unwrap_or(0));
-        output.push(TABLE[((value >> 18) & 63) as usize] as char);
-        output.push(TABLE[((value >> 12) & 63) as usize] as char);
-        output.push(if chunk.len() > 1 {
-            TABLE[((value >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            TABLE[(value & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    output
-}
-
-fn decode_base64(text: &str) -> Result<Vec<u8>, DatumValueError> {
-    if !text.len().is_multiple_of(4) {
-        return Err(DatumValueError::Comparison(
-            "invalid base64 datum bytes".to_owned(),
-        ));
-    }
-    let mut output = Vec::with_capacity(text.len() / 4 * 3);
-    for chunk in text.as_bytes().as_chunks::<4>().0 {
-        let a = base64_digit(chunk[0])?;
-        let b = base64_digit(chunk[1])?;
-        let c = if chunk[2] == b'=' {
-            0
-        } else {
-            base64_digit(chunk[2])?
-        };
-        let d = if chunk[3] == b'=' {
-            0
-        } else {
-            base64_digit(chunk[3])?
-        };
-        let value =
-            (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
-        output.push((value >> 16) as u8);
-        if chunk[2] != b'=' {
-            output.push((value >> 8) as u8);
-        }
-        if chunk[3] != b'=' {
-            output.push(value as u8);
-        }
-    }
-    Ok(output)
-}
-
-fn base64_digit(byte: u8) -> Result<u8, DatumValueError> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(DatumValueError::Comparison(
-            "invalid base64 datum bytes".to_owned(),
-        )),
-    }
 }
 
 #[cfg(test)]

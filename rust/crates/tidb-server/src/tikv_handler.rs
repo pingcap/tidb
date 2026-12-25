@@ -292,9 +292,7 @@ pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfi
         if value.is_empty() {
             return Ok(None);
         }
-        chrono::DateTime::parse_from_rfc3339(&value)
-            .map(Some)
-            .map_err(|error| format!("parsing time {value:?} as \"2006-01-02T15:04:05Z07:00\": {error}"))
+        tidb_go_time_layout::parse_rfc3339(&value).map(Some)
     };
     let result = (|| -> Result<Vec<u8>, String> {
         let end = parse("end")?.unwrap_or_else(|| chrono::Local::now().fixed_offset());

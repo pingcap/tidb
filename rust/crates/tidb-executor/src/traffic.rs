@@ -308,12 +308,10 @@ fn get_form(args: &Args) -> String {
 
 /// Go `parseTime`: a job's time as written, or the zero time and an error.
 fn parse_time(text: &str, append_error: &mut dyn FnMut(String)) -> Time {
-    let core = match chrono::DateTime::parse_from_rfc3339(text) {
+    let core = match tidb_go_time_layout::parse_rfc3339(text) {
         Ok(time) => tidb_datatype::core_time_from_datetime(time),
         Err(error) => {
-            append_error(format!(
-                "parsing time \"{text}\" as \"2006-01-02T15:04:05Z07:00\": {error}"
-            ));
+            append_error(error);
             tidb_datatype::core_time_from_datetime(
                 chrono::NaiveDate::from_ymd_opt(1, 1, 1)
                     .and_then(|date| date.and_hms_opt(0, 0, 0))

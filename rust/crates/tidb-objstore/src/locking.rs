@@ -124,7 +124,7 @@ fn hostname() -> String {
 #[must_use]
 pub fn make_lock_meta(input: &LockMetaInput) -> LockMeta {
     LockMeta {
-        locked_at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        locked_at: tidb_go_zoneinfo::format::format_rfc3339_nano(&chrono::Local::now()),
         locker_host: hostname(),
         locker_pid: i64::from(std::process::id()),
         txn_id: Vec::new(),

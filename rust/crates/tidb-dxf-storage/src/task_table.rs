@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_dxf::{
     get_max_concurrent_task, get_task_cleanup_batch_size, type_2_int, ExtraParams, Step, Subtask, SubtaskBase, Task,
@@ -27,7 +28,7 @@ use tidb_dxf::{
 };
 use tidb_sqlescape::SqlArg;
 
-use crate::converter::{get_int64, get_string, is_null, row2_basic_sub_task, row2_task_basic};
+use crate::converter::{row2_basic_sub_task, row2_task_basic};
 use crate::{
     exec_sql, row2_sub_task, row2_task, task_id_to_key, Result, SessionContext, StorageError, TaskManager,
     BASIC_SUBTASK_COLUMNS, BASIC_TASK_COLUMNS, INSERT_SUBTASK_COLUMNS, INSERT_TASK_COLUMNS, MAX_SUBTASK_BATCH_SIZE,
@@ -678,7 +679,7 @@ impl TaskManager {
 			where task_key = %? and step = %?",
                 &sql_args(&args),
             )?;
-            let existing_task_cnt = rs.first().map_or(0, |row| get_int64(row, 0)) as usize;
+            let existing_task_cnt = rs.first().map_or(0, |row| row.get_int64(0)) as usize;
             if existing_task_cnt > subtasks.len() {
                 return Err(StorageError::annotate(
                     StorageError::UnstableSubtasks,
@@ -778,11 +779,11 @@ impl TaskManager {
         )?;
         let mut mismatched = Vec::with_capacity(rs.len());
         for row in &rs {
-            let ordinal = get_int64(row, 0);
+            let ordinal = row.get_int64(0);
             if ordinal < 1
                 || ordinal > subtasks.len() as i64
                 || subtasks[(ordinal - 1) as usize].base.ordinal as i64 != ordinal
-                || get_string(row, 1) == subtasks[(ordinal - 1) as usize].base.exec_id
+                || row.get_string(1) == subtasks[(ordinal - 1) as usize].base.exec_id
             {
                 continue;
             }
@@ -861,8 +862,8 @@ impl TaskManager {
         )?;
         let mut summary = ActiveTaskSummary { total: 0, per_keyspace: HashMap::with_capacity(rs.len()) };
         for r in &rs {
-            let keyspace = get_string(r, 0);
-            let cnt = get_int64(r, 1);
+            let keyspace = r.get_string(0);
+            let cnt = r.get_int64(1);
             summary.total += cnt;
             summary.per_keyspace.insert(keyspace, cnt);
         }
@@ -923,7 +924,7 @@ impl TaskManager {
             &[SqlArg::Signed(subtask_id)],
         )?;
         match rs.first() {
-            Some(row) if !is_null(row, 0) => Ok(get_string(row, 0)),
+            Some(row) if !row.is_null(0) => Ok(row.get_string(0)),
             _ => Ok(String::new()),
         }
     }

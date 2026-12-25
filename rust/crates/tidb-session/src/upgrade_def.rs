@@ -20,6 +20,7 @@
 //! answers the same message as an error, which the startup turns into a
 //! failed boot.
 
+use tidb_datatype::DatumRow as _;
 use std::collections::{HashMap, HashSet};
 
 use tidb_datatype::Datum;
@@ -295,16 +296,6 @@ pub(crate) fn error_equal(error: &SqlQueryError, target: &TerrorError) -> bool {
     error.identity == Some(target.identity())
 }
 
-/// Go `chunk.Row.GetString`.
-pub(crate) fn get_string(row: &[Datum], column: usize) -> String {
-    String::from_utf8_lossy(row[column].go_bytes()).into_owned()
-}
-
-/// Go `chunk.Row.IsNull`.
-pub(crate) fn is_null(row: &[Datum], column: usize) -> bool {
-    matches!(row[column], Datum::Null)
-}
-
 /// Go `upgradeToVer2` updates to version 2.
 fn upgrade_to_ver2(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Version 2 add two system variable for DistSQL concurrency controlling.
@@ -414,9 +405,9 @@ fn upgrade_to_ver12(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let rows = rs.map_err(|error| error.error_string())?;
     let mut sqls = Vec::with_capacity(1);
     for row in &rows {
-        let user = get_string(row, 0);
-        let host = get_string(row, 1);
-        let pass = get_string(row, 2);
+        let user = row.get_string(0);
+        let host = row.get_string(1);
+        let pass = row.get_string(2);
         let new_pass = old_password_upgrade(&pass)?;
         sqls.push(format!(
             r#"UPDATE HIGH_PRIORITY mysql.user SET password = "{new_pass}" WHERE user="{user}" AND host="{host}""#
@@ -782,8 +773,8 @@ fn upgrade_to_ver55(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         .execute_internal(&select_sql)
         .map_err(|error| error.error_string())?;
     for row in &rows {
-        let n = get_string(row, 0).to_lowercase();
-        let v = get_string(row, 1);
+        let n = row.get_string(0).to_lowercase();
+        let v = row.get_string(1);
         if def_values.get(n.as_str()) != Some(&v.as_str()) {
             return Ok(());
         }
@@ -905,16 +896,16 @@ fn upgrade_to_ver67_in_txn(s: &mut dyn UpgradeSession) -> UpgradeResult {
 fn update_bind_info(rows: &[Vec<Datum>], bind_map: &mut Vec<(String, BindInfo)>) -> UpgradeResult {
     use tidb_bindinfo::binding::{STATUS_BUILTIN, STATUS_ENABLED, STATUS_USING};
     for row in rows {
-        let bind = get_string(row, 0);
-        let db = get_string(row, 1);
-        let status = get_string(row, 2);
+        let bind = row.get_string(0);
+        let db = row.get_string(1);
+        let status = row.get_string(2);
 
         if status != STATUS_ENABLED && status != STATUS_USING && status != STATUS_BUILTIN {
             continue;
         }
 
-        let charset = get_string(row, 4);
-        let collation = get_string(row, 5);
+        let charset = row.get_string(4);
+        let collation = row.get_string(5);
         let stmt = tidb_parser::parse(&bind)
             .map_err(|error| format!("updateBindInfo error: {}", error.message))?;
         let restored = tidb_parser::util_parser::restore_with_default_db(&stmt, &db, &bind);
@@ -940,7 +931,7 @@ fn update_bind_info(rows: &[Vec<Datum>], bind_map: &mut Vec<(String, BindInfo)>)
                 create_time,
                 charset,
                 collation,
-                source: get_string(row, 6),
+                source: row.get_string(6),
             },
         ));
     }
@@ -1364,10 +1355,10 @@ fn upgrade_to_ver141(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    if is_null(row, 0) {
+    if row.is_null(0) {
         return Ok(());
     }
-    let val = get_string(row, 0);
+    let val = row.get_string(0);
 
     must_execute(
         s,
@@ -1455,8 +1446,8 @@ fn upgrade_to_ver175(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         .map_err(|error| format!("upgradeToVer175 error: {}", error.error_string()))?;
     let mut update_stmts = Vec::with_capacity(4);
     for row in &rows {
-        let original_normalized_sql = get_string(row, 0);
-        let bind_sql = get_string(row, 1);
+        let original_normalized_sql = row.get_string(0);
+        let bind_sql = row.get_string(1);
         let new_normalized_sql = tidb_parser::normalize_for_binding(&bind_sql, false);
         // update `in (?)` to `in (...)`
         if original_normalized_sql == new_normalized_sql {
@@ -1732,8 +1723,8 @@ fn upgrade_to_ver246(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         })?;
     let mut duplicated_digests = HashSet::new();
     for row in &rows {
-        let plan_digest = get_string(row, 0);
-        let sql_digest = get_string(row, 1);
+        let plan_digest = row.get_string(0);
+        let sql_digest = row.get_string(1);
         duplicated_digests.insert(format!("{sql_digest}, {plan_digest}"));
     }
     if !duplicated_digests.is_empty() {
@@ -1823,11 +1814,11 @@ fn upgrade_to_ver255(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    if is_null(row, 0) {
+    if row.is_null(0) {
         return Ok(());
     }
 
-    let old_value = get_string(row, 0);
+    let old_value = row.get_string(0);
     if old_value != "1" {
         return Ok(());
     }
@@ -1869,7 +1860,7 @@ fn upgrade_to_ver278(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    let value = get_string(row, 0);
+    let value = row.get_string(0);
     if value.is_empty() {
         return Ok(());
     }
@@ -1921,11 +1912,11 @@ fn upgrade_to_ver282(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let mut seen_digest_pair: HashSet<(String, String)> = HashSet::new();
     for row in &rows {
         let row_id = row[0].get_int64();
-        let binding_sql = get_string(row, 1);
-        let default_db = get_string(row, 2);
-        let plan_digest_not_null = !is_null(row, 5);
+        let binding_sql = row.get_string(1);
+        let default_db = row.get_string(2);
+        let plan_digest_not_null = !row.is_null(5);
         let plan_digest = if plan_digest_not_null {
-            get_string(row, 5)
+            row.get_string(5)
         } else {
             String::new()
         };
@@ -2047,7 +2038,7 @@ fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
             return Ok(());
         };
 
-        let enable = bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&get_string(row, 0)));
+        let enable = bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&row.get_string(0)));
         exec_sql(
             s,
             "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",

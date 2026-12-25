@@ -202,18 +202,7 @@ fn truncate_alias(identifier: &IdentifierMetadata) -> IdentifierMetadata {
 }
 
 fn truncate_alias_part(value: &str) -> String {
-    if value.len() <= MAX_ALIAS_IDENTIFIER_LEN {
-        return value.to_owned();
-    }
-    // Go slices the identifier at a byte boundary. Rust strings must remain
-    // valid UTF-8, so keep the largest valid prefix no longer than the same
-    // 256-byte protocol limit. ASCII aliases (the source compatibility case)
-    // therefore have byte-identical behavior.
-    let mut end = MAX_ALIAS_IDENTIFIER_LEN;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
+    tidb_hack::raw_bytes::byte_prefix(value, MAX_ALIAS_IDENTIFIER_LEN).0.into_owned()
 }
 
 #[cfg(test)]

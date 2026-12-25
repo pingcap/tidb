@@ -487,9 +487,9 @@ fn flatten_mpp_exec<'e, 'a>(
 fn locked_error_message(lock: &tidb_proto::kvrpcpb::LockInfo) -> String {
     format!(
         "key is locked, key: {}, Type: {}, primary: {}, startTS: {}",
-        tidb_mysql::errors::go_quote_bytes(&lock.key),
+        tidb_go_strconv::quote_bytes(&lock.key),
         lock.lock_type,
-        tidb_mysql::errors::go_quote_bytes(&lock.primary_lock),
+        tidb_go_strconv::quote_bytes(&lock.primary_lock),
         lock.lock_version
     )
 }

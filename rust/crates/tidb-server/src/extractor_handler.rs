@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime};
+use chrono::{DateTime, FixedOffset};
 use tidb_domain::extract::{ExtractHandle, ExtractTask, ExtractType};
 
 const EXTRACT_PLAN_TASK_TYPE: &str = "plan";
@@ -151,9 +151,7 @@ fn build_extract_plan_task(values: &crate::mvcc_routes::Values) -> Result<(Extra
 
 /// Go `time.Parse(types.TimeFormat, s)`: a UTC time.
 fn parse_time_format(s: &str) -> Result<DateTime<FixedOffset>, String> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-        .map(|time| time.and_utc().fixed_offset())
-        .map_err(|_| format!("parsing time {s:?} as \"2006-01-02 15:04:05\": cannot parse {s:?} as \"2006\""))
+    tidb_go_time_layout::parse("2006-01-02 15:04:05", s).map(|time| time.to_datetime())
 }
 
 /// Go `extractBoolParam`.

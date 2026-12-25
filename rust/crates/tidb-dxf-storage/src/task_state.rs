@@ -16,6 +16,7 @@
 
 use std::error::Error;
 
+use tidb_datatype::DatumRow as _;
 use tidb_dxf::{
     ModifyParam, Step, Task, TaskState, STEP_DONE, SUBTASK_STATE_FAILED, SUBTASK_STATE_PAUSED, SUBTASK_STATE_PENDING,
     SUBTASK_STATE_RUNNING, TASK_STATE_AWAITING_RESOLUTION, TASK_STATE_CANCELLING, TASK_STATE_FAILED,
@@ -392,7 +393,7 @@ fn cancel_task_by_field(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, 
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    let current = TaskState::new(crate::converter::get_string(row, 0));
+    let current = TaskState::new(row.get_string(0));
     if [&TASK_STATE_PENDING, &TASK_STATE_RUNNING, &TASK_STATE_AWAITING_RESOLUTION, &TASK_STATE_PAUSED].contains(&&current) {
         let args = [state(&TASK_STATE_CANCELLING), key_or_id, state(&current)];
         exec_sql(ctx, se, update_sql, &sql_args(&args))?;

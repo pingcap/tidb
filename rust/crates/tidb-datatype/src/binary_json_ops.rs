@@ -601,7 +601,7 @@ pub fn peek_binary_json_len(bytes: &[u8]) -> Result<usize, BinaryJSONError> {
             u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize
         }
         crate::JSON_TYPE_CODE_STRING => {
-            let (length, prefix) = decode_uvarint_for_peek(payload)?;
+            let (length, prefix) = crate::binary_json::decode_uvarint(payload)?;
             prefix + length
         }
         crate::JSON_TYPE_CODE_INT64
@@ -613,7 +613,7 @@ pub fn peek_binary_json_len(bytes: &[u8]) -> Result<usize, BinaryJSONError> {
         crate::JSON_TYPE_CODE_LITERAL => 1,
         crate::JSON_TYPE_CODE_OPAQUE => {
             let payload = payload.get(1..).ok_or(BinaryJSONError::InvalidBinary)?;
-            let (length, prefix) = decode_uvarint_for_peek(payload)?;
+            let (length, prefix) = crate::binary_json::decode_uvarint(payload)?;
             1 + prefix + length
         }
         crate::JSON_TYPE_CODE_DURATION => 12,
@@ -1832,17 +1832,6 @@ fn node_is_null(value: &JSONNode) -> bool {
             if value.type_code() == crate::JSON_TYPE_CODE_LITERAL
                 && value.value() == [crate::JSON_LITERAL_NULL]
     )
-}
-
-fn decode_uvarint_for_peek(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
-    let mut value = 0_usize;
-    for (index, byte) in bytes.iter().copied().enumerate().take(10) {
-        value |= usize::from(byte & 0x7f) << (index * 7);
-        if byte < 0x80 {
-            return Ok((value, index + 1));
-        }
-    }
-    Err(BinaryJSONError::InvalidBinary)
 }
 
 #[derive(Clone, Copy)]

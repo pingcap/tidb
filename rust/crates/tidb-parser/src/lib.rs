@@ -204,16 +204,10 @@ fn advance_line_column(start: (usize, usize), source: &str, limit: usize) -> (us
 
 /// What Go's `Scanner.Errorf` quotes from `offset` on: at most 2048 bytes, and
 /// for a longer rest its length.
-fn near_excerpt(source: &str, offset: usize) -> (&str, String) {
-    let rest = &source[offset.min(source.len())..];
-    if rest.len() <= 2048 {
-        return (rest, String::new());
-    }
-    let mut end = 2048;
-    while !rest.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&rest[..end], format!("(total length {})", rest.len()))
+fn near_excerpt(source: &str, offset: usize) -> (Cow<'_, str>, String) {
+    let (near, length) = raw_bytes::byte_prefix(&source[offset.min(source.len())..], 2048);
+    let total = if length > 2048 { format!("(total length {length})") } else { String::new() };
+    (near, total)
 }
 
 type PResult<T> = Result<T, ParseError>;

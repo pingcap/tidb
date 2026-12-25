@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use tidb_goruntime::chan::{Receiver, Sender, bounded, never};
 use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
@@ -325,9 +325,7 @@ fn as_utc_datetime(
 ) -> Result<DateTime<Utc>, String> {
     match value {
         None | Some(serde_json::Value::Null) => Ok(DateTime::<Utc>::default()),
-        Some(serde_json::Value::String(s)) => DateTime::parse_from_rfc3339(s)
-            .map(|t| t.with_timezone(&Utc))
-            .map_err(|_| type_error(field, "non-RFC3339 string")),
+        Some(serde_json::Value::String(s)) => tidb_go_time_layout::parse_rfc3339(s).map(|t| t.with_timezone(&Utc)),
         Some(_) => Err(type_error(field, "non-string value")),
     }
 }
@@ -672,8 +670,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         return Ok(0);
     };
     // 2022-12-27T16-21-20.245
-    let naive = NaiveDateTime::parse_from_str(time_str, LOG_FILE_TIME_FORMAT)
-        .map_err(|error| error.to_string())?;
+    let naive = tidb_go_time_layout::parse("2006-01-02T15-04-05.000", time_str)?.wall;
     // Rotation names contain local wall time without an offset. A repeated
     // time can denote a later instant, so it is not a safe pruning bound;
     // neither is a nonexistent one (Go's ParseInLocation normalizes it, so it
@@ -2295,7 +2292,7 @@ mod rotation_time_zone_tests {
             if unbounded {
                 assert_eq!(end, 0, "{name}: ambiguous or nonexistent wall time must not prune");
             } else {
-                let naive = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S%.f").unwrap();
+                let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S%.f").unwrap();
                 assert_eq!(end, zone.from_local_datetime(&naive).unwrap().timestamp(), "{name}");
             }
         }

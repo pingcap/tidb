@@ -325,104 +325,6 @@ fn mismatch(verb: u8, argument: &FormatArg) -> String {
     }
 }
 
-fn escaped_character(character: char, quote: char, ascii_only: bool) -> String {
-    if ascii_only && !character.is_ascii() {
-        return if u32::from(character) <= 0xffff {
-            format!("\\u{:04x}", u32::from(character))
-        } else {
-            format!("\\U{:08x}", u32::from(character))
-        };
-    }
-    let escaped = match character {
-        '\u{7}' => "\\a".to_owned(),
-        '\u{8}' => "\\b".to_owned(),
-        '\u{c}' => "\\f".to_owned(),
-        '\n' => "\\n".to_owned(),
-        '\r' => "\\r".to_owned(),
-        '\t' => "\\t".to_owned(),
-        '\u{b}' => "\\v".to_owned(),
-        '\\' => "\\\\".to_owned(),
-        '\'' if quote == '\'' => "\\'".to_owned(),
-        '"' if quote == '"' => "\\\"".to_owned(),
-        value if u32::from(value) < 0x80 && !tidb_go_strconv::is_print(value) => {
-            format!("\\x{:02x}", u32::from(value))
-        }
-        value if u32::from(value) <= 0xffff && !tidb_go_strconv::is_print(value) => {
-            format!("\\u{:04x}", u32::from(value))
-        }
-        value if !tidb_go_strconv::is_print(value) => format!("\\U{:08x}", u32::from(value)),
-        value => value.to_string(),
-    };
-    escaped
-}
-
-fn quoted_character_with_ascii(character: char, ascii_only: bool) -> String {
-    format!("'{}'", escaped_character(character, '\'', ascii_only))
-}
-
-fn quoted_character(character: char) -> String {
-    quoted_character_with_ascii(character, false)
-}
-
-fn go_can_backquote(character: char) -> bool {
-    if !character.is_ascii() {
-        return character != '\u{feff}';
-    }
-    character == '\t' || ((' '..='~').contains(&character) && character != '`')
-}
-
-fn quoted_string(value: &str, alternate: bool, ascii_only: bool) -> String {
-    if alternate && value.chars().all(go_can_backquote) {
-        return format!("`{value}`");
-    }
-    let mut rendered = String::with_capacity(value.len() + 2);
-    rendered.push('"');
-    for character in value.chars() {
-        rendered.push_str(&escaped_character(character, '"', ascii_only));
-    }
-    rendered.push('"');
-    rendered
-}
-
-/// Quotes a string exactly as Go `fmt.Sprintf("%q", value)` does.
-///
-/// This deliberately uses the checked-in Go `strconv.IsPrint` tables above
-/// rather than Rust's host Unicode classification, whose printable set differs
-/// for values such as U+0085 and U+200B.
-pub fn go_quote_string(value: &str) -> String {
-    go_quote_bytes(value.as_bytes())
-}
-
-/// Quotes arbitrary Go string bytes exactly as `fmt.Sprintf("%q", value)`
-/// does, including the surrounding double quotes.
-pub fn go_quote_bytes(value: &[u8]) -> String {
-    let mut rendered = String::with_capacity(value.len() + 2);
-    rendered.push('"');
-    let mut remaining = value;
-    while !remaining.is_empty() {
-        let width = match remaining[0] {
-            0x00..=0x7f => 1,
-            0xc0..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf7 => 4,
-            _ => 0,
-        };
-        let decoded = remaining
-            .get(..width)
-            .and_then(|candidate| std::str::from_utf8(candidate).ok())
-            .and_then(|text| text.chars().next());
-        if let Some(character) = decoded {
-            rendered.push_str(&escaped_character(character, '"', false));
-            remaining = &remaining[width..];
-        } else {
-            rendered.push_str(&format!("\\x{:02x}", remaining[0]));
-            remaining = &remaining[1..];
-        }
-    }
-    rendered.push('"');
-    rendered
-}
-
 fn integer_character(argument: &FormatArg) -> char {
     let codepoint = match argument.kind {
         FormatKind::Signed => argument
@@ -1011,7 +913,7 @@ fn unicode_integer(argument: &FormatArg, spec: FormatSpec) -> String {
     let rendered = if spec.alternate && character.is_some_and(tidb_go_strconv::is_print) {
         format!(
             "{rendered} {}",
-            quoted_character(character.expect("checked printable character"))
+            tidb_go_strconv::quote_rune(character.expect("checked printable character"))
         )
     } else {
         rendered
@@ -1046,20 +948,26 @@ fn render_argument(verb: u8, spec: FormatSpec, argument: &FormatArg) -> String {
             _ => mismatch(verb, argument),
         },
         b'q' => match argument.kind {
-            FormatKind::String => pad_width(
-                quoted_string(
-                    &truncate(&argument.display, spec.precision),
-                    spec.alternate,
-                    spec.plus,
-                ),
-                spec,
-                false,
-            ),
-            FormatKind::Signed | FormatKind::Unsigned | FormatKind::Char => pad_width(
-                quoted_character_with_ascii(integer_character(argument), spec.plus),
-                spec,
-                false,
-            ),
+            FormatKind::String => {
+                let text = truncate(&argument.display, spec.precision);
+                let quoted = if spec.alternate && tidb_go_strconv::can_backquote(&text) {
+                    format!("`{text}`")
+                } else if spec.plus {
+                    tidb_go_strconv::quote_to_ascii(&text)
+                } else {
+                    tidb_go_strconv::quote_bytes(text.as_bytes())
+                };
+                pad_width(quoted, spec, false)
+            }
+            FormatKind::Signed | FormatKind::Unsigned | FormatKind::Char => {
+                let character = integer_character(argument);
+                let quoted = if spec.plus {
+                    tidb_go_strconv::quote_rune_to_ascii(character)
+                } else {
+                    tidb_go_strconv::quote_rune(character)
+                };
+                pad_width(quoted, spec, false)
+            }
             _ => mismatch(verb, argument),
         },
         b'c' => match argument.kind {
@@ -1077,7 +985,7 @@ fn render_argument(verb: u8, spec: FormatSpec, argument: &FormatArg) -> String {
             };
             match argument.kind {
                 FormatKind::String if go_syntax => pad_width(
-                    quoted_string(&truncate(&argument.display, spec.precision), false, false),
+                    tidb_go_strconv::quote_bytes(truncate(&argument.display, spec.precision).as_bytes()),
                     spec,
                     false,
                 ),
@@ -1336,13 +1244,13 @@ mod tests {
             0x00, 0x00,
         ];
         assert_eq!(
-            go_quote_bytes(&bytes),
+            tidb_go_strconv::quote_bytes(&bytes),
             r#""\xfa4\xe1\t<\xb4(HW4\xe3\x91\x7f\x00\x00\x00""#
         );
-        assert_eq!(go_quote_bytes(b"a\tb\nc\rd"), r#""a\tb\nc\rd""#);
-        assert_eq!(go_quote_bytes("日本".as_bytes()), r#""日本""#);
-        assert_eq!(go_quote_bytes(&[0xe6, 0x97]), r#""\xe6\x97""#);
-        assert_eq!(go_quote_string("\u{200b}"), r#""\u200b""#);
+        assert_eq!(tidb_go_strconv::quote_bytes(b"a\tb\nc\rd"), r#""a\tb\nc\rd""#);
+        assert_eq!(tidb_go_strconv::quote_bytes("日本".as_bytes()), r#""日本""#);
+        assert_eq!(tidb_go_strconv::quote_bytes(&[0xe6, 0x97]), r#""\xe6\x97""#);
+        assert_eq!(tidb_go_strconv::quote_bytes("\u{200b}".as_bytes()), r#""\u200b""#);
     }
 
     #[test]

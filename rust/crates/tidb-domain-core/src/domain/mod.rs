@@ -35,6 +35,7 @@ pub mod stats_maintenance;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
+use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
@@ -204,15 +205,6 @@ fn in_table_ids(ids: &[i64]) -> String {
     format!("table_id in ({})", ids.join(","))
 }
 
-/// Go `row.GetInt64(i)`.
-fn row_i64(row: &[tidb_datatype::Datum], index: usize) -> i64 {
-    match row.get(index) {
-        Some(tidb_datatype::Datum::Int(value)) => *value,
-        Some(tidb_datatype::Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
-}
-
 impl SessionSizeReads<'_> {
     /// Go `getRowCountTables`.
     fn read_row_counts(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
@@ -224,7 +216,7 @@ impl SessionSizeReads<'_> {
         Ok(self
             .rows(&sql)?
             .iter()
-            .map(|row| (row_i64(row, 0), row_i64(row, 1) as u64))
+            .map(|row| (row.get_int64(0), row.get_int64(1) as u64))
             .collect())
     }
 
@@ -245,7 +237,7 @@ impl SessionSizeReads<'_> {
         Ok(self
             .rows(&sql)?
             .iter()
-            .map(|row| ((row_i64(row, 0), row_i64(row, 1)), row_i64(row, 2).max(0) as u64))
+            .map(|row| ((row.get_int64(0), row.get_int64(1)), row.get_int64(2).max(0) as u64))
             .collect())
     }
 }
@@ -911,20 +903,6 @@ fn go_time_format(time: tidb_datatype::Time) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Go `row.GetUint64(i)`.
-fn datum_u64(datum: &tidb_datatype::Datum) -> Option<u64> {
-    match datum {
-        tidb_datatype::Datum::UInt(value) => Some(*value),
-        tidb_datatype::Datum::Int(value) => Some(*value as u64),
-        _ => None,
-    }
-}
-
-/// Go `row.GetString(i)`.
-fn datum_text(datum: &tidb_datatype::Datum) -> String {
-    String::from_utf8_lossy(datum.go_bytes()).into_owned()
-}
-
 /// `BatchUpdateAnalyzeJobSQL` over `job_ids` (quoted, as Go's `[]string`
 /// argument is), logged as Go logs it.
 fn batch_fail_analyze_jobs(
@@ -1540,11 +1518,11 @@ impl Domain {
                 let job_ids: Vec<String> = rows
                     .iter()
                     .filter(|row| {
-                        row.get(1).and_then(datum_u64).is_some_and(|process_id| {
+                        Some(row.get_uint64(1)).filter(|_| !row.is_null(1)).is_some_and(|process_id| {
                             !current_running_process_ids.contains(&process_id)
                         })
                     })
-                    .map(|row| row.first().and_then(datum_u64).unwrap_or(0).to_string())
+                    .map(|row| row.get_uint64(0).to_string())
                     .collect();
                 batch_fail_analyze_jobs(sctx, &job_ids, "clean up the potentially corrupted analyze jobs from current instance")
             },
@@ -1592,10 +1570,10 @@ impl Domain {
                 let job_ids: Vec<String> = rows
                     .iter()
                     .filter(|row| {
-                        let instance = row.get(1).map(datum_text).unwrap_or_default();
+                        let instance = row.get_string(1);
                         !instances.contains(&instance)
                     })
-                    .map(|row| row.first().and_then(datum_u64).unwrap_or(0).to_string())
+                    .map(|row| row.get_uint64(0).to_string())
                     .collect();
                 batch_fail_analyze_jobs(sctx, &job_ids, "clean up the potentially corrupted analyze jobs from dead instances")
             },

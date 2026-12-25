@@ -1177,6 +1177,19 @@ fn test_max_sql_length() {
     assert_eq!(ss_map.max_sql_length(), 32768);
 }
 
+/// Go cuts `sql[:maxSQLLength]` by bytes: half a character stays, and a byte
+/// that is not UTF-8 counts once.
+#[test]
+fn a_long_sql_is_cut_by_bytes() {
+    use tidb_hack::raw_bytes::{bytes_to_str, str_to_bytes};
+    let cut = |sql: &[u8], limit| {
+        str_to_bytes(&crate::statement_summary::truncate_sql(&bytes_to_str(sql), limit)).into_owned()
+    };
+    assert_eq!(cut("ab中c".as_bytes(), 4), b"ab\xe4\xb8(len:6)");
+    assert_eq!(cut(b"a\xffbc", 3), b"a\xffb(len:4)");
+    assert_eq!(cut(b"a\xffbc", 4), b"a\xffbc");
+}
+
 /// Go `TestFormatSQLClone`.
 #[test]
 fn test_format_sql_clone() {

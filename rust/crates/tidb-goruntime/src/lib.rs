@@ -21,6 +21,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod go_base64;
 pub mod go_bytes;
 pub mod go_crc64;
 pub mod go_duration;

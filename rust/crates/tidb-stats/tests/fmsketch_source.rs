@@ -204,13 +204,11 @@ fn source_wire_rejects_malformed_inputs() {
         decode_fm_sketch(Some(&[0x0b])).unwrap_err(),
         FmSketchCodecError::InvalidWireType
     );
-    assert_eq!(
-        decode_fm_sketch(Some(&[
-            0x08, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
-        ]))
-        .unwrap_err(),
-        FmSketchCodecError::VarintOverflow
-    );
+    // The generated Go code shifts the tenth byte's high bits out; only a
+    // continued tenth byte overflows.
+    let tenth = |last: u8| [0x08, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, last];
+    assert_eq!(decode_fm_sketch(Some(&tenth(0x02))).unwrap().unwrap().mask(), 2);
+    assert_eq!(decode_fm_sketch(Some(&tenth(0x80))).unwrap_err(), FmSketchCodecError::VarintOverflow);
     // A leading zero byte is the sampled sketch marker (6e7213df1bb); version
     // 0 is not one Go decodes.
     assert_eq!(decode_fm_sketch(Some(&[0x00, 0x00])).unwrap_err(), FmSketchCodecError::UnsupportedSampledFormat);

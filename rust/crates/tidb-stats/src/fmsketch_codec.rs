@@ -17,6 +17,7 @@
 use chrono::TimeZone;
 use tidb_datatype::Datum;
 
+use crate::protobuf_varint::{encode_varint, read_varint, VarintError};
 use crate::fmsketch::NdvCounts;
 use crate::{hash_bytes, FmSketch, MAX_SKETCH_SIZE};
 
@@ -39,6 +40,15 @@ pub enum FmSketchCodecError {
     InvalidSampledPayload,
 }
 
+impl From<VarintError> for FmSketchCodecError {
+    fn from(error: VarintError) -> Self {
+        match error {
+            VarintError::UnexpectedEof => Self::Truncated,
+            VarintError::Overflow => Self::VarintOverflow,
+        }
+    }
+}
+
 /// Go `sampledFMSketchMarker`: the zero byte, an invalid protobuf tag, so
 /// legacy decoders reject a sampled sketch.
 const SAMPLED_FM_SKETCH_MARKER: u8 = 0;
@@ -47,30 +57,6 @@ const SAMPLED_FM_SKETCH_VERSION: u8 = 1;
 /// Go `sampledFMSketchHeaderSize`.
 const SAMPLED_FM_SKETCH_HEADER_SIZE: usize = 2;
 
-fn encode_varint(mut value: u64, output: &mut Vec<u8>) {
-    while value >= 0x80 {
-        output.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    output.push(value as u8);
-}
-
-fn read_varint(input: &[u8], cursor: &mut usize) -> Result<u64, FmSketchCodecError> {
-    let mut value = 0_u64;
-    for shift in (0..70).step_by(7) {
-        let byte = *input.get(*cursor).ok_or(FmSketchCodecError::Truncated)?;
-        *cursor += 1;
-        if shift == 63 && byte > 1 {
-            return Err(FmSketchCodecError::VarintOverflow);
-        }
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err(FmSketchCodecError::VarintOverflow)
-}
-
 fn skip_field(
     field_number: u64,
     wire: u64,
@@ -78,7 +64,10 @@ fn skip_field(
     cursor: &mut usize,
 ) -> Result<(), FmSketchCodecError> {
     let length = match wire {
-        0 => return read_varint(input, cursor).map(|_| ()),
+        0 => {
+            read_varint(input, cursor)?;
+            return Ok(());
+        }
         1 => 8,
         2 => usize::try_from(read_varint(input, cursor)?)
             .map_err(|_| FmSketchCodecError::VarintOverflow)?,

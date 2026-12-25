@@ -3606,7 +3606,7 @@ impl BinaryJSON {
             return Ok(format!(
                 "\"base64:type{}:{}\"",
                 opaque.type_code,
-                encode_base64(&opaque.bytes)
+                tidb_goruntime::go_base64::encode_to_string(&opaque.bytes)
             ));
         }
         if let Ok(mut time) = self.as_time(6) {
@@ -3709,7 +3709,7 @@ fn format_json_ref(
             let (&type_code, payload) = value.value.split_first().ok_or(fmt::Error)?;
             let (length, prefix) = decode_uvarint(payload).map_err(|_| fmt::Error)?;
             let bytes = payload.get(prefix..prefix + length).ok_or(fmt::Error)?;
-            let encoded = encode_base64(bytes);
+            let encoded = tidb_goruntime::go_base64::encode_to_string(bytes);
             write!(output, "\"base64:type{type_code}:{encoded}\"")
         }
         _ => {
@@ -4275,29 +4275,6 @@ fn decode_hex_u16(hex: &[u8]) -> Result<u16, BinaryJSONError> {
             .ok_or(BinaryJSONError::InvalidText)?;
         Ok((value << 4) | digit as u16)
     })
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let value = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        output.push(TABLE[((value >> 18) & 0x3f) as usize] as char);
-        output.push(TABLE[((value >> 12) & 0x3f) as usize] as char);
-        output.push(if chunk.len() > 1 {
-            TABLE[((value >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            TABLE[(value & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    output
 }
 
 /// Compares two binary JSON values using TiDB's JSON precedence and scalar rules.
@@ -5154,7 +5131,7 @@ pub(crate) fn encode_uvarint(mut value: usize, output: &mut Vec<u8>) {
     output.push(value as u8);
 }
 
-fn decode_uvarint(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
+pub(crate) fn decode_uvarint(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
     let (&first, rest) = bytes.split_first().ok_or(BinaryJSONError::InvalidBinary)?;
     if first < 0x80 {
         return Ok((usize::from(first), 1));

@@ -5967,7 +5967,7 @@ fn add_history_ddl_job_2_table(
     job: &Job,
     encoded: &[u8],
 ) -> Result<(), tidb_terror::MysqlError> {
-    let quote = tidb_mysql::errors::go_quote_string;
+    let quote = |text: &str| tidb_go_strconv::quote_bytes(text.as_bytes());
     let sql = format!(
         "insert ignore into mysql.tidb_ddl_history(job_id, job_meta, db_name, table_name, schema_ids, table_ids, create_time) values ({}, {}, {}, {}, {}, {}, {})",
         job.id,

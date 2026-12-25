@@ -234,11 +234,8 @@ pub fn required_table_privileges(
                     }
                 }
                 if let tidb_ast::ImportSource::File { path, .. } = &import.source {
-                    // `objstore.IsLocal`: no scheme, or the `file` scheme.
-                    let local = path
-                        .split_once("://")
-                        .is_none_or(|(scheme, _)| scheme.is_empty() || scheme == "file");
-                    if local {
+                    // The build refuses a path that does not parse.
+                    if tidb_objstore::is_local_path(path).unwrap_or(false) {
                         requests.push(TablePrivilegeRequest::specific(tidb_mysql::FilePriv, "FILE"));
                     }
                 }

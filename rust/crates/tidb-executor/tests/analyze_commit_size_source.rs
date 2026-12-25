@@ -22,10 +22,9 @@ use tidb_model::table_info::TableInfo;
 use tidb_model::SchemaState;
 use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::{Bucket, Histogram};
-use tidb_stats_handle_storage::cluster_stats_load::{
-    ClusterStatsItem, ColumnLength, TableRowCount, TableSizeStats,
-};
+use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_stats_handle_storage::cluster_stats_write::{save_buckets_sql, save_topn_sql};
+use tidb_stats_handle_storage::table_size_stats::{estimate_data_length, TableRowStatsSnapshot};
 
 /// One histogram at the default `ANALYZE` shape: 256 buckets and 100 TopN
 /// entries.
@@ -99,46 +98,46 @@ fn stats_item_inserts_use_go_statement_batches() {
     assert_eq!(save_buckets_sql(4242, &oversized).expect("buckets build").len(), 2);
 }
 
-/// Go's `TableSizeStats` is statement-local and clamps a negative persisted
-/// variable-column size to zero. A later statement starts with empty maps
-/// rather than observing a process-wide row-cache value.
+/// Go `TableSizeStats.EstimateDataLength` reads the public columns and
+/// indexes only: an index still being added takes no space yet.
 #[test]
-fn table_size_stats_are_statement_local_and_clamp_negative_sizes() {
+fn a_size_estimate_counts_the_public_columns_and_indexes() {
+    let column = |id: i64, code| ColumnInfo {
+        id,
+        offset: id - 1,
+        field_type: tidb_datatype::FieldType::new(code),
+        state: SchemaState::PUBLIC,
+        ..ColumnInfo::default()
+    };
+    let index = |id: i64, state| tidb_model::IndexInfo {
+        id,
+        state,
+        columns: vec![tidb_model::IndexColumn {
+            offset: 0,
+            length: tidb_datatype::UNSPECIFIED_LENGTH,
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    };
     let table = TableInfo {
         id: 4242,
         columns: vec![
+            column(1, tidb_datatype::FieldTypeCode::LongLong),
+            column(2, tidb_datatype::FieldTypeCode::Varchar),
             ColumnInfo {
-                id: 1,
-                offset: 0,
-                field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                state: SchemaState::PUBLIC,
-                ..ColumnInfo::default()
-            },
-            ColumnInfo {
-                id: 2,
-                offset: 1,
-                field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar),
-                state: SchemaState::PUBLIC,
-                ..ColumnInfo::default()
+                state: SchemaState::WRITE_ONLY,
+                ..column(3, tidb_datatype::FieldTypeCode::LongLong)
             },
         ]
         .into(),
+        indices: vec![index(1, SchemaState::PUBLIC), index(2, SchemaState::WRITE_REORGANIZATION)].into(),
         ..TableInfo::default()
     };
-    let stats = TableSizeStats::from_rows(
-        vec![TableRowCount {
-            table_id: 4242,
-            count: 7,
-        }],
-        vec![ColumnLength {
-            table_id: 4242,
-            histogram_id: 2,
-            total_size: -9,
-        }],
-    );
-    assert_eq!(stats.estimate_data_length(&table), (7, 8, 56, 0));
-
-    let next_statement = TableSizeStats::default();
-    assert_eq!(next_statement.get_table_rows(4242), 0);
-    assert_eq!(next_statement.estimate_data_length(&table), (0, 0, 0, 0));
+    let stats = TableRowStatsSnapshot {
+        table_rows: [(4242, 7)].into(),
+        column_lengths: [((4242, 2), 30)].into(),
+    };
+    assert_eq!(estimate_data_length(&stats, &table), (7, 12, 86, 56));
+    assert_eq!(estimate_data_length(&TableRowStatsSnapshot::default(), &table), (0, 0, 0, 0));
 }

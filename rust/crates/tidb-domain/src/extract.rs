@@ -18,6 +18,7 @@
 //! directory (which the dump-file GC also walks).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::Mutex;
 
 use base64::engine::general_purpose::URL_SAFE;
@@ -261,7 +262,7 @@ fn collect_records(
         .map_err(crate::plan_replayer::sql_exec_error)?;
     let mut collect_map = HashMap::new();
     for row in rows {
-        let get = |i: usize| get_string(row.get(i));
+        let get = |i: usize| row.get_string(i);
         let mut record = StmtSummaryHistoryRecord {
             stmt_type: get(0),
             digest: get(1),
@@ -386,14 +387,6 @@ fn handle_is_view(
     Ok(())
 }
 
-/// Go `row.GetString(i)`: a NULL reads as the empty string.
-fn get_string(datum: Option<&tidb_datatype::Datum>) -> String {
-    match datum {
-        None | Some(tidb_datatype::Datum::Null) => String::new(),
-        Some(datum) => datum.sql_string().unwrap_or_default(),
-    }
-}
-
 fn decode_binary_plan(sctx: &ExtractSeams<'_>, b_plan: &str) -> Result<String, PlanReplayerError> {
     let (rows, _) = sctx
         .sql
@@ -405,7 +398,7 @@ fn decode_binary_plan(sctx: &ExtractSeams<'_>, b_plan: &str) -> Result<String, P
             &[],
         )
         .map_err(crate::plan_replayer::sql_exec_error)?;
-    let plan = get_string(rows.first().and_then(|row| row.first()));
+    let plan = rows.first().map(|row| row.get_string(0)).unwrap_or_default();
     Ok(plan.trim_matches('\n').to_owned())
 }
 

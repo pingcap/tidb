@@ -24,7 +24,7 @@
 //! in its per-statement reads as a [`TableRowStatsSnapshot`]. Either way the tables
 //! walked are the statement's own schema.
 
-use tidb_table::tables::TableCommon;
+use tidb_model::{SchemaState, TableInfo};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_datatype::{UNSPECIFIED_LENGTH, VAR_STORAGE_LEN};
 
@@ -88,16 +88,14 @@ pub struct TableRowStatsSnapshot {
 /// The estimates of every stored table in `catalog` from `source`.
 #[must_use]
 pub fn estimates_from(catalog: &SessionExtendedInfoSchema, source: &dyn TableSizeSource) -> Vec<TableStorageEstimate> {
-    let stats = SizeStats { source };
     let mut estimates = Vec::new();
     for database in catalog.database_names() {
         for name in catalog.table_names(&database).unwrap_or_default() {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_in(&database, &name) else {
                 continue;
             };
-            let partitions = table
-                .meta()
-                .read()
+            let info = table.read_meta();
+            let partitions = info
                 .get_partition_info()
                 .map(|pi| {
                     pi.read()
@@ -105,8 +103,8 @@ pub fn estimates_from(catalog: &SessionExtendedInfoSchema, source: &dyn TableSiz
                         .map_visible(|definition| definition.id)
                         .into_iter()
                         .map(|id| {
-                            let rows = stats.table_rows(id);
-                            let (data, index) = stats.data_and_index_length(table, id, rows);
+                            let rows = source.table_rows(id);
+                            let (data, index) = data_and_index_length(source, &info, id, rows);
                             (id, (rows, average(data, rows), data, index))
                         })
                         .collect()
@@ -114,7 +112,7 @@ pub fn estimates_from(catalog: &SessionExtendedInfoSchema, source: &dyn TableSiz
                 .unwrap_or_default();
             estimates.push(TableStorageEstimate {
                 table_id: table.table_id(),
-                table: stats.estimate_data_length(table),
+                table: estimate_data_length(source, &info),
                 partitions,
             });
         }
@@ -130,7 +128,6 @@ fn average(data_length: u64, rows: u64) -> u64 {
     }
 }
 
-/// Where Go's `GetTableRows` and `GetColLength` read from.
 /// Where the estimates read a table's row count and column lengths: a
 /// node's size cache, or a statistics handle.
 pub trait TableSizeSource {
@@ -153,81 +150,80 @@ impl TableSizeSource for TableRowStatsSnapshot {
     }
 }
 
-/// Go `TableSizeStats` over one size source.
-struct SizeStats<'a> {
-    source: &'a dyn TableSizeSource,
+/// Go `TableSizeStats.EstimateDataLength`: a partitioned table sums its
+/// partitions' rows and data, and adds their local index lengths to its own
+/// global ones.
+#[must_use]
+pub fn estimate_data_length(source: &dyn TableSizeSource, table: &TableInfo) -> StorageEstimate {
+    let mut rows = source.table_rows(table.id);
+    let (mut data, mut index) = data_and_index_length(source, table, table.id, rows);
+    if let Some(pi) = table.get_partition_info() {
+        rows = 0;
+        data = 0;
+        for id in pi.read().definitions.map_visible(|definition| definition.id) {
+            let partition_rows = source.table_rows(id);
+            rows = rows.wrapping_add(partition_rows);
+            let (partition_data, partition_index) =
+                data_and_index_length(source, table, id, partition_rows);
+            data = data.wrapping_add(partition_data);
+            index = index.wrapping_add(partition_index);
+        }
+    }
+    let average = average(data, rows);
+    if table.is_sequence() {
+        // A sequence is always 1 row regardless of stats.
+        rows = 1;
+    }
+    (rows, average, data, index)
 }
 
-impl SizeStats<'_> {
-    fn table_rows(&self, physical_id: i64) -> u64 {
-        self.source.table_rows(physical_id)
-    }
-
-    fn column_length(&self, physical_id: i64, column_id: i64) -> u64 {
-        self.source.column_length(physical_id, column_id)
-    }
-
-    /// Go `EstimateDataLength`: a partitioned table sums its partitions'
-    /// rows and data, and adds their local index lengths to its own global
-    /// ones.
-    fn estimate_data_length(&self, table: &TableCommon) -> StorageEstimate {
-        let mut rows = self.table_rows(table.table_id());
-        let (mut data, mut index) = self.data_and_index_length(table, table.table_id(), rows);
-        if let Some(pi) = table.read_meta().get_partition_info() {
-            rows = 0;
-            data = 0;
-            for id in pi.read().definitions.map_visible(|definition| definition.id) {
-                let partition_rows = self.table_rows(id);
-                rows = rows.wrapping_add(partition_rows);
-                let (partition_data, partition_index) =
-                    self.data_and_index_length(table, id, partition_rows);
-                data = data.wrapping_add(partition_data);
-                index = index.wrapping_add(partition_index);
-            }
+/// Go `TableSizeStats.GetDataAndIndexLength`: a fixed-width column costs its
+/// storage width per row, a variable-width one its histogram's total size; an
+/// index part costs its column's length, or its prefix per row. Global indexes
+/// count at the table level, local ones per partition.
+fn data_and_index_length(
+    source: &dyn TableSizeSource,
+    table: &TableInfo,
+    physical_id: i64,
+    rows: u64,
+) -> (u64, u64) {
+    let mut column_lengths = vec![0_u64; table.columns.len()];
+    let mut data = 0_u64;
+    for (offset, column) in table.columns.iter_deref().enumerate() {
+        let column = column.read();
+        if column.state != SchemaState::PUBLIC {
+            continue;
         }
-        (rows, average(data, rows), data, index)
+        let storage_length = column.field_type.storage_length();
+        let length = if storage_length == VAR_STORAGE_LEN {
+            source.column_length(physical_id, column.id)
+        } else {
+            rows.wrapping_mul(storage_length as u64)
+        };
+        data = data.wrapping_add(length);
+        column_lengths[offset] = length;
     }
-
-    /// Go `GetDataAndIndexLength`: a fixed-width column costs its storage
-    /// width per row, a variable-width one its histogram's total size; an
-    /// index part costs its column's length, or its prefix per row. Global
-    /// indexes count at the table level, local ones per partition.
-    fn data_and_index_length(&self, table: &TableCommon, physical_id: i64, rows: u64) -> (u64, u64) {
-        let mut column_lengths = vec![0_u64; table.columns().len()];
-        let mut data = 0_u64;
-        for (offset, column) in table.columns().iter().enumerate() {
-            let storage_length = column.read().field_type.storage_length();
-            let length = if storage_length == VAR_STORAGE_LEN {
-                self.column_length(physical_id, column.read().id)
+    let partitioned = table.get_partition_info().is_some();
+    let mut index_length = 0_u64;
+    for index in table.indices.iter_deref() {
+        let index = index.read();
+        if index.state != SchemaState::PUBLIC {
+            continue;
+        }
+        if partitioned && index.global != (table.id == physical_id) {
+            continue;
+        }
+        for index_column in index.columns.iter_deref() {
+            let index_column = index_column.read();
+            let length = if index_column.length == UNSPECIFIED_LENGTH {
+                column_lengths[index_column.offset as usize]
             } else {
-                rows.wrapping_mul(storage_length as u64)
+                rows.wrapping_mul(index_column.length as u64)
             };
-            data = data.wrapping_add(length);
-            column_lengths[offset] = length;
+            index_length = index_length.wrapping_add(length);
         }
-        let partitioned = table.partition().is_some();
-        let mut index = 0_u64;
-        for kv_index in table.indexes() {
-            if partitioned {
-                if kv_index.read().global && table.table_id() != physical_id {
-                    continue;
-                }
-                if !kv_index.read().global && table.table_id() == physical_id {
-                    continue;
-                }
-            }
-            for (position, offset) in kv_index.column_offsets.iter().enumerate() {
-                let prefix = kv_index.prefix_length(position);
-                let length = if prefix == UNSPECIFIED_LENGTH {
-                    column_lengths.get(*offset).copied().unwrap_or(0)
-                } else {
-                    rows.wrapping_mul(prefix as u64)
-                };
-                index = index.wrapping_add(length);
-            }
-        }
-        (data, index)
     }
+    (data, index_length)
 }
 
 /// Go `tableHistID`: the `(table_id, hist_id)` key of one variable-width

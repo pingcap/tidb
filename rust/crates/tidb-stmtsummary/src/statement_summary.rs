@@ -2129,22 +2129,21 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Go `formatSQL`: truncates SQL to `maxSQLLength`.
-///
-/// Go slices raw bytes; this truncates at the nearest UTF-8 boundary at or
-/// below the limit, and reports Go's byte length.
+/// Go `formatSQL`: truncates SQL to `maxSQLLength` bytes and appends its full
+/// length in bytes.
 pub fn format_sql(sql: &str) -> String {
-    let max_sql_length = STMT_SUMMARY_BY_DIGEST_MAP.max_sql_length();
-    let length = sql.len();
+    truncate_sql(sql, STMT_SUMMARY_BY_DIGEST_MAP.max_sql_length())
+}
+
+/// The cut both of Go's `formatSQL` make.
+pub(crate) fn truncate_sql(sql: &str, max_sql_length: usize) -> String {
+    let (prefix, length) = tidb_hack::raw_bytes::byte_prefix(sql, max_sql_length);
     if length > max_sql_length {
-        let mut end = max_sql_length;
-        while end > 0 && !sql.is_char_boundary(end) {
-            end -= 1;
-        }
-        return format!("{}(len:{length})", &sql[..end]);
+        format!("{prefix}(len:{length})")
+    } else {
+        // Go calls strings.Clone so the result never pins the source buffer.
+        sql.to_owned()
     }
-    // Go calls strings.Clone so the result never pins the source buffer.
-    sql.to_owned()
 }
 
 /// Go `formatBackoffTypes`: formats the backoff-type map to a string or nil.

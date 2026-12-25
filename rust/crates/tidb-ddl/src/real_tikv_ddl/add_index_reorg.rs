@@ -296,6 +296,7 @@ fn run_in_new_txn<S, T>(
 where
     S: StoreClient,
 {
+    let mut attempts = tidb_kv::InnerTxnAttempts::default();
     let mut attempt: u32 = 0;
     loop {
         let mut options = tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
@@ -312,6 +313,7 @@ where
         };
         transaction.set_txn_source(txn_source);
         let start_ts = transaction.start_ts();
+        attempts.began(start_ts);
         // The batch writes into the transaction's MemDB, which took Go
         // `updateTxnEntrySizeLimitIfNeeded`'s limit from the options above.
         let buffer = MutationBuffer::new();
@@ -353,6 +355,7 @@ where
                     && matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
                     && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
                 {
+                    attempts.retried(start_ts, &cause);
                     tidb_kv::back_off(attempt);
                     attempt += 1;
                     continue;

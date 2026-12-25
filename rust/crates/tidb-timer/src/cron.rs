@@ -151,7 +151,7 @@ fn parse_descriptor(descriptor: &str, spec: &str) -> Result<Schedule, String> {
             // (double space) fails `time.ParseDuration` just like any other
             // malformed operand.
             if let Some(rest) = descriptor.strip_prefix("every ") {
-                let delay = parse_go_duration(rest)
+                let delay = tidb_config_configtypes::parse_duration(rest)
                     .map_err(|err| format!("failed to parse duration {rest}: {err}"))?;
                 // robfig's `Every`: round sub-second delays up to one second,
                 // truncate sub-second nanos from anything longer.
@@ -266,62 +266,6 @@ fn must_parse_int(text: &str) -> Result<u32, String> {
         return Err(format!("negative number ({value}) not allowed: {text}"));
     }
     Ok(value as u32)
-}
-
-/// Go's `time.ParseDuration`, reached only through `@every`. Supports the same
-/// unit set (`ns`, `us`/`µs`, `ms`, `s`, `m`, `h`) with an optional sign and
-/// fractional magnitudes.
-fn parse_go_duration(text: &str) -> Result<i64, String> {
-    let (negative, mut rest) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    if rest == "0" {
-        return Ok(0);
-    }
-    if rest.is_empty() {
-        return Err(format!("time: invalid duration {text:?}"));
-    }
-
-    let mut total = 0_f64;
-    while !rest.is_empty() {
-        let split = rest
-            .find(|character: char| !(character.is_ascii_digit() || character == '.'))
-            .ok_or_else(|| format!("time: missing unit in duration {text:?}"))?;
-        if split == 0 {
-            return Err(format!("time: invalid duration {text:?}"));
-        }
-        let magnitude: f64 = rest[..split]
-            .parse()
-            .map_err(|_| format!("time: invalid duration {text:?}"))?;
-        rest = &rest[split..];
-        let (scale, width) = if rest.starts_with("ns") {
-            (1.0, 2)
-        } else if rest.starts_with("us")
-            || rest.starts_with("\u{b5}s")
-            || rest.starts_with("\u{3bc}s")
-        {
-            (
-                1e3,
-                rest.char_indices().nth(1).map_or(2, |(index, _)| index) + 1,
-            )
-        } else if rest.starts_with("ms") {
-            (1e6, 2)
-        } else if rest.starts_with('s') {
-            (1e9, 1)
-        } else if rest.starts_with('m') {
-            (6e10, 1)
-        } else if rest.starts_with('h') {
-            (3.6e12, 1)
-        } else {
-            return Err(format!("time: unknown unit in duration {text:?}"));
-        };
-        total += magnitude * scale;
-        rest = &rest[width..];
-    }
-
-    let total = total as i64;
-    Ok(if negative { -total } else { total })
 }
 
 impl Schedule {

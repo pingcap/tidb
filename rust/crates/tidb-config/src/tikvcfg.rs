@@ -24,7 +24,6 @@
 //! singleton belong to the client/runtime layers, not the config shapes).
 
 use serde::{Deserialize, Serialize};
-use tidb_hack::go_to_lower;
 use tidb_hack::published::Published;
 
 /// Default stores-refresh interval in seconds (Go `DefStoresRefreshInterval`).
@@ -716,60 +715,9 @@ pub fn txn_scope_or_global(txn_scope: &str) -> String {
     }
 }
 
-/// Parses a `tikv://` store path (Go `ParsePath`): returns etcd addresses,
-/// the disable-GC flag, and the keyspace name.
-pub fn parse_path(path: &str) -> Result<(Vec<String>, bool, String), String> {
-    // Path: tikv://host1,host2?disableGC=false&keyspaceName=NAME
-    let (scheme, rest) = path
-        .split_once("://")
-        .ok_or_else(|| format!("Uri scheme expected [tikv] but found [{path}]"))?;
-    if go_to_lower(scheme) != "tikv" {
-        return Err(format!("Uri scheme expected [tikv] but found [{scheme}]"));
-    }
-    let (host, query) = match rest.split_once('?') {
-        Some((h, q)) => (h, q),
-        None => (rest, ""),
-    };
-    let mut disable_gc = false;
-    let mut keyspace_name = String::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        match k {
-            "keyspaceName" => keyspace_name = v.to_string(),
-            "disableGC" => match go_to_lower(v).as_str() {
-                "true" => disable_gc = true,
-                "false" | "" => {}
-                _ => return Err("disableGC flag should be true/false".into()),
-            },
-            _ => {}
-        }
-    }
-    let etcd_addrs = host.split(',').map(|s| s.to_string()).collect();
-    Ok((etcd_addrs, disable_gc, keyspace_name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Go TestParsePath.
-    #[test]
-    fn test_parse_path() {
-        let (addrs, disable_gc, ks) = parse_path("tikv://node1:2379,node2:2379").unwrap();
-        assert_eq!(addrs, vec!["node1:2379", "node2:2379"]);
-        assert!(!disable_gc);
-        assert!(ks.is_empty());
-
-        assert!(parse_path("tikv://node1:2379").is_ok());
-
-        let (_addrs, disable_gc, ks) =
-            parse_path("tikv://node1:2379?disableGC=true&keyspaceName=DEFAULT").unwrap();
-        assert!(disable_gc);
-        assert_eq!(ks, "DEFAULT");
-
-        assert!(parse_path("http://node1:2379").is_err());
-        assert!(parse_path("tikv://node1:2379?disableGC=bogus").is_err());
-    }
 
     // Go TestTxnScopeValue (without failpoint injection).
     #[test]

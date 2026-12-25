@@ -16,6 +16,7 @@
 //! Go `nodes.go`: the framework's managed nodes in
 //! `mysql.dist_framework_meta`, and the CPU each offers.
 
+use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::Datum;
@@ -48,23 +49,6 @@ pub fn set_node_resource(resource: NodeResource) {
 #[must_use]
 pub fn get_dxf_cpu_count() -> isize {
     get_node_resource().total_cpu
-}
-
-fn row_string(row: &[Datum], idx: usize) -> String {
-    match row.get(idx) {
-        Some(Datum::String(value)) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Some(Datum::Bytes(value)) => String::from_utf8_lossy(value).into_owned(),
-        _ => String::new(),
-    }
-}
-
-fn row_int(row: &[Datum], idx: usize) -> i64 {
-    match row.get(idx) {
-        Some(Datum::Int(value)) => *value,
-        Some(Datum::UInt(value)) => *value as i64,
-        Some(Datum::Decimal(value)) => value.to_i64_trunc().0,
-        _ => 0,
-    }
 }
 
 impl TaskManager {
@@ -165,9 +149,9 @@ impl TaskManager {
         Ok(rows
             .iter()
             .map(|row| ManagedNode {
-                id: row_string(row, 0),
-                role: row_string(row, 1),
-                cpu_count: row_int(row, 2) as isize,
+                id: row.get_string(0),
+                role: row.get_string(1),
+                cpu_count: row.get_int64(2) as isize,
             })
             .collect())
     }
@@ -193,7 +177,7 @@ impl TaskManager {
             exec_ids = rows
                 .iter()
                 .map(|row| schstatus::Node {
-                    id: row_string(row, 0),
+                    id: row.get_string(0),
                     ..schstatus::Node::default()
                 })
                 .collect();
@@ -228,7 +212,7 @@ impl TaskManager {
         )?;
         Ok(rows
             .iter()
-            .map(|row| (row_string(row, 0), row_int(row, 1) as isize))
+            .map(|row| (row.get_string(0), row.get(1).and_then(Datum::as_decimal).map_or(0, |sum| sum.to_i64_trunc().0) as isize))
             .collect())
     }
 

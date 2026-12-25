@@ -16,6 +16,7 @@
 
 use std::error::Error;
 
+use tidb_datatype::DatumRow as _;
 use tidb_dxf::{
     SubtaskBase, SubtaskState, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED, SUBTASK_STATE_PAUSED, SUBTASK_STATE_PENDING,
     SUBTASK_STATE_RUNNING, SUBTASK_STATE_SUCCEED,
@@ -55,7 +56,7 @@ impl TaskManager {
                     "select state from mysql.tidb_background_subtask where id = %? and exec_id = %?",
                     &sql_args(&args),
                 )?;
-                if rows.first().is_some_and(|row| crate::converter::get_string(row, 0) == SUBTASK_STATE_RUNNING.to_string()) {
+                if rows.first().is_some_and(|row| row.get_string(0) == SUBTASK_STATE_RUNNING.to_string()) {
                     return Ok(());
                 }
                 return Err(StorageError::SubtaskNotFound);

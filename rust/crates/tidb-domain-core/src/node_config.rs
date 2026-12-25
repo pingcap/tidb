@@ -374,8 +374,8 @@ impl NodeConfig {
             StoreKind::TiKv => {
                 // Go `TiKVDriver.OpenWithOptions`: the options of the path.
                 let (endpoints, disable_gc, keyspace_name) =
-                    tidb_config::tikvcfg::parse_path(&format!("tikv://{}", global_config.path))
-                        .map_err(|error| invalid("--path", &error))?;
+                    tikv_client::config::parse_path(&format!("tikv://{}", global_config.path))
+                        .map_err(|error| invalid("--path", &error.to_string()))?;
                 global_config.disable_gc |= disable_gc;
                 if global_config.keyspace_name.is_empty() {
                     global_config.keyspace_name = keyspace_name;
@@ -553,10 +553,10 @@ mod tests {
                 NodeOptions::default(),
             )
         };
-        let config = node("127.0.0.1:1,127.0.0.1:2?disableGC=true&keyspaceName=ks").unwrap();
+        let config = node("127.0.0.1:1,127.0.0.1:2?disableGC=true&keyspaceName=a%2Db").unwrap();
         assert_eq!(config.pd_endpoints, ["127.0.0.1:1", "127.0.0.1:2"]);
         assert!(config.global_config.disable_gc);
-        assert_eq!(config.global_config.keyspace_name, "ks");
+        assert_eq!(config.global_config.keyspace_name, "a-b");
         assert!(!node("127.0.0.1:1").unwrap().global_config.disable_gc);
         let error = node("127.0.0.1:1?disableGC=maybe").unwrap_err().to_string();
         assert!(error.contains("disableGC flag should be true/false"), "{error}");

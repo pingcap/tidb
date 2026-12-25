@@ -15,6 +15,7 @@ use bytes::Bytes;
 use lazy_static::lazy_static;
 
 use crate::proto::kvrpcpb;
+use crate::util::duration::{duration_nanos, go_duration_string};
 
 /// One source `spanInfo` node reconstructed from TiKV `ExecDetailsV2`.
 ///
@@ -137,7 +138,7 @@ impl fmt::Display for ExecutionDetailSpan {
             formatter.write_str("'")?;
         }
         if !self.duration.is_zero() {
-            write!(formatter, "[{}]", format_go_duration(self.duration))?;
+            write!(formatter, "[{}]", go_duration_string(duration_nanos(self.duration)))?;
         }
         if !self.children.is_empty() {
             formatter.write_str("{")?;
@@ -989,45 +990,6 @@ pub(crate) fn trace_exec_details_response(
         let mut normalized = span;
         normalized.calculate_timeline_durations();
         normalized.add_client_spans(&context, started_at);
-    }
-}
-
-pub(crate) fn format_go_duration(duration: Duration) -> String {
-    let nanos = duration.as_nanos();
-    if nanos == 0 {
-        return "0s".to_owned();
-    }
-    fn decimal(whole: u128, remainder: u128, width: usize, suffix: &str) -> String {
-        if remainder == 0 {
-            return format!("{whole}{suffix}");
-        }
-        let fraction = format!("{remainder:0width$}")
-            .trim_end_matches('0')
-            .to_owned();
-        format!("{whole}.{fraction}{suffix}")
-    }
-    if nanos < 1_000 {
-        return format!("{nanos}ns");
-    }
-    if nanos < 1_000_000 {
-        return decimal(nanos / 1_000, nanos % 1_000, 3, "µs");
-    }
-    if nanos < 1_000_000_000 {
-        return decimal(nanos / 1_000_000, nanos % 1_000_000, 6, "ms");
-    }
-
-    let seconds = nanos / 1_000_000_000;
-    let fraction = nanos % 1_000_000_000;
-    let hours = seconds / 3_600;
-    let minutes = (seconds % 3_600) / 60;
-    let seconds = seconds % 60;
-    let seconds = decimal(seconds, fraction, 9, "s");
-    if hours > 0 {
-        format!("{hours}h{minutes}m{seconds}")
-    } else if minutes > 0 {
-        format!("{minutes}m{seconds}")
-    } else {
-        seconds
     }
 }
 

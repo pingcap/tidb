@@ -2,7 +2,8 @@
 
 //! Go `util_test.go`.
 
-use super::util::{go_duration_string, parse_go_duration, Duration};
+use super::util::{go_duration_string, Duration};
+use crate::util::duration::parse_go_duration;
 
 /// Go's `example` struct: `Interval Duration` tagged `json:"interval"`.
 #[derive(Default, serde_derive::Deserialize, serde_derive::Serialize)]

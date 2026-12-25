@@ -28,6 +28,7 @@ use std::{
 };
 use tidb_goruntime::sync::RwLock;
 
+use crate::protobuf_varint::{encode_varint, read_varint, VarintError};
 use crate::{estimate::calculate_estimate_ndv, scalar_geometry::common_prefix_length};
 use tidb_goruntime::go_pdqsort::go_sort_func_by;
 use tidb_datatype::Datum;
@@ -1405,12 +1406,13 @@ impl fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-fn encode_varint(mut value: u64, output: &mut Vec<u8>) {
-    while value >= 0x80 {
-        output.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
+impl From<VarintError> for CodecError {
+    fn from(error: VarintError) -> Self {
+        match error {
+            VarintError::UnexpectedEof => Self::UnexpectedEof,
+            VarintError::Overflow => Self::VarintOverflow,
+        }
     }
-    output.push(value as u8);
 }
 
 fn encode_message_field(field: u8, message: &[u8], output: &mut Vec<u8>) {
@@ -1493,22 +1495,6 @@ fn encode_cmsketch_proto(sketch: Option<&CmsSketch>, topn: Option<&TopN>) -> Vec
     output.push(0x18); // CMSketch.default_value = 3, varint.
     encode_varint(default_value, &mut output);
     output
-}
-
-fn read_varint(input: &[u8], cursor: &mut usize) -> Result<u64, CodecError> {
-    let mut value = 0_u64;
-    // Generated gogoprotobuf checks for shift >= 64 only before each byte.
-    // It therefore accepts any terminal tenth byte and lets the u64 shift
-    // discard high bits; a continued tenth byte overflows on the next loop.
-    for shift in (0..70).step_by(7) {
-        let byte = *input.get(*cursor).ok_or(CodecError::UnexpectedEof)?;
-        *cursor += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err(CodecError::VarintOverflow)
 }
 
 fn read_bytes<'a>(input: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], CodecError> {

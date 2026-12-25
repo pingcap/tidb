@@ -61,11 +61,8 @@ impl Point {
             Datum::MinNotNull => "-inf".to_owned(),
             Datum::MaxValue => "+inf".to_owned(),
             Datum::Null => "<nil>".to_owned(),
-            Datum::Int(v) => v.to_string(),
-            Datum::UInt(v) => v.to_string(),
-            Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            Datum::String(s) => String::from_utf8_lossy(s.bytes()).into_owned(),
-            other => format!("{other:?}"),
+            Datum::Real(value) => crate::types::go_g_float(*value),
+            other => other.sql_string().unwrap_or_default(),
         };
         if self.start {
             let symbol = if self.excl { "(" } else { "[" };

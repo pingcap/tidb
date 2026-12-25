@@ -161,11 +161,7 @@ fn format_mv_refresh_dry_run_plan_rows(rows: &[Vec<String>]) -> Vec<String> {
 fn explain_cell(datum: &Datum) -> String {
     match datum {
         Datum::Null => "<nil>".to_owned(),
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        Datum::Int(value) => value.to_string(),
-        Datum::UInt(value) => value.to_string(),
-        other => format!("{other:?}"),
+        other => other.sql_string().unwrap_or_default(),
     }
 }
 

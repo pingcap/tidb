@@ -430,9 +430,7 @@ pub use crate::transaction::SnapshotRpcCommand;
 #[doc(inline)]
 pub use crate::transaction::SnapshotRuntimeStats;
 #[doc(inline)]
-pub use crate::transaction::SnapshotScanDetail;
 #[doc(inline)]
-pub use crate::transaction::SnapshotTimeDetail;
 pub use crate::transaction::SnapshotVisibilityValidator;
 #[doc(inline)]
 pub use crate::transaction::SyncSnapshot;

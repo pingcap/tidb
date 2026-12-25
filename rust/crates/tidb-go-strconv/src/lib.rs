@@ -214,7 +214,7 @@ fn write_quoted_text(out: &mut impl std::fmt::Write, text: &str) -> std::fmt::Re
         return out.write_str(text);
     }
     for character in text.chars() {
-        write_escaped_rune(out, character, '"')?;
+        write_escaped_rune(out, character, '"', false)?;
     }
     Ok(())
 }
@@ -234,28 +234,61 @@ fn write_hex_escape(
     Ok(())
 }
 
+/// Go `strconv.QuoteToASCII` -- what `%+q` prints for a string.
+#[must_use]
+pub fn quote_to_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(quoted_capacity(text.len()));
+    out.push('"');
+    for character in text.chars() {
+        write_escaped_rune(&mut out, character, '"', true).expect("writing to a String cannot fail");
+    }
+    out.push('"');
+    out
+}
+
+/// Go `strconv.QuoteRuneToASCII` -- what `%+q` prints for a rune.
+#[must_use]
+pub fn quote_rune_to_ascii(character: char) -> String {
+    let mut out = String::with_capacity(4);
+    out.push('\'');
+    write_escaped_rune(&mut out, character, '\'', true).expect("writing to a String cannot fail");
+    out.push('\'');
+    out
+}
+
+/// Go `strconv.CanBackquote`, of a valid UTF-8 text.
+#[must_use]
+pub fn can_backquote(text: &str) -> bool {
+    text.chars().all(|character| match character {
+        '\t' => true,
+        '`' | '\u{7f}' | '\u{feff}' => false,
+        character => character >= ' ',
+    })
+}
+
 /// Go `strconv.QuoteRune` -- what `%q` prints for a rune or an integer:
 /// a single-quoted Go character literal.
 #[must_use]
 pub fn quote_rune(character: char) -> String {
     let mut out = String::with_capacity(4);
     out.push('\'');
-    write_escaped_rune(&mut out, character, '\'').expect("writing to a String cannot fail");
+    write_escaped_rune(&mut out, character, '\'', false).expect("writing to a String cannot fail");
     out.push('\'');
     out
 }
 
-/// Go `appendEscapedRune(buf, r, quote, false, false)`.
+/// Go `appendEscapedRune(buf, r, quote, ascii_only, false)`.
 fn write_escaped_rune(
     out: &mut impl std::fmt::Write,
     character: char,
     quote: char,
+    ascii_only: bool,
 ) -> std::fmt::Result {
     if character == quote || character == '\\' {
         out.write_char('\\')?;
         return out.write_char(character);
     }
-    if is_print(character) {
+    if is_print(character) && (character.is_ascii() || !ascii_only) {
         return out.write_char(character);
     }
     match character {

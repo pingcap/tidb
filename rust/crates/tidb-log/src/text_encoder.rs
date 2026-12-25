@@ -419,7 +419,7 @@ fn append_value(out: &mut String, v: &Value) {
         }
         Value::Binary(bytes) => {
             add_element_separator(out);
-            append_string_with_quote(out, &base64_std(bytes));
+            append_string_with_quote(out, &tidb_goruntime::go_base64::encode_to_string(bytes));
         }
         Value::ByteString(bytes) => {
             add_element_separator(out);
@@ -500,32 +500,6 @@ fn add_field(out: &mut String, f: &Field, disable_error_verbose: bool) {
     add_key(out, &f.key);
     append_value(out, &f.value);
     end_quote_field(out);
-}
-
-// Go stdlib base64.StdEncoding (padded).
-fn base64_std(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        out.push(TABLE[(b[0] >> 2) as usize] as char);
-        out.push(TABLE[(((b[0] & 0x3) << 4) | (b[1] >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b[1] & 0xf) << 2) | (b[2] >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b[2] & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 impl TextEncoder {
@@ -733,7 +707,7 @@ fn append_json_value(out: &mut String, value: &Value) {
         Value::Duration(value) => {
             append_json_str(out, &tidb_config_configtypes::Duration(*value).to_string())
         }
-        Value::Binary(value) => append_json_str(out, &base64_std(value)),
+        Value::Binary(value) => append_json_str(out, &tidb_goruntime::go_base64::encode_to_string(value)),
         Value::ByteString(value) => append_json_byte_string(out, value),
         Value::Reflect(value) => out.push_str(value),
         Value::Array(values) => {

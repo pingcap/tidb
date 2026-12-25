@@ -18,6 +18,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
 use tidb_sqlescape::SqlArg;
@@ -418,7 +419,7 @@ impl Manager {
                     }
                     match execute_internal(session, "SELECT LAST_INSERT_ID();", &[]) {
                         Ok(rows) if rows.len() == 1 => {
-                            id = datum_u64(rows[0].first());
+                            id = rows[0].get_uint64(0);
                             return Ok(());
                         }
                         Ok(rows) => error = format!("unexpected result length: {}", rows.len()),
@@ -553,11 +554,3 @@ pub fn exec_rc_restricted_sql(pool: &dyn SessionPool, sql: &str, params: &[Param
     })
 }
 
-/// Go `chunk.Row.GetUint64(0)` of `LAST_INSERT_ID()`.
-fn datum_u64(datum: Option<&Datum>) -> u64 {
-    match datum {
-        Some(Datum::UInt(value)) => *value,
-        Some(Datum::Int(value)) => *value as u64,
-        _ => 0,
-    }
-}

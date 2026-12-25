@@ -232,7 +232,7 @@ impl BaseKVEncoder {
             let format = ShardIdFormat::new(&info.field_type, meta.auto_random_bits, meta.auto_random_range_bits);
             self.allocators
                 .get(AllocatorType::AutoRandom)
-                .rebase(datum_int64(&value) & format.incremental_mask());
+                .rebase(value.get_int64() & format.incremental_mask());
         }
         if is_auto_inc_col(&info) {
             self.allocators
@@ -398,15 +398,6 @@ pub fn is_auto_inc_col(col: &ColumnInfo) -> bool {
     col.field_type.flags() & FieldTypeFlags::AUTO_INCREMENT != 0
 }
 
-/// Go `Datum.GetInt64`.
-pub(crate) fn datum_int64(datum: &Datum) -> i64 {
-    match datum {
-        Datum::Int(v) => *v,
-        Datum::UInt(v) => *v as i64,
-        _ => 0,
-    }
-}
-
 /// Go `GetAutoRecordID`: an auto-increment column's value as an id.
 #[must_use]
 pub fn get_auto_record_id(datum: &Datum, target: &FieldType) -> i64 {
@@ -415,9 +406,9 @@ pub fn get_auto_record_id(datum: &Datum, target: &FieldType) -> i64 {
         T::Float | T::Double => match datum {
             Datum::Float32(v) => v.round() as i64,
             Datum::Real(v) => v.round() as i64,
-            other => datum_int64(other),
+            other => other.get_int64(),
         },
-        T::Tiny | T::Short | T::Int24 | T::Long | T::LongLong => datum_int64(datum),
+        T::Tiny | T::Short | T::Int24 | T::Long | T::LongLong => datum.get_int64(),
         other => panic!("unsupported auto-increment field type '{other:?}'"),
     }
 }

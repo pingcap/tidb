@@ -11,6 +11,7 @@ description = "TiDB pkg/statistics/util (Rust)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 serde.workspace = true
 

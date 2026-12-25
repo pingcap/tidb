@@ -1057,13 +1057,8 @@ fn stringify_conds(conds: &[Expression], column_name: &dyn Fn(i64) -> String) ->
 fn cond_datum(datum: &Datum) -> String {
     match datum {
         Datum::Null => "<nil>".to_owned(),
-        Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Datum::Int(value) => value.to_string(),
-        Datum::UInt(value) => value.to_string(),
-        Datum::Decimal(value) => value.to_string(),
         Datum::Real(value) => super::types::go_g_float(*value),
-        other => format!("{other:?}"),
+        other => other.sql_string().unwrap(),
     }
 }
 

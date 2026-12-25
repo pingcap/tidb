@@ -243,13 +243,11 @@ twice	dial	2
 twice	divide2batches	2
 twice	dumpplanreplayerinfo	2
 twice	establishmppconns	2
-twice	estimatedatalength	2
 twice	execbinaryparam	2
 twice	fetchchunksparallel	2
 twice	fetchshowstatsmeta	2
 twice	finishstatementru	2
 twice	flattenscalarsubqrecursively	2
-twice	getdataandindexlength	2
 twice	getphysicalidsandpartitionnames	2
 twice	getplanfromplancache	2
 twice	getprimarykey	2

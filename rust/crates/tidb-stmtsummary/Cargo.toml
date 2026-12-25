@@ -11,6 +11,7 @@ description = "Go pkg/util/stmtsummary: the v1 statement-summary LRU, its evicte
 workspace = true
 
 [dependencies]
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-execdetails = { path = "../tidb-execdetails" }

@@ -952,7 +952,8 @@ impl Session {
                 error.error_string()
             ));
         }
-        let shown = &errors[..floor_char_boundary(&errors, 500.min(errors.len() - 1))];
+        // Go `errStr[:min(500, len(errStr)-1)]`.
+        let shown = tidb_hack::raw_bytes::byte_prefix(&errors[..errors.len() - 1], 500).0;
         Err(plain_error(format!(
             "{}/{} jobs failed in the non-transactional DML: {shown}, ...(more in logs)",
             failed.len(),
@@ -1465,12 +1466,4 @@ impl Visitor for FindUnqualified<'_> {
     fn leave(&mut self, _node: &mut dyn Any) -> bool {
         true
     }
-}
-
-/// The largest char boundary at or below `index`.
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }

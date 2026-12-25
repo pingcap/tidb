@@ -11,6 +11,7 @@ description = "TiDB pkg/store/helper: the PD region reads the memory tables use 
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 hex = "0.4"
 serde = { workspace = true }
 tidb-tablecodec = { path = "../tidb-tablecodec" }

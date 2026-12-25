@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use tidb_datatype::Datum;
+use tidb_datatype::DatumRow as _;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats_handle_util::{exec_rows, get_start_ts, StatsSessionContext};
@@ -47,21 +47,12 @@ pub struct SessionStatsLockTransaction<'a, C: StatsSessionContext + ?Sized> {
     sctx: &'a C,
 }
 
-/// Go `row.GetInt64(i)`.
-fn get_int64(datum: Option<&Datum>) -> i64 {
-    match datum {
-        Some(Datum::Int(value)) => *value,
-        Some(Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
-}
-
 /// Go `QueryLockedTables`: every table whose statistics are locked.
 pub fn query_locked_tables<C: StatsSessionContext + ?Sized>(
     sctx: &C,
 ) -> Result<BTreeSet<i64>, SqlExecError> {
     let (rows, _) = exec_rows(sctx, SELECT_SQL, &[])?;
-    Ok(rows.iter().map(|row| get_int64(row.first())).collect())
+    Ok(rows.iter().map(|row| row.get_int64(0)).collect())
 }
 
 impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockTransaction<'_, C> {
@@ -92,7 +83,7 @@ impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockT
     fn lock_delta(&mut self, table_id: i64) -> Result<(i64, i64), Self::Error> {
         let (rows, _) = exec_rows(self.sctx, SELECT_DELTA_SQL, &[SqlArg::Signed(table_id)])?;
         Ok(rows.first().map_or((0, 0), |row| {
-            (get_int64(row.first()), get_int64(row.get(1)))
+            (row.get_int64(0), row.get_int64(1))
         }))
     }
 

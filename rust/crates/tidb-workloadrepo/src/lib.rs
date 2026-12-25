@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use tidb_owner::Manager;
 use tidb_pd_client::{EtcdClient, EtcdWatcher};
+use tidb_sqlescape::must_escape_sql_text;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP;
@@ -95,6 +96,23 @@ pub enum SqlArg {
     UInt(u64),
     /// String.
     String(String),
+}
+
+/// The text of `sql` with its `%?` bound, as Go's `ParseWithParams` parses it.
+fn bind_params<'a>(sql: &'a str, args: &[SqlArg]) -> Result<std::borrow::Cow<'a, str>, String> {
+    let args: Vec<_> = args.iter().map(SqlArg::escaped).collect();
+    tidb_sqlexec::sql_with_params(sql, &args).map_err(|error| error.to_string())
+}
+
+impl SqlArg {
+    /// The value as Go's `%?` takes it.
+    fn escaped(&self) -> tidb_sqlescape::SqlArg<'_> {
+        match self {
+            Self::Null => tidb_sqlescape::SqlArg::Null,
+            Self::UInt(value) => tidb_sqlescape::SqlArg::Unsigned(*value),
+            Self::String(value) => tidb_sqlescape::SqlArg::String(value.as_bytes()),
+        }
+    }
 }
 
 /// One source-column definition copied into a repository table.
@@ -266,29 +284,9 @@ pub fn workload_tables() -> Vec<RepositoryTable> {
     tables
 }
 
-fn quote_identifier(value: &str) -> String {
-    format!("`{}`", value.replace('`', "``"))
-}
-
-/// Go `escapeStringBackslash` (`pkg/util/sqlescape/utils.go:92`), the escape
-/// `MustFormatSQL` applies to `%?` string arguments such as column comments.
-fn quote_string(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('\'');
-    for byte in value.chars() {
-        match byte {
-            '\0' => quoted.push_str("\\0"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\u{1a}' => quoted.push_str("\\Z"),
-            '\'' => quoted.push_str("\\'"),
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            other => quoted.push(other),
-        }
-    }
-    quoted.push('\'');
-    quoted
+/// A Go string argument of `sqlescape.MustFormatSQL`.
+fn name_arg(value: &str) -> tidb_sqlescape::SqlArg<'_> {
+    tidb_sqlescape::SqlArg::String(value.as_bytes())
 }
 
 /// Go `runQuery`: one internal statement, drained, with its debug line.
@@ -321,23 +319,18 @@ pub fn build_create_query(table: &RepositoryTable, source: &TableInfo) -> Result
     if table.table_type == TableType::Metadata {
         return Err("buildCreateQuery invoked on metadataTable".to_owned());
     }
-    let mut sql = format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} (",
-        quote_identifier(WORKLOAD_SCHEMA),
-        quote_identifier(&table.dest_table)
+    let mut sql = must_escape_sql_text(
+        "CREATE TABLE IF NOT EXISTS %n.%n (",
+        &[name_arg(WORKLOAD_SCHEMA), name_arg(&table.dest_table)],
     );
     if table.table_type == TableType::Snapshot {
         sql.push_str("`SNAP_ID` INT UNSIGNED NOT NULL, ");
     }
     sql.push_str("`TS` DATETIME NOT NULL, `INSTANCE_ID` VARCHAR(64) DEFAULT NULL");
     for column in &source.columns {
-        let _ = write!(
-            sql,
-            ", {} {} COMMENT {} ",
-            quote_identifier(&column.name),
-            column.type_desc,
-            quote_string(&column.comment)
-        );
+        sql.push_str(&must_escape_sql_text(", %n ", &[name_arg(&column.name)]));
+        let _ = write!(sql, "{} COMMENT ", column.type_desc);
+        sql.push_str(&must_escape_sql_text("%? ", &[name_arg(&column.comment)]));
     }
     sql.push_str(") DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ");
     Ok(sql)
@@ -348,28 +341,27 @@ pub fn build_insert_query(table: &RepositoryTable, source: &TableInfo) -> Result
     if table.table_type == TableType::Metadata {
         return Err("buildInsertQuery invoked on metadataTable".to_owned());
     }
-    let mut columns = Vec::new();
-    let mut selected = Vec::new();
-    if table.table_type == TableType::Snapshot {
-        columns.push("`SNAP_ID`".to_owned());
-        selected.push("%?".to_owned());
-    }
-    columns.extend(["`TS`".to_owned(), "`INSTANCE_ID`".to_owned()]);
-    selected.extend(["now()".to_owned(), "%?".to_owned()]);
-    for column in &source.columns {
-        let name = quote_identifier(&column.name);
-        columns.push(name.clone());
-        selected.push(name);
-    }
-    let mut sql = format!(
-        "INSERT {}.{} ({}) SELECT {} FROM {}.{}",
-        quote_identifier(WORKLOAD_SCHEMA),
-        quote_identifier(&table.dest_table),
-        columns.join(", "),
-        selected.join(", "),
-        quote_identifier(&table.schema),
-        quote_identifier(&table.table)
+    let mut sql = must_escape_sql_text(
+        "INSERT %n.%n (",
+        &[name_arg(WORKLOAD_SCHEMA), name_arg(&table.dest_table)],
     );
+    let columns: String = source
+        .columns
+        .iter()
+        .map(|column| must_escape_sql_text(", %n", &[name_arg(&column.name)]))
+        .collect();
+    if table.table_type == TableType::Snapshot {
+        sql.push_str("`SNAP_ID`, ");
+    }
+    let _ = write!(sql, "`TS`, `INSTANCE_ID`{columns}) SELECT ");
+    if table.table_type == TableType::Snapshot {
+        sql.push_str("%?, ");
+    }
+    let _ = write!(sql, "now(), %?{columns}");
+    sql.push_str(&must_escape_sql_text(
+        " FROM %n.%n",
+        &[name_arg(&table.schema), name_arg(&table.table)],
+    ));
     if !table.where_clause.is_empty() {
         let _ = write!(sql, "WHERE {}", table.where_clause);
     }
@@ -383,7 +375,7 @@ pub fn generate_partition_name(day: NaiveDate) -> String {
 
 /// Go `parsePartitionName`.
 pub fn parse_partition_name(name: &str) -> Result<NaiveDate, String> {
-    NaiveDate::parse_from_str(name, "p%Y%m%d").map_err(|error| error.to_string())
+    tidb_go_time_layout::parse("p20060102", name).map(|time| time.wall.date())
 }
 
 /// Go `generatePartitionRanges`.

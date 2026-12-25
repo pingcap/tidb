@@ -5,7 +5,7 @@ use tidb_lightning_backend_encode::{EncodingConfig, Encoder};
 use tidb_lightning_verification::{KvChecksum, KvPair};
 
 use crate::allocator::{AllocatorType, PanickingAllocators};
-use crate::base::{datum_int64, BaseKVEncoder, EncodeError};
+use crate::base::{BaseKVEncoder, EncodeError};
 
 /// Go `Pairs`: one or more encoded rows' KV pairs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -109,12 +109,12 @@ impl TableKVEncoder {
                     let value = base
                         .cast(input.clone(), &extra)
                         .map_err(|error| base.log_kv_convert_failed(row, j, &extra, error))?;
-                    let row_value = datum_int64(&value);
+                    let row_value = value.get_int64();
                     (value, row_value)
                 }
                 None => (Datum::Int(base.auto_id_fn.apply(row_id)), row_id),
             };
-            record_id = Some(datum_int64(&value));
+            record_id = Some(value.get_int64());
             record.push(value);
             base.allocators.get(AllocatorType::RowId).rebase(row_value);
         }

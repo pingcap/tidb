@@ -17,6 +17,7 @@
 //! client, the statistics and PD label rules of the domain, and internal
 //! sessions from the domain's pool, which also run a restore's DDL.
 
+use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -527,14 +528,6 @@ impl Drop for BrSession {
     }
 }
 
-fn datum_text(d: &tidb_datatype::Datum) -> String {
-    match d {
-        tidb_datatype::Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        tidb_datatype::Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        other => format!("{other:?}"),
-    }
-}
-
 impl tidb_br::glue::Session for BrSession {
     fn execute(&self, _ctx: &tidb_gocontext::Context, sql: &str) -> Result<()> {
         self.exec(sql, &[]).map(|_| ())
@@ -620,12 +613,8 @@ impl tidb_br::glue::Session for BrSession {
             "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
             &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
         )?;
-        let value = rows
-            .into_iter()
-            .next()
-            .and_then(|row| row.into_iter().next());
-        value
-            .map(|d| datum_text(&d))
+        rows.first()
+            .map(|row| row.get_string(0))
             .ok_or_else(|| errorf("Result is empty"))
     }
 

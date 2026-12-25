@@ -19,6 +19,7 @@ test-util = [
 ]
 
 [dependencies]
+tidb-go-net = { path = "../tidb-go-net" }
 arc-swap = "1.9.2"
 tidb-errctx = { path = "../tidb-errctx" }
 tidb-go-http = { path = "../tidb-go-http" }

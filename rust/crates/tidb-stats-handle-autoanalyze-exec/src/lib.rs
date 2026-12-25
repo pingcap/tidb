@@ -37,7 +37,6 @@ use tidb_sqlexec::{
 use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker, STATS_CONTEXT};
 use tidb_sqlescape::SqlArg;
 
-const FULL_DAY_TIME_FORMAT: &str = "%H:%M %z";
 
 static AUTO_ANALYZE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     let counter = CounterVec::new(
@@ -322,7 +321,7 @@ pub fn parse_auto_analyze_ratio(ratio: &str) -> f64 {
 pub fn parse_auto_analysis_window(
     start: &str,
     end: &str,
-) -> Result<(DateTime<FixedOffset>, DateTime<FixedOffset>), chrono::ParseError> {
+) -> Result<(DateTime<FixedOffset>, DateTime<FixedOffset>), String> {
     let start = if start.is_empty() {
         tidb_vardef::defaults::DEF_AUTO_ANALYZE_START_TIME
     } else {
@@ -334,11 +333,7 @@ pub fn parse_auto_analysis_window(
         end
     };
     let parse = |value: &str| {
-        let parsed = DateTime::parse_from_str(
-            &format!("1970-01-01 {value}"),
-            &format!("%Y-%m-%d {FULL_DAY_TIME_FORMAT}"),
-        )?;
-        Ok(parsed)
+        tidb_go_time_layout::parse(tidb_vardef::tidb_vars::FULL_DAY_TIME_FORMAT, value).map(|time| time.to_datetime())
     };
     Ok((parse(start)?, parse(end)?))
 }
@@ -639,15 +634,15 @@ use tidb_charset::Collation;
         assert!(parse_auto_analyze_ratio("NaN").is_nan());
         let (start, end) = parse_auto_analysis_window("01:00 +0800", "02:00 +0800").unwrap();
         assert_eq!(
-            start.format(FULL_DAY_TIME_FORMAT).to_string(),
+            start.format("%H:%M %z").to_string(),
             "01:00 +0800"
         );
-        assert_eq!(end.format(FULL_DAY_TIME_FORMAT).to_string(), "02:00 +0800");
+        assert_eq!(end.format("%H:%M %z").to_string(), "02:00 +0800");
         let (start, end) = parse_auto_analysis_window("", "").unwrap();
         assert_eq!(
-            start.format(FULL_DAY_TIME_FORMAT).to_string(),
+            start.format("%H:%M %z").to_string(),
             "00:00 +0000"
         );
-        assert_eq!(end.format(FULL_DAY_TIME_FORMAT).to_string(), "23:59 +0000");
+        assert_eq!(end.format("%H:%M %z").to_string(), "23:59 +0000");
     }
 }

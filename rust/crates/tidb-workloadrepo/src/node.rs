@@ -169,30 +169,6 @@ pub struct WorkloadRepositorySession {
     session: Session,
 }
 
-fn workload_sql_literal(value: &crate::SqlArg) -> String {
-    match value {
-        crate::SqlArg::Null => "NULL".to_owned(),
-        crate::SqlArg::UInt(value) => value.to_string(),
-        crate::SqlArg::String(value) => {
-            format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-        }
-    }
-}
-
-fn bind_workload_sql(sql: &str, args: &[crate::SqlArg]) -> Result<String, String> {
-    let mut rendered = sql.to_owned();
-    for argument in args {
-        let Some(index) = rendered.find("%?") else {
-            return Err("too many workload repository SQL arguments".to_owned());
-        };
-        rendered.replace_range(index..index + 2, &workload_sql_literal(argument));
-    }
-    if rendered.contains("%?") {
-        return Err("not enough workload repository SQL arguments".to_owned());
-    }
-    Ok(rendered)
-}
-
 fn workload_arg_from_datum(
     value: tidb_datatype::Datum,
 ) -> Result<crate::SqlArg, String> {
@@ -223,7 +199,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
         sql: &str,
         args: &[crate::SqlArg],
     ) -> Result<Vec<Vec<crate::SqlArg>>, String> {
-        let sql = bind_workload_sql(sql, args)?;
+        let sql = crate::bind_params(sql, args)?;
         self.session
             .node_conn()
             .execute_internal(&sql)

@@ -2295,7 +2295,7 @@ pub fn build_create_materialized_view_data(
                     &[],
                 )?;
                 let option = |index: usize| {
-                    options.first().and_then(|row| row.get(index)).map(datum_as_text).unwrap_or_default()
+                    options.first().and_then(|row| row.get(index)).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default()
                 };
                 build_create_materialized_view_import_sql(
                     &build.schema_name,
@@ -2356,17 +2356,6 @@ fn check_materialized_view_column_names(mview: &TableInfo) -> Result<(), tidb_te
         ));
     }
     Ok(())
-}
-
-fn datum_as_text(datum: &tidb_datatype::Datum) -> String {
-    match datum {
-        tidb_datatype::Datum::Int(value) => value.to_string(),
-        tidb_datatype::Datum::UInt(value) => value.to_string(),
-        tidb_datatype::Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        tidb_datatype::Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        tidb_datatype::Datum::Real(value) => tidb_go_strconv::format_float(*value, b'f', -1, 64),
-        _ => String::new(),
-    }
 }
 
 /// Go master `onCreateMaterializedViewBaseCheck`.

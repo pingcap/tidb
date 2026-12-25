@@ -1113,8 +1113,8 @@ pub fn get_name_for_anonymous_index(
         if existing[position].go_to_lower() == name.go_to_lower() {
             name = format!("{column_name}_{id}");
             if crate::check_too_long_identifier(&name).is_err() {
-                let truncated = go_byte_prefix(column_name, 30);
-                name = get_name_for_anonymous_index(existing, truncated, &format!("{truncated}_2"));
+                let truncated = tidb_hack::raw_bytes::byte_prefix(column_name, 30).0;
+                name = get_name_for_anonymous_index(existing, &truncated, &format!("{truncated}_2"));
             }
             position = 0;
             id += 1;
@@ -1123,16 +1123,6 @@ pub fn get_name_for_anonymous_index(
         position += 1;
     }
     name
-}
-
-/// Go `s[:n]` on a string: the first `n` bytes, here stopped at a character
-/// boundary so the result stays a `str`.
-fn go_byte_prefix(text: &str, bytes: usize) -> &str {
-    let mut end = bytes.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// Go `IndexInfo.Invisible`, read off the statement that declares the index.

@@ -978,34 +978,11 @@ fn json_array(values: impl IntoIterator<Item = String>) -> String {
 }
 
 fn json_bytes(value: &[u8]) -> String {
-    json_string(&base64(value))
+    json_string(&crate::util::base64::encode_to_string(value))
 }
 
 fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("serializing a string cannot fail")
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or(0);
-        let third = chunk.get(2).copied().unwrap_or(0);
-        result.push(ALPHABET[(first >> 2) as usize] as char);
-        result.push(ALPHABET[((first & 0x03) << 4 | second >> 4) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(ALPHABET[((second & 0x0f) << 2 | third >> 6) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(ALPHABET[(third & 0x3f) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
 }
 
 #[cfg(test)]

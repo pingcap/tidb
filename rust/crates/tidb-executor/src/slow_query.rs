@@ -107,14 +107,16 @@ struct LogFile {
 /// Go `ParseTime`: RFC3339Nano, then the old `2006-01-02-15:04:05.999999999
 /// -0700` layout.
 pub fn parse_time(s: &str) -> Result<DateTime<FixedOffset>, String> {
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Ok(t);
+    // `time.RFC3339` reads what `time.RFC3339Nano` does.
+    if let Ok(time) = tidb_go_time_layout::parse_rfc3339(s) {
+        return Ok(time);
     }
-    DateTime::parse_from_str(s, "%Y-%m-%d-%H:%M:%S%.f %z").map_err(|error| {
-        format!(
+    match tidb_go_time_layout::parse("2006-01-02-15:04:05.999999999 -0700", s) {
+        Ok(time) => Ok(time.to_datetime()),
+        Err(error) => Err(format!(
             "string \"{s}\" doesn't has a prefix that matches format \"2006-01-02T15:04:05.999999999Z07:00\", err: {error}"
-        )
-    })
+        )),
+    }
 }
 
 /// Go `util.ReadLine` through `getOneLine`: one line without its `\n` or

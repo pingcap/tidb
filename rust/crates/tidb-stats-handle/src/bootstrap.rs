@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -103,34 +104,6 @@ pub fn init_stats(
     Ok(snapshot)
 }
 
-fn int(row: &[Datum], index: usize) -> i64 {
-    match row.get(index) {
-        Some(Datum::Int(value)) => *value,
-        Some(Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
-}
-
-fn uint(row: &[Datum], index: usize) -> u64 {
-    int(row, index) as u64
-}
-
-fn float(row: &[Datum], index: usize) -> f64 {
-    match row.get(index) {
-        Some(Datum::Real(value)) => *value,
-        _ => 0.0,
-    }
-}
-
-fn is_null(row: &[Datum], index: usize) -> bool {
-    row.get(index).is_none_or(Datum::is_null)
-}
-
-/// Go `row.GetBytes(i)`: a NULL reads as no bytes.
-fn bytes(row: &[Datum], index: usize) -> &[u8] {
-    row.get(index).and_then(Datum::as_raw_bytes).unwrap_or_default()
-}
-
 fn select_table_ids(prefix: &str, table_ids: &[i64], suffix: &str) -> String {
     const PREDICATE: &str = " where table_id in (";
     let mut sql =
@@ -147,22 +120,22 @@ fn select_table_ids(prefix: &str, table_ids: &[i64], suffix: &str) -> String {
 fn init_stats_meta_4_chunk(is: &InfoSchema, cache: &StatsCacheImpl, rows: &[Vec<Datum>]) -> i64 {
     let mut max_physical_id = 0;
     for row in rows {
-        let physical_id = int(row, 1);
+        let physical_id = row.get_int64(1);
         // The table of this physical ID was dropped; its stats_meta row is
         // not yet garbage collected.
         let Some(target) = is.get(&physical_id) else {
             continue;
         };
         max_physical_id = max_physical_id.max(physical_id);
-        let snapshot = uint(row, 4);
+        let snapshot = row.get_uint64(4);
         let last_analyze_version = snapshot;
         let mut last_stats_hist_version = snapshot;
-        if !is_null(row, 5) {
-            last_stats_hist_version = last_stats_hist_version.max(uint(row, 5));
+        if !row.is_null(5) {
+            last_stats_hist_version = last_stats_hist_version.max(row.get_uint64(5));
         }
         let table = Table {
-            hist_coll: HistColl::new(physical_id, int(row, 3), int(row, 2), 4, 4),
-            version: uint(row, 0),
+            hist_coll: HistColl::new(physical_id, row.get_int64(3), row.get_int64(2), 4, 4),
+            version: row.get_uint64(0),
             existence_map: Some(Arc::new(RwLock::new(ColAndIdxExistenceMap::new_without_size()))),
             last_analyze_version,
             last_stats_hist_version,
@@ -198,7 +171,7 @@ fn init_stats_meta(
 fn init_stats_histograms_4_chunk_lite(cache: &StatsCacheImpl, rows: &[Vec<Datum>]) {
     let mut table: Option<Table> = None;
     for row in rows {
-        let table_id = int(row, 0);
+        let table_id = row.get_int64(0);
         if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
             if let Some(done) = table.take() {
                 cache.put(done.hist_coll.physical_id, Arc::new(done));
@@ -211,11 +184,11 @@ fn init_stats_histograms_4_chunk_lite(cache: &StatsCacheImpl, rows: &[Vec<Datum>
         let Some(table) = table.as_mut() else {
             continue;
         };
-        let is_index = int(row, 1);
-        let id = int(row, 2);
-        let ndv = int(row, 3);
-        let null_count = int(row, 5);
-        let stats_ver = int(row, 8);
+        let is_index = row.get_int64(1);
+        let id = row.get_int64(2);
+        let ndv = row.get_int64(3);
+        let null_count = row.get_int64(5);
+        let stats_ver = row.get_int64(8);
         // All the objects in the table share the same stats version.
         if stats_ver != tidb_stats::stats_version::VERSION_0 {
             table.hist_coll.stats_version = stats_ver as i32;
@@ -243,7 +216,7 @@ fn init_stats_histograms_4_chunk_lite(cache: &StatsCacheImpl, rows: &[Vec<Datum>
         if stats_ver != tidb_stats::stats_version::VERSION_0 {
             // The LastAnalyzeVersion is added by ALTER table so its value
             // might be 0.
-            table.last_analyze_version = table.last_analyze_version.max(uint(row, 4));
+            table.last_analyze_version = table.last_analyze_version.max(row.get_uint64(4));
         }
     }
     if let Some(done) = table {
@@ -261,7 +234,7 @@ fn init_stats_histograms_4_chunk(
     let mut table: Option<Table> = None;
     let mut tbl_info: Option<&StatsTarget> = None;
     for row in rows {
-        let (table_id, stats_ver) = (int(row, 0), int(row, 8));
+        let (table_id, stats_ver) = (row.get_int64(0), row.get_int64(8));
         if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
             tbl_info = None;
             if let Some(done) = table.take() {
@@ -285,9 +258,9 @@ fn init_stats_histograms_4_chunk(
             table.hist_coll.stats_version = stats_ver as i32;
         }
         let (id, ndv, null_count, version, tot_col_size) =
-            (int(row, 2), int(row, 3), int(row, 5), uint(row, 4), int(row, 7));
+            (row.get_int64(2), row.get_int64(3), row.get_int64(5), row.get_uint64(4), row.get_int64(7));
         let existence = Arc::clone(table.existence_map.as_ref().expect("init stats builds the existence map"));
-        if int(row, 1) > 0 {
+        if row.get_int64(1) > 0 {
             let Some(idx_info) = target
                 .table
                 .indices
@@ -298,7 +271,7 @@ fn init_stats_histograms_4_chunk(
             };
             let (mut cms, mut top_n) = (None, None);
             if !is_cache_full {
-                let data = (!is_null(row, 6)).then(|| bytes(row, 6));
+                let data = (!row.is_null(6)).then(|| row.get_bytes(6));
                 match decode_cmsketch_and_topn(data, &[]) {
                     Ok((decoded_cms, decoded_top_n)) => (cms, top_n) = (decoded_cms, decoded_top_n),
                     // Go `terror.Log`, the index keeps no CM sketch.
@@ -355,7 +328,7 @@ fn init_stats_histograms_4_chunk(
                 0,
                 tot_col_size,
             );
-            histogram.correlation = float(row, 9);
+            histogram.correlation = row.get_float64(9);
             let mut column = Column {
                 histogram,
                 physical_id: table.hist_coll.physical_id,
@@ -572,7 +545,7 @@ fn init_stats_top_n_4_chunk(
     };
     let mut table: Option<Table> = None;
     for row in rows {
-        let table_id = int(row, 0);
+        let table_id = row.get_int64(0);
         if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
             if let Some(done) = table.take() {
                 publish(done, &mut affected);
@@ -586,7 +559,7 @@ fn init_stats_top_n_4_chunk(
         let Some(table) = table.as_ref() else {
             continue;
         };
-        let id = int(row, 1);
+        let id = row.get_int64(1);
         let mut appended = false;
         table.hist_coll.update_index(id, |idx| {
             if idx.cmsketch.is_none() && idx.stats_version <= tidb_stats::stats_version::VERSION_1 {
@@ -594,7 +567,7 @@ fn init_stats_top_n_4_chunk(
             }
             idx.top_n
                 .get_or_insert_with(|| TopN::new(32))
-                .append(bytes(row, 2), uint(row, 3));
+                .append(row.get_bytes(2), row.get_uint64(3));
             appended = true;
         });
         if appended {
@@ -625,7 +598,7 @@ fn get_tables_with_buckets_in_range(
         table_range[0], table_range[1]
     );
     let (rows, _) = exec_rows(sctx, &sql, &[])?;
-    Ok(rows.iter().map(|row| int(row, 0)).collect())
+    Ok(rows.iter().map(|row| row.get_int64(0)).collect())
 }
 
 /// Go `initStatsTopNByPaging`.
@@ -649,7 +622,7 @@ fn init_stats_top_n_by_paging(
 fn init_stats_buckets_4_chunk(cache: &StatsCacheImpl, rows: &[Vec<Datum>]) {
     let mut table: Option<Table> = None;
     for row in rows {
-        let (table_id, hist_id) = (int(row, 0), int(row, 1));
+        let (table_id, hist_id) = (row.get_int64(0), row.get_int64(1));
         if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
             if let Some(done) = table.take() {
                 done.hist_coll.set_all_indices_full_load_for_bootstrap();
@@ -666,11 +639,11 @@ fn init_stats_buckets_4_chunk(cache: &StatsCacheImpl, rows: &[Vec<Datum>]) {
         };
         table.hist_coll.update_index(hist_id, |index| {
             index.histogram.append_bucket_with_ndv(
-                Datum::Bytes(bytes(row, 4).to_vec()),
-                Datum::Bytes(bytes(row, 5).to_vec()),
-                int(row, 2),
-                int(row, 3),
-                int(row, 6),
+                Datum::Bytes(row.get_bytes(4).to_vec()),
+                Datum::Bytes(row.get_bytes(5).to_vec()),
+                row.get_int64(2),
+                row.get_int64(3),
+                row.get_int64(6),
             );
         });
     }

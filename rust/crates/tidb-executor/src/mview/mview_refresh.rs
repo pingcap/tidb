@@ -95,17 +95,6 @@ pub fn datum_i64(datum: &Datum) -> Option<i64> {
     }
 }
 
-/// `datum`'s text: a string's bytes or an integer's decimal; empty otherwise.
-pub fn datum_text(datum: &Datum) -> String {
-    match datum {
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        Datum::Int(value) => value.to_string(),
-        Datum::UInt(value) => value.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// One statement on a system session (Go `sqlExec.ExecuteInternal`).
 pub fn sys_sql<S: MvSession>(session: &mut S, sql: &str, arguments: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, DriverError> {
     sys_sql_under(session, &tidb_sqlexec::BackgroundContext, sql, arguments)
@@ -576,7 +565,7 @@ fn get_refresh_read_tso_for_success<S: MvSession>(refresh: &S) -> Result<u64, Dr
 /// The last statement's answer of `@@tidb_last_query_info` / `@@tidb_last_txn_info`.
 fn session_json_u64<S: MvSession>(session: &mut S, variable: &str, key: &str) -> Option<u64> {
     let rows = sys_sql(session, &format!("SELECT @@{variable}"), &[]).ok()?;
-    let text = rows.first().and_then(|row| row.first()).map(datum_text)?;
+    let text = rows.first().and_then(|row| row.first()).and_then(tidb_datatype::datum_text::sysvar_datum_text)?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value.get(key).and_then(serde_json::Value::as_u64).filter(|&ts| ts != 0)
 }

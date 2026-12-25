@@ -23,8 +23,6 @@ pub use snapshot::{DEFAULT_SCAN_BATCH_SIZE, GET_MAX_BACKOFF_MS};
 pub use snapshot_stats::SnapshotPoolTaskDetails;
 pub use snapshot_stats::SnapshotRpcCommand;
 pub use snapshot_stats::SnapshotRuntimeStats;
-pub use snapshot_stats::SnapshotScanDetail;
-pub use snapshot_stats::SnapshotTimeDetail;
 pub(crate) use snapshot_stats::SnapshotReadHook;
 pub(crate) use transaction::PrewriteAmbiguityHook;
 pub use snapshot_stats::{PointReadScanDetail, PointResponseStats};

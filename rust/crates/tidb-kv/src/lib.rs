@@ -151,7 +151,7 @@ pub use kv_response::{
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
 pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
 pub use new_txn::{
-    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
+    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, InnerTxnAttempts, NewTxnError,
     NewTxnStorage, NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup,
     MAX_RETRY_COUNT,
 };

@@ -580,7 +580,7 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
                     if error.code != tidb_errno::errcode::ErrDBCreateExists {
                         error.message = format!(
                             "plan replayer: failed to create database with {}: {}",
-                            tidb_mysql::errors::go_quote_string(&sql_text),
+                            tidb_go_strconv::quote_bytes(sql_text.as_bytes()),
                             error.message
                         );
                         return Err(error);

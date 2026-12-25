@@ -80,7 +80,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use serde::ser::{SerializeMap, Serializer};
 use serde::Serialize;
 use tidb_execdetails::exec_details::{
@@ -986,22 +986,10 @@ pub(crate) fn nanos_to_duration(nanos: i64) -> Duration {
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(0))
 }
 
-/// Go `formatSQL`: truncates SQL to `maxSQLLength`.
-///
-/// Go slices raw bytes; this truncates at the nearest UTF-8 boundary at or
-/// below the limit, and reports Go's byte length.
+/// Go `formatSQL`: truncates SQL to `maxSQLLength` bytes and appends its full
+/// length in bytes.
 pub fn format_sql(sql: &str) -> String {
-    let max_sql_length = max_sql_length() as usize;
-    let length = sql.len();
-    if length > max_sql_length {
-        let mut end = max_sql_length;
-        while end > 0 && !sql.is_char_boundary(end) {
-            end -= 1;
-        }
-        return format!("{}(len:{length})", &sql[..end]);
-    }
-    // Go calls strings.Clone so the result never pins the source buffer.
-    sql.to_owned()
+    crate::statement_summary::truncate_sql(sql, max_sql_length() as usize)
 }
 
 /// Go `maxSQLLength`: `GlobalStmtSummary.MaxSQLLength()`, or
@@ -1067,15 +1055,15 @@ pub fn marshal_stmt_record_with_evicted(
     let fields = config.get_keyspace_observability_stmt_log_fields();
     if fields.is_empty() {
         if evicted {
-            return serde_json::to_vec(&RecordEnvelope {
+            return tidb_model::serde_helpers::to_go_json(&RecordEnvelope {
                 record: r,
                 additional_fields: None,
                 evicted: Some(true),
             });
         }
-        return serde_json::to_vec(r);
+        return tidb_model::serde_helpers::to_go_json(r);
     }
-    serde_json::to_vec(&RecordEnvelope {
+    tidb_model::serde_helpers::to_go_json(&RecordEnvelope {
         record: r,
         additional_fields: Some(fields),
         evicted: if evicted { Some(true) } else { None },
@@ -1121,22 +1109,6 @@ impl Serialize for StmtRecord {
 /// Go's `time.Duration` marshals as its nanosecond count.
 fn nanos(d: Duration) -> i64 {
     i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
-}
-
-/// Go's `time.Time` marshals as RFC 3339 with a trailing-zero-trimmed
-/// nanosecond fraction (`time.RFC3339Nano`), dropping the dot entirely when the
-/// fraction is zero. `chrono`'s own RFC 3339 formatters only emit 0, 3, 6, or 9
-/// fractional digits, so the trimming is done here.
-fn go_time(t: DateTime<Utc>) -> String {
-    let subsec = t.timestamp_subsec_nanos();
-    if subsec == 0 {
-        return t.to_rfc3339_opts(SecondsFormat::Secs, true);
-    }
-    let mut frac = format!("{subsec:09}");
-    while frac.ends_with('0') {
-        frac.pop();
-    }
-    format!("{}.{frac}Z", t.format("%Y-%m-%dT%H:%M:%S"))
 }
 
 impl StmtRecord {
@@ -1318,8 +1290,8 @@ impl StmtRecord {
         map.serialize_entry("max_result_rows", &self.max_result_rows)?;
         map.serialize_entry("min_result_rows", &self.min_result_rows)?;
         map.serialize_entry("prepared", &self.prepared)?;
-        map.serialize_entry("first_seen", &go_time(self.first_seen))?;
-        map.serialize_entry("last_seen", &go_time(self.last_seen))?;
+        map.serialize_entry("first_seen", &tidb_go_time_layout::format_rfc3339_nano(&self.first_seen))?;
+        map.serialize_entry("last_seen", &tidb_go_time_layout::format_rfc3339_nano(&self.last_seen))?;
         map.serialize_entry("plan_in_cache", &self.plan_in_cache)?;
         map.serialize_entry("plan_cache_hits", &self.plan_cache_hits)?;
         map.serialize_entry("plan_in_binding", &self.plan_in_binding)?;

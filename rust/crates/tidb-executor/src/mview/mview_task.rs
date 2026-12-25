@@ -32,7 +32,7 @@ use crate::sessionctx::StmtOutput;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
-use super::mview_refresh::{datum_i64, datum_text, is_table_not_exists, plain, sys_sql};
+use super::mview_refresh::{datum_i64, is_table_not_exists, plain, sys_sql};
 use super::MvSession;
 
 /// Go master `mvTaskMonitorPollInterval`.
@@ -293,7 +293,7 @@ pub fn read_hist_cancel_request<S: MvSession>(
     if row.first().is_none_or(tidb_datatype::Datum::is_null) {
         return Ok((false, String::new()));
     }
-    Ok((true, row.get(1).filter(|datum| !datum.is_null()).map(datum_text).unwrap_or_default()))
+    Ok((true, row.get(1).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default()))
 }
 
 

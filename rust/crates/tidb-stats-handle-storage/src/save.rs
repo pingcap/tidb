@@ -16,7 +16,7 @@
 //! saved by Go's statements on a statistics session, inside the transaction
 //! the caller wraps around them (`util.CallWithSCtx(..., util.FlagWrapTxn)`).
 
-use tidb_datatype::Datum;
+use tidb_datatype::DatumRow as _;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats_handle_util::{exec_rows, get_start_ts, StatsSessionContext};
@@ -45,24 +45,6 @@ pub struct AnalyzeResults<'a> {
     pub stats_ver: i64,
     /// Go `ForMVIndexOrGlobalIndex`.
     pub for_mv_index_or_global_index: bool,
-}
-
-/// Go `row.GetUint64(i)`.
-fn datum_u64(datum: Option<&Datum>) -> u64 {
-    match datum {
-        Some(Datum::UInt(value)) => *value,
-        Some(Datum::Int(value)) => *value as u64,
-        _ => 0,
-    }
-}
-
-/// Go `row.GetInt64(i)`.
-fn datum_i64(datum: Option<&Datum>) -> i64 {
-    match datum {
-        Some(Datum::Int(value)) => *value,
-        Some(Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
 }
 
 fn exec<C: StatsSessionContext + ?Sized>(
@@ -105,7 +87,7 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
     let mut stats_ver = 0;
     let (mut cur_cnt, mut cur_modify_cnt) = (0_i64, 0_i64);
     if let Some(row) = rows.first() {
-        let snapshot = datum_u64(row.first());
+        let snapshot = row.get_uint64(0);
         // A newer version analyze result has been written, so skip this
         // writing.
         if snapshot >= stats.snapshot
@@ -114,8 +96,8 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
         {
             return Ok(stats_ver);
         }
-        cur_cnt = datum_u64(row.get(1)) as i64;
-        cur_modify_cnt = datum_i64(row.get(2));
+        cur_cnt = row.get_uint64(1) as i64;
+        cur_modify_cnt = row.get_int64(2);
     }
     if rows.is_empty() || results.stats_ver != STATS_VERSION_2 {
         // 1-1. No row to update, or stats v1: REPLACE INTO.
@@ -403,7 +385,7 @@ pub fn insert_col_stats_2_kv<C: StatsSessionContext + ?Sized>(
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    let count = datum_i64(row.first());
+    let count = row.get_int64(0);
     let mut has_stats_update = false;
     for col_info in col_infos {
         if col_info.is_virtual_generated() {

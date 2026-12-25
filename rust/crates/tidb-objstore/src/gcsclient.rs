@@ -208,30 +208,6 @@ impl opendal::HttpTransport for Transport {
     }
 }
 
-/// Go `url.PathEscape`, which the Go storage client applies to bucket and
-/// object names: the unreserved bytes and `$&+:=@` stay, `/` and every
-/// other byte is escaped.
-fn escape_segment(segment: &str) -> String {
-    let mut escaped = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@') {
-            escaped.push(byte as char);
-        } else {
-            escaped.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    escaped
-}
-
-#[cfg(test)]
-mod tests {
-    /// Go `url.PathEscape("p/a b+c=d;e?f")`.
-    #[test]
-    fn escape_segment_is_go_path_escape() {
-        assert_eq!(super::escape_segment("p/a b+c=d;e?f,g@h"), "p%2Fa%20b+c=d%3Be%3Ff%2Cg@h");
-    }
-}
-
 impl GcsClient {
     /// One attempt of a rewrite request, authorized and counted.
     async fn send_rewrite(&self, url: &str) -> std::result::Result<reqwest::Response, SendError> {
@@ -272,15 +248,15 @@ impl GcsClient {
         let base = format!(
             "{}/storage/v1/b/{}/o/{}/rewriteTo/b/{}/o/{}",
             self.endpoint.trim_end_matches('/'),
-            escape_segment(src_bucket),
-            escape_segment(src_name),
-            escape_segment(dst_bucket),
-            escape_segment(dst_name),
+            tidb_go_url::path_escape_string(src_bucket),
+            tidb_go_url::path_escape_string(src_name),
+            tidb_go_url::path_escape_string(dst_bucket),
+            tidb_go_url::path_escape_string(dst_name),
         );
         let mut rewrite_token: Option<String> = None;
         loop {
             let url = match &rewrite_token {
-                Some(token) => format!("{base}?rewriteToken={}", escape_segment(token)),
+                Some(token) => format!("{base}?rewriteToken={}", tidb_go_url::path_escape_string(token)),
                 None => base.clone(),
             };
             let resp = Retryer::Gcs.run(|| self.send_rewrite(&url)).await?;

@@ -18091,18 +18091,6 @@ mod tests {
             Duration::from_nanos(11)
         );
         assert_eq!(
-            stats.scan_detail().read_index_propose_wait_duration,
-            Duration::from_nanos(12)
-        );
-        assert_eq!(
-            stats.scan_detail().read_index_confirm_wait_duration,
-            Duration::from_nanos(13)
-        );
-        assert_eq!(
-            stats.scan_detail().read_pool_schedule_wait_duration,
-            Duration::from_nanos(14)
-        );
-        assert_eq!(
             stats.scan_detail().ia_remote_read_segment_duration,
             Duration::from_nanos(12)
         );

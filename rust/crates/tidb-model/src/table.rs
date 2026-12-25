@@ -119,7 +119,7 @@ mod user_identity_serde {
 }
 
 fn parse_go_time<E: serde::de::Error>(text: &str) -> Result<DateTime<FixedOffset>, E> {
-    DateTime::parse_from_rfc3339(text).map_err(serde::de::Error::custom)
+    tidb_go_time_layout::parse_rfc3339(text).map_err(serde::de::Error::custom)
 }
 
 fn go_zero_time() -> DateTime<FixedOffset> {

@@ -4,8 +4,8 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+use tidb_datatype::DatumRow as _;
 use std::collections::BTreeMap;
-use tidb_datatype::Datum;
 use tidb_dxf::*;
 use tidb_dxf_importinto_taskkey as taskkey;
 use tidb_dxf_storage::{Result, StorageError, TaskManager};
@@ -69,25 +69,6 @@ pub struct Info {
     pub duration: Duration,
 }
 
-/// Go `chunk.Row.GetInt64`, including NULL's zero value.
-fn int(row: &[Datum], index: usize) -> i64 {
-    match row.get(index) {
-        Some(Datum::Int(v)) => *v,
-        Some(Datum::UInt(v)) => *v as i64,
-        _ => 0,
-    }
-}
-/// Go `chunk.Row.IsNull`.
-fn is_null(row: &[Datum], index: usize) -> bool {
-    matches!(row.get(index), None | Some(Datum::Null))
-}
-/// Go `chunk.Row.GetString`.
-fn string(row: &[Datum], index: usize) -> String {
-    row.get(index)
-        .filter(|d| !matches!(d, Datum::Null))
-        .map_or_else(String::new, |d| d.sql_string().unwrap_or_default())
-}
-
 /// Go `GetFromHistory`.
 pub fn get_from_history(
     ctx: &tidb_gocontext::Context,
@@ -121,18 +102,18 @@ pub fn get_from_history(
     let mut info = Info {
         job_id,
         keyspace: keyspace.into(),
-        task_id: int(row, 0),
-        state: string(row, 1),
-        concurrency: int(row, 2) as isize,
-        max_node_count: int(row, 3) as isize,
-        distsql_scan_concurrency: int(row, 4) as isize,
-        index_count: int(row, 5) as isize,
-        column_count: int(row, 6) as isize,
-        row_count: int(row, 8),
+        task_id: row.get_int64(0),
+        state: row.get_string(1),
+        concurrency: row.get_int64(2) as isize,
+        max_node_count: row.get_int64(3) as isize,
+        distsql_scan_concurrency: row.get_int64(4) as isize,
+        index_count: row.get_int64(5) as isize,
+        column_count: row.get_int64(6) as isize,
+        row_count: row.get_int64(8),
         ..Info::default()
     };
-    let total_file_bytes = int(row, 7);
-    if !is_null(row, 7) {
+    let total_file_bytes = row.get_int64(7);
+    if !row.is_null(7) {
         info.file_size = format_bytes(total_file_bytes);
     }
     if info.row_count > 0 {
@@ -144,19 +125,19 @@ pub fn get_from_history(
     let mut total_bounds = None::<(i64, i64)>;
     let mut step_durations = BTreeMap::<Step, (i64, i64)>::new();
     for row in step_rows {
-        let step = Step(int(&row, 0));
-        if step == IMPORT_STEP_WRITE_AND_INGEST && !is_null(&row, 2) {
-            let bytes = if string(&row, 1) == "data" {
+        let step = Step(row.get_int64(0));
+        if step == IMPORT_STEP_WRITE_AND_INGEST && !row.is_null(2) {
+            let bytes = if row.get_string(1) == "data" {
                 &mut data_bytes
             } else {
                 &mut index_bytes
             };
-            *bytes = Some(bytes.unwrap_or(0).wrapping_add(int(&row, 2)));
+            *bytes = Some(bytes.unwrap_or(0).wrapping_add(row.get_int64(2)));
         }
-        if is_null(&row, 3) || is_null(&row, 4) {
+        if row.is_null(3) || row.is_null(4) {
             continue;
         }
-        let (start, end) = (int(&row, 3), int(&row, 4));
+        let (start, end) = (row.get_int64(3), row.get_int64(4));
         total_bounds = Some(total_bounds.map_or((start, end), |(s, e)| (s.min(start), e.max(end))));
         let bounds = step_durations.entry(step).or_insert((start, end));
         bounds.0 = bounds.0.min(start);

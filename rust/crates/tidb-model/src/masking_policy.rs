@@ -311,12 +311,12 @@ impl<'de> serde::Deserialize<'de> for MaskingPolicyInfo {
                         }
                     } else if go_json_field_matches(&key, "created_at") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
-                            policy.created_at = DateTime::parse_from_rfc3339(&value)
+                            policy.created_at = tidb_go_time_layout::parse_rfc3339(&value)
                                 .map_err(serde::de::Error::custom)?;
                         }
                     } else if go_json_field_matches(&key, "updated_at") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
-                            policy.updated_at = DateTime::parse_from_rfc3339(&value)
+                            policy.updated_at = tidb_go_time_layout::parse_rfc3339(&value)
                                 .map_err(serde::de::Error::custom)?;
                         }
                     } else if go_json_field_matches(&key, "created_by") {

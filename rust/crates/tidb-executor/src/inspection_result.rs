@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_planner::memtable_predicate_extractor::{InspectionResultTableExtractor, StringSet};
 use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
@@ -80,15 +81,6 @@ fn condition(time_range: &QueryTimeRange) -> String {
     format!("where time>='{}' and time<='{}'", time_range.from, time_range.to)
 }
 
-/// Go `Row.GetString`.
-fn get_string(row: &[Datum], index: usize) -> String {
-    match row.get(index) {
-        Some(Datum::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-        Some(Datum::String(text)) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        _ => String::new(),
-    }
-}
-
 /// Go `Row.GetFloat64`: the cell's first eight bytes as a float64, whatever
 /// the column's type. A NULL cell's bytes are zero; a DECIMAL cell's are the
 /// head of its `MyDecimal` struct, which is how Go reads the literal
@@ -103,15 +95,6 @@ fn get_float64(row: &[Datum], index: usize) -> f64 {
             ])
         }
         _ => 0.0,
-    }
-}
-
-/// Go `Row.GetUint64`.
-fn get_uint64(row: &[Datum], index: usize) -> u64 {
-    match row.get(index) {
-        Some(Datum::Int(value)) => *value as u64,
-        Some(Datum::UInt(value)) => *value,
-        _ => 0,
     }
 }
 
@@ -215,8 +198,8 @@ pub fn inspection_result_rows(
         if row.len() < 2 {
             continue;
         }
-        instance_to_status_address.insert(get_string(row, 0), get_string(row, 1));
-        status_to_instance_address.insert(get_string(row, 1), get_string(row, 0));
+        instance_to_status_address.insert(row.get_string(0), row.get_string(1));
+        status_to_instance_address.insert(row.get_string(1), row.get_string(0));
     }
 
     let items = InspectionFilter {
@@ -349,11 +332,11 @@ impl Inspection<'_> {
 
         let mut results = Vec::new();
         for row in &rows {
-            if filter.enable(&get_string(row, 1)) {
-                let detail = self.generate_detail(&get_string(row, 0), &get_string(row, 1));
+            if filter.enable(&row.get_string(1)) {
+                let detail = self.generate_detail(&row.get_string(0), &row.get_string(1));
                 results.push(InspectionResult {
-                    tp: get_string(row, 0),
-                    item: get_string(row, 1), // key
+                    tp: row.get_string(0),
+                    item: row.get_string(1), // key
                     actual: "inconsistent".to_owned(),
                     expected: "consistent".to_owned(),
                     severity: "warning".to_owned(),
@@ -381,8 +364,8 @@ impl Inspection<'_> {
         };
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for row in &rows {
-            let value = get_string(row, 0);
-            let instance = get_string(row, 1);
+            let value = row.get_string(0);
+            let instance = row.get_string(1);
             m.entry(value).or_default().push(instance);
         }
         let mut groups = Vec::with_capacity(m.len());
@@ -438,10 +421,10 @@ impl Inspection<'_> {
 
             for row in &rows {
                 results.push(InspectionResult {
-                    tp: get_string(row, 0),
-                    instance: get_string(row, 1),
+                    tp: row.get_string(0),
+                    instance: row.get_string(1),
                     item: key.to_owned(),
-                    actual: get_string(row, 2),
+                    actual: row.get_string(2),
                     expected: expect.to_owned(),
                     severity: "warning".to_owned(),
                     detail: detail.to_owned(),
@@ -476,8 +459,8 @@ impl Inspection<'_> {
         let mut ip_to_block_size: BTreeMap<String, u64> = BTreeMap::new();
         let mut ip_to_count: BTreeMap<String, i64> = BTreeMap::new();
         for row in &rows {
-            let ip = extract_ip(get_string(row, 0));
-            let size = match convert_readable_size_to_byte_size(&get_string(row, 1)) {
+            let ip = extract_ip(row.get_string(0));
+            let size = match convert_readable_size_to_byte_size(&row.get_string(1)) {
                 Ok(size) => size,
                 Err(err) => {
                     (self.warn)(format!("check TiKV block-cache configuration in reason failed: {err}"));
@@ -497,7 +480,7 @@ impl Inspection<'_> {
             });
         let mut ip_to_memory_size: BTreeMap<String, f64> = BTreeMap::new();
         for row in &rows {
-            let ip = extract_ip(get_string(row, 0));
+            let ip = extract_ip(row.get_string(0));
             let size = get_float64(row, 1);
             *ip_to_memory_size.entry(ip).or_default() += size;
         }
@@ -544,7 +527,7 @@ impl Inspection<'_> {
         let mut results = Vec::new();
         for row in &rows {
             if filter.enable(NAME) {
-                let tp = get_string(row, 0);
+                let tp = row.get_string(0);
                 results.push(InspectionResult {
                     item: NAME.to_owned(),
                     actual: "inconsistent".to_owned(),
@@ -552,7 +535,7 @@ impl Inspection<'_> {
                     severity: "critical".to_owned(),
                     detail: format!(
                         "the cluster has {} different {tp} versions, execute the sql to see more detail: select * from information_schema.cluster_info where type='{tp}'",
-                        get_uint64(row, 1)
+                        row.get_uint64(1)
                     ),
                     tp,
                     ..InspectionResult::default()
@@ -636,7 +619,7 @@ impl Inspection<'_> {
                         (format!("{:.2}", get_float64(row, 1)), get_float64(row, 1))
                     } else {
                         // `i+1` and `1+len(rest)` means skip the first field `instance`
-                        let values = (0..rest.len()).map(|i| get_string(row, i + 1)).collect::<Vec<_>>();
+                        let values = (0..rest.len()).map(|i| row.get_string(i + 1)).collect::<Vec<_>>();
                         // TODO: find a better way to construct the `actual` field
                         (
                             format!("{:.2}({})", get_float64(row, 1 + rest.len()), values.join(", ")),
@@ -646,7 +629,7 @@ impl Inspection<'_> {
                     results.push(InspectionResult {
                         tp: tp.to_owned(),
                         // NOTE: all tables which can be inspected here whose first label must be `instance`
-                        status_address: get_string(row, 0),
+                        status_address: row.get_string(0),
                         item: item.to_owned(),
                         actual,
                         expected: "0".to_owned(),
@@ -679,13 +662,13 @@ impl Inspection<'_> {
             }
             let detail = format!(
                 "{} {} disconnect with prometheus around time '{}'",
-                get_string(row, 0),
-                get_string(row, 1),
+                row.get_string(0),
+                row.get_string(1),
                 get_time(row, 2)
             );
             results.push(InspectionResult {
-                tp: get_string(row, 0),
-                status_address: get_string(row, 1),
+                tp: row.get_string(0),
+                status_address: row.get_string(1),
                 item: item.to_owned(),
                 severity: "critical".to_owned(),
                 detail,
@@ -704,13 +687,13 @@ impl Inspection<'_> {
             }
             let detail = format!(
                 "{} {} restarted at time '{}'",
-                get_string(row, 0),
-                get_string(row, 1),
-                get_string(row, 2)
+                row.get_string(0),
+                row.get_string(1),
+                row.get_string(2)
             );
             results.push(InspectionResult {
-                tp: get_string(row, 0),
-                instance: get_string(row, 1),
+                tp: row.get_string(0),
+                instance: row.get_string(1),
                 item: item.to_owned(),
                 severity: "critical".to_owned(),
                 detail,
@@ -774,12 +757,12 @@ impl Inspection<'_> {
                 let expected = if config_key.is_empty() {
                     format!("< {:.2}", get_float64(row, 2))
                 } else {
-                    format!("< {:.2}, config: {config_key}={}", get_float64(row, 2), get_string(row, 3))
+                    format!("< {:.2}, config: {config_key}={}", get_float64(row, 2), row.get_string(3))
                 };
-                let detail = format!("the '{item}' max cpu-usage of {} tikv is too high", get_string(row, 0));
+                let detail = format!("the '{item}' max cpu-usage of {} tikv is too high", row.get_string(0));
                 results.push(InspectionResult {
                     tp: "tikv".to_owned(),
-                    status_address: get_string(row, 0),
+                    status_address: row.get_string(0),
                     item: item.to_owned(),
                     actual,
                     expected,
@@ -855,17 +838,17 @@ impl Inspection<'_> {
                     format!("< {threshold:.3}")
                 };
                 let detail = if !rule_detail.is_empty() {
-                    rule_detail.replacen("%s", &get_string(row, 0), 1)
+                    rule_detail.replacen("%s", &row.get_string(0), 1)
                 } else if item.ends_with("duration") {
-                    format!("max duration of {} {tp} {item} is too slow", get_string(row, 0))
+                    format!("max duration of {} {tp} {item} is too slow", row.get_string(0))
                 } else if item.ends_with("hit") {
-                    format!("min {item} rate of {} {tp} is too low", get_string(row, 0))
+                    format!("min {item} rate of {} {tp} is too low", row.get_string(0))
                 } else {
                     String::new()
                 };
                 results.push(InspectionResult {
                     tp: tp.to_owned(),
-                    status_address: get_string(row, 0),
+                    status_address: row.get_string(0),
                     item: item.to_owned(),
                     actual,
                     expected,
@@ -905,7 +888,7 @@ impl Inspection<'_> {
         };
         let mut results = Vec::new();
         for row in &rows {
-            let address = get_string(row, 0);
+            let address = row.get_string(0);
             let sql = format!(
                 "select time, value from metrics_schema.pd_scheduler_store_status {condition} and type='leader_count' and address = '{address}' order by time"
             );
@@ -979,7 +962,7 @@ impl RuleChecker for InspectVirtualMemUsage {
     fn gen_result(&self, row: &[Datum]) -> InspectionResult {
         InspectionResult {
             tp: "node".to_owned(),
-            instance: get_string(row, 0),
+            instance: row.get_string(0),
             item: self.get_item(),
             actual: format!("{:.1}%", get_float64(row, 1)),
             expected: "< 70%".to_owned(),
@@ -1008,7 +991,7 @@ impl RuleChecker for InspectSwapMemoryUsed {
     fn gen_result(&self, row: &[Datum]) -> InspectionResult {
         InspectionResult {
             tp: "node".to_owned(),
-            instance: get_string(row, 0),
+            instance: row.get_string(0),
             item: self.get_item(),
             actual: format!("{:.1}", get_float64(row, 1)),
             expected: "0".to_owned(),
@@ -1036,12 +1019,12 @@ impl RuleChecker for InspectDiskUsage {
     fn gen_result(&self, row: &[Datum]) -> InspectionResult {
         InspectionResult {
             tp: "node".to_owned(),
-            instance: get_string(row, 0),
+            instance: row.get_string(0),
             item: self.get_item(),
             actual: format!("{:.1}%", get_float64(row, 2)),
             expected: "< 70%".to_owned(),
             severity: "warning".to_owned(),
-            detail: format!("the disk-usage of {} is too high", get_string(row, 1)),
+            detail: format!("the disk-usage of {} is too high", row.get_string(1)),
             ..InspectionResult::default()
         }
     }
@@ -1069,7 +1052,7 @@ impl RuleChecker for InspectCpuLoad {
     fn gen_result(&self, row: &[Datum]) -> InspectionResult {
         InspectionResult {
             tp: "node".to_owned(),
-            instance: get_string(row, 0),
+            instance: row.get_string(0),
             item: self.get_item(),
             actual: format!("{:.1}", get_float64(row, 1)),
             expected: format!("< {:.1}", get_float64(row, 2)),
@@ -1105,9 +1088,9 @@ impl RuleChecker for CompareStoreStatus {
     }
 
     fn gen_result(&self, row: &[Datum]) -> InspectionResult {
-        let addr1 = get_string(row, 0);
+        let addr1 = row.get_string(0);
         let value1 = get_float64(row, 1);
-        let addr2 = get_string(row, 2);
+        let addr2 = row.get_string(2);
         let value2 = get_float64(row, 3);
         let ratio = get_float64(row, 4);
         let tp = self.tp;
@@ -1145,7 +1128,7 @@ impl RuleChecker for CheckRegionHealth {
         let value = get_float64(row, 1);
         InspectionResult {
             tp: "pd".to_owned(),
-            instance: get_string(row, 0),
+            instance: row.get_string(0),
             item: self.get_item(),
             actual: format!("{value:.2}"),
             expected: "< 100".to_owned(),
@@ -1179,12 +1162,12 @@ impl RuleChecker for CheckStoreRegionTooMuch {
         let value = get_float64(row, 1);
         InspectionResult {
             tp: "tikv".to_owned(),
-            instance: get_string(row, 0),
+            instance: row.get_string(0),
             item: self.get_item(),
             actual: format!("{value:.2}"),
             expected: "<= 20000".to_owned(),
             severity: "warning".to_owned(),
-            detail: format!("{} tikv has too many regions", get_string(row, 0)),
+            detail: format!("{} tikv has too many regions", row.get_string(0)),
             degree: (value - 20000.0).abs() / value.max(20000.0),
             ..InspectionResult::default()
         }

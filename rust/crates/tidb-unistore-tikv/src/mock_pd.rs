@@ -185,31 +185,6 @@ pub struct GcStatesManagerSimulator {
     keyspace_gc_states: Mutex<HashMap<u32, KeyspaceGcState>>,
 }
 
-/// Go `fmt.Sprintf("%+q", s)`: a double-quoted string with every non-ASCII
-/// or non-printable character escaped.
-fn go_quote_ascii(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x0b' => out.push_str("\\v"),
-            ' '..='~' => out.push(c),
-            c if (c as u32) < 0x80 => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push('"');
-    out
-}
-
 impl GcStatesManagerSimulator {
     /// Go `newGCStatesManager`.
     #[must_use]
@@ -366,7 +341,7 @@ impl GcInternalController<'_> {
                 res.new_txn_safe_point = ts;
                 res.blocker_description = format!(
                     "GCBarrier {{ BarrierID: {}, BarrierTS: {}, ExpirationTime: <nil> }}",
-                    go_quote_ascii(name),
+                    tidb_go_strconv::quote_to_ascii(name),
                     res.new_txn_safe_point
                 );
                 tidb_log::info(

@@ -122,16 +122,6 @@ impl<'a> WorkerGcContext<'a> {
     }
 }
 
-fn datum_text(datum: &tidb_datatype::Datum) -> String {
-    match datum {
-        tidb_datatype::Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        tidb_datatype::Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        tidb_datatype::Datum::Int(value) => value.to_string(),
-        tidb_datatype::Datum::UInt(value) => value.to_string(),
-        _ => String::new(),
-    }
-}
-
 impl tidb_gcutil::Context for WorkerGcContext<'_> {
     type Error = tidb_terror::MysqlError;
 
@@ -140,7 +130,7 @@ impl tidb_gcutil::Context for WorkerGcContext<'_> {
         Ok(rows
             .first()
             .and_then(|row| row.first())
-            .map(datum_text)
+            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
             .unwrap_or_default())
     }
 

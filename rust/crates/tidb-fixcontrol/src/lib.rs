@@ -235,8 +235,8 @@ pub fn parse_to_map(input: &str) -> Result<ParsedFixControls, ParseError> {
             if previous != value {
                 warnings.push(format!(
                     "repeated assignment for fix control: {key}. existing value: {}. new value: {}.",
-                    tidb_mysql::errors::go_quote_string(&previous),
-                    tidb_mysql::errors::go_quote_string(&value),
+                    tidb_go_strconv::quote_bytes(previous.as_bytes()),
+                    tidb_go_strconv::quote_bytes(value.as_bytes()),
                 ));
             }
         }

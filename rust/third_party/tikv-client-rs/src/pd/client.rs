@@ -36,6 +36,7 @@ use crate::store::KvConnect;
 use crate::store::RegionStore;
 use crate::store::TikvConnect;
 use crate::store::{KvClient, Store};
+use crate::util::duration::parse_go_duration;
 use crate::BoundRange;
 use crate::Config;
 use crate::Key;
@@ -1518,29 +1519,13 @@ where
     }
 }
 
-/// Parses the Go duration grammar used by `store-liveness-timeout`. The
-/// setting is intentionally kept separate from request/RPC timeouts: source
-/// health probes bound both connection establishment and Health/Check by it.
-fn parse_source_duration(value: &str) -> Option<Duration> {
-    let value = value.trim();
-    for (suffix, unit) in [
-        ("ms", 1e-3_f64),
-        ("us", 1e-6),
-        ("µs", 1e-6),
-        ("ns", 1e-9),
-        ("s", 1.0),
-        ("m", 60.0),
-        ("h", 3_600.0),
-    ] {
-        if let Some(number) = value.strip_suffix(suffix) {
-            let seconds = number.trim().parse::<f64>().ok()? * unit;
-            if seconds.is_sign_negative() || !seconds.is_finite() {
-                return None;
-            }
-            return Some(Duration::from_secs_f64(seconds));
-        }
-    }
-    None
+/// `store-liveness-timeout`, which bounds a health probe's connection and
+/// check: Go `time.ParseDuration`. A negative one has expired already.
+fn configured_store_liveness_timeout(value: &str) -> Result<Duration> {
+    let nanos = parse_go_duration(value).map_err(|error| {
+        crate::Error::StringError(format!("invalid store-liveness-timeout: {error}"))
+    })?;
+    Ok(Duration::from_nanos(u64::try_from(nanos).unwrap_or(0)))
 }
 
 impl<KvC, P> PdRpcClient<KvC, P>
@@ -2986,14 +2971,9 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
                 .security_manager()
                 .map_err(|error| crate::Error::StringError(error.to_string()))?,
         );
-        let store_liveness_timeout =
-            parse_source_duration(&config.tikv_client.store_liveness_timeout).ok_or_else(|| {
-                crate::Error::StringError(format!(
-                    "invalid store-liveness-timeout: {}",
-                    config.tikv_client.store_liveness_timeout
-                ))
-            })?;
-        set_store_liveness_timeout(store_liveness_timeout);
+        set_store_liveness_timeout(configured_store_liveness_timeout(
+            &config.tikv_client.store_liveness_timeout,
+        )?);
         Ok(security_mgr)
     }
 
@@ -3526,16 +3506,6 @@ pub mod test {
             StoreLiveness::Unknown
         );
         assert_eq!(source_health_status_liveness(2), StoreLiveness::Unreachable);
-        assert_eq!(
-            parse_source_duration("1.5s"),
-            Some(Duration::from_millis(1500))
-        );
-        assert_eq!(
-            parse_source_duration("250ms"),
-            Some(Duration::from_millis(250))
-        );
-        assert_eq!(parse_source_duration("0s"), Some(Duration::ZERO));
-        assert_eq!(parse_source_duration("bad"), None);
     }
 
     #[test]
@@ -3546,6 +3516,21 @@ pub mod test {
         set_store_liveness_timeout(Duration::ZERO);
         assert_eq!(get_store_liveness_timeout(), Duration::ZERO);
         set_store_liveness_timeout(original);
+    }
+
+    #[test]
+    fn a_store_liveness_timeout_is_a_go_duration() {
+        for (value, timeout) in [
+            ("1.5s", Duration::from_millis(1_500)),
+            ("1m30s", Duration::from_secs(90)),
+            ("0s", Duration::ZERO),
+            ("-1s", Duration::ZERO),
+        ] {
+            assert_eq!(configured_store_liveness_timeout(value).unwrap(), timeout, "{value}");
+        }
+        for value in ["bad", " 1s", "1"] {
+            assert!(configured_store_liveness_timeout(value).is_err(), "{value}");
+        }
     }
 
     #[tokio::test]

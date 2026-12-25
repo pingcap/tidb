@@ -16,6 +16,7 @@
 
 use std::time::Duration;
 
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_model::TableInfo;
 use tidb_sqlescape::SqlArg;
@@ -43,34 +44,7 @@ pub fn stats_meta_count_and_modify_count<C: StatsSessionContext + ?Sized>(
     let Some(row) = rows.first() else {
         return Ok((0, 0, true));
     };
-    Ok((datum_i64(row.first()), datum_i64(row.get(1)), false))
-}
-
-/// Go `row.GetInt64(i)`.
-fn datum_i64(datum: Option<&Datum>) -> i64 {
-    match datum {
-        Some(Datum::Int(value)) => *value,
-        Some(Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
-}
-
-/// Go `row.GetUint64(i)`.
-fn datum_u64(datum: Option<&Datum>) -> u64 {
-    datum_i64(datum) as u64
-}
-
-/// Go `row.GetFloat64(i)`.
-fn datum_f64(datum: Option<&Datum>) -> f64 {
-    match datum {
-        Some(Datum::Real(value)) => *value,
-        _ => 0.0,
-    }
-}
-
-/// Go `row.GetBytes(i)`: `None` for a NULL.
-fn datum_bytes(datum: Option<&Datum>) -> Option<&[u8]> {
-    datum.and_then(Datum::as_raw_bytes)
+    Ok((row.get_int64(0), row.get_int64(1), false))
 }
 
 /// Go `kv.PriorityNormal` / `kv.PriorityHigh` as `statsSelectPrefix` uses
@@ -135,7 +109,7 @@ pub fn stats_meta_by_table_id_from_storage<C: StatsSessionContext + ?Sized>(
     let Some(row) = rows.first() else {
         return Ok((0, 0, 0));
     };
-    Ok((datum_u64(row.first()), datum_i64(row.get(1)), datum_i64(row.get(2))))
+    Ok((row.get_uint64(0), row.get_int64(1), row.get_int64(2)))
 }
 
 /// Go `HistogramFromStorageWithPriority`.
@@ -226,10 +200,10 @@ fn histogram_from_storage_with_params<C: StatsSessionContext + ?Sized>(
     hg.correlation = params.correlation;
     let mut total_count = 0_i64;
     for row in &rows {
-        let count = datum_i64(row.first());
-        let repeats = datum_i64(row.get(1));
-        let lower = datum_bytes(row.get(2)).unwrap_or_default().to_vec();
-        let upper = datum_bytes(row.get(3)).unwrap_or_default().to_vec();
+        let count = row.get_int64(0);
+        let repeats = row.get_int64(1);
+        let lower = row.get_bytes(2).to_vec();
+        let upper = row.get_bytes(3).to_vec();
         let (lower_bound, upper_bound) = if params.is_index {
             (Datum::Bytes(lower), Datum::Bytes(upper))
         } else {
@@ -245,7 +219,7 @@ fn histogram_from_storage_with_params<C: StatsSessionContext + ?Sized>(
             (convert_bound_from_blob(lower, &tp)?, convert_bound_from_blob(upper, &tp)?)
         };
         total_count += count;
-        hg.append_bucket_with_ndv(lower_bound, upper_bound, total_count, repeats, datum_i64(row.get(4)));
+        hg.append_bucket_with_ndv(lower_bound, upper_bound, total_count, repeats, row.get_int64(4));
     }
     hg.pre_calculate_scalar();
     Ok(hg)
@@ -298,15 +272,15 @@ fn hist_meta_from_storage<C: StatsSessionContext + ?Sized>(
     };
     let mut hist = Histogram::new(
         hist_id,
-        datum_i64(row.first()),
-        datum_i64(row.get(2)),
-        datum_u64(row.get(1)),
+        row.get_int64(0),
+        row.get_int64(2),
+        row.get_uint64(1),
         tp,
         0,
-        datum_i64(row.get(3)),
+        row.get_int64(3),
     );
-    hist.correlation = datum_f64(row.get(5));
-    Ok(Some((hist, datum_i64(row.get(4)))))
+    hist.correlation = row.get_float64(5);
+    Ok(Some((hist, row.get_int64(4))))
 }
 
 /// Go `ReadColumnDistributionStats`: one column's metadata, TopN and
@@ -432,9 +406,9 @@ pub fn load_histogram<C: StatsSessionContext + ?Sized>(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let distinct = datum_i64(row.first());
-    let hist_ver = datum_u64(row.get(1));
-    let null_count = datum_i64(row.get(2));
+    let distinct = row.get_int64(0);
+    let hist_ver = row.get_uint64(1);
+    let null_count = row.get_int64(2);
     if is_index {
         return histogram_from_storage_with_priority(
             sctx,
@@ -469,8 +443,8 @@ pub fn load_histogram<C: StatsSessionContext + ?Sized>(
         false,
         hist_ver,
         null_count,
-        datum_i64(row.get(3)),
-        datum_f64(row.get(6)),
+        row.get_int64(3),
+        row.get_float64(6),
         Priority::Normal,
     )
     .map(Some)
@@ -499,7 +473,7 @@ pub fn cm_sketch_and_top_n_from_storage_with_high_priority<C: StatsSessionContex
         "select cm_sketch from mysql.stats_histograms where table_id = %? and is_index = %? and hist_id = %?",
         &[SqlArg::Signed(tbl_id), SqlArg::Bool(is_index), SqlArg::Signed(hist_id)],
     )?;
-    let data = rows.first().and_then(|row| datum_bytes(row.first()));
+    let data = rows.first().and_then(|row| row.first()).and_then(Datum::as_raw_bytes);
     decode_cmsketch_and_topn(data, &top_n_rows).map_err(boxed)
 }
 
@@ -508,8 +482,8 @@ fn topn_rows(rows: &[Vec<Datum>]) -> Vec<(Vec<u8>, u64)> {
     rows.iter()
         .map(|row| {
             (
-                datum_bytes(row.first()).unwrap_or_default().to_vec(),
-                datum_u64(row.get(1)),
+                row.get_bytes(0).to_vec(),
+                row.get_uint64(1),
             )
         })
         .collect()
@@ -567,7 +541,7 @@ pub fn fm_sketch_from_storage<C: StatsSessionContext + ?Sized>(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    decode_fm_sketch(datum_bytes(row.first()))
+    decode_fm_sketch(row.first().and_then(Datum::as_raw_bytes))
         .map_err(|error| SqlExecError::from(format!("decode FMSketch: {error:?}")))
 }
 
@@ -591,11 +565,11 @@ fn index_stats_from_storage<C: StatsSessionContext + ?Sized>(
     load_all: bool,
     lease: Duration,
 ) -> Result<(), SqlExecError> {
-    let hist_id = datum_i64(row.get(2));
-    let distinct = datum_i64(row.get(3));
-    let hist_ver = datum_u64(row.get(4));
-    let null_count = datum_i64(row.get(5));
-    let stats_ver = datum_i64(row.get(7));
+    let hist_id = row.get_int64(2);
+    let distinct = row.get_int64(3);
+    let hist_ver = row.get_uint64(4);
+    let null_count = row.get_int64(5);
+    let stats_ver = row.get_int64(7);
     let physical_id = table.hist_coll.physical_id;
     let mut idx = table.hist_coll.get_index(hist_id).map(|idx| {
         tidb_stats::Index::clone(&idx)
@@ -715,13 +689,13 @@ fn column_stats_from_storage<C: StatsSessionContext + ?Sized>(
     load_all: bool,
     lease: Duration,
 ) -> Result<(), SqlExecError> {
-    let hist_id = datum_i64(row.get(2));
-    let distinct = datum_i64(row.get(3));
-    let hist_ver = datum_u64(row.get(4));
-    let null_count = datum_i64(row.get(5));
-    let tot_col_size = datum_i64(row.get(6));
-    let stats_ver = datum_i64(row.get(7));
-    let correlation = datum_f64(row.get(8));
+    let hist_id = row.get_int64(2);
+    let distinct = row.get_int64(3);
+    let hist_ver = row.get_uint64(4);
+    let null_count = row.get_int64(5);
+    let tot_col_size = row.get_int64(6);
+    let stats_ver = row.get_int64(7);
+    let correlation = row.get_float64(8);
     let physical_id = table.hist_coll.physical_id;
     let mut col = table.hist_coll.get_column(hist_id).map(|col| {
         tidb_stats::Column::clone(&col)
@@ -899,7 +873,7 @@ pub fn table_stats_from_storage<C: StatsSessionContext + ?Sized>(
         return Ok(Some(table));
     }
     for row in &rows {
-        if datum_i64(row.get(1)) > 0 {
+        if row.get_int64(1) > 0 {
             index_stats_from_storage(sctx, row, &mut table, table_info, load_all, lease)?;
         } else {
             column_stats_from_storage(sctx, row, &mut table, table_info, load_all, lease)?;

@@ -1463,7 +1463,7 @@ fn query_output_types_on(
         };
         let rows = tidb_sqlexec::drain_record_set(&exec_context, record_set.as_mut(), 1)
             .map_err(|error| cause_mysql_error(error.as_ref()))?;
-        Ok(rows.first().map(|row| row.iter().map(datum_text).collect()).unwrap_or_default())
+        Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
     };
     // Go's `ExecOptionWithSessionVarsSetup`: the definition's settings for
     // this statement, the session's own restored afterwards.
@@ -1507,17 +1507,6 @@ fn query_output_types_on(
         );
     }
     result
-}
-
-/// A system variable's value as `SELECT @@var` answers it.
-fn datum_text(datum: &tidb_datatype::Datum) -> String {
-    match datum {
-        tidb_datatype::Datum::Int(value) => value.to_string(),
-        tidb_datatype::Datum::UInt(value) => value.to_string(),
-        tidb_datatype::Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        tidb_datatype::Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        _ => String::new(),
-    }
 }
 
 /// Go master `executor.DropMaterializedView` up to `dropTableObject`: the

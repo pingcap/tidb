@@ -36,6 +36,8 @@ mod collation;
 pub mod sort_key_pattern;
 mod compare;
 pub mod conversion_context;
+mod datum_row;
+pub use datum_row::DatumRow;
 pub mod datum_text;
 mod convert;
 mod core_time;
@@ -134,7 +136,7 @@ pub use convert::{
     json_to_decimal, json_to_float, json_to_int, json_to_int64, number_to_duration,
     parse_duration_in_context, parse_duration_with_flags, round_integer_string, scalar_to_string, str_to_datetime,
     str_to_duration, str_to_float, str_to_int, str_to_uint, valid_float_prefix,
-    valid_integer_prefix, warning_subject_byte_cap, Converted, DurationOrTime, NumericPrefix,
+    valid_integer_prefix, Converted, DurationOrTime, NumericPrefix,
     ScalarConversionError, ScalarConversionEvent, ScalarStringValue,
 };
 pub use core_time::{

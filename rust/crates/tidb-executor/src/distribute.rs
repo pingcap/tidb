@@ -243,7 +243,7 @@ fn fill_distribution_job_to_chunk(job: &serde_json::Map<String, serde_json::Valu
             return Ok(Datum::Null);
         };
         // Go `time.Time.UnmarshalText` (RFC 3339), its wall clock kept.
-        let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|error| unknown(error.to_string()))?;
+        let parsed = tidb_go_time_layout::parse_rfc3339(value).map_err(unknown)?;
         let local = parsed.naive_local();
         use chrono::{Datelike, Timelike};
         let core = tidb_datatype::CoreTime::from_date(

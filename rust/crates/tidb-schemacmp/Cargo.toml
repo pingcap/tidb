@@ -17,6 +17,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-parser-format = { path = "../tidb-parser-format" }
 tidb-ast = { path = "../tidb-ast" }

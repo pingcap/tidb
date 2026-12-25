@@ -15,6 +15,7 @@
 //! Go `runInBootstrapSession`'s session: one internal session of the domain,
 //! as `pkg/session/upgrade_def.go` reaches it through `sessionapi.Session`.
 
+use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
 
 use tidb_datatype::Datum;
@@ -167,7 +168,7 @@ pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, 
         let Some(row) = rows.first() else {
             return Err(crate::session_errors::ERR_RESULT_IS_EMPTY.to_string());
         };
-        Ok(crate::upgrade_def::get_string(row, 0))
+        Ok(row.get_string(0))
     };
     // get system tz from mysql.tidb
     let tz = get_table_value(crate::mysql_bootstrap::SYSTEM_TZ_VAR)?;

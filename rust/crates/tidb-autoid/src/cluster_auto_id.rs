@@ -662,6 +662,7 @@ impl ClusterAutoIdStore {
         commit_details: Option<&tikv_client::util::SharedCommitDetails>,
         decide: impl Fn(u64) -> (Option<u64>, T),
     ) -> Result<T, AutoIdStoreError> {
+        let mut attempts = tidb_kv::InnerTxnAttempts::default();
         let mut conflicts = 0usize;
         loop {
             let call = AutoIdCall::with_timeout(self.timeout);
@@ -671,6 +672,8 @@ impl ClusterAutoIdStore {
                     .begin()
                     .map_err(|error| store_error("open", &error))?
             };
+            let start_ts = transaction.start_ts();
+            attempts.began(start_ts);
             // Go `autoid`'s `kv.WithInternalSourceType(ctx, kv.InternalTxnMeta)`.
             transaction.set_request_source(&tidb_kv::RequestSource {
                 internal: true,
@@ -726,6 +729,7 @@ impl ClusterAutoIdStore {
                     if conflicts >= MAX_RESERVE_RETRIES {
                         return Err(store_error("commit", &error));
                     }
+                    attempts.retried(start_ts, &error);
                     tidb_kv::back_off((conflicts - 1) as u32);
                 }
                 Err(error) => return Err(store_error("commit", &error)),
@@ -911,6 +915,24 @@ mod tests {
         let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
         assert!(error.to_string().contains("scripted failure"), "{error}");
         assert_eq!(store.begun(), 1);
+    }
+
+    // Go `globalInnerTxnTsBox`: the first attempt's start timestamp stands
+    // for the whole call.
+    #[test]
+    fn a_running_allocation_is_a_registered_inner_transaction() {
+        use crate::scripted_store::{write_conflict, ScriptedStore};
+        let store = ScriptedStore::new([write_conflict(), Ok(())]);
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let registered = || [1, 2].map(|start_ts| tidb_kv::GLOBAL_INNER_TXN_START_TS.contains(start_ts));
+        counter
+            .run_in_new_txn(|stored| {
+                assert_eq!(registered(), [true, false]);
+                (Some(stored + 1), stored)
+            })
+            .unwrap();
+        assert_eq!(store.begun(), 2);
+        assert_eq!(registered(), [false, false]);
     }
 
     // Go `RunInNewTxn`: `MaxRetryCnt` attempts, a `BackOff` between them,

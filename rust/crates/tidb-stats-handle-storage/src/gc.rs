@@ -16,7 +16,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use tidb_datatype::Datum;
+use tidb_datatype::DatumRow as _;
 use tidb_log::{Field, Value};
 use tidb_model::table_info::TableInfo;
 use tidb_model::GoShared;
@@ -113,7 +113,7 @@ pub fn gc_stats<C: StatsSessionContext + ?Sized>(
         &[SqlArg::Unsigned(last_gc), SqlArg::Unsigned(gc_ver)],
     )?;
     for row in rows {
-        let table_id = datum_i64(row.first());
+        let table_id = row.get_int64(0);
         gc_table_stats(sctx, table_info_by_id(table_id).as_ref(), table_id)?;
     }
     write_gc_timestamp_to_kv(sctx, gc_ver)
@@ -194,7 +194,7 @@ fn gc_table_stats<C: StatsSessionContext + ?Sized>(
     };
     let table = table.read();
     for row in rows {
-        let (is_index, hist_id) = (datum_i64(row.first()), datum_i64(row.get(1)));
+        let (is_index, hist_id) = (row.get_int64(0), row.get_int64(1));
         let find = if is_index == 1 {
             table.indices.iter_deref().any(|index| index.read().id == hist_id)
         } else {
@@ -239,11 +239,3 @@ fn write_gc_timestamp_to_kv<C: StatsSessionContext + ?Sized>(
     Ok(())
 }
 
-/// Go `row.GetInt64(i)`.
-fn datum_i64(datum: Option<&Datum>) -> i64 {
-    match datum {
-        Some(Datum::Int(value)) => *value,
-        Some(Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
-}

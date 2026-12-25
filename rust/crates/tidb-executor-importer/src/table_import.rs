@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use tidb_datatype::DatumRow as _;
 use tidb_gocontext::Context;
 use tidb_lightning_backend::{ClosedEngine, EngineConfig, EngineManager, OpenedEngine, TableInfo};
 use tidb_lightning_backend_encode::{EncodingConfig, SessionOptions};
@@ -384,14 +385,6 @@ pub trait ChecksumSession {
     fn set_distsql_scan_concurrency(&self, n: usize);
 }
 
-fn datum_u64(d: Option<&tidb_datatype::Datum>) -> u64 {
-    match d {
-        Some(tidb_datatype::Datum::UInt(v)) => *v,
-        Some(tidb_datatype::Datum::Int(v)) => *v as u64,
-        _ => 0,
-    }
-}
-
 /// Go `RemoteChecksumTableBySQL`: `ADMIN CHECKSUM TABLE`, retried up to 3
 /// times on a retryable error with the scan concurrency halved each time.
 pub fn remote_checksum_table_by_sql(
@@ -420,9 +413,9 @@ pub fn remote_checksum_table_by_sql(
             Ok(RemoteChecksum {
                 schema: text(0),
                 table: text(1),
-                checksum: datum_u64(row.get(2)),
-                total_kvs: datum_u64(row.get(3)),
-                total_bytes: datum_u64(row.get(4)),
+                checksum: row.get_uint64(2),
+                total_kvs: row.get_uint64(3),
+                total_bytes: row.get_uint64(4),
             })
         })();
         let retryable = match &result {

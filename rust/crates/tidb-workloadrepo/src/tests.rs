@@ -936,6 +936,23 @@ fn test_comment_string_escaping_matches_go() {
     );
 }
 
+/// An argument is bound once, so its own `%?` is text, and a newline is
+/// escaped (`sqlescape.EscapeSQL`).
+#[test]
+fn an_argument_is_escaped_and_bound_once() {
+    let args = [
+        SqlArg::String("a %? 'b'\n".to_owned()),
+        SqlArg::Null,
+        SqlArg::UInt(7),
+    ];
+    assert_eq!(
+        crate::bind_params("SET e = %?, f = %? WHERE id = %?", &args).unwrap(),
+        "SET e = 'a %? \\'b\\'\\n', f = NULL WHERE id = 7"
+    );
+    assert!(crate::bind_params("SELECT %?, %?", &args[..1]).is_err());
+    assert_eq!(crate::bind_params("SELECT '%?'", &[]).unwrap(), "SELECT '%?'");
+}
+
 fn build_create_query_comment(comment: &str) -> String {
     let table = RepositoryTable::source("TIDB_INDEX_USAGE", TableType::Snapshot);
     let source = TableInfo {

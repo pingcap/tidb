@@ -1,6 +1,7 @@
 //! Go `pkg/executor/importer/job.go`: IMPORT INTO jobs in
 //! `mysql.tidb_import_jobs`.
 
+use tidb_datatype::DatumRow as _;
 use tidb_driver_error::sql_exec_driver_error;
 use crate::DriverError;
 use tidb_datatype::{Datum, Time};
@@ -185,21 +186,6 @@ fn exec(
     tidb_sqlexec::exec_sql(ctx, conn, sql, args).map_err(sql_exec_driver_error)
 }
 
-fn row_int(row: &[Datum], i: usize) -> i64 {
-    match row.get(i) {
-        Some(Datum::Int(v)) => *v,
-        Some(Datum::UInt(v)) => *v as i64,
-        _ => 0,
-    }
-}
-
-fn row_string(row: &[Datum], i: usize) -> String {
-    match row.get(i) {
-        None | Some(Datum::Null) => String::new(),
-        Some(d) => d.sql_string().unwrap_or_default(),
-    }
-}
-
 fn row_time(row: &[Datum], i: usize) -> Option<Time> {
     match row.get(i) {
         Some(Datum::Time(t)) if !t.is_zero() => Some(t.clone()),
@@ -213,30 +199,30 @@ fn json_error(e: &serde_json::Error) -> DriverError {
 
 /// Go `convert2JobInfo`.
 fn convert_2_job_info(row: &[Datum]) -> Result<JobInfo, DriverError> {
-    let parameters: ImportParameters = serde_json::from_str(&row_string(row, 9)).map_err(|e| json_error(&e))?;
-    let summary_str = row_string(row, 13);
+    let parameters: ImportParameters = serde_json::from_str(&row.get_string(9)).map_err(|e| json_error(&e))?;
+    let summary_str = row.get_string(13);
     let summary = if summary_str.is_empty() {
         None
     } else {
         Some(serde_json::from_str(&summary_str).map_err(|e| json_error(&e))?)
     };
     Ok(JobInfo {
-        id: row_int(row, 0),
+        id: row.get_int64(0),
         create_time: row_time(row, 1),
         start_time: row_time(row, 2),
         update_time: row_time(row, 3),
         end_time: row_time(row, 4),
-        table_schema: row_string(row, 5),
-        table_name: row_string(row, 6),
-        table_id: row_int(row, 7),
-        created_by: row_string(row, 8),
+        table_schema: row.get_string(5),
+        table_name: row.get_string(6),
+        table_id: row.get_int64(7),
+        created_by: row.get_string(8),
         parameters,
-        source_file_size: row_int(row, 10),
-        status: row_string(row, 11),
-        step: row_string(row, 12),
+        source_file_size: row.get_int64(10),
+        status: row.get_string(11),
+        step: row.get_string(12),
         summary,
-        error_message: row_string(row, 14),
-        group_key: row_string(row, 15),
+        error_message: row.get_string(14),
+        group_key: row.get_string(15),
     })
 }
 
@@ -286,7 +272,7 @@ pub fn get_active_job_cnt(
             SqlArg::String(table_name.as_bytes()),
         ],
     )?;
-    Ok(rows.first().map_or(0, |row| row_int(row, 0)))
+    Ok(rows.first().map_or(0, |row| row.get_int64(0)))
 }
 
 /// Go `CreateJob`: inserts a pending job and returns its ID.
@@ -326,9 +312,9 @@ pub fn create_job(
         return Err(super::import::plain(format!("unexpected result length: {}", rows.len())));
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/setLastImportJobID").is_some() {
-        TEST_LAST_IMPORT_JOB_ID.store(row_int(&rows[0], 0), std::sync::atomic::Ordering::SeqCst);
+        TEST_LAST_IMPORT_JOB_ID.store(rows[0].get_int64(0), std::sync::atomic::Ordering::SeqCst);
     }
-    Ok(row_int(&rows[0], 0))
+    Ok(rows[0].get_int64(0))
 }
 
 /// Go `TestLastImportJobID`: the last created job's ID, recorded under the
@@ -378,7 +364,7 @@ pub fn update_job_prepared_info(
         &[SqlArg::Signed(job_id), SqlArg::String(JOB_STATUS_RUNNING.as_bytes())],
     )?;
     let Some(row) = rows.first() else { return Ok(()) };
-    let text = row_string(row, 0);
+    let text = row.get_string(0);
     let mut parameters = if text.is_empty() {
         ImportParameters::default()
     } else {

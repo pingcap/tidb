@@ -18,6 +18,7 @@
 //! infoschema as Go's `createSessionWithOpt` does. This module holds the
 //! helpers of `bootstrap.go` the upgrade (`crate::upgrade_def`) runs on.
 
+use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::mysql_bootstrap::TIDB_SERVER_VERSION_VAR;
-use crate::upgrade_def::{get_string, is_null, CURRENT_BOOTSTRAP_VERSION};
+use crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
 
 /// Go's `logutil.BgLogger().Fatal` message, answered instead of ending the
 /// process: the startup that ran the step fails with it.
@@ -446,10 +447,10 @@ pub(crate) fn get_tidb_var(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    if is_null(row, 0) {
+    if row.is_null(0) {
         return Ok(None);
     }
-    Ok(Some(get_string(row, 0)))
+    Ok(Some(row.get_string(0)))
 }
 
 /// Go `acquireLock`: the etcd mutex the upgrading node holds; without etcd

@@ -15,6 +15,8 @@ use crate::async_util::Cancellation;
 use crate::error::{QueryInterruptedWithSignalError, StaticError, MISMATCH_CLUSTER_ID};
 use crate::kv::Variables;
 use crate::proto::errorpb;
+use crate::util::format_rfc3339_nano;
+use chrono::{DateTime, Utc};
 use rand::RngExt;
 
 /// Maximum number of recent retry errors retained for exhaustion diagnostics.
@@ -282,7 +284,9 @@ impl fmt::Display for BackoffRecord {
             formatter,
             "{} at {}",
             self.reason,
-            format_rfc3339_nanos(self.time)
+            format_rfc3339_nano(&DateTime::<Utc>::from(self.time)
+                    .with_timezone(&crate::error::go_time_local())
+                    .fixed_offset())
         )
     }
 }
@@ -1014,49 +1018,6 @@ pub fn is_fake_region_error(error: Option<&errorpb::Error>) -> bool {
     error
         .and_then(|error| error.epoch_not_match.as_ref())
         .is_some_and(|mismatch| mismatch.current_regions.is_empty())
-}
-
-fn format_rfc3339_nanos(time: SystemTime) -> String {
-    let nanoseconds = match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(duration) => {
-            i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos())
-        }
-        Err(error) => {
-            let duration = error.duration();
-            -(i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos()))
-        }
-    };
-    let seconds = nanoseconds.div_euclid(1_000_000_000);
-    let subsecond = nanoseconds.rem_euclid(1_000_000_000) as u32;
-    let days = seconds.div_euclid(86_400) as i64;
-    let seconds_of_day = seconds.rem_euclid(86_400) as u32;
-    let (year, month, day) = civil_date_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = seconds_of_day % 3_600 / 60;
-    let second = seconds_of_day % 60;
-    let fraction = if subsecond == 0 {
-        String::new()
-    } else {
-        format!(".{subsecond:09}").trim_end_matches('0').to_owned()
-    };
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}Z")
-}
-
-fn civil_date_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let shifted = days_since_epoch + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    (year, month, day)
 }
 
 impl Clone for RetryBackoffer {
@@ -1996,8 +1957,14 @@ mod tests {
             reason: "mockErr".to_owned(),
             time: SystemTime::UNIX_EPOCH + Duration::from_secs(4 * 3_600 + 1_234),
         };
-        // `SystemTime` carries no location. The same instant is rendered in
-        // UTC instead of Go's test-only fixed +03:00 location.
-        assert_eq!(record.to_string(), "mockErr at 1970-01-01T04:20:34Z");
+        // Go prints its `time.Now()` in the local zone.
+        let local = DateTime::<Utc>::from(record.time)
+            .with_timezone(&crate::error::go_time_local())
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!(record.to_string(), format!("mockErr at {local}"));
+        assert_eq!(
+            format_rfc3339_nano(&DateTime::parse_from_rfc3339("1970-01-01T04:20:34.120400+03:00").unwrap()),
+            "1970-01-01T04:20:34.1204+03:00"
+        );
     }
 }
