@@ -1036,7 +1036,7 @@ func (w *checkIndexWorker) scanMVIndexSide(
 	colFieldTypes := applyMVScanPushdown(dagReq, target.idxFields, nil, pass.indexHash)
 	var builder distsql.RequestBuilder
 	kvReq, err := builder.
-		SetIndexRanges(se.GetDistSQLCtx(), target.indexPhyID, idxInfo.ID, ranger.FullRange()).
+		SetIndexRanges(se.GetDistSQLCtx(), target.indexPhyID, idxInfo.ID, ranger.FullRange(), distsql.NoIntHandleSuffix).
 		SetDAGRequest(dagReq).
 		SetStartTS(target.startTS).
 		SetMemTracker(target.memTracker).
