@@ -1353,6 +1353,13 @@ const (
 	// version235 initializes tidb_opt_range_max_count and preserves custom storage endpoints without SEM.
 	version235 = 235
 
+	// version236
+	// Backfill tidb_default_string_match_selectivity for upgraded clusters where the row in
+	// mysql.global_variables was never materialized when the variable was introduced.
+	// The default value changes from 0.8 to 0; upgraded clusters keep 0.8.
+	// On master this is version281.
+	version236 = 236
+
 	// ...
 	// [version231, version238] is the version range reserved for patches of 8.5.x
 	// ...
@@ -1362,7 +1369,7 @@ const (
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version235
+var currentBootstrapVersion int64 = version236
 
 // DDL owner key's expired time is ManagerSessionTTL seconds, we should wait the time and give more time to have a chance to finish it.
 var internalSQLTimeout = owner.ManagerSessionTTL + 15
@@ -1553,6 +1560,7 @@ var (
 		upgradeToVer233,
 		upgradeToVer234,
 		upgradeToVer235,
+		upgradeToVer236,
 	}
 )
 
@@ -3937,4 +3945,12 @@ func upgradeToVer235(s sessiontypes.Session, ver int64) {
 		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
 		initGlobalVariableIfNotExists(s, variable.TiDBCloudStorageAllowedEndpoints, "*")
 	}
+}
+
+func upgradeToVer236(s sessiontypes.Session, ver int64) {
+	if ver >= version236 {
+		return
+	}
+	// the prior default behavior is "0.8", keep it for compatibility for old clusters.
+	initGlobalVariableIfNotExists(s, variable.TiDBDefaultStrMatchSelectivity, "0.8")
 }

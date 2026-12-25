@@ -1,4 +1,5 @@
 set tidb_cost_model_version=1;
+set @@tidb_default_string_match_selectivity = 0.8;
 CREATE TABLE `t` (
 `a` char(10) DEFAULT NULL
 );

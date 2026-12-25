@@ -1,3 +1,4 @@
+set @@tidb_default_string_match_selectivity = 0.8;
 # Suite 1: utf8mb4_general_ci + normal index
 create table t(a varchar(20) collate utf8mb4_general_ci, index ia(a));
 insert into t value('测试'),('测试Abc'),('测试     '),('你好'),('aABBccdd'),('Aa'),(''),(' '),('  '),(' 语言'),('  语 言 '),('测测试 '),('测测试    '),(NULL);
