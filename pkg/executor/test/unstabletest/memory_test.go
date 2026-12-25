@@ -45,18 +45,16 @@ func TestGlobalMemoryControl(t *testing.T) {
 	tk0.MustExec("set global tidb_server_memory_limit_sess_min_size = 128")
 
 	// Keep per-query limits above the simulated usage so the server limit controls cancellation.
+	tk0.MustExec("set global tidb_mem_quota_query = 1073741824")
 	tk1 := testkit.NewTestKit(t, store)
-	tk1.MustExec("set session tidb_mem_quota_query = 1073741824")
 	tracker1 := tk1.Session().GetSessionVars().MemTracker
 	tracker1.FallbackOldAndSetNewAction(&memory.PanicOnExceed{})
 
 	tk2 := testkit.NewTestKit(t, store)
-	tk2.MustExec("set session tidb_mem_quota_query = 1073741824")
 	tracker2 := tk2.Session().GetSessionVars().MemTracker
 	tracker2.FallbackOldAndSetNewAction(&memory.PanicOnExceed{})
 
 	tk3 := testkit.NewTestKit(t, store)
-	tk3.MustExec("set session tidb_mem_quota_query = 1073741824")
 	tracker3 := tk3.Session().GetSessionVars().MemTracker
 	tracker3.FallbackOldAndSetNewAction(&memory.PanicOnExceed{})
 
