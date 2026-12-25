@@ -484,7 +484,7 @@ func TestCheckGCEnableWithDisableGC(t *testing.T) {
 			config.UpdateGlobal(func(conf *config.Config) { conf.DisableGC = !tc.disableGC })
 			_, err := se.ExecuteInternal(gcContext(), "SET GLOBAL tidb_gc_enable = "+tc.sqlEnable)
 			require.NoError(t, err)
-			enabled, err := worker.checkGCEnable()
+			enabled, err := worker.checkGCEnable(gcContext(), se)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, enabled)
 			sqlEnable, err := se.GetSessionVars().GetGlobalSystemVar(gcContext(), "tidb_gc_enable")
@@ -503,7 +503,7 @@ func TestDisableGCDoesNotInitializeEnable(t *testing.T) {
 	_, err := se.ExecuteInternal(gcContext(), "DELETE FROM mysql.tidb WHERE variable_name = %?", gcEnableKey)
 	require.NoError(t, err)
 
-	enabled, err := s.gcWorker.checkGCEnable()
+	enabled, err := s.gcWorker.checkGCEnable(gcContext(), se)
 	require.NoError(t, err)
 	require.False(t, enabled)
 	value, err := s.gcWorker.loadValueFromSysTable(gcEnableKey)
@@ -512,7 +512,7 @@ func TestDisableGCDoesNotInitializeEnable(t *testing.T) {
 
 	config.UpdateGlobal(func(conf *config.Config) { conf.DisableGC = false })
 	worker := newTestGCWorker(t, s.store, s.pdClient)
-	enabled, err = worker.checkGCEnable()
+	enabled, err = worker.checkGCEnable(gcContext(), se)
 	require.NoError(t, err)
 	require.True(t, enabled)
 	value, err = s.gcWorker.loadValueFromSysTable(gcEnableKey)
@@ -777,6 +777,147 @@ func TestPrepareGC(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok)
 	require.Equal(t, uint64(0), safepoint)
+}
+
+func TestPrepareGCBlocksConcurrentGCDisable(t *testing.T) {
+	s := createGCWorkerSuite(t, withStoreType(mockstore.EmbedUnistore), withSchemaLease(220*time.Minute))
+	close(s.gcWorker.done)
+	s.oracle.AddOffset(time.Minute * 40)
+
+	// Like FLASHBACK and RECOVER, disable GC and then read the safe point while GC is preparing.
+	type disableResult struct {
+		safePoint *time.Time
+		err       error
+	}
+	disabled := make(chan disableResult, 1)
+	var lockErr, writeErr error
+	require.NoError(t, failpoint.EnableCall("github.com/pingcap/tidb/pkg/store/gcworker/afterCheckGCEnableInPrepare", func() {
+		ctx := gcContext()
+		se := createSession(s.gcWorker.store)
+		defer se.Close()
+		_, err := se.ExecuteInternal(ctx, "SET SESSION innodb_lock_wait_timeout = 1")
+		require.NoError(t, err)
+		_, err = se.ExecuteInternal(ctx, "BEGIN PESSIMISTIC")
+		require.NoError(t, err)
+		_, lockErr = se.ExecuteInternal(ctx, "SELECT variable_value FROM mysql.tidb WHERE variable_name = %? FOR UPDATE NOWAIT", gcEnableKey)
+		_, writeErr = se.ExecuteInternal(ctx, "UPDATE mysql.tidb SET variable_value = %? WHERE variable_name = %?", booleanFalse, gcEnableKey)
+		se.RollbackTxn(ctx)
+
+		go func() {
+			err := s.gcWorker.saveValueToSysTable(gcEnableKey, booleanFalse)
+			if err != nil {
+				disabled <- disableResult{err: err}
+				return
+			}
+			safePoint, err := s.gcWorker.loadTime(gcSafePointKey)
+			disabled <- disableResult{safePoint: safePoint, err: err}
+		}()
+	}))
+	defer func() {
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/gcworker/afterCheckGCEnableInPrepare"))
+	}()
+
+	ok, _, err := s.gcWorker.prepare(gcContext())
+	require.NoError(t, err)
+	require.True(t, ok)
+	// The gc enable row is locked while GC is preparing, so changing it has to wait.
+	require.ErrorContains(t, lockErr, "NOWAIT")
+	require.ErrorContains(t, writeErr, "Lock wait timeout exceeded")
+	res := <-disabled
+	require.NoError(t, res.err)
+	safePoint, err := s.gcWorker.loadTime(gcSafePointKey)
+	require.NoError(t, err)
+	// Disabling GC waits for the prepare, so the safe point read after it is the new one.
+	require.Equal(t, *safePoint, *res.safePoint)
+}
+
+func TestPrepareGCWithCancelledContextDoesNotRunGC(t *testing.T) {
+	s := createGCWorkerSuite(t, withStoreType(mockstore.EmbedUnistore), withSchemaLease(220*time.Minute))
+	close(s.gcWorker.done)
+	s.oracle.AddOffset(time.Minute * 40)
+
+	safePointBefore, err := s.gcWorker.loadTime(gcSafePointKey)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(gcContext())
+	cancel()
+	ok, _, err := s.gcWorker.prepare(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, ok)
+	safePointAfter, err := s.gcWorker.loadTime(gcSafePointKey)
+	require.NoError(t, err)
+	require.Equal(t, safePointBefore, safePointAfter)
+}
+
+func TestUnifiedGCSafePointBlocksConcurrentGCDisable(t *testing.T) {
+	s := createGCWorkerSuite(t, withStoreType(mockstore.EmbedUnistore))
+	close(s.gcWorker.done)
+	safePoint := oracle.ComposeTS(oracle.GetPhysical(time.Now().Add(-time.Minute)), 5)
+
+	type disableResult struct {
+		safePoint *time.Time
+		err       error
+	}
+	disabled := make(chan disableResult, 1)
+	var lockErr error
+	require.NoError(t, failpoint.EnableCall("github.com/pingcap/tidb/pkg/store/gcworker/afterCheckGCEnableInUnifiedGC", func() {
+		ctx := gcContext()
+		se := createSession(s.gcWorker.store)
+		defer se.Close()
+		_, err := se.ExecuteInternal(ctx, "BEGIN PESSIMISTIC")
+		require.NoError(t, err)
+		_, lockErr = se.ExecuteInternal(ctx, "SELECT variable_value FROM mysql.tidb WHERE variable_name = %? FOR UPDATE NOWAIT", gcEnableKey)
+		se.RollbackTxn(ctx)
+
+		go func() {
+			err := s.gcWorker.saveValueToSysTable(gcEnableKey, booleanFalse)
+			if err != nil {
+				disabled <- disableResult{err: err}
+				return
+			}
+			sp, err := s.gcWorker.loadTime(gcSafePointKey)
+			disabled <- disableResult{safePoint: sp, err: err}
+		}()
+	}))
+	defer func() {
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/gcworker/afterCheckGCEnableInUnifiedGC"))
+	}()
+
+	ok, err := s.gcWorker.saveUnifiedGCSafePoint(gcContext(), safePoint)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.ErrorContains(t, lockErr, "NOWAIT")
+	res := <-disabled
+	require.NoError(t, res.err)
+	expected := oracle.GetTimeFromTS(safePoint).Add(time.Millisecond)
+	require.True(t, res.safePoint.Equal(expected), "%v != %v", *res.safePoint, expected)
+
+	ok, err = s.gcWorker.saveUnifiedGCSafePoint(gcContext(), oracle.ComposeTS(oracle.GetPhysical(time.Now()), 0))
+	require.NoError(t, err)
+	require.False(t, ok)
+	sp, err := s.gcWorker.loadTime(gcSafePointKey)
+	require.NoError(t, err)
+	require.True(t, sp.Equal(expected))
+}
+
+func TestUnifiedGCSafePointDoesNotMoveBack(t *testing.T) {
+	s := createGCWorkerSuite(t, withStoreType(mockstore.EmbedUnistore))
+	close(s.gcWorker.done)
+	later := time.Now().Truncate(time.Millisecond)
+	require.NoError(t, s.gcWorker.saveTime(gcSafePointKey, later))
+
+	ok, err := s.gcWorker.saveUnifiedGCSafePoint(gcContext(), oracle.GoTimeToTS(later.Add(-time.Minute)))
+	require.NoError(t, err)
+	require.True(t, ok)
+	sp, err := s.gcWorker.loadTime(gcSafePointKey)
+	require.NoError(t, err)
+	require.True(t, sp.Equal(later))
+
+	ok, err = s.gcWorker.saveUnifiedGCSafePoint(gcContext(), oracle.GoTimeToTS(later.Add(time.Minute)))
+	require.NoError(t, err)
+	require.True(t, ok)
+	sp, err = s.gcWorker.loadTime(gcSafePointKey)
+	require.NoError(t, err)
+	require.True(t, sp.Equal(later.Add(time.Minute)))
 }
 
 func TestStatusVars(t *testing.T) {
