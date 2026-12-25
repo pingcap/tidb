@@ -140,7 +140,6 @@ long	tidb-server::cluster_session_stack	267
 long	tidb-server::handle_com_query	347
 long	tidb-server::handle_other_command	397
 long	tidb-server::handle_stmt_execute	356
-long	tidb-server::integration_corpus_matches_recordings	157
 long	tidb-server::new_cluster_domain	371
 long	tidb-server::route_response_with_context	189
 long	tidb-server::run_cluster_session_node_with_spill	159

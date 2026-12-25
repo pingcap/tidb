@@ -28,21 +28,10 @@ impl GCSBackendOptions {
         gcs.storage_class.clone_from(&self.storage_class);
         gcs.predefined_acl.clone_from(&self.predefined_acl);
         if !self.credentials_file.is_empty() {
-            let blob = std::fs::read(&self.credentials_file)
-                .map_err(|e| format!("open {}: {}", self.credentials_file, go_os_error(&e)))?;
+            let blob = tidb_goruntime::go_syscall::read_file(&self.credentials_file)?;
             gcs.credentials_blob = String::from_utf8_lossy(&blob).into_owned();
         }
         Ok(())
-    }
-}
-
-/// Go `syscall.Errno.Error` for the errors an `os.ReadFile` reports.
-fn go_os_error(error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => "no such file or directory".into(),
-        std::io::ErrorKind::PermissionDenied => "permission denied".into(),
-        std::io::ErrorKind::IsADirectory => "is a directory".into(),
-        _ => error.to_string(),
     }
 }
 

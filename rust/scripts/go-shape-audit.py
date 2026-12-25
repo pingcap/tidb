@@ -103,15 +103,30 @@ def without_tests(code):
     return code
 
 
-def rust_functions():
-    """(path, name, claim, code lines, doc cites, all cites) of product code."""
-    out = []
-    crates = os.path.join(ROOT, "crates")
+def test_modules(text, path):
+    """The files of the modules `text` declares only for tests."""
+    folder, base = os.path.split(path)
+    if base not in ("lib.rs", "main.rs", "mod.rs"):
+        folder = os.path.join(folder, base[:-3])
+    for m in re.finditer(r'#\[cfg\((?:all\()?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', text):
+        yield os.path.join(folder, m.group(1) + ".rs")
+        yield os.path.join(folder, m.group(1), "")
+
+
+def product_functions(crates):
+    """(path, text, code, start, name, brace, end) of product code;
+    `code` is `text` with its comments, literals and tests blanked."""
+    sources, tests = [], []
     for path in files(crates, ".rs", {"target", "tests", "benches", "generated", "examples"}):
         base = os.path.basename(path)
         if "test" in base or "generated" in base:
             continue
         text = read(path)
+        tests += test_modules(text, path)
+        sources.append((path, text))
+    for path, text in sources:
+        if path.startswith(tuple(tests)):
+            continue
         code = without_tests(blank(text, RUST_TOKEN))
         done = 0
         for m in RUST_FN.finditer(code):
@@ -123,20 +138,27 @@ def rust_functions():
                 brace = re.compile(r'[;{]').search(code, brace.end())
             if not brace or brace.group(0) == ';':
                 continue
-            done = end = close(code, brace.start())
-            doc_start = m.start()
-            while True:
-                previous = text.rfind('\n', 0, max(doc_start - 1, 0)) + 1
-                if previous == doc_start or not re.match(r'[ \t]*(///|#\[|//)', text[previous:doc_start]):
-                    break
-                doc_start = previous
-            claim = CLAIM.match(text, doc_start)
-            out.append((
-                os.path.relpath(path, crates), m.group(1), claim.group(1).lower() if claim else None,
-                code_lines(code, m.start(), end),
-                [c.group(2).lower() for c in CITE.finditer(text, doc_start, m.start())],
-                {c.group(2).lower() for c in CITE.finditer(text, doc_start, end)},
-            ))
+            done = close(code, brace.start())
+            yield os.path.relpath(path, crates), text, code, m.start(), m.group(1), brace.start(), done
+
+
+def rust_functions():
+    """(path, name, claim, code lines, doc cites, all cites) of product code."""
+    out = []
+    for path, text, code, start, name, _, end in product_functions(os.path.join(ROOT, "crates")):
+        doc_start = start
+        while True:
+            previous = text.rfind('\n', 0, max(doc_start - 1, 0)) + 1
+            if previous == doc_start or not re.match(r'[ \t]*(///|#\[|//)', text[previous:doc_start]):
+                break
+            doc_start = previous
+        claim = CLAIM.match(text, doc_start)
+        out.append((
+            path, name, claim.group(1).lower() if claim else None,
+            code_lines(code, start, end),
+            [c.group(2).lower() for c in CITE.finditer(text, doc_start, start)],
+            {c.group(2).lower() for c in CITE.finditer(text, doc_start, end)},
+        ))
     return out
 
 

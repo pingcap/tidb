@@ -144,7 +144,7 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Jwk, String> {
 
 /// Go `jwk.ReadFile`: the set's keys.
 fn read_file(path: &str) -> Result<Vec<Jwk>, String> {
-    let bytes = std::fs::read(path).map_err(|error| go_open_error(path, &error))?;
+    let bytes = tidb_goruntime::go_syscall::read_file(path)?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|error| format!("failed to unmarshal JWK set: {error}"))?;
     let keys = match value.get("keys") {
@@ -153,16 +153,6 @@ fn read_file(path: &str) -> Result<Vec<Jwk>, String> {
         _ => vec![parse_jwk(&value)?],
     };
     Ok(keys)
-}
-
-/// Go `os.Open`'s `*PathError` text.
-fn go_open_error(path: &str, error: &std::io::Error) -> String {
-    let detail = match error.kind() {
-        std::io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        _ => error.to_string(),
-    };
-    format!("open {path}: {detail}")
 }
 
 fn digest(alg: &str) -> Option<MessageDigest> {

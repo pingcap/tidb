@@ -1,0 +1,688 @@
+# go-copy-audit.py's known copies: kind, key, size, reason. It may only shrink.
+code	tidb-ast::accept tidb-ast::accept_ref	119
+code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51
+code	tidb-ast::was_written_as_literal tidb-planner::check_name_const_args	41
+code	tidb-ast::was_written_as_literal tidb-planner::is_value_literal	56
+code	tidb-ast::was_written_as_literal tidb-session::is_set_literal	40
+code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
+code	tidb-br::go_code_name tidb-executor::go_status_error	87
+code	tidb-br::is_tiflash tidb-domain-infosync::is_tiflash_http_resp	40
+code	tidb-chunk::go_test_append_chunk tidb-chunk::go_test_truncate_to	124
+code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
+code	tidb-copr::mpp_error_fields tidb-executor::dispatch_log_fields	41
+code	tidb-copr::recover tidb-ddl::recover_ddl_action	46
+code	tidb-copr::recover tidb-executor::scan_result	60
+code	tidb-datatype::calendar_time tidb-ddl-build::statement_instant_text	80
+code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
+code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
+code	tidb-ddl-build::build_column tidb-ddl-build::process_modify_column_options_of	147
+code	tidb-ddl-build::build_index_info tidb-infoschema::from_table_info	40
+code	tidb-ddl-build::build_index_info tidb-planner::fast_dml_point_output	51
+code	tidb-ddl-build::build_list_columns_values tidb-table::load_list_columns_values	46
+code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::check_index_name_and_columns	41
+code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::reorganize_partitions_job	52
+code	tidb-ddl-build::build_table_info_with_column_types tidb-ddl::settle_added_index_name	41
+code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
+code	tidb-ddl-build::check_partition_expr_allowed tidb-planner-indexadvisor::is_constant	45
+code	tidb-ddl-build::check_partition_expr_allowed tidb-planner::check_name_const_args	46
+code	tidb-ddl-build::check_partition_expr_allowed tidb-planner::value_expr_is_null	45
+code	tidb-ddl-build::check_partition_expr_allowed tidb-table::is_value_expr	45
+code	tidb-ddl-build::convert tidb-table::convert_column_value	42
+code	tidb-ddl-build::from_kv tidb-executor::new	44
+code	tidb-ddl-build::names_and_types tidb-ddl::validate_masking_policy_expression	48
+code	tidb-ddl-build::new tidb-ddl::stored_partition_spec	43
+code	tidb-ddl-build::walk tidb-planner-indexadvisor::is_constant	40
+code	tidb-ddl-build::walk tidb-planner::check_name_const_args	41
+code	tidb-ddl-build::walk tidb-planner::value_expr_is_null	40
+code	tidb-ddl-build::walk tidb-table::is_value_expr	40
+code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_target	111
+code	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy_with_info	101
+code	tidb-ddl::alter_placement_policy tidb-ddl::drop_placement_policy	113
+code	tidb-ddl::check_and_build_index_info tidb-planner::update_assignment_targets_table	41
+code	tidb-ddl::create_placement_policy_with_info tidb-ddl::drop_placement_policy	101
+code	tidb-ddl::datum_slice_to_string tidb-util-regionsplit::datum_slice_to_string	45
+code	tidb-ddl::deserialize tidb-dxf-importinto::de_bytes_list	46
+code	tidb-ddl::deserialize tidb-ingestor-simplesst::deserialize	42
+code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	635
+code	tidb-ddl::find_partition_id tidb-executor::find_common_or_partitioned_table	49
+code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
+code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
+code	tidb-ddl::modify_column_with_info tidb-ddl::rename_column	223
+code	tidb-ddl::modify_schema_charset_and_collate tidb-ddl::modify_schema_default_placement	183
+code	tidb-ddl::on_alter_materialized_view tidb-ddl::on_alter_materialized_view_log_purge	148
+code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	130
+code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_shadow	103
+code	tidb-ddl::on_create_materialized_view tidb-executor::mv_refresh_related_table_ids	42
+code	tidb-ddl::on_create_materialized_view_log tidb-ddl::on_create_materialized_view_shadow	103
+code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	281
+code	tidb-ddl::on_reorganize_partition tidb-ddl::rollback_like_drop_partition	101
+code	tidb-ddl::panic_message tidb-mvservice::safe_execute	40
+code	tidb-ddl::partition_of tidb-infoschema::physical_table_info_by_id	42
+code	tidb-ddl::plan_persisted_check_constraint_job_step tidb-planner::update_assignment_targets_table	41
+code	tidb-ddl::prepare_executor_job tidb-infoschema::table_info_by_id	42
+code	tidb-ddl::put_rule_bundles tidb-domain-infosync::put_rule_bundles	61
+code	tidb-ddl::recover_ddl_action tidb-executor::scan_result	42
+code	tidb-ddl::split_subtask_meta_for_one_kv_meta_group tidb-dxf-importinto::split_for_one_subtask	99
+code	tidb-ddl::stage tidb-session::apply	77
+code	tidb-ddl::system_session_zone tidb-table::system_location_as_session_zone	42
+code	tidb-ddl::system_session_zone tidb-variable::resolve_session_time_zone_value	41
+code	tidb-ddl::validate_masking_policy_expression_of_job tidb-ddl::validate_masking_policy_target	118
+code	tidb-domain-core::spawn_mv_service_loop tidb-ttl-ttlworker::run_loop	40
+code	tidb-domain-core::table_and_partition_ids tidb-ingestor-ingestctrl::physical_table_ids	40
+code	tidb-domain::get tidb-variable::get_session_states_system_var	41
+code	tidb-domain::get tidb-variable::system_value	41
+code	tidb-domain::get_for_global_scope tidb-variable::get_for_global_scope	60
+code	tidb-domain::reset tidb-domain::write	114
+code	tidb-domain::reset tidb-variable::set_system	69
+code	tidb-domain::reset_instance tidb-variable::set_system	69
+code	tidb-domain::write tidb-variable::set_system	69
+code	tidb-dxf-importinto-conflictedkv::table_handle tidb-executor::table_handle_of	44
+code	tidb-dxf-importinto::run tidb-dxf-importinto::run	156
+code	tidb-dxf-importinto::send_meter_on_clean_in_parallel tidb-server::connection_panic_message	40
+code	tidb-dxf-scheduler::collect_loop tidb-dxf-taskexecutor::handle_tasks_loop	41
+code	tidb-dxf-scheduler::on_pausing tidb-dxf-scheduler::on_resuming	108
+code	tidb-dxf-scheduler::on_pausing tidb-dxf-scheduler::on_reverting	117
+code	tidb-dxf-scheduler::on_pausing tidb-dxf-scheduler::on_running	108
+code	tidb-dxf-scheduler::on_resuming tidb-dxf-scheduler::on_reverting	108
+code	tidb-dxf-scheduler::on_resuming tidb-dxf-scheduler::on_running	115
+code	tidb-dxf-scheduler::on_reverting tidb-dxf-scheduler::on_running	109
+code	tidb-dxf-scheduler::start_scheduler tidb-dxf-taskexecutor::start_allocated_task_executor	42
+code	tidb-executor-aggfuncs::build_max_min_count_func tidb-executor-aggfuncs::build_max_min_func	124
+code	tidb-executor-join::close tidb-executor-join::close	136
+code	tidb-executor-join::drain_probe_chunk tidb-executor-join::naaj_residual_matches	144
+code	tidb-executor-join::try_to_match_outers tidb-executor-join::try_to_match_outers	105
+code	tidb-executor::add_function tidb-planner-core-operator-physicalop::with_heavy_cost_function_for_tiflash_prefetch	51
+code	tidb-executor::admin_check_table_plan tidb-planner::delete_targets	40
+code	tidb-executor::analyze_stats_delta_target_ids tidb-stats-handle-storage::physical_table_ids	54
+code	tidb-executor::build_batch_point_get tidb-executor::build_point_get	131
+code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_merge_reader	119
+code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_reader	152
+code	tidb-executor::explain_cell tidb-ranger::cond_datum	44
+code	tidb-executor::extract_task_handles tidb-executor::extract_task_handles	144
+code	tidb-executor::fetch_node tidb-infoschema-perfschema::data_for_remote_profile	67
+code	tidb-executor::flush_stats_delta_objects tidb-stats-handle-storage::physical_table_ids	54
+code	tidb-executor::index_ranges_cursor_for_physical_ids tidb-table::index_entry_records_for_check	45
+code	tidb-executor::index_ranges_cursor_for_physical_ids tidb-table::unique_batch_index_keys	42
+code	tidb-executor::internal_http_get tidb-infoschema-perfschema::internal_http_client	44
+code	tidb-executor::new_analyze_handle_global_stats_job tidb-stats-handle-globalstats::find_index_name_by_id	41
+code	tidb-executor::parse_go_bool tidb-standby::parse_exit_bool	41
+code	tidb-executor::query_range tidb-tidbmanager::free	45
+code	tidb-executor::read_line tidb-stmtsummary::read_line	48
+code	tidb-executor::resolve_drop_stats tidb-session::non_transactional_table	45
+code	tidb-executor::run_create_table_on_with tidb-infoschema-perfschema::run_create_system_table_in	56
+code	tidb-executor::statement_clock tidb-tblctx::resolve_statement_clock	93
+code	tidb-executor::stats_buckets_rows tidb-executor::stats_topn_rows	123
+code	tidb-executor::update_generated_offsets tidb-table::table_from_meta_impl	49
+code	tidb-expr::handle_truncate tidb-exprctx::handle_truncate_error	41
+code	tidb-expr::handle_wrong_value_for_type tidb-exprctx::handle_truncate_error	41
+code	tidb-exprstatic::time_zone tidb-ttl-ttlworker::session_time_zone	41
+code	tidb-exprstatic::time_zone tidb-ttl::to_session_time_zone	41
+code	tidb-format-textrow::append_datum_text_owned tidb-format-textrow::format_datum_text	105
+code	tidb-gcworker::create_session tidb-session::open_pool_session	45
+code	tidb-gcworker::create_session tidb-session::open_system_session_over	45
+code	tidb-gcworker::create_session tidb-workloadrepo::get	45
+code	tidb-gcworker::delete_ranges tidb-gcworker::redo_delete_ranges	183
+code	tidb-gcworker::run_gc_job tidb-gcworker::run_keyspace_delete_range	100
+code	tidb-go-semver::fmt tidb-sem-v2::fmt	49
+code	tidb-goruntime::go tidb-goruntime::go_detached	100
+code	tidb-infoschema::charset tidb-table::charset	45
+code	tidb-infoschema::from_table_info tidb-planner::fast_dml_point_output	40
+code	tidb-infoschema::partition_definitions tidb-planner-core-operator-logicalop::partition_definitions	45
+code	tidb-infoschema::set_table_indices tidb-planner-core-operator-logicalop::set_table_indices	68
+code	tidb-infoschema::update_partition_definitions tidb-planner-core-operator-logicalop::update_partition_definitions	98
+code	tidb-infoschema::update_table_info tidb-planner-core-operator-logicalop::update_table_info	48
+code	tidb-ingestor-ingestctrl::collect_remote_duplicate_rows tidb-ingestor-ingestctrl::do_ingest	114
+code	tidb-kv::first tidb-store-driver-txn::first	43
+code	tidb-log::cleanup_backups tidb-stmtsummary::prune_backups	63
+code	tidb-logutil-consistency::decode_row_mvcc_data tidb-store-driver-txn::extract_key_exists_err_from_handle	42
+code	tidb-meta::go_fixed_two tidb-planner-costusage::format_float_fixed_two	45
+code	tidb-metrics::register tidb-server::register	78
+code	tidb-model::decode_add_primary_key_v1 tidb-model::decode_single_add_index_v1	121
+code	tidb-model::decode_v1 tidb-model::decode_v1	109
+code	tidb-model::go_json_merge tidb-model::go_json_merge	179
+code	tidb-mvservice::handle_purge_task_result_inner tidb-mvservice::handle_refresh_task_result_inner	163
+code	tidb-objstore::fetch tidb-oss-sdk::fetch	176
+code	tidb-planner-cardinality::column_mask_and_ranges tidb-planner::estimate_int_table_path	41
+code	tidb-planner-core-joinorder::make_inner_join tidb-planner::correlate	41
+code	tidb-planner-core-operator-logicalop::deep_clone tidb-planner-core-operator-physicalop::deep_clone	43
+code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio tidb-planner-core-operator-physicalop::adjust_three_stage_single_distinct	247
+code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio tidb-planner::heavy_topn_split	43
+code	tidb-planner-core-operator-physicalop::append_extra_handle_col tidb-planner::convert_mpp_join_partition_keys_if_need	49
+code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash tidb-planner-core-operator-physicalop::to_pb	132
+code	tidb-planner-core-operator-physicalop::project_origin_schema tidb-planner::identity_projection	45
+code	tidb-planner-core-operator-physicalop::project_origin_schema tidb-planner::inject_proj_below_union	45
+code	tidb-planner-core-rule::discounted_handle_prefix tidb-planner::partial_handle_columns	51
+code	tidb-planner-indexadvisor::is_constant tidb-planner::check_name_const_args	45
+code	tidb-planner-indexadvisor::is_constant tidb-planner::value_expr_is_null	45
+code	tidb-planner-indexadvisor::is_constant tidb-session::is_set_literal	40
+code	tidb-planner-indexadvisor::is_constant tidb-table::is_value_expr	58
+code	tidb-planner::build_aggregation tidb-planner::build_distinct	168
+code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
+code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
+code	tidb-planner::build_converged_union_index_merge_task tidb-planner::build_prepared_index_merge_task	164
+code	tidb-planner::build_converged_union_index_merge_task tidb-planner::find_best_task_4_logical_data_source_paths	359
+code	tidb-planner::build_converged_union_index_merge_task tidb-planner::push_index_partial	156
+code	tidb-planner::build_partial_path_for_mv_index tidb-planner::fill_index_path	102
+code	tidb-planner::build_prepared_index_merge_task tidb-planner::find_best_task_4_logical_data_source_paths	198
+code	tidb-planner::build_set_opr_trim_projection tidb-planner::build_trim_projection	139
+code	tidb-planner::check_name_const_args tidb-table::is_value_expr	45
+code	tidb-planner::find_best_task_4_logical_data_source_paths tidb-planner::push_index_partial	166
+code	tidb-planner::get tidb-planner::get_borrowed	103
+code	tidb-planner::get_full_analyze_columns_info tidb-stats-handle-autoanalyze-priorityqueue::current_index_names	50
+code	tidb-planner::index_join_normalized_info tidb-planner::physical_operator_own_info	210
+code	tidb-planner::inject_proj_below_agg tidb-planner::turn_nominal_sort_into_proj	123
+code	tidb-planner::inject_proj_below_sort tidb-planner::turn_nominal_sort_into_proj	270
+code	tidb-planner::is_value_literal tidb-session::is_set_literal	40
+code	tidb-planner::map_min_max_to_count_expr_dependencies tidb-planner::map_sum_to_count_expr_dependencies	101
+code	tidb-planner::optimize_apply tidb-planner::pull_up_aggregation	228
+code	tidb-planner::optimize_apply tidb-planner::pull_up_projection	219
+code	tidb-planner::rebuild_index_scan tidb-planner::rebuild_table_scan	101
+code	tidb-planner::value_expr_is_null tidb-table::is_value_expr	45
+code	tidb-privilege::host_matches tidb-session::host_matches	82
+code	tidb-ranger::build_column_ranges_for tidb-ranger::build_index_ranges_for	144
+code	tidb-ranger::build_column_ranges_for tidb-ranger::build_ranges_for	158
+code	tidb-ranger::build_column_ranges_for tidb-ranger::index_ranges_match_go	140
+code	tidb-ranger::build_column_ranges_for tidb-ranger::min_access_conds_for_dnf_match_go	102
+code	tidb-ranger::build_column_ranges_for tidb-ranger::prefix_index_null_ranges_match_go	140
+code	tidb-ranger::build_column_ranges_for tidb-ranger::prefix_index_range_scan_matches_go	140
+code	tidb-ranger::build_column_ranges_for tidb-ranger::year_index_ranges_match_go	140
+code	tidb-ranger::build_index_ranges_for tidb-ranger::build_ranges_for	144
+code	tidb-ranger::build_index_ranges_for tidb-ranger::index_ranges_match_go	149
+code	tidb-ranger::build_index_ranges_for tidb-ranger::min_access_conds_for_dnf_match_go	102
+code	tidb-ranger::build_index_ranges_for tidb-ranger::prefix_index_null_ranges_match_go	149
+code	tidb-ranger::build_index_ranges_for tidb-ranger::prefix_index_range_scan_matches_go	149
+code	tidb-ranger::build_index_ranges_for tidb-ranger::year_index_ranges_match_go	149
+code	tidb-ranger::build_range_fallbacks_match_go tidb-ranger::range_fallback_ladder_matches_go	119
+code	tidb-ranger::build_ranges_for tidb-ranger::index_ranges_match_go	140
+code	tidb-ranger::build_ranges_for tidb-ranger::min_access_conds_for_dnf_match_go	102
+code	tidb-ranger::build_ranges_for tidb-ranger::prefix_index_null_ranges_match_go	140
+code	tidb-ranger::build_ranges_for tidb-ranger::prefix_index_range_scan_matches_go	140
+code	tidb-ranger::build_ranges_for tidb-ranger::year_index_ranges_match_go	140
+code	tidb-ranger::index_ranges_match_go tidb-ranger::min_access_conds_for_dnf_match_go	106
+code	tidb-ranger::index_ranges_match_go tidb-ranger::prefix_index_null_ranges_match_go	153
+code	tidb-ranger::index_ranges_match_go tidb-ranger::prefix_index_range_scan_matches_go	200
+code	tidb-ranger::index_ranges_match_go tidb-ranger::year_index_ranges_match_go	153
+code	tidb-ranger::min_access_conds_for_dnf_match_go tidb-ranger::prefix_index_null_ranges_match_go	213
+code	tidb-ranger::min_access_conds_for_dnf_match_go tidb-ranger::prefix_index_range_scan_matches_go	106
+code	tidb-ranger::min_access_conds_for_dnf_match_go tidb-ranger::year_index_ranges_match_go	106
+code	tidb-ranger::prefix_index_null_ranges_match_go tidb-ranger::prefix_index_range_scan_matches_go	153
+code	tidb-ranger::prefix_index_null_ranges_match_go tidb-ranger::year_index_ranges_match_go	153
+code	tidb-ranger::prefix_index_range_scan_matches_go tidb-ranger::year_index_ranges_match_go	153
+code	tidb-rowcodec::decode_column_datum tidb-tablecodec::unflatten_datum_in_place	59
+code	tidb-server::etcd_client tidb-session::create	59
+code	tidb-server::extract_task_serve_response tidb-server::handle_download_file	103
+code	tidb-server::handle_delete_key tidb-server::handle_mvcc_get_by_idx	116
+code	tidb-session::from_bytes tidb-unistore-tikv::load_data_image	47
+code	tidb-session::is_set_literal tidb-table::is_value_expr	40
+code	tidb-session::open_pool_session tidb-workloadrepo::get	54
+code	tidb-session::open_system_session_over tidb-workloadrepo::get	49
+code	tidb-stats-handle-storage::cmsketch_from_json tidb-stats::cm_sketch_and_top_n_from_proto	49
+code	tidb-stmtsummary::add tidb-stmtsummary::add_fast	366
+code	tidb-stmtsummary::add tidb-stmtsummary::add_statement_with_key	114
+code	tidb-table::system_location_as_session_zone tidb-variable::resolve_session_time_zone_value	41
+code	tidb-table::trailing_spaces tidb-tablecodec::generate_index_value_v1	42
+code	tidb-timer-tablestore::create tidb-timer::create	40
+code	tidb-ttl-client::wait_cmd_response tidb-ttl-ttlworker::scan_with_generator	40
+code	tidb-ttl-ttlworker::session_time_zone tidb-ttl::to_session_time_zone	44
+name	aggregation_to_pb	2
+name	all_of	2
+name	append_float	2
+name	apply_predicate_simplification	2
+name	apply_predicate_simplification_for_join	2
+name	as_string	2
+name	auto_id_schema	2
+name	bind_metrics_vars	2
+name	bootstrap_session	2
+name	build_create_view	2
+name	build_fk_triggers	2
+name	build_index_info	2
+name	build_value	2
+name	build_window	2
+name	calculate_plan_digest	2
+name	category_field	2
+name	charset_default_collation_id	2
+name	charset_names	2
+name	check_bootstrapped	2
+name	check_cover_index	2
+name	check_drop_table_partition	2
+name	check_hashing_password	2
+name	check_modify_charset_and_collation	2
+name	check_table_info_valid_extra	2
+name	check_valid	2
+name	child_schema	2
+name	clean_up_temp_dir	2
+name	cluster_security	3
+name	collect_table_names	2
+name	column_is_handle	2
+name	column_to_proto	2
+name	columns_equal	2
+name	common_prefix_length	2
+name	compare_host	2
+name	compose_condition_with_binary_op	2
+name	compose_ts	2
+name	compression_of	2
+name	configure_tiflash_pd_for_partitions	2
+name	configure_tiflash_pd_for_table	2
+name	convert_handle	2
+name	convert_kill_flag	2
+name	cpu_quota_to_gomaxprocs	2
+name	create_table_args	2
+name	ctx_error	2
+name	datum_equals	2
+name	datum_go_bytes	2
+name	datum_i64	4
+name	datum_int	2
+name	datum_string	4
+name	datum_text	5
+name	datum_u64	7
+name	days_from_civil	2
+name	days_in	2
+name	decimal_pair	2
+name	decode_base64	3
+name	decode_binary_plan	3
+name	decode_client_sql	2
+name	decode_hex	3
+name	decode_index	2
+name	decode_plan	2
+name	decode_record	2
+name	decode_rune	3
+name	decode_string	2
+name	decode_table_id	3
+name	decode_uvarint	2
+name	decode_value	2
+name	dedup_index_columns	2
+name	dedup_stats_objects	2
+name	delete_owner_key_by_id	2
+name	deserialize_go_time	2
+name	divide_2_batches	2
+name	elapsed_nanos	2
+name	enable_top_sql	2
+name	enclose_name	2
+name	encode_bytes	2
+name	encode_key	5
+name	encode_uvarint	2
+name	encode_varint	2
+name	engine_error	2
+name	entry_by_code	2
+name	error_equal	2
+name	error_field	5
+name	error_text	2
+name	eval_expire_time	2
+name	expr_from_schema	2
+name	expressions_to_pb_list	2
+name	extract_columns_from_condition	2
+name	extract_value	2
+name	fetch_table_values	2
+name	filepath_ext	2
+name	find_column_info	2
+name	find_field_name_in	2
+name	find_primary_index	2
+name	first_escape	2
+name	float_v	2
+name	fmt_non_ascii_printable_char_to_hex	3
+name	format_float	3
+name	format_g4	3
+name	format_go_duration	5
+name	format_go_float	2
+name	format_time	3
+name	format_tso_in_process_location	2
+name	gen_brief_plan	2
+name	gen_key_exists_err	4
+name	get_cloud_storage_uri	2
+name	get_pd_region_stats	2
+name	get_physical_ids_and_partition_names	2
+name	get_string	6
+name	get_time_from_ts	3
+name	global_system_variable_initial_value	2
+name	go_executor	2
+name	go_json_float	2
+name	go_json_string	2
+name	go_max	2
+name	go_quote	2
+name	go_time_quote	2
+name	go_time_string	3
+name	go_zero_time	3
+name	handle_bytes	2
+name	handle_column	2
+name	has_null_value	2
+name	has_prefix	3
+name	hash_column	4
+name	hash_row	2
+name	heap_push	2
+name	hex_bytes	2
+name	hex_encode	3
+name	hex_nibble	3
+name	hex_string	2
+name	histogram_definitions	2
+name	host_matches	2
+name	human_size	2
+name	indent_4_child	2
+name	index_ranges_to_kv_ranges	2
+name	ingest_error	2
+name	init_dashboard_series	3
+name	initialize_temp_dir	2
+name	insertion_sort	2
+name	int64_bits	2
+name	internal_http_client	2
+name	internal_http_schema	3
+name	intersect_sorted_ranges	2
+name	is_binary_literal	2
+name	is_mem_db	2
+name	is_mem_or_sys_db	2
+name	is_null	3
+name	is_null_rejected	2
+name	is_space	4
+name	is_string	2
+name	is_tiflash_http_resp	2
+name	is_tiflash_write_http_resp	2
+name	is_type_time	2
+name	json_string	3
+name	json_value	2
+name	keep_or_set	2
+name	key_next	3
+name	key_of	3
+name	keyspace_id	2
+name	kind_name	2
+name	kv_table	2
+name	load_info_schema	2
+name	load_info_schema_for_mode	2
+name	local_time	2
+name	lock_unpoison	2
+name	log_info	2
+name	lookup_addr	2
+name	lookup_name	2
+name	low_resolution_tso_update_interval	2
+name	lowercase_name	2
+name	message_by_code	2
+name	multierr_append	2
+name	new_obj_store_with_recording	2
+name	next_power_of_two	3
+name	not_supported	3
+name	now_unix	3
+name	null_as_default	4
+name	null_default	3
+name	on_off	2
+name	open_reader	2
+name	optimize_query_stmt	2
+name	option_vec_is_empty	2
+name	overflow_text	2
+name	panic_text	4
+name	parse_analyze_skip_column_types	2
+name	parse_bool	3
+name	parse_bytes	2
+name	parse_error	2
+name	parse_float	3
+name	parse_go_float	2
+name	parse_go_int	2
+name	parse_hex_float	2
+name	parse_host	2
+name	parse_i64	2
+name	parse_int	3
+name	parse_ipv4_network	2
+name	parse_log_level	2
+name	parse_query	2
+name	parse_uint	4
+name	path_error	2
+name	physical_ids	3
+name	physical_table_ids	3
+name	plain_err	2
+name	plain_error	2
+name	prefix_end	2
+name	prefix_next	4
+name	privilege_from_grant_name	2
+name	projection_expressions_to_pb_list	2
+name	propagate_constant	2
+name	propagate_constant_for_join	2
+name	push_down_reporter	2
+name	push_fraction	2
+name	put_rule_bundles	2
+name	query_locked_tables	2
+name	query_unescape	2
+name	query_value	2
+name	query_visit_info	2
+name	quote_bytes	2
+name	quote_identifier	2
+name	read_bytes	2
+name	read_last_lines	2
+name	read_line	3
+name	read_refresh_source_ids	2
+name	read_u32	2
+name	read_u64	2
+name	record_relevant_opt_vars_and_fixes	2
+name	redaction_mode	2
+name	refuses_null	2
+name	remove_dup_exprs	2
+name	replace_first	3
+name	replace_refresh_source_ids	2
+name	required_columns	2
+name	resolve_expression	2
+name	resolve_insert_target	2
+name	ret_type_of	2
+name	rewrite_expr_resolved	2
+name	rewrite_join	2
+name	row_i64	2
+name	row_int	2
+name	row_string	2
+name	run_in_new_txn	2
+name	run_worker	4
+name	send_batch	2
+name	serialize_go_float	2
+name	serialize_go_time	2
+name	serialize_interface	2
+name	session_vars	2
+name	session_zone	2
+name	set_hint_warning	2
+name	set_level	3
+name	set_own_schema	2
+name	set_var	2
+name	setup_top_profiling	2
+name	sleep_until_stopped	2
+name	sort_by_item_to_pb	2
+name	source_min	2
+name	split_bootstrap_tables	2
+name	split_host_port	4
+name	split_table_path	2
+name	sql_args	2
+name	sql_decode	2
+name	sql_encode	2
+name	sql_error	3
+name	sql_with_params	2
+name	sql_worker_thread	2
+name	stats_meta_count_and_modify_count	2
+name	std_err_msg	2
+name	step_session	2
+name	str_field	10
+name	symmetric_op	2
+name	table_handle	2
+name	table_ids	2
+name	table_partition_args	2
+name	table_size	2
+name	terror_log	2
+name	throw_err_if_in_mem_or_sys_db	2
+name	tidb_opt_int	2
+name	tidb_opt_on	4
+name	tidb_opt_on_off_warn	2
+name	time_datum	3
+name	time_unit	2
+name	timestamp_diff	2
+name	to_json	2
+name	to_pb_field_type_with_check	2
+name	trim_go_space	2
+name	try_fill_view_column_type	2
+name	try_to_fix_flen_of_datetime	2
+name	unescape_from	3
+name	unix_nanos	3
+name	unix_seconds	2
+name	unix_timestamp	2
+name	unquote_char	2
+name	unquote_string	2
+name	validate_cloud_storage_uri	3
+name	validate_identifier	3
+name	validate_snapshot	2
+name	value_expr	2
+name	value_length	2
+name	varint_len	2
+name	view_invalid	2
+name	visit_expression_correlated_columns_mut	2
+name	wildcard_match	2
+name	with_retry	2
+name	worker_loop	2
+name	wrap_txn	2
+name	write_json_string	2
+name	write_redact	2
+name	wrong_value	2
+name	zap_error	5
+name	zero_time	3
+name	zone_name	3
+text	@@timestamp's MinValue is 0	2
+text	ALTER TABLE ... PARTITION BY	2
+text	AUTO_ID_CACHE needs an integer value	2
+text	Auto Capture is not supported	2
+text	Azure bearer credentials require HTTPS	2
+text	Cannot enable baseline evolution feature, it is not generally available now	3
+text	China National Standard GB18030	2
+text	Chinese Internal Code Specification	2
+text	DDL owner manager is not initialized	2
+text	GC API only support storage with PD	2
+text	Get tiflash system tables can only run with tikv compatible storage	2
+text	GetForUpdateTS not supported for stalenessTxnProvider	2
+text	Incorrect arguments to ESCAPE	2
+text	LAST PARTITION of HASH/KEY partitioned table	2
+text	LINES TERMINATED BY is empty	2
+text	OSS request signing failed	2
+text	Optimizer hint syntax error at line	2
+text	PURGE MATERIALIZED VIEW LOG	2
+text	SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?	2
+text	SHARD_ROW_ID_BITS needs an integer value	2
+text	TLS reload requires a running server	2
+text	The value of INFILE must not be empty when LOAD DATA from LOCAL	2
+text	TiFlash compute topology fetcher is not initialized	2
+text	Truncated incorrect DECIMAL value	3
+text	UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?	2
+text	VALUES LESS THAN (	2
+text	[[server metric skipped as already registered	2
+text	a JSON array element is missing	2
+text	a JSON cell always carries its type code	2
+text	a memory table was read without its rows being retrieved	2
+text	a meta reader does not write	2
+text	aggregate row does not match input schema	2
+text	alter auto_random_base of a non auto_random table	2
+text	anti left outer semi join	2
+text	auth plugin AuthenticateUser function cannot be nil for	2
+text	auth plugin GenerateAuthString function cannot be nil for	2
+text	auth plugin ValidateAuthString function cannot be nil for	2
+text	auth plugin name cannot be empty for	2
+text	auto_random is incompatible with auto_increment	2
+text	auto_random is incompatible with default	2
+text	auto_random option must be defined on `bigint` column, but not on `	2
+text	auto_random range bits must be between 32 and 64, but got	2
+text	binary literal exceeds uint64	2
+text	campaign DDL owner failed	2
+text	campaign stats owner failed	2
+text	can not found the specified partition name	2
+text	can not set nil value	2
+text	can't create log file	2
+text	can't drop reserved resource group	2
+text	can't set compression to `	2
+text	can't use directory as log file name	3
+text	can't write to log file	2
+text	cannot create log directory	2
+text	cannot set RU mode and Raw mode options at the same time	2
+text	cannot set read timestamp to a future time, readTS	2
+text	catalog snapshot read failed	2
+text	close external engine failed	2
+text	cluster CA contains no certificates	2
+text	cluster session factory is stopped	4
+text	column index is outside the input row	2
+text	correlated column has no result type	2
+text	cross keyspace is not available in classic kernel or current keyspace	2
+text	cross keyspace runtime holderID must not be empty	2
+text	doesn't have related storage compressType	2
+text	encoding/hex: odd length hex string	4
+text	error checking log file	2
+text	etcd-cli delete key failed	2
+text	etcd-cli put kv failed	3
+text	failed to create file	3
+text	failed to establish new session to etcd	2
+text	failed to open file	3
+text	failed to parse duration	2
+text	failed to validate metadata	2
+text	failed to validate pre-release	2
+text	failed to write data to file	2
+text	fulltext index must specify column names	2
+text	get region split size and keys failed	3
+text	has already been registered	2
+text	ignore_plan_cache hint used in SQL query	2
+text	illegal base64 data at input byte	3
+text	in 'generated column function	2
+text	in-list is too long	2
+text	index value contains no handle	2
+text	infoSyncer is not initialized	2
+text	ingest parameter metadata is unavailable from this storage owner	2
+text	invalid index column offset	3
+text	invalid semicolon separator in query	2
+text	invalid validate_password numeric setting	2
+text	is a reserved name for default auth plugins	2
+text	is not a valid semver identifier	2
+text	is not in dotted-tri format	2
+text	is not supported in the next generation of TiDB	2
+text	is not supported yet	2
+text	its schema state is	2
+text	join left child has no schema	2
+text	join right child has no schema	2
+text	left outer semi join	2
+text	load data with empty field terminator	2
+text	lock type not match	2
+text	max allowed auto_random shard bits is 15, but got	2
+text	must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED	2
+text	no handle in index key or value	4
+text	not exists in EvalContext	2
+text	not ready, retry later	2
+text	only CREATE TABLE is supported here	2
+text	only a pessimistic transaction advances its for-update timestamp	2
+text	only a pessimistic transaction reads at a statement timestamp	2
+text	other error for mpp stream	2
+text	overflows the incremental bits, max allowed base is	2
+text	panic in the recoverable goroutine	3
+text	partition handle in a row key	2
+text	partition processor received an unpartitioned table	2
+text	partitioned logical table is absent from the catalog	2
+text	pd http client is not available	2
+text	pd http client unavailable	4
+text	pessimistic lock not found	2
+text	please set at least one field(exec_elapsed_time_ms, processed_keys, ru)	2
+text	query cancelled by caller	2
+text	requires both tidb_enable_auto_analyze and tidb_enable_auto_analyze_priority_queue to be true. Current values: tidb_enable_auto_analyze=	2
+text	resource group name too long	2
+text	restricted SQL runs on the session's node	2
+text	runtime error: index out of range [0] with length 0	2
+text	runtime error: invalid memory address or nil pointer dereference	2
+text	select * from mysql.stats_meta where table_id in (	2
+text	select job_meta from mysql.tidb_ddl_job where 1 order by job_id	2
+text	select job_meta from mysql.tidb_ddl_job where job_id =	3
+text	select min(job_id) from mysql.tidb_ddl_job where job_id >=	2
+text	server is running MySQL protocol	2
+text	should less than the upper value	3
+text	single line length exceeds limit	2
+text	some parameters may be overwritten	2
+text	table ID should be greater than 0	2
+text	table bytes failed to decode	2
+text	the DDL session pool has no sessions	2
+text	the domain is closed	3
+text	the node's domain is closed	3
+text	the region size is too small, expected at least	2
+text	the table has no TTL info	2
+text	the value of auto_random should be positive	2
+text	this node has no statistics to dump	3
+text	this partition expression is not supported yet	2
+text	this session has no store to read DDL jobs from	2
+text	time: missing unit in duration	2
+text	timestamp out of range	2
+text	tls: failed to find any PEM data in certificate input	2
+text	tls: private key does not match public key	2
+text	unexpected end of JSON input	2
+text	unknown resource group mode	2
+text	unknown resource group runaway action	2
+text	unknown resource group runaway switch group name	2
+text	validate_password globals require a session	2
+text	value out of range	11

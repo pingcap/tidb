@@ -157,6 +157,11 @@ commits.
   Its first run lists the next restructuring targets outside the planner; it
   must report this function on the commit before F1, or it is not done.
 
+- [x] F9 (user, 2026-12-25: "detect that a single implementation with multiple
+  copies") `scripts/go-copy-audit.py` in the pre-gate: a run of code shared by
+  two functions, a helper's name or a message in more crates than Go has it.
+  Run on the commit before the errno text was merged, it reports that helper.
+
 ### G. The other merged functions (user, 2026-12-25; after F)
 
 Measured on 2026-12-25 against Go master: 47 Rust functions over 400 lines, 17 in
@@ -174,6 +179,11 @@ function per Go function, moves and behaviour changes in separate commits:
 - [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`,
   `tidb-executor/src/driver/physical_builder.rs`, then `tidb-session`: one Rust
   file per Go file.
+- [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
+  to the lowest crate its callers share, a wrong copy replaced by the right one.
+  First: Go's `strconv.Quote` and JSON quoting (5), durations (5), `datum_u64`
+  and its kin (7), `net.SplitHostPort` (4), `path.Clean` (3), base64 and hex (3
+  each), account host matching (2), auto_random and resource-group checks (2).
 
 ### D. Continuous
 
