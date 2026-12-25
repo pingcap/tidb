@@ -823,20 +823,49 @@ func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
 	if !vardef.EnableConnectionEventLog.Load() {
 		return
 	}
+	connType, _ := cc.connTypeAndTLSState()
+	var tlsVersion, cipherSuite string
+	// Read the TLS state even for a Unix socket connection: a client can use TLS
+	// over the socket, and Ssl_version and Ssl_cipher report it as well.
+	if tlsState := cc.getTLSState(); tlsState != nil {
+		tlsVersion = tlsutil.VersionName(tlsState.Version)
+		cipherSuite = tlsutil.CipherSuiteName(tlsState.CipherSuite)
+	}
 	logutil.Logger(ctx).Info("connection event",
 		zap.String("event", event),
 		zap.Stringer("user", cc.getCtx().GetSessionVars().User),
-		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()))
+		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()),
+		zap.String("connectionType", connType),
+		zap.String("tlsVersion", tlsVersion),
+		zap.String("cipherSuite", cipherSuite))
+}
+
+// connTypeAndTLSState returns the connection type, and the TLS state when the
+// connection uses TLS (nil otherwise).
+func (cc *clientConn) connTypeAndTLSState() (string, *tls.ConnectionState) {
+	if cc.isUnixSocket {
+		return variable.ConnTypeUnixSocket, nil
+	}
+	if tlsState := cc.getTLSState(); tlsState != nil {
+		return variable.ConnTypeTLS, tlsState
+	}
+	return variable.ConnTypeSocket, nil
+}
+
+// getTLSState returns the TLS state of the connection, or nil if it doesn't use TLS.
+func (cc *clientConn) getTLSState() *tls.ConnectionState {
+	if cc.tlsConn == nil {
+		return nil
+	}
+	tlsState := cc.tlsConn.ConnectionState()
+	return &tlsState
 }
 
 func (cc *clientConn) connectInfo() *variable.ConnectionInfo {
-	connType := variable.ConnTypeSocket
+	connType, tlsState := cc.connTypeAndTLSState()
 	sslVersion := ""
-	if cc.isUnixSocket {
-		connType = variable.ConnTypeUnixSocket
-	} else if cc.tlsConn != nil {
-		connType = variable.ConnTypeTLS
-		sslVersionNum := cc.tlsConn.ConnectionState().Version
+	if tlsState != nil {
+		sslVersionNum := tlsState.Version
 		switch sslVersionNum {
 		case tls.VersionTLS12:
 			sslVersion = "TLSv1.2"
