@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
@@ -303,4 +304,83 @@ func BenchmarkVectorizedBuiltinCastEvalOneVec(b *testing.B) {
 
 func BenchmarkVectorizedBuiltinCastFunc(b *testing.B) {
 	benchmarkVectorizedBuiltinFunc(b, vecBuiltinCastCases)
+}
+
+// A truncation warning is formatted when it is read, so it must not keep a view into the pooled
+// buffer the cast read its input from: the buffer is reused by the next batch.
+func TestVectorizedCastStringWarningDoesNotAliasPooledBuffer(t *testing.T) {
+	cases := []struct {
+		name string
+		tp   byte
+		// first and second are the strings of two successive batches.
+		first, second string
+		eval          func(sig builtinFunc, ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error
+		sig           func(base baseBuiltinFunc) builtinFunc
+	}{
+		{
+			name:   "real",
+			tp:     mysql.TypeDouble,
+			first:  "first-value",
+			second: "OTHER-QUERY",
+			sig: func(base baseBuiltinFunc) builtinFunc {
+				return &builtinCastStringAsRealSig{newBaseBuiltinCastFunc(base, false)}
+			},
+			eval: func(sig builtinFunc, ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+				return sig.(*builtinCastStringAsRealSig).vecEvalReal(ctx, input, result)
+			},
+		},
+		{
+			name:   "int",
+			tp:     mysql.TypeLonglong,
+			first:  "first-value",
+			second: "OTHER-QUERY",
+			sig: func(base baseBuiltinFunc) builtinFunc {
+				return &builtinCastStringAsIntSig{newBaseBuiltinCastFunc(base, false)}
+			},
+			eval: func(sig builtinFunc, ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+				return sig.(*builtinCastStringAsIntSig).vecEvalInt(ctx, input, result)
+			},
+		},
+		{
+			// The warning of an out of range integer is built by handleOverflow.
+			name:   "int overflow",
+			tp:     mysql.TypeLonglong,
+			first:  "99999999999999999999",
+			second: "88888888888888888888",
+			sig: func(base baseBuiltinFunc) builtinFunc {
+				return &builtinCastStringAsIntSig{newBaseBuiltinCastFunc(base, false)}
+			},
+			eval: func(sig builtinFunc, ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+				return sig.(*builtinCastStringAsIntSig).vecEvalInt(ctx, input, result)
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			col := &Column{RetType: types.NewFieldType(mysql.TypeString), Index: 0}
+			ctx := mock.NewContext()
+			sc := ctx.GetSessionVars().StmtCtx
+			sc.SetTypeFlags(sc.TypeFlags().WithTruncateAsWarning(true))
+			var levels errctx.LevelMap
+			for i := range levels {
+				levels[i] = errctx.LevelWarn
+			}
+			sc.SetErrLevels(levels)
+			baseFunc, err := newBaseBuiltinFunc(ctx, "", []Expression{col}, types.NewFieldType(c.tp))
+			require.NoError(t, err)
+			cast := c.sig(baseFunc)
+			require.True(t, cast.isChildrenVectorized())
+
+			run := func(s string) {
+				input := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeString)}, 1)
+				input.AppendString(0, s)
+				result := chunk.NewColumn(types.NewFieldType(c.tp), 1)
+				require.NoError(t, c.eval(cast, ctx, input, result))
+			}
+			run(c.first)
+			require.Len(t, sc.GetWarnings(), 1)
+			run(c.second)
+			require.Contains(t, sc.GetWarnings()[0].Err.Error(), c.first)
+		})
+	}
 }
