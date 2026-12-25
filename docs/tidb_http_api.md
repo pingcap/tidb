@@ -957,6 +957,22 @@ curl -X POST "http://{TiDBIP}:10080/test/delete/indexkey/{db}/{table}/{index}?ha
 curl -X POST "http://{TiDBIP}:10080/test/delete/indexkey/{db}/{table}/{index}?{idxCol}={idxVal}[&{idxCol2}={idxVal2}...]"
 ```
 
+### Change the DDL hook
+
+Use `ctc_hook` to slow down the state changes of column type change jobs, and `default_hook` to restore the default behavior.
+
+```shell
+curl -X POST -d "ddl_hook={hook}" http://{TiDBIP}:10080/test/ddl/hook
+```
+
+### Trigger a TTL job
+
+Trigger a TTL job for a table immediately instead of waiting for its schedule.
+
+```shell
+curl -X POST http://{TiDBIP}:10080/test/ttl/trigger/{db}/{table}
+```
+
 ## APIs unique to TiDB X
 
 ### Get global system variables
