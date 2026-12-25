@@ -1605,6 +1605,9 @@ func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) er
 		return cc.handleFieldList(ctx, dataStr)
 	// ComCreateDB, ComDropDB
 	case mysql.ComRefresh:
+		if len(data) == 0 {
+			return mysql.ErrMalformPacket
+		}
 		return cc.handleRefresh(ctx, data[0])
 	case mysql.ComShutdown: // redirect to SQL
 		if err := cc.handleQuery(ctx, "SHUTDOWN"); err != nil {
