@@ -818,94 +818,14 @@ func (s *Server) onConn(conn *clientConn) {
 	}
 }
 
-<<<<<<< HEAD
-=======
-// Keep cold handshake rejection, audit reporting, and error logging out of
-// Server.onConn's stack frame.
-//
-//go:noinline
-func (cc *clientConn) handleHandshakeError(ctx context.Context, err error) {
-	cc.onExtensionConnEvent(extension.ConnHandshakeRejected, err)
-	if plugin.IsEnable(plugin.Audit) && cc.getCtx() != nil {
-		cc.getCtx().GetSessionVars().ConnectionInfo = cc.connectInfo()
-		err = plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {
-			authPlugin := plugin.DeclareAuditManifest(p.Manifest)
-			if authPlugin.OnConnectionEvent != nil {
-				pluginCtx := context.WithValue(context.Background(), plugin.RejectReasonCtxValue{}, err.Error())
-				return authPlugin.OnConnectionEvent(pluginCtx, plugin.Reject, cc.ctx.GetSessionVars().ConnectionInfo)
-			}
-			return nil
-		})
-		terror.Log(err)
-	}
-	switch errors.Cause(err) {
-	case io.EOF:
-		// `EOF` means the connection is closed normally, we do not treat it as a noticeable error and log it in 'DEBUG' level.
-		logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
-			Debug("EOF", zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
-	case servererr.ErrConCount:
-		if err := cc.writeError(ctx, err); err != nil {
-			logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
-				Warn("error in writing errConCount", zap.Error(err),
-					zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
-		}
-	default:
-		metrics.HandShakeErrorCounter.Inc()
-		logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
-			Warn("Server.onConn handshake", zap.Error(err),
-				zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
-	}
-	terror.Log(cc.Close())
-}
-
-func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
-	if !vardef.EnableConnectionEventLog.Load() {
-		return
-	}
-	connType, _ := cc.connTypeAndTLSState()
-	var tlsVersion, cipherSuite string
-	// Read the TLS state even for a Unix socket connection: in Starter mode the
-	// gateway forwards its TLS state over the socket, and Ssl_version and
-	// Ssl_cipher report it as well.
-	if tlsState := cc.getTLSState(); tlsState != nil {
-		tlsVersion = tlsutil.VersionName(tlsState.Version)
-		cipherSuite = tlsutil.CipherSuiteName(tlsState.CipherSuite)
-	}
-	logutil.Logger(ctx).Info("connection event",
-		zap.String("event", event),
-		zap.Stringer("user", cc.getCtx().GetSessionVars().User),
-		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()),
-		zap.String("connectionType", connType),
-		zap.String("tlsVersion", tlsVersion),
-		zap.String("cipherSuite", cipherSuite))
-}
-
-// connTypeAndTLSState returns the connection type, and the TLS state when the
-// connection uses TLS (nil otherwise).
-func (cc *clientConn) connTypeAndTLSState() (string, *tls.ConnectionState) {
-	if cc.isUnixSocket {
-		return variable.ConnTypeUnixSocket, nil
-	}
-	if tlsState := cc.getTLSState(); tlsState != nil {
-		return variable.ConnTypeTLS, tlsState
-	}
-	return variable.ConnTypeSocket, nil
-}
-
->>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
 func (cc *clientConn) connectInfo() *variable.ConnectionInfo {
-	connType, tlsState := cc.connTypeAndTLSState()
+	connType := variable.ConnTypeSocket
 	sslVersion := ""
-<<<<<<< HEAD
 	if cc.isUnixSocket {
 		connType = variable.ConnTypeUnixSocket
 	} else if cc.tlsConn != nil {
 		connType = variable.ConnTypeTLS
 		sslVersionNum := cc.tlsConn.ConnectionState().Version
-=======
-	if tlsState != nil {
-		sslVersionNum := tlsState.Version
->>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
 		switch sslVersionNum {
 		case tls.VersionTLS12:
 			sslVersion = "TLSv1.2"
