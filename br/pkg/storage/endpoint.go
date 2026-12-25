@@ -34,7 +34,7 @@ func IsAllowedEndpoint(storage *url.URL, vars variable.GlobalVarAccessor) (bool,
 	return isAllowedEndpoint(storage, additional)
 }
 
-// An s3:// URL can select a native SDK instead of the S3 client. Check all
+// An s3:// URL can select the KS3 SDK instead of the S3 client. Check all
 // provider aliases before the backend parser picks one.
 func usesS3API(scheme string, values url.Values) bool {
 	if scheme != "s3" {
@@ -45,8 +45,7 @@ func usesS3API(scheme string, values url.Values) bool {
 			continue
 		}
 		for _, provider := range providers {
-			switch provider {
-			case ks3SDKProvider, "oss-sdk", "tos-sdk":
+			if provider == ks3SDKProvider {
 				return false
 			}
 		}

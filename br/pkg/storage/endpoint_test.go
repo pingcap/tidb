@@ -183,10 +183,11 @@ func TestExplicitStorageEndpoints(t *testing.T) {
 		{"gcs://bucket?endpoint=" + gcs, false},
 		{"oss://bucket?endpoint=" + oss, false},
 		{"ks3://bucket?endpoint=" + gcs, false},
+		{"s3://bucket?provider=ks3-sdk&endpoint=" + gcs, false},
 		{"s3://bucket?provider=oss-sdk", true},
-		{"s3://bucket?provider=oss-sdk&endpoint=" + oss, false},
+		{"s3://bucket?provider=oss-sdk&endpoint=" + oss, true},
 		{"s3://bucket?provider=gcs&PROVIDER=ks3-sdk&endpoint=" + gcs, false},
-		{"s3://bucket?provider=tos-sdk&endpoint=" + gcs, false},
+		{"s3://bucket?provider=tos-sdk&endpoint=" + gcs, true},
 	} {
 		t.Run(tc.uri, func(t *testing.T) {
 			storage, err := url.Parse(tc.uri)
