@@ -403,8 +403,9 @@ func NewPhysicalHashAgg(la *logicalop.LogicalAggregation, newStats *property.Sta
 		newAggFuncs[i] = aggFunc.Clone()
 	}
 	agg := &BasePhysicalAgg{
-		GroupByItems: newGbyItems,
-		AggFuncs:     newAggFuncs,
+		GroupByItems:             newGbyItems,
+		AggFuncs:                 newAggFuncs,
+		IndexJoinReductionFactor: aggIndexJoinReductionFactor(la),
 	}
 	hashAgg := agg.InitForHash(la.SCtx(), newStats, la.QueryBlockOffset(), nil, prop)
 	return hashAgg.(*PhysicalHashAgg)
