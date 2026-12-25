@@ -1356,6 +1356,8 @@ func TestAdminCommand(t *testing.T) {
 	reloadStmts := []string{
 		"ADMIN FLUSH BINDINGS",
 		"ADMIN RELOAD BINDINGS",
+		"ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
+		"ADMIN RELOAD OPT_RULE_BLACKLIST",
 	}
 	for _, sql := range reloadStmts {
 		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrSpecificAccessDenied, sql)
