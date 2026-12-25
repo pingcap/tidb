@@ -1707,12 +1707,19 @@ fn import_into_source_url_is_checked_like_go() {
         );
     }
     // SEM v1 lets a remote source through to the data store, which this
-    // endpoint refuses.
+    // endpoint refuses; Go's NextGen refuses the local sort first.
     let error = session
         .run("IMPORT INTO t FROM 's3://bucket/a.csv?endpoint=http://127.0.0.1:1&access-key=a&secret-access-key=b'")
         .unwrap_err()
         .to_mysql_error();
-    assert_ne!(error.code, 8132, "{}", error.message);
+    if tidb_config_kerneltype::is_next_gen() {
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (8132, "Feature 'IMPORT INTO with local sort' is not supported when security enhanced mode is enabled")
+        );
+    } else {
+        assert_ne!(error.code, 8132, "{}", error.message);
+    }
 }
 
 /// Go testkit `zzprobe/e05.TestImportIntoPlannerHandoff`, captured with

@@ -3190,6 +3190,12 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
         picks.iter().map(|&i| row[i].clone()).collect()
     };
     let columns = [0, 1, 2, 3, 4, 5, 7, 8, 9];
+    // A NextGen key starts with its keyspace's four bytes.
+    let keys_size = if tidb_config_kerneltype::is_next_gen() { 99 } else { 87 };
+    let scan = format!(
+        "tikv_task:{{time:D, loops:0}}, scan_detail: {{total_process_keys: 3, total_process_keys_size: {keys_size}, \
+         total_keys: 3, rocksdb: {{block: {{}}}}}}"
+    );
     assert_eq!(
         cells(&binary[1], &columns),
         ["TableReader_7", "3333.33", "332760.00", "1", "root", "", "data:Selection_6", "262 Bytes", "N/A"]
@@ -3208,7 +3214,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
             "1",
             "cop[tikv]",
             "",
-            "tikv_task:{time:D, loops:0}, scan_detail: {total_process_keys: 3, total_process_keys_size: 87, total_keys: 3, rocksdb: {block: {}}}",
+            scan.as_str(),
             "gt(test.t.b, 0)",
             "N/A",
             "N/A",

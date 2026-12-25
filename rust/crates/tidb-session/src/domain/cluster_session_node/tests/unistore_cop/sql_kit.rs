@@ -165,8 +165,10 @@ fn mask_timestamps(text: &str) -> String {
 
 /// Replays the section `## name` of `recorded`, statements each followed by
 /// Go's `=> RS rows` (in any order), `=> ROWS rows` (in this order) or
-/// `=> ERR code message`; one without an answer line succeeds. A `=> NEXTGEN ` line gives the answer of Go's NextGen build where
-/// it is another one. Timestamps in an error's text are not compared.
+/// `=> ERR code message`; one without an answer line succeeds. A
+/// `=> NEXTGEN ` line gives the answer of Go's NextGen build where it is
+/// another one (`OK` for success). Timestamps in an error's text are not
+/// compared.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 910);
@@ -177,7 +179,7 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
         let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
         if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
             if tidb_config_kerneltype::is_next_gen() {
-                expected = Some(next_gen.replacen("NEXTGEN ", "", 1));
+                expected = Some(next_gen.replacen("NEXTGEN ", "", 1)).filter(|answer| answer != "=> OK");
             }
         }
         let expected = expected.as_deref();

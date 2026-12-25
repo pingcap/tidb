@@ -1143,8 +1143,7 @@ explain format='brief' select /*+ use_index_merge(capt, ab, ac) */ * from capt w
 explain format='brief' select * from capt where a = 0 and (b = 1 or c = 2)
 => ROWS IndexMerge|2.00|root||type: union;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:capt, index:ab(a, b)|range:[0 1,0 1], keep order:false;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:capt, index:ac(a, c)|range:[0 2,0 2], keep order:false;└─TableRowIDScan(Probe)|2.00|cop[tikv]|table:capt|keep order:false
 select id from capt where a = 0 and (b = 1 or c = 2)
-=> ROWS 1;2
-=> NEXTGEN ROWS 2;1
+=> RS 1;2
 explain format='brief' select /*+ use_index_merge(capt, ab, ac) */ * from capt where a = 0 and (b < 100 or c < 50)
 => ROWS IndexMerge|132.16|root||type: intersection;├─IndexRangeScan(Build)|900.00|cop[tikv]|table:capt, index:ab(a, b)|range:[0,0], keep order:false;├─IndexRangeScan(Build)|900.00|cop[tikv]|table:capt, index:ac(a, c)|range:[0,0], keep order:false;└─Selection(Probe)|132.16|cop[tikv]||or(lt(test.capt.b, 100), lt(test.capt.c, 50));  └─TableRowIDScan|900.00|cop[tikv]|table:capt|keep order:false
 ## locking_reads_on_a_key_prefix
@@ -1324,3 +1323,55 @@ explain format='brief' select id from dl where exists (select /*+ semi_join_rewr
 => ROWS HashJoin|8000.00|root||semi join, left side:Projection, equal:[eq(Column#12, Column#13)];├─Projection(Build)|10000.00|root||plus(test.dr.d, 1)->Column#13;│ └─TableReader|10000.00|root||data:TableFullScan;│   └─TableFullScan|10000.00|cop[tikv]|table:dr|keep order:false, stats:pseudo;└─Projection(Probe)|10000.00|root||test.dl.id, plus(test.dl.d, 1)->Column#12;  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:dl|keep order:false, stats:pseudo
 select id from dl where exists (select /*+ semi_join_rewrite() */ 1 from dr where dr.d+1=dl.d+1)
 => RS 1;2
+## like_fallback_search_strings
+set @@tidb_opt_enable_alternative_logical_plans=ON
+create table articles (id int primary key, title varchar(200), n int)
+insert into articles values (1, 'MySQL Tutorial', 1), (2, 'Optimizing MySQL', 2), (3, 'PostgreSQL', 3)
+set @q = 'MySQL', @p = 'Post', @n = NULL, @i = 1
+select id from articles where match(title) against(concat('My','SQL'))
+=> ROWS 1;2
+select id from articles where match(title) against(@p)
+=> ERR 1105 failed to build logical plan
+select id from articles where match(title) against(concat(@p,'gre'))
+=> ERR 1105 failed to build logical plan
+select id from articles where match(title) against(lower('POST'))
+=> ROWS 3
+select id from articles where match(title) against(@n)
+=> ERR 1105 failed to build logical plan
+select id from articles where match(title) against(@undefined)
+=> ERR 1105 failed to build logical plan
+select id from articles where match(title) against(@i)
+=> ERR 1235 This version of TiDB doesn't yet support 'match against a non-string constant'
+select id from articles where match(title) against(1+1)
+=> ERR 1235 This version of TiDB doesn't yet support 'match against a non-string constant'
+select id from articles where match(title) against(title)
+=> ERR 1235 This version of TiDB doesn't yet support 'match against a non-constant string'
+select id from articles where match(title) against(rand())
+=> ERR 1235 This version of TiDB doesn't yet support 'match against a non-constant string'
+select id from articles where match(title) against(concat('My', cast(id as char)))
+=> ERR 1235 This version of TiDB doesn't yet support 'match against a non-constant string'
+select id from articles where match(n) against(concat('a','b'))
+=> ERR 1235 This version of TiDB doesn't yet support 'Doesn't support match search on a non-string column without fulltext index'
+select id from articles where match(n) against(@q)
+=> ERR 1235 This version of TiDB doesn't yet support 'Doesn't support match search on a non-string column without fulltext index'
+select id from articles where match(title) against('MySQL') and rand() >= 0
+=> ERR 1105 failed to build logical plan
+select id from articles where match(title) against('MySQL') and @i = 1
+=> ERR 1105 failed to build logical plan
+create view v_rand as select id from articles where rand() < 2
+select f.id from articles f join v_rand v on f.id = v.id where match(f.title) against ('MySQL') order by f.id limit 1
+=> ERR 1105 failed to build logical plan
+## union_merge_row_counts
+CREATE TABLE im_limit(id INT PRIMARY KEY, a INT, b INT, KEY ia(a), KEY ib(b))
+EXPLAIN FORMAT='brief' SELECT /*+ USE_INDEX_MERGE(im_limit,ia,ib) */ id FROM im_limit WHERE a=1 OR b=2
+=> ROWS Projection|19.99|root||test.im_limit.id;└─IndexMerge|19.99|root||type: union;  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:im_limit, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:im_limit, index:ib(b)|range:[2,2], keep order:false, stats:pseudo;  └─TableRowIDScan(Probe)|19.99|cop[tikv]|table:im_limit|keep order:false, stats:pseudo
+EXPLAIN FORMAT='brief' SELECT /*+ USE_INDEX_MERGE(im_limit,ia,ib) */ id FROM im_limit WHERE a=1 OR a=2 OR b=2
+=> ROWS Projection|259.75|root||test.im_limit.id;└─IndexMerge|30.00|root||type: union;  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:im_limit, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:im_limit, index:ia(a)|range:[2,2], keep order:false, stats:pseudo;  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:im_limit, index:ib(b)|range:[2,2], keep order:false, stats:pseudo;  └─TableRowIDScan(Probe)|30.00|cop[tikv]|table:im_limit|keep order:false, stats:pseudo
+CREATE TABLE union_cnf(id bigint primary key,a bigint,b bigint,c bigint,d bigint,key iab(a,b),key iac(a,c))
+EXPLAIN SELECT /*+ USE_INDEX_MERGE(union_cnf,iab,iac) */ id FROM union_cnf WHERE a=1 AND (b=2 OR c=3)
+=> ROWS Projection_4|1.00|root||test.union_cnf.id;└─IndexMerge_9|0.20|root||type: union;  ├─IndexRangeScan_6(Build)|0.10|cop[tikv]|table:union_cnf, index:iab(a, b)|range:[1 2,1 2], keep order:false, stats:pseudo;  ├─IndexRangeScan_7(Build)|0.10|cop[tikv]|table:union_cnf, index:iac(a, c)|range:[1 3,1 3], keep order:false, stats:pseudo;  └─TableRowIDScan_8(Probe)|0.20|cop[tikv]|table:union_cnf|keep order:false, stats:pseudo
+CREATE TABLE merge_handle_est(id BIGINT PRIMARY KEY CLUSTERED,a INT,b INT,KEY ia(a),KEY ib(b))
+insert into merge_handle_est with recursive c as (select 1 i union all select i+1 from c where i<100) select i, i%10, i%10 from c
+ANALYZE TABLE merge_handle_est ALL COLUMNS
+EXPLAIN SELECT /*+ USE_INDEX_MERGE(merge_handle_est,ia,ib) */ id FROM merge_handle_est USE INDEX(ia,ib) WHERE (a=5 AND id IN (15,25)) OR (b=6 AND id IN (16,26))
+=> ROWS Projection_4|3.96|root||test.merge_handle_est.id;└─IndexMerge_9|2.83|root||type: union;  ├─IndexRangeScan_6(Build)|1.41|cop[tikv]|table:merge_handle_est, index:ia(a)|range:[5 15,5 15], [5 25,5 25], keep order:false;  ├─IndexRangeScan_7(Build)|1.41|cop[tikv]|table:merge_handle_est, index:ib(b)|range:[6 16,6 16], [6 26,6 26], keep order:false;  └─TableRowIDScan_8(Probe)|2.83|cop[tikv]|table:merge_handle_est|keep order:false

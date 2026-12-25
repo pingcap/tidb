@@ -69,6 +69,8 @@ go_answers! { "plan_answers_go.txt":
     recommend_index_refuses_parameter_markers,
     alternative_plans_evaluate_once,
     semi_join_rewrite_keeps_outer_rows,
+    like_fallback_search_strings,
+    union_merge_row_counts,
 }
 
 /// Go `GetStatsTable` counts each table a statement plans from without

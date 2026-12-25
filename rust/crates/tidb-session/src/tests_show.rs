@@ -3125,7 +3125,12 @@ fn remaining_information_schema_tables_answer_as_go() {
             &mut session,
             "select * from information_schema.keyspace_meta"
         ),
-        [["", "", ""]]
+        // Go's NextGen testkit runs on the SYSTEM keyspace.
+        [if tidb_config_kerneltype::is_next_gen() {
+            ["SYSTEM", "16777214", r#"{"gc_management_type": "keyspace_level"}"#]
+        } else {
+            ["", "", ""]
+        }]
     );
 
     session

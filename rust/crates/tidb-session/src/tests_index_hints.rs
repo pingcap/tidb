@@ -1046,7 +1046,7 @@ fn union_merge_limit_caps_partials_and_deduplicates_before_offset() {
         grouped
             .iter()
             .filter(|row| row[0].contains("IndexMerge") || row[0].contains("TableRowIDScan"))
-            .all(|row| row[1] == "259.75"),
+            .all(|row| row[1] == "30.00"),
         "{grouped:?}"
     );
     let plan = row_text(session.run(&format!("EXPLAIN FORMAT='brief' {query}")));
@@ -1432,7 +1432,8 @@ fn union_merge_completes_composite_ranges_from_top_level_predicates() {
         "Go removes a=1 after every selected branch absorbs it: {plan:?}"
     );
     let probe = plan.iter().find(|row| row[0].contains("TableRowIDScan")).unwrap();
-    assert_eq!(probe[1], "8.00", "{plan:?}");
+    // Go caps a union at the sum of its partials (07bf72745e).
+    assert_eq!(probe[1], "0.20", "{plan:?}");
     for partial in plan.iter().filter(|row| row[0].contains("IndexRangeScan")) {
         assert_eq!(partial[1], "0.10", "{plan:?}");
     }
@@ -1486,8 +1487,8 @@ fn union_partials_prune_index_prefix_before_appended_handle_estimation() {
     // and merges the two points of `a = 5` (`pruneEstimateRange`,
     // 94b834d94b6), then credits the handle points
     // (`AdjustRowCountForAppendedHandleColumns`, 12d24af9894): 10 *
-    // sqrt(2/100) = 1.41 per partial (Go master testkit), and 3.96 for the
-    // union.
+    // sqrt(2/100) = 1.41 per partial (Go master testkit), and their sum for
+    // the union (07bf72745e).
     for scan in scans {
         assert_eq!(scan[1], "1.41", "{plan:?}");
     }
@@ -1495,7 +1496,7 @@ fn union_partials_prune_index_prefix_before_appended_handle_estimation() {
         .iter()
         .find(|row| row[0].contains("IndexMerge"))
         .unwrap_or_else(|| panic!("{plan:?}"));
-    assert_eq!(merge[1], "3.96", "{plan:?}");
+    assert_eq!(merge[1], "2.83", "{plan:?}");
     let mut rows = row_text(session.run(query));
     rows.sort();
     assert_eq!(rows, vec![vec!["15"], vec!["16"], vec!["25"], vec!["26"]]);
