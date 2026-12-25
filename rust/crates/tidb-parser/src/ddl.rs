@@ -1203,7 +1203,7 @@ impl<'sql> Parser<'sql> {
             return Ok(None);
         }
         self.advance();
-        Ok(Some(self.parse_collation_name()?.to_ascii_uppercase()))
+        Ok(Some(self.parse_collation_name()?.to_owned()))
     }
 
     /// Parses `RENAME TABLE old1 TO new1 [, old2 TO new2 ...]` — a

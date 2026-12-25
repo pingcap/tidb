@@ -2469,15 +2469,14 @@ pub(crate) struct AsciiFolded {
 }
 
 impl AsciiFolded {
-    fn new(text: &str, upper: bool) -> Self {
+    fn new(text: &str) -> Self {
         let bytes = text.as_bytes();
         if bytes.len() > 64 {
-            let heap = if upper { text.to_ascii_uppercase() } else { text.to_ascii_lowercase() };
-            return Self { inline: [0; 64], len: 0, heap: Some(heap) };
+            return Self { inline: [0; 64], len: 0, heap: Some(text.to_ascii_lowercase()) };
         }
         let mut inline = [0u8; 64];
         for (slot, &byte) in inline.iter_mut().zip(bytes) {
-            *slot = if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+            *slot = byte.to_ascii_lowercase();
         }
         Self { inline, len: bytes.len(), heap: None }
     }
@@ -2492,14 +2491,9 @@ impl AsciiFolded {
     }
 }
 
-/// [`str::to_ascii_uppercase`] without a heap copy for keyword-sized words.
-pub(crate) fn ascii_upper(text: &str) -> AsciiFolded {
-    AsciiFolded::new(text, true)
-}
-
 /// [`str::to_ascii_lowercase`] without a heap copy for keyword-sized words.
 pub(crate) fn ascii_lower(text: &str) -> AsciiFolded {
-    AsciiFolded::new(text, false)
+    AsciiFolded::new(text)
 }
 
 fn explain_stmt(analyze: bool, format: String, target: ExplainTarget) -> Stmt {

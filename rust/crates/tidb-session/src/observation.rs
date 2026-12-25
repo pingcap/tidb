@@ -1028,6 +1028,12 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Go GetTotalCostDuration includes parsing before ExecuteStmt.
         let elapsed = observation.started.elapsed() + phases.parse_before_start;
+        // Go `ExecuteStmt` returns a failed `Compile`'s error before there is
+        // an `ExecStmt` to finish.
+        if !succeeded && !phases.compile_finished && !phases.execution_started {
+            self.statement_stats.clear_ru_exec_context();
+            return;
+        }
         let compiled = phases.compile_finished || phases.execution_started;
         tidb_executor::exec_stmt_observation::FinishExecuteStmt::finish_execute_stmt(
             self,

@@ -106,21 +106,21 @@ impl Expr {
                 out.push(' ');
                 out.push_str(unit);
             }
-            Self::Extract { unit, value } => {
+            Self::Extract { unit, value, .. } => {
                 out.push_str("extract(");
                 out.push_str(unit);
                 out.push_str(" FROM ");
                 value.format_into(out);
                 out.push(')');
             }
-            Self::Position { substr, str } => {
+            Self::Position { substr, str, .. } => {
                 out.push_str("position(");
                 substr.format_into(out);
                 out.push_str(", ");
                 str.format_into(out);
                 out.push(')');
             }
-            Self::WeightString { expr, as_type } => {
+            Self::WeightString { expr, as_type, .. } => {
                 out.push_str("weight_string(");
                 expr.format_into(out);
                 if let Some((ty, len)) = as_type {
@@ -141,6 +141,7 @@ impl Expr {
                 expr,
                 remstr,
                 direction,
+                ..
             } => {
                 out.push_str("trim(");
                 expr.format_into(out);
@@ -162,6 +163,7 @@ impl Expr {
                 unit,
                 interval,
                 expr,
+                ..
             } => {
                 out.push_str("timestampadd(");
                 out.push_str(unit);
@@ -171,7 +173,7 @@ impl Expr {
                 expr.format_into(out);
                 out.push(')');
             }
-            Self::TimestampDiff { unit, expr1, expr2 } => {
+            Self::TimestampDiff { unit, expr1, expr2, .. } => {
                 out.push_str("timestampdiff(");
                 out.push_str(unit);
                 out.push_str(", ");
@@ -180,7 +182,7 @@ impl Expr {
                 expr2.format_into(out);
                 out.push(')');
             }
-            Self::GetFormat { selector, expr } => {
+            Self::GetFormat { selector, expr, .. } => {
                 out.push_str("get_format(");
                 out.push_str(match selector {
                     GetFormatSelector::Date => "DATE",
@@ -276,7 +278,7 @@ impl Expr {
                 out.push_str(" END");
             }
             Self::Cast(cast) => format_cast(cast, out),
-            Self::ConvertUsing { expr, charset } => {
+            Self::ConvertUsing { expr, charset, .. } => {
                 // Go stores CONVERT(expr USING charset) as a generic
                 // FuncCallExpr for Format, so it emits the lowercase function
                 // name and the two formatted arguments rather than restoring
@@ -695,22 +697,25 @@ impl Expr {
                 out.push(' ');
                 restore_keyword(out, unit, context);
             }
-            Expr::Extract { unit, value } => {
-                restore_keyword(out, "EXTRACT(", context);
+            Expr::Extract { name, unit, value } => {
+                restore_keyword(out, name, context);
+                out.push('(');
                 restore_keyword(out, unit, context);
                 restore_keyword(out, " FROM ", context);
                 value.restore_into_with_context(out, context);
                 out.push(')');
             }
-            Expr::Position { substr, str } => {
-                restore_keyword(out, "POSITION(", context);
+            Expr::Position { name, substr, str } => {
+                restore_keyword(out, name, context);
+                out.push('(');
                 substr.restore_into_with_context(out, context);
                 restore_keyword(out, " IN ", context);
                 str.restore_into_with_context(out, context);
                 out.push(')');
             }
-            Expr::WeightString { expr, as_type } => {
-                restore_keyword(out, "WEIGHT_STRING(", context);
+            Expr::WeightString { name, expr, as_type } => {
+                restore_keyword(out, name, context);
+                out.push('(');
                 expr.restore_into_with_context(out, context);
                 if let Some((ty, len)) = as_type {
                     restore_keyword(out, " AS ", context);
@@ -726,11 +731,13 @@ impl Expr {
                 out.push(')');
             }
             Expr::Trim {
+                name,
                 expr,
                 remstr,
                 direction,
             } => {
-                restore_keyword(out, "TRIM(", context);
+                restore_keyword(out, name, context);
+                out.push('(');
                 if let Some(d) = direction {
                     restore_keyword(out, match d {
                         TrimDirection::Both => "BOTH ",
@@ -747,11 +754,13 @@ impl Expr {
                 out.push(')');
             }
             Expr::TimestampAdd {
+                name,
                 unit,
                 interval,
                 expr,
             } => {
-                restore_keyword(out, "TIMESTAMPADD(", context);
+                restore_keyword(out, name, context);
+                out.push('(');
                 restore_keyword(out, unit, context);
                 out.push_str(", ");
                 interval.restore_into_with_context(out, context);
@@ -759,8 +768,9 @@ impl Expr {
                 expr.restore_into_with_context(out, context);
                 out.push(')');
             }
-            Expr::TimestampDiff { unit, expr1, expr2 } => {
-                restore_keyword(out, "TIMESTAMPDIFF(", context);
+            Expr::TimestampDiff { name, unit, expr1, expr2 } => {
+                restore_keyword(out, name, context);
+                out.push('(');
                 restore_keyword(out, unit, context);
                 out.push_str(", ");
                 expr1.restore_into_with_context(out, context);
@@ -768,8 +778,9 @@ impl Expr {
                 expr2.restore_into_with_context(out, context);
                 out.push(')');
             }
-            Expr::GetFormat { selector, expr } => {
-                restore_keyword(out, "GET_FORMAT(", context);
+            Expr::GetFormat { name, selector, expr } => {
+                restore_keyword(out, name, context);
+                out.push('(');
                 restore_keyword(out, match selector {
                     GetFormatSelector::Date => "DATE",
                     GetFormatSelector::Time => "TIME",
@@ -967,8 +978,8 @@ impl Expr {
                     out.push(')');
                 }
             },
-            Expr::ConvertUsing { expr, charset } => {
-                restore_keyword(out, "CONVERT", context);
+            Expr::ConvertUsing { name, expr, charset } => {
+                restore_keyword(out, name, context);
                 out.push('(');
                 expr.restore_into_with_context(out, context);
                 out.push(' ');

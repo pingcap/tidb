@@ -289,6 +289,7 @@ fn ast_format() {
     );
     assert_eq!(
         Expr::TimestampDiff {
+            name: "TIMESTAMPDIFF".into(),
             unit: "MONTH".to_string(),
             expr1: Box::new(string("2001-01-01")),
             expr2: Box::new(string("2001-02-02 12:03:05.123")),
@@ -383,6 +384,7 @@ fn ast_format_special_function_arguments_match_go() {
     );
     assert_eq!(
         Expr::Position {
+            name: "POSITION".into(),
             substr: Box::new(string("a")),
             str: Box::new(string("abc")),
         }
@@ -391,6 +393,7 @@ fn ast_format_special_function_arguments_match_go() {
     );
     assert_eq!(
         Expr::WeightString {
+            name: "WEIGHT_STRING".into(),
             expr: Box::new(column(&["a"])),
             as_type: None,
         }
@@ -399,6 +402,7 @@ fn ast_format_special_function_arguments_match_go() {
     );
     assert_eq!(
         Expr::WeightString {
+            name: "WEIGHT_STRING".into(),
             expr: Box::new(column(&["a"])),
             as_type: Some((WeightStringType::Binary, 5)),
         }
@@ -407,6 +411,7 @@ fn ast_format_special_function_arguments_match_go() {
     );
     assert_eq!(
         Expr::Trim {
+            name: "TRIM".into(),
             expr: Box::new(string("bar")),
             remstr: None,
             direction: None,
@@ -416,6 +421,7 @@ fn ast_format_special_function_arguments_match_go() {
     );
     assert_eq!(
         Expr::Trim {
+            name: "TRIM".into(),
             expr: Box::new(string("bar")),
             remstr: Some(Box::new(string("x"))),
             direction: Some(TrimDirection::Leading),
@@ -431,6 +437,7 @@ fn ast_format_special_function_arguments_match_go() {
 #[test]
 fn convert_using_format_matches_go_generic_func_call() {
     let expr = Expr::ConvertUsing {
+        name: "CONVERT".into(),
         expr: Box::new(string("abc")),
         charset: "latin1".to_string(),
     };

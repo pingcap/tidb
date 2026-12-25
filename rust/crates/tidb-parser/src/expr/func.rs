@@ -72,13 +72,14 @@ impl<'sql> Parser<'sql> {
 
     /// `EXTRACT '(' TimeUnit "FROM" Expression ')'`.
     pub(super) fn parse_extract(&mut self) -> PResult<Expr> {
-        self.advance(); // EXTRACT
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let unit = self.parse_time_unit()?;
         self.expect_kw(kw::FROM)?;
         let value = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Extract {
+            name,
             unit,
             value: Box::new(value),
         })
@@ -125,7 +126,7 @@ impl<'sql> Parser<'sql> {
     /// `tidb_ast::Expr::TimestampAdd`'s own doc for why `unit` is a
     /// dedicated field, not an ordinary parsed argument expression.
     pub(crate) fn parse_timestamp_add(&mut self) -> PResult<Expr> {
-        self.advance(); // TIMESTAMPADD
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
@@ -134,6 +135,7 @@ impl<'sql> Parser<'sql> {
         let expr = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::TimestampAdd {
+            name,
             unit,
             interval: Box::new(interval),
             expr: Box::new(expr),
@@ -143,7 +145,7 @@ impl<'sql> Parser<'sql> {
     /// `TIMESTAMPDIFF(unit, expr1, expr2)` — see
     /// `tidb_ast::Expr::TimestampDiff`'s own doc.
     pub(crate) fn parse_timestamp_diff(&mut self) -> PResult<Expr> {
-        self.advance(); // TIMESTAMPDIFF
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
@@ -152,6 +154,7 @@ impl<'sql> Parser<'sql> {
         let expr2 = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::TimestampDiff {
+            name,
             unit,
             expr1: Box::new(expr1),
             expr2: Box::new(expr2),
@@ -177,7 +180,7 @@ impl<'sql> Parser<'sql> {
     /// `ADDDATE`/`SUBDATE`, whose second argument is an `INTERVAL` or a number
     /// of days, which Go reads as `INTERVAL n DAY`.
     pub(super) fn parse_adddate_or_subdate(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::StrExt::to_ascii_uppercase_smolstr(&*self.bump().text);
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let date = self.parse_expr(prec::NONE)?;
         self.expect_op(",")?;
@@ -205,7 +208,7 @@ impl<'sql> Parser<'sql> {
     /// `tidb_ast::Expr::GetFormat`'s own doc for why `TIMESTAMP` collapses
     /// into the SAME selector as `DATETIME`.
     pub(crate) fn parse_get_format(&mut self) -> PResult<Expr> {
-        self.advance(); // GET_FORMAT
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let selector = if self.is_kw(kw::DATE) {
             self.advance();
@@ -223,6 +226,7 @@ impl<'sql> Parser<'sql> {
         let expr = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::GetFormat {
+            name,
             selector,
             expr: Box::new(expr),
         })
@@ -298,14 +302,14 @@ impl<'sql> Parser<'sql> {
     }
 
     /// `CHAR(expr, ...)` / `CHAR(expr, ... USING charset)` — desugars to a
-    /// plain [`Expr::Func`] call (`name: "CHAR_FUNC"`) rather than a
+    /// plain [`Expr::Func`] call (`name: "char_func"`) rather than a
     /// dedicated AST node: real TiDB's own hand-written parser
     /// (`pkg/parser/expr_func_parser.go`'s `parseCharFuncCall`) ALWAYS
     /// renames the function to `char_func` and appends one extra
     /// argument — the charset name as a string literal if `USING` was
     /// given, else a `NULL` literal — confirmed via `godump restore`:
-    /// `CHAR(97, 100)` restores as `CHAR_FUNC(97, 100, NULL)`, `CHAR(1
-    /// USING gbk)` as `CHAR_FUNC(1, 'gbk')`. `CHAR()` is a syntax error:
+    /// `CHAR(97, 100)` restores as `char_func(97, 100, NULL)`, `CHAR(1
+    /// USING gbk)` as `char_func(1, 'gbk')`. `CHAR()` is a syntax error:
     /// `"CHAR" '(' ExpressionList ')'` needs an argument. `CHAR_FUNC(...)` typed directly by a user (the
     /// desugared name itself) is NOT a lexer keyword and needs no
     /// dispatch arm at all — it already reaches the generic
@@ -331,7 +335,7 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name: "CHAR_FUNC".into(),
+            name: "char_func".into(),
             args,
             origin_position: 0,
         })
@@ -347,7 +351,7 @@ impl<'sql> Parser<'sql> {
     /// (real TiDB's own grammar only accepts `LengthNum = intLit`, no
     /// general expression here).
     pub(crate) fn parse_weight_string(&mut self) -> PResult<Expr> {
-        self.advance(); // WEIGHT_STRING
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let expr = self.parse_expr(prec::NONE)?;
         let as_type = if self.is_kw(kw::AS) {
@@ -377,6 +381,7 @@ impl<'sql> Parser<'sql> {
         };
         self.expect_op(")")?;
         Ok(Expr::WeightString {
+            name,
             expr: Box::new(expr),
             as_type,
         })
@@ -389,13 +394,14 @@ impl<'sql> Parser<'sql> {
     /// predicate operator while parsing `substr` itself — see
     /// `tidb_ast::Expr::Position`'s own doc.
     pub(crate) fn parse_position_func(&mut self) -> PResult<Expr> {
-        self.advance(); // POSITION
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let substr = self.parse_expr(prec::PREDICATE + 1)?;
         self.expect_kw(kw::IN)?;
         let str = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Position {
+            name,
             substr: Box::new(substr),
             str: Box::new(str),
         })
@@ -438,7 +444,7 @@ impl<'sql> Parser<'sql> {
     /// as `` TRIM(BOTH _UTF8MB4' ' FROM x) ``), so a plain
     /// [`Expr::String`], not [`Expr::RawString`].
     pub(crate) fn parse_trim(&mut self) -> PResult<Expr> {
-        self.advance(); // TRIM
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let direction = if self.is_kw(kw::BOTH) {
             self.advance();
@@ -462,6 +468,7 @@ impl<'sql> Parser<'sql> {
             let expr = self.parse_expr(prec::NONE)?;
             self.expect_op(")")?;
             return Ok(Expr::Trim {
+                name,
                 expr: Box::new(expr),
                 remstr: Some(Box::new(remstr)),
                 direction: Some(direction),
@@ -473,6 +480,7 @@ impl<'sql> Parser<'sql> {
             let expr = self.parse_expr(prec::NONE)?;
             self.expect_op(")")?;
             return Ok(Expr::Trim {
+                name,
                 expr: Box::new(expr),
                 remstr: Some(Box::new(first)),
                 direction: None,
@@ -480,6 +488,7 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_op(")")?;
         Ok(Expr::Trim {
+            name,
             expr: Box::new(first),
             remstr: None,
             direction: None,
@@ -637,6 +646,16 @@ impl<'sql> Parser<'sql> {
     /// or `identifier '('`, whose name is no keyword.
     pub(super) fn parse_ident_or_func(&mut self) -> PResult<Expr> {
         if self.peek().kind == TokenKind::Ident && self.is_op_at(1, "(") {
+            // `VALUES(column)` is a keyword's node: a quoted name is a call.
+            if self.peek().text.eq_ignore_ascii_case("values") {
+                let origin_position = self.peek().offset;
+                return Ok(Expr::GenericFuncCall {
+                    schema: tidb_ast::Name::default(),
+                    name: tidb_ast::Name::new(self.parse_identifier()?),
+                    args: self.parse_call_args()?,
+                    origin_position,
+                });
+            }
             return self.parse_named_func();
         }
         if self.is_op_at(1, ".") && self.is_op_at(3, "(") {

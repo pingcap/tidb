@@ -29,7 +29,7 @@ impl Stmt {
     }
 
     fn is_show_statement(&self) -> bool {
-        matches!(self, Self::Admin(admin) if admin.is_show())
+        matches!(self, Self::Admin(admin) if matches!(**admin, AdminStmt::Show(_)))
     }
 }
 
@@ -51,8 +51,7 @@ impl DmlStmt {
             Self::Delete(_) => "Delete",
             Self::ImportInto(_) => "ImportInto",
             Self::LoadData(_) => "LoadData",
-            Self::Call(_) => "Call",
-            Self::Batch(_) | Self::DistributeTable(_) => "other",
+            Self::Call(_) | Self::Batch(_) | Self::DistributeTable(_) => "other",
         }
     }
 }
@@ -70,6 +69,7 @@ impl DdlStmt {
             Self::DropTable(_) => "DropTable",
             Self::DropView { .. } => "DropView",
             Self::TruncateTable(_) => "TruncateTable",
+            Self::OptimizeTable(_) => "Optimize",
             Self::CreateMaterializedView(_) => "CreateMaterializedView",
             Self::CreateMaterializedViewLog(_) => "CreateMaterializedViewLog",
             Self::AlterMaterializedView(_) => "AlterMaterializedView",
@@ -122,21 +122,10 @@ impl AdminStmt {
             Self::RefreshMaterializedView(_) => "RefreshMaterializedView",
             Self::CancelMaterializedViewJob(_) => "CancelMaterializedViewJob",
             Self::RecommendIndex(_) => RECOMMEND_INDEX_STMT_LABEL,
-            statement if statement.is_show() => "Show",
+            Self::Trace(_) => "Trace",
+            Self::ServerControl(control) if matches!(**control, crate::ServerControlStmt::Shutdown) => "Shutdown",
+            Self::Show(_) => "Show",
             _ => "other",
         }
-    }
-
-    fn is_show(&self) -> bool {
-        matches!(
-            self,
-            Self::ShowBdrRole
-                | Self::ShowSlow(_)
-                | Self::ShowDdl
-                | Self::ShowDdlJobs(_)
-                | Self::ShowDdlJobQueries(_)
-                | Self::ShowNextRowId(_)
-                | Self::Show(_)
-        )
     }
 }

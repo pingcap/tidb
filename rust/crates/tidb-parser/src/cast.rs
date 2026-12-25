@@ -50,7 +50,7 @@ impl<'sql> Parser<'sql> {
     /// own doc) or `CONVERT(expr USING charset)` (a genuinely different
     /// operation, a charset conversion — see [`tidb_ast::Expr::ConvertUsing`]).
     pub(crate) fn parse_convert(&mut self) -> PResult<Expr> {
-        self.advance(); // CONVERT
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let expr = self.parse_expr(prec::NONE)?;
         if self.is_kw(kw::USING) {
@@ -58,6 +58,7 @@ impl<'sql> Parser<'sql> {
             let charset = self.parse_charset_name()?;
             self.expect_op(")")?;
             return Ok(Expr::ConvertUsing {
+                name,
                 expr: Box::new(expr),
                 charset,
             });

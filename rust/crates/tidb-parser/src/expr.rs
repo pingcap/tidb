@@ -187,13 +187,13 @@ impl<'sql> Parser<'sql> {
                 }
                 let path = Expr::String(self.bumped_string());
                 let extract = Expr::Func {
-                    name: "JSON_EXTRACT".into(),
+                    name: "json_extract".into(),
                     args: vec![left, path],
                     origin_position: 0,
                 };
                 left = if unquote {
                     Expr::Func {
-                        name: "JSON_UNQUOTE".into(),
+                        name: "json_unquote".into(),
                         args: vec![extract],
                         origin_position: 0,
                     }
@@ -629,33 +629,43 @@ impl<'sql> Parser<'sql> {
     /// AST. Returns `None` for shapes this phase does not model (e.g. quoted names).
     fn parse_variable(&self, text: &str) -> Option<Expr> {
         if let Some(rest) = text.strip_prefix("@@") {
-            // System variable, with an optional GLOBAL/SESSION/LOCAL scope.
-            if let Some((prefix, name)) = rest.split_once('.') {
-                let scope = match crate::ascii_upper(&prefix).as_bytes() {
-                    b"GLOBAL" => Some(SysVarScope::Global),
-                    b"SESSION" | b"LOCAL" => Some(SysVarScope::Session),
-                    b"INSTANCE" => Some(SysVarScope::Instance),
-                    _ => None,
-                };
-                if scope.is_some() {
-                    return Some(Expr::SysVar {
-                        scope,
-                        name: self.decode_variable_name(name).to_ascii_lowercase(),
-                    });
-                }
-                // A dotted name with an unknown prefix is not a scope; keep it whole.
-                return Some(Expr::SysVar {
-                    scope: None,
-                    name: self.decode_variable_name(rest).to_ascii_lowercase(),
-                });
-            }
-            return Some(Expr::SysVar {
-                scope: None,
-                name: self.decode_variable_name(rest).to_ascii_lowercase(),
-            });
+            let (scope, name) = self.parse_system_variable(rest);
+            return Some(Expr::SysVar { scope, name });
         }
         let name = text.strip_prefix('@')?;
         Some(Expr::UserVar(self.decode_variable_name(name)))
+    }
+
+    /// Go `SystemVariable`: the scope and the lowercase name of `body`, the
+    /// text after `@@`. Go's scanner has removed the quotes by then, so a
+    /// scope inside them counts too.
+    pub(crate) fn parse_system_variable(&self, body: &str) -> (Option<SysVarScope>, String) {
+        let split = |text: &str| -> (Option<SysVarScope>, usize) {
+            let Some((prefix, _)) = text.split_once('.') else {
+                return (None, 0);
+            };
+            let scope = if prefix.eq_ignore_ascii_case("global") {
+                SysVarScope::Global
+            } else if prefix.eq_ignore_ascii_case("session") || prefix.eq_ignore_ascii_case("local") {
+                SysVarScope::Session
+            } else if prefix.eq_ignore_ascii_case("instance") {
+                SysVarScope::Instance
+            } else {
+                return (None, 0);
+            };
+            (Some(scope), prefix.len() + 1)
+        };
+        let (scope, mut name) = if body.starts_with(['`', '\'', '"']) {
+            let mut name = self.decode_variable_name(body);
+            let (scope, start) = split(&name);
+            name.drain(..start);
+            (scope, name)
+        } else {
+            let (scope, start) = split(body);
+            (scope, self.decode_variable_name(&body[start..]))
+        };
+        name.make_ascii_lowercase();
+        (scope, name)
     }
 
     fn decode_variable_name(&self, raw: &str) -> String {

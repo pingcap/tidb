@@ -193,7 +193,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         insert: &InsertStmt,
         target: &InsertTarget,
     ) -> Result<InsertValues, PlanError> {
-        let names_a_column = insert.set_syntax || insert.columns_specified;
+        let names_a_column = insert.set_syntax || !insert.columns.is_empty();
         let table = self
             .source
             .try_find_table(&target.database, &target.table)?
@@ -454,7 +454,7 @@ pub fn resolve_insert_target(
     }
     let written = if insert.set_syntax { &insert.set_columns } else { &insert.columns };
     let named = || written.iter().map(|path| path.last().map_or("", |name| name.as_ref()));
-    let names_a_column = insert.set_syntax || insert.columns_specified;
+    let names_a_column = insert.set_syntax || !insert.columns.is_empty();
     let extra_handle_offset = (names_a_column
         && !table.pk_is_handle()
         && !table.is_memory_table

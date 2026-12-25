@@ -653,6 +653,8 @@ pub enum Expr {
     /// already supports as standalone functions (`YEAR`/`MONTH`/`DAY`/
     /// `QUARTER`/`HOUR`/`MINUTE`/`SECOND`).
     Extract {
+        /// The function name, as written.
+        name: crate::Name,
         /// The unit keyword, canonically uppercased (`YEAR`, `DAY_HOUR`, ...).
         unit: String,
         /// The value to extract from.
@@ -673,6 +675,8 @@ pub enum Expr {
     /// the `IN` keyword is never swallowed as the SQL `IN` predicate
     /// operator while parsing `substr` itself.
     Position {
+        /// The function name, as written.
+        name: crate::Name,
         /// The substring being searched for.
         substr: Box<Expr>,
         /// The string being searched.
@@ -700,6 +704,8 @@ pub enum Expr {
     /// comparison-key domain at all, the SAME scope-cut as
     /// `Expr::Trim`/`Expr::Position`/`Expr::MemberOf`.
     WeightString {
+        /// The function name, as written.
+        name: crate::Name,
         /// The value to compute a weight string for.
         expr: Box<Expr>,
         /// The optional `AS {CHAR|BINARY}(len)` truncation clause.
@@ -722,6 +728,8 @@ pub enum Expr {
     /// `pkg/parser/expr_cast_parser.go`, never has a comma-list path at
     /// all).
     Trim {
+        /// The function name, as written.
+        name: crate::Name,
         /// The value being trimmed.
         expr: Box<Expr>,
         /// The substring to remove. `None` ONLY for the bare `TRIM(expr)`
@@ -754,6 +762,8 @@ pub enum Expr {
     /// first argument position is a genuinely different grammar
     /// production, not a real expression at all.
     TimestampAdd {
+        /// The function name, as written.
+        name: crate::Name,
         /// The unit keyword, canonically uppercased.
         unit: String,
         /// The signed magnitude to add.
@@ -765,6 +775,8 @@ pub enum Expr {
     /// own doc for why `unit` needs its own dedicated field rather than
     /// being an ordinary argument `Expr`.
     TimestampDiff {
+        /// The function name, as written.
+        name: crate::Name,
         /// The unit keyword, canonically uppercased.
         unit: String,
         /// The earlier datetime expression.
@@ -781,6 +793,8 @@ pub enum Expr {
     /// (`pkg/parser/expr_func_parser.go`'s `parseGetFormatFuncCall`), so
     /// [`GetFormatSelector`] only has three variants, not four.
     GetFormat {
+        /// The function name, as written.
+        name: crate::Name,
         /// The format-type selector.
         selector: GetFormatSelector,
         /// The format-name expression (a string, e.g. `'jis'`).
@@ -956,6 +970,8 @@ pub enum Expr {
     /// form. `charset` is not modelled computationally (this crate has no
     /// charset/collation domain at all) — evaluation is a passthrough.
     ConvertUsing {
+        /// The function name, as written.
+        name: crate::Name,
         /// The value to convert.
         expr: Box<Expr>,
         /// The target charset name, as written (case as typed; real MySQL
@@ -1109,7 +1125,17 @@ pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(expr) = node.downcast_mut::<Expr>() {
                 expr.set_origin_text_position(0);
-                if let Expr::Func { name, .. } | Expr::GenericFuncCall { name, .. } = expr {
+                if let Expr::Func { name, .. }
+                | Expr::GenericFuncCall { name, .. }
+                | Expr::Extract { name, .. }
+                | Expr::Position { name, .. }
+                | Expr::WeightString { name, .. }
+                | Expr::Trim { name, .. }
+                | Expr::TimestampAdd { name, .. }
+                | Expr::TimestampDiff { name, .. }
+                | Expr::GetFormat { name, .. }
+                | Expr::ConvertUsing { name, .. } = expr
+                {
                     *name = identifier_to_lower(name).into();
                 }
             }
@@ -1266,7 +1292,7 @@ impl Expr {
             }
             Self::Window { args, .. } => FLAG_HAS_WINDOW_FUNC | combine(args),
             Self::Interval { value, .. } => value.flags(),
-            Self::Position { substr, str } => FLAG_HAS_FUNC | substr.flags() | str.flags(),
+            Self::Position { substr, str, .. } => FLAG_HAS_FUNC | substr.flags() | str.flags(),
             Self::WeightString { expr, .. } => FLAG_HAS_FUNC | expr.flags(),
             Self::Trim { expr, remstr, .. } => {
                 FLAG_HAS_FUNC | expr.flags() | remstr.as_deref().map_or(0, Self::flags)
@@ -1663,14 +1689,14 @@ impl crate::Visitable for Expr {
                 let _ = value;
                 let _ = unit;
             }
-            Self::Extract { unit, value } => {
+            Self::Extract { unit, value, .. } => {
                 if !crate::Visitable::accept(value.as_mut(), visitor) {
                     return false;
                 }
                 let _ = unit;
                 let _ = value;
             }
-            Self::Position { substr, str } => {
+            Self::Position { substr, str, .. } => {
                 if !crate::Visitable::accept(substr.as_mut(), visitor) {
                     return false;
                 }
@@ -1680,7 +1706,7 @@ impl crate::Visitable for Expr {
                 let _ = substr;
                 let _ = str;
             }
-            Self::WeightString { expr, as_type } => {
+            Self::WeightString { expr, as_type, .. } => {
                 if !crate::Visitable::accept(expr.as_mut(), visitor) {
                     return false;
                 }
@@ -1696,6 +1722,7 @@ impl crate::Visitable for Expr {
                 expr,
                 remstr,
                 direction,
+                ..
             } => {
                 if !crate::Visitable::accept(expr.as_mut(), visitor) {
                     return false;
@@ -1718,6 +1745,7 @@ impl crate::Visitable for Expr {
                 unit,
                 interval,
                 expr,
+                ..
             } => {
                 if !crate::Visitable::accept(interval.as_mut(), visitor) {
                     return false;
@@ -1729,7 +1757,7 @@ impl crate::Visitable for Expr {
                 let _ = interval;
                 let _ = expr;
             }
-            Self::TimestampDiff { unit, expr1, expr2 } => {
+            Self::TimestampDiff { unit, expr1, expr2, .. } => {
                 if !crate::Visitable::accept(expr1.as_mut(), visitor) {
                     return false;
                 }
@@ -1740,7 +1768,7 @@ impl crate::Visitable for Expr {
                 let _ = expr1;
                 let _ = expr2;
             }
-            Self::GetFormat { selector, expr } => {
+            Self::GetFormat { selector, expr, .. } => {
                 if !crate::Visitable::accept(selector, visitor) {
                     return false;
                 }
@@ -1905,7 +1933,7 @@ impl crate::Visitable for Expr {
                 }
                 let _ = field_0;
             }
-            Self::ConvertUsing { expr, charset } => {
+            Self::ConvertUsing { expr, charset, .. } => {
                 if !crate::Visitable::accept(expr.as_mut(), visitor) {
                     return false;
                 }
@@ -2153,14 +2181,14 @@ impl crate::Visitable for Expr {
                 let _ = value;
                 let _ = unit;
             }
-            Self::Extract { unit, value } => {
+            Self::Extract { unit, value, .. } => {
                 if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
                     return false;
                 }
                 let _ = unit;
                 let _ = value;
             }
-            Self::Position { substr, str } => {
+            Self::Position { substr, str, .. } => {
                 if !crate::Visitable::accept_ref(substr.as_ref(), visitor) {
                     return false;
                 }
@@ -2170,7 +2198,7 @@ impl crate::Visitable for Expr {
                 let _ = substr;
                 let _ = str;
             }
-            Self::WeightString { expr, as_type } => {
+            Self::WeightString { expr, as_type, .. } => {
                 if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
                     return false;
                 }
@@ -2186,6 +2214,7 @@ impl crate::Visitable for Expr {
                 expr,
                 remstr,
                 direction,
+                ..
             } => {
                 if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
                     return false;
@@ -2208,6 +2237,7 @@ impl crate::Visitable for Expr {
                 unit,
                 interval,
                 expr,
+                ..
             } => {
                 if !crate::Visitable::accept_ref(interval.as_ref(), visitor) {
                     return false;
@@ -2219,7 +2249,7 @@ impl crate::Visitable for Expr {
                 let _ = interval;
                 let _ = expr;
             }
-            Self::TimestampDiff { unit, expr1, expr2 } => {
+            Self::TimestampDiff { unit, expr1, expr2, .. } => {
                 if !crate::Visitable::accept_ref(expr1.as_ref(), visitor) {
                     return false;
                 }
@@ -2230,7 +2260,7 @@ impl crate::Visitable for Expr {
                 let _ = expr1;
                 let _ = expr2;
             }
-            Self::GetFormat { selector, expr } => {
+            Self::GetFormat { selector, expr, .. } => {
                 if !crate::Visitable::accept_ref(selector, visitor) {
                     return false;
                 }
@@ -2395,7 +2425,7 @@ impl crate::Visitable for Expr {
                 }
                 let _ = field_0;
             }
-            Self::ConvertUsing { expr, charset } => {
+            Self::ConvertUsing { expr, charset, .. } => {
                 if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
                     return false;
                 }

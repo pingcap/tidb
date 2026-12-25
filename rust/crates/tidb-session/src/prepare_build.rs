@@ -32,6 +32,14 @@ impl Session {
         match stmt {
             Stmt::Session(session) => match &**session {
                 SessionStmt::Set(set) => self.plan_set(set, ctx).map(drop),
+                SessionStmt::Begin(_) => {
+                    // The markers have no value yet: Go's `ParamMarkerExpr` holds NULL.
+                    let markers = vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)];
+                    let previous = self.prepared_params.replace(markers.into());
+                    let evaluated = self.prepare_begin_as_of(stmt);
+                    self.prepared_params = previous;
+                    evaluated
+                }
                 _ => Ok(()),
             },
             Stmt::Admin(admin) => match &**admin {

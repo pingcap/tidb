@@ -1063,12 +1063,12 @@ pub(crate) fn position_column(
 /// Go `rewriterNames`: the names an expression rewriter over `plan` resolves
 /// column references against first. Go reads a join's `FullNames` when the
 /// plan is that join; the port's resolver reads the full names of the join
-/// it finds through the plans above it (`find_join_full_schema`) when they
+/// it finds through the plans above it (`natural_using_join_full_schema`) when they
 /// are as long as the output names (`PlanScopeResolver::resolve_column`),
 /// so those are the slice to index.
 fn rewriter_names(plan: &LogicalPlan) -> &[FieldName] {
     let names = plan.output_names();
-    from::find_join_full_schema(plan)
+    from::natural_using_join_full_schema(plan)
         .map(|(_, full_names)| full_names)
         .filter(|full_names| full_names.len() == names.len())
         .unwrap_or(names)
@@ -1860,7 +1860,6 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         // warnings and must not run first for session-backed plans.
         if let Some(context) = self.warning_context {
             if mode != tidb_expr::ConstantFoldMode::Disabled {
-                tidb_expr::derive_constant_null_flag(expression);
                 // Go's `NewFunction` folds each builtin as it is constructed,
                 // in the live statement context; the deferred top-level fold
                 // in `rewrite_scalar_with_scope` cannot reach a closed leaf
@@ -2625,7 +2624,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             }
         };
         let names = plan.output_names();
-        let full = from::find_join_full_schema(plan);
+        let full = from::natural_using_join_full_schema(plan);
         let (full_schema, full_names) = full
             .map(|(schema, names)| (Some(schema), Some(names)))
             .unwrap_or((None, None));
@@ -3456,10 +3455,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     ) -> Result<(LogicalPlan, u64), PlanError> {
         // Go `rewriterSchemaAndNames`: a USING/NATURAL join's subqueries read
         // the columns it merged away too.
-        let full = match outer {
-            LogicalPlan::Join(_) => from::join_full_schema(outer),
-            _ => None,
-        };
+        let full = from::join_full_schema(outer);
         let (outer_schema, outer_names) = match full {
             Some((schema, names)) => (std::sync::Arc::new(schema.clone()), std::sync::Arc::new(names.to_vec())),
             None => snapshot_schema_and_names(outer),
@@ -3723,6 +3719,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         db_name: &str,
         table: &tidb_infoschema::table_source::SourceTable,
     ) -> (Vec<tidb_model::GoShared<tidb_model::IndexInfo>>, bool) {
+        // Go `getPossibleAccessPaths`: a HYPO_INDEX hint outside EXPLAIN is
+        // ignored with a warning, once per data source.
+        if self.source.hypo_index_hint_outside_explain() {
+            tidb_context::fold_warnings::record_fold_warning(1105, "can only use HYPO_INDEX hint in explain-statements");
+        }
         (
             self.source.hypo_indexes(db_name, &table.table_name()),
             self.source

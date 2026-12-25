@@ -262,7 +262,6 @@ impl ColumnResolver for ScopeResolver<'_> {
         match &self.scope.constant_context {
             Some(ctx) => tidb_expr::fold_constant_in_mode(expression, ctx, mode),
             None if mode != tidb_expr::ConstantFoldMode::Disabled => {
-                tidb_expr::derive_constant_null_flag(expression);
                 let minimal = tidb_sessionctx::StmtContext::for_query();
                 tidb_expr::fold_constant_in_mode(expression, &minimal, mode);
                 // go appends the fold-time warnings to StmtCtx.warnings; the

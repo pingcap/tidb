@@ -601,9 +601,6 @@ impl ColumnResolver for ContextResolver<'_> {
     }
 
     fn fold_constant(&self, expression: &mut Expression, mode: ConstantFoldMode) {
-        if mode != ConstantFoldMode::Disabled {
-            crate::constant_fold::derive_constant_null_flag(expression);
-        }
         crate::constant_fold::fold_constant_in_mode(expression, self.0, mode);
     }
 

@@ -227,13 +227,14 @@ impl<'a> Normalizer<'a> {
         loop {
             let source = self.lexer.next_token_borrowed();
             if source.kind == TokenKind::Invalid {
-                if self.sql[source.offset..].starts_with("/*+") {
-                    self.tokens.push(NormalToken {
-                        kind: Kind::Other,
-                        literal: Cow::Borrowed(""),
-                    });
+                if !self.is_textless(&source) {
+                    break;
                 }
-                break;
+                self.tokens.push(NormalToken {
+                    kind: Kind::Other,
+                    literal: Cow::Borrowed(""),
+                });
+                continue;
             }
             if source.kind == TokenKind::Eof {
                 break;
@@ -283,6 +284,14 @@ impl<'a> Normalizer<'a> {
         output
     }
 
+    /// Whether Go's scanner reads this invalid token as one without text
+    /// rather than as `invalid`: an unclosed comment (`startWithSlash`), or
+    /// `@@` without a name (`startWithAt`).
+    fn is_textless(&self, token: &BorrowedToken<'a>) -> bool {
+        let raw = &self.sql[token.offset..token.end_offset];
+        self.sql[token.offset..].starts_with("/*") || raw.starts_with("@@") && !raw.contains(['\'', '"', '`'])
+    }
+
     fn normal_token(&self, token: BorrowedToken<'a>) -> NormalToken<'a> {
         let raw = &self.sql[token.offset..token.end_offset];
         let kind = match token.kind {
@@ -313,6 +322,8 @@ impl<'a> Normalizer<'a> {
             Kind::String => string_literal(raw),
             Kind::UserVar => variable_literal(raw),
             Kind::NullLiteral => Cow::Borrowed(raw),
+            // Go's scanner gives `->` and `->>` (`juss`, `jss`) no text.
+            Kind::Other if raw.starts_with("->") => Cow::Borrowed(""),
             _ => token.text,
         };
         let literal = match (kind, &literal) {
@@ -335,7 +346,7 @@ impl<'a> Normalizer<'a> {
         {
             loop {
                 let next = self.lexer.next_token_borrowed();
-                if matches!(next.kind, TokenKind::Invalid | TokenKind::Eof) {
+                if next.kind == TokenKind::Eof || next.kind == TokenKind::Invalid && !self.is_textless(&next) {
                     break;
                 }
                 let ends_hint = if next.kind == TokenKind::Str {

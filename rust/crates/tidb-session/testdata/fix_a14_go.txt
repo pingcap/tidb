@@ -1,0 +1,69 @@
+## an_empty_column_list_takes_no_columns
+create table u (a int default 5, b int default 6)
+insert into u () values (),()
+insert into u () values (1,2)
+select * from u
+=> ROWS 5|6;5|6;1|2
+explain format='brief' insert into u () values (),()
+=> ROWS Insert|N/A|root||N/A
+## empty_aliases
+create table t (a int, s varchar(10))
+insert into t values (1,'x')
+select a '' from t
+=> ROWS 1
+select `t`.a from t as ``
+=> ROWS 1
+select a from (select 1 a) as ``
+=> ERR 1248 Every derived table must have its own alias
+delete `` from t as ``
+=> ERR 1109 Unknown table '' in MULTI DELETE
+create view v as select 1 ''
+select column_name from information_schema.columns where table_schema='test' and table_name='v'
+=> ROWS 1 ''
+## quoted_system_variable_scope
+select @@`global.sql_mode` = @@global.sql_mode
+=> ROWS 1
+select @@`GLOBAL.SQL_MODE` = @@global.sql_mode
+=> ROWS 1
+set @@`session.max_execution_time`=7
+select @@max_execution_time
+=> ROWS 7
+select @@`session.max_execution_time`
+=> ROWS 7
+select @@`global.`
+=> ERR 1193 Unknown system variable ''
+select @@`nosuch.sql_mode`
+=> ERR 1193 Unknown system variable 'nosuch.sql_mode'
+## convert_names_the_collation_as_it_is
+create table t (a varchar(10))
+alter table t convert to character set utf8 collate utf8mb4_bin
+=> ERR 1253 COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'utf8'
+## binding_text_keeps_function_names
+create table t (a int, s varchar(10), d datetime, j json, key ia14(a))
+create global binding for select Trim(both 'a' from s) from t using select /*+ use_index(t, ia14) */ Trim(both 'a' from s) from t
+create global binding for select ExTract(year from d) from t using select /*+ use_index(t, ia14) */ ExTract(year from d) from t
+create global binding for select convert(s using utf8) from t using select /*+ use_index(t, ia14) */ convert(s using utf8) from t
+create global binding for select position('a' in s) from t using select /*+ use_index(t, ia14) */ position('a' in s) from t
+create global binding for select j->>'$.a' from t using select /*+ use_index(t, ia14) */ j->>'$.a' from t
+create global binding for select a from t where not a using select /*+ use_index(t, ia14) */ a from t where not a
+create global binding for select char(65), adddate(d, 1), timestampdiff(day, d, d), weight_string(s as char(3)) from t using select /*+ use_index(t, ia14) */ char(65), adddate(d, 1), timestampdiff(day, d, d), weight_string(s as char(3)) from t
+select bind_sql from mysql.bind_info where bind_sql like '%ia14%' order by bind_sql
+=> ROWS SELECT /*+ use_index(`t` `ia14`)*/ ExTract(YEAR FROM `d`) FROM `test`.`t`;SELECT /*+ use_index(`t` `ia14`)*/ Trim(BOTH 'a' FROM `s`) FROM `test`.`t`;SELECT /*+ use_index(`t` `ia14`)*/ `a` FROM `test`.`t` WHERE not `a`;SELECT /*+ use_index(`t` `ia14`)*/ char_func(65, NULL),adddate(`d`, INTERVAL 1 DAY),timestampdiff(DAY, `d`, `d`),weight_string(`s` AS CHAR(3)) FROM `test`.`t`;SELECT /*+ use_index(`t` `ia14`)*/ convert(`s` USING 'utf8') FROM `test`.`t`;SELECT /*+ use_index(`t` `ia14`)*/ json_unquote(json_extract(`j`, '$.a')) FROM `test`.`t`;SELECT /*+ use_index(`t` `ia14`)*/ position('a' IN `s`) FROM `test`.`t`
+## create_binding_drops_the_planner_warnings
+create table t (a int, key ia(a))
+create session binding for select * from t where a=1 using select /*+ use_index(t, nosuch) */ * from t where a=1
+show warnings
+=> ROWS 
+create session binding for select * from t where a=@@max_execution_time using select /*+ use_index(t, ia) */ * from t where a=@@max_execution_time
+show warnings
+=> ROWS 
+## prepare_of_a_begin_reports_the_plan_cache_first
+prepare p from 'start transaction read only as of timestamp ?'
+=> ERR 8135 invalid as of timestamp: as of timestamp cannot be NULL
+show warnings
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement;Error|8135|invalid as of timestamp: as of timestamp cannot be NULL
+## quoted_values_is_a_function_call
+create table t (a int primary key, b int)
+insert into t values (1,1) on duplicate key update b=values(b)
+insert into t values (1,1) on duplicate key update b=`values`(b)
+=> ERR 1305 FUNCTION test.values does not exist

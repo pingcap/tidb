@@ -1104,13 +1104,12 @@ impl<'a> Lexer<'a> {
                 return (TokenKind::Op, start, self.r.offset());
             }
         }
-        let kind = if is_single_operator(self.r.peek()) {
-            TokenKind::Op
-        } else {
-            TokenKind::Invalid
-        };
+        // Go's `scan` does not step over a byte that starts no token.
+        if !is_single_operator(self.r.peek()) {
+            return (TokenKind::Invalid, start, start);
+        }
         self.r.inc();
-        (kind, start, self.r.offset())
+        (TokenKind::Op, start, self.r.offset())
     }
 }
 
@@ -1401,12 +1400,14 @@ fn find_string_special(input: &[u8], quote: u8, no_backslash_escapes: bool) -> O
 }
 
 /// The error of Go's `ParseHexStr` for the hexadecimal literal `text`: digits
-/// after `0X`, or an odd number of them in quotes.
+/// after `0X`, or an odd number of them in quotes. A text with another byte in
+/// the quotes, or without the closing one, is no such literal
+/// (`startWithXx`).
 pub fn malformed_hex(text: &str) -> Option<String> {
     if text.starts_with("0X") {
         return Some(format!("hex literal: invalid hexadecimal format {text}"));
     }
-    let digits = text.strip_prefix(['x', 'X'])?.trim_matches('\'').len();
+    let digits = text.strip_prefix(['x', 'X'])?.strip_prefix('\'')?.strip_suffix('\'')?.len();
     (digits % 2 != 0).then(|| format!("hex literal: invalid hexadecimal format, must even numbers, but {digits}"))
 }
 

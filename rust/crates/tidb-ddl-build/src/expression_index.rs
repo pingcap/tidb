@@ -440,6 +440,7 @@ impl AdmissibilityScan {
             Expr::Position {
                 substr: left,
                 str: right,
+                ..
             }
             | Expr::TimestampDiff {
                 expr1: left,
