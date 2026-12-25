@@ -45,12 +45,27 @@ var tlsCrtStr []byte
 //go:embed test/ldap.key
 var tlsKeyStr []byte
 
+func TestSearchUserFilter(t *testing.T) {
+	impl := &ldapAuthImpl{
+		searchAttr: "cn",
+	}
+	require.Equal(t, "(cn=yka)", impl.searchUserFilter("yka"))
+	// a user name carrying filter metacharacters must be escaped so that it is
+	// matched as a literal value and cannot widen or restructure the filter.
+	require.Equal(t, `(cn=\2a)`, impl.searchUserFilter("*"))
+	require.Equal(t, `(cn=x\29\28uid=\2a)`, impl.searchUserFilter("x)(uid=*"))
+	require.Equal(t, `(cn=a\5cb)`, impl.searchUserFilter(`a\b`))
+}
+
 func TestCanonicalizeDN(t *testing.T) {
 	impl := &ldapAuthImpl{
 		searchAttr: "cn",
 	}
 	require.Equal(t, impl.canonicalizeDN("yka", "cn=y,dc=ping,dc=cap"), "cn=y,dc=ping,dc=cap")
 	require.Equal(t, impl.canonicalizeDN("yka", "+dc=ping,dc=cap"), "cn=yka,dc=ping,dc=cap")
+	// a user name carrying DN metacharacters must be escaped so it stays a single
+	// RDN value and cannot inject extra RDNs into the bound DN.
+	require.Equal(t, impl.canonicalizeDN("yka,dc=evil", "+dc=ping,dc=cap"), "cn=yka\\,dc=evil,dc=ping,dc=cap")
 }
 
 func TestGetConnectionClosesFailedRootBind(t *testing.T) {
