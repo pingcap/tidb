@@ -20,10 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -626,4 +628,83 @@ func TestVecMonth(t *testing.T) {
 	ctx.GetSessionVars().StmtCtx.InInsertStmt = true
 	ctx.GetSessionVars().StmtCtx.SetTypeFlags(typeFlags.WithTruncateAsWarning(false))
 	require.NoError(t, vecEvalType(ctx, f, types.ETInt, input, result))
+}
+
+// The warning of a bad time or duration string is formatted when it is read, so it must not keep a
+// view into the pooled buffer the string was read from: the buffer is reused by the next batch.
+func TestVectorizedTimeWarningDoesNotAliasPooledBuffer(t *testing.T) {
+	strFT := types.NewFieldType(mysql.TypeString)
+	durFT := types.NewFieldType(mysql.TypeDuration)
+	dtFT := types.NewFieldType(mysql.TypeDatetime)
+	evalDur := func(f Expression, ctx EvalContext, in *chunk.Chunk, out *chunk.Column) error {
+		return f.VecEvalDuration(ctx, in, out)
+	}
+	evalTime := func(f Expression, ctx EvalContext, in *chunk.Chunk, out *chunk.Column) error {
+		return f.VecEvalTime(ctx, in, out)
+	}
+	secondArg := &Constant{Value: types.NewStringDatum("10:00:00"), RetType: strFT}
+	intFT := types.NewFieldType(mysql.TypeLonglong)
+	cases := []struct {
+		name  string
+		build func(ctx *mock.Context, col Expression) (Expression, error)
+		eval  func(f Expression, ctx EvalContext, in *chunk.Chunk, out *chunk.Column) error
+		ft    *types.FieldType
+		// numeric makes the input an integer column, which is read as a string through the same pooled buffer.
+		numeric bool
+	}{
+		{"cast as duration", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return BuildCastFunction(ctx, c, durFT), nil
+		}, evalDur, durFT, false},
+		{"cast as datetime", func(ctx *mock.Context, c Expression) (Expression, error) { return BuildCastFunction(ctx, c, dtFT), nil }, evalTime, dtFT, false},
+		{"time", func(ctx *mock.Context, c Expression) (Expression, error) { return newFunctionForTest(ctx, ast.Time, c) }, evalDur, durFT, false},
+		{"timestamp", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return newFunctionForTest(ctx, ast.Timestamp, c)
+		}, evalTime, dtFT, false},
+		{"timestamp with 2 args", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return newFunctionForTest(ctx, ast.Timestamp, c, secondArg)
+		}, evalTime, dtFT, false},
+		{"timestamp of an integer", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return newFunctionForTest(ctx, ast.Timestamp, c)
+		}, evalTime, dtFT, true},
+		{"timestamp with 2 args of an integer", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return newFunctionForTest(ctx, ast.Timestamp, c, secondArg)
+		}, evalTime, dtFT, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := mock.NewContext()
+			sc := ctx.GetSessionVars().StmtCtx
+			sc.SetTypeFlags(sc.TypeFlags().WithTruncateAsWarning(true))
+			var levels errctx.LevelMap
+			for i := range levels {
+				levels[i] = errctx.LevelWarn
+			}
+			sc.SetErrLevels(levels)
+			inFT := strFT
+			if c.numeric {
+				inFT = intFT
+			}
+			f, err := c.build(ctx, &Column{RetType: inFT, Index: 0})
+			require.NoError(t, err)
+			require.True(t, f.Vectorized())
+
+			run := func(s string, n int64) {
+				input := chunk.NewChunkWithCapacity([]*types.FieldType{inFT}, 1)
+				if c.numeric {
+					input.AppendInt64(0, n)
+				} else {
+					input.AppendString(0, s)
+				}
+				require.NoError(t, c.eval(f, ctx, input, chunk.NewColumn(c.ft, 1)))
+			}
+			first, second := "first-value", "OTHER-QUERY"
+			if c.numeric {
+				first, second = "1234", "5678"
+			}
+			run(first, 1234)
+			require.Len(t, sc.GetWarnings(), 1)
+			run(second, 5678)
+			require.Contains(t, sc.GetWarnings()[0].Err.Error(), first)
+		})
+	}
 }
