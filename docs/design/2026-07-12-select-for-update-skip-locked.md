@@ -93,9 +93,12 @@ Known v1 divergences from MySQL (documented, to be narrowed later):
   lock types `LogicalLock.PushDownTopN` keeps pushing it below, which is correct
   because those never drop rows at the lock), and the executor locks candidate rows
   incrementally, replacing skipped rows with later candidates until the limit is
-  filled. If the required ordering cannot be provided by the child (no usable index),
-  the fallback is a TopN above the lock, which locks all matching rows before sorting
-  — analogous to MySQL locking all rows examined by a filesort.
+  filled. If the required ordering is not provided by the child (no usable index, or
+  the optimizer prefers a full scan, as it does for a small table without
+  statistics), the fallback is a TopN above the lock, which locks all matching rows
+  before sorting — analogous to MySQL locking all rows examined by a filesort. The
+  first of several concurrent `LIMIT 1` statements then locks every row and the
+  others return nothing.
 - An autocommit `FOR UPDATE SKIP LOCKED` outside a transaction skips nothing
   (Semantics 8); MySQL takes the locks for the duration of the statement and skips
   rows locked by others.
@@ -161,20 +164,28 @@ them a queue pop sends one lock request per skipped row (see
 ![Lock requests of one queue pop without and with the two additions](./imgs/skip-locked-batch-requests.png)
 
 - **Lock limit**: with `skip_locked_limit = n`, TiKV walks the keys in request order
-  and stops once `n` of them have the result `LockResultNormal`. The keys after that
+  and stops once `n` of them are locked. The keys after that
   get `LockResultNotAttempted`: no lock is written for them and they are not checked
   for locks or write conflicts. A caller that needs `n` rows can send more than `n`
   candidates without locking more than `n`.
 - **Primary selected by TiKV**: a skip-locked request may leave `primary_lock` empty.
   TiKV then uses the first key it locks in the request as the primary of every lock
-  the request writes, and the client reads it from `results` (the first
-  `LockResultNormal`). If no key is locked, nothing is written and the transaction
+  the request writes, and the client reads it from `results` (the first locked key).
+  If no key is locked, nothing is written and the transaction
   still has no primary. A request without `skip_locked` and without a primary is
   rejected. This replaces the search for a primary with single-key requests.
 
+A key is locked when its result is `LockResultNormal` and a lock exists for it
+afterwards. With `lock_only_if_exists`, a key that does not exist is reported as
+`LockResultNormal` without a lock: it does not count towards the limit and does not
+become the primary. TiKV and the client apply the same rule, so that both arrive at
+the same count and the same primary.
+
 A request with a limit or without a primary must not be sent a second time when the
-outcome of the first is unknown (an RPC error after the request may have reached
-TiKV), because a key skipped by the first attempt can be free at the second:
+outcome of the first is unknown, because a key skipped by the first attempt can be
+free at the second. The outcome is unknown after an RPC error once the request may
+have reached TiKV, and after a `StaleCommand` region error, which TiKV returns for a
+request that was proposed when the leader changed:
 
 - With a limit, the second attempt can reach the limit before it comes to a key that
   the first attempt locked. That key is reported as `LockResultNotAttempted`, so the
@@ -184,9 +195,15 @@ TiKV), because a key skipped by the first attempt can be free at the second:
   transaction would then hold locks that point at two primaries.
 
 Before sending again, client-go rolls back the keys of the request and waits for the
-rollback. A request without a limit and with a primary can be sent again as it is:
+rollback. Today `RegionRequestSender` sends a request again by itself after a send
+error, so the lock action cannot step in. The request therefore carries a flag
+(`tikvrpc.Request.NoResendAfterSendFail`) that makes the sender return the error
+instead; the lock action then rolls back and sends again. The keys of the request
+are never keys the transaction held before the call (see Transaction Client), so the
+rollback does not release an earlier lock. A request without a limit and with a
+primary can be sent again as it is:
 the second attempt reports the keys locked by the first as locked (Semantics 3).
-Region errors are not affected, because the request was not executed. A first attempt
+The other region errors are not affected, because the request was not executed. A first attempt
 that TiKV executes late, after the rollback, can still leave a lock the client does
 not know about. If the request had no primary, the lock refers to itself as the
 primary and is removed by other transactions when its TTL expires. If it had one,
@@ -195,8 +212,10 @@ that meets it (resolve-lock). Pessimistic lock requests behave like this today: 
 pessimistic rollback deletes the lock and writes no record, so TiKV cannot reject a
 lock request that is executed after it. What is different for skip-locked is the
 effect: other skip-locked statements skip the row during that time instead of
-waiting for it. The rule is not covered by the prototype and is to be verified in
-the TiKV and client-go PRs.
+waiting for it. The rule is not covered by the benchmark prototype. A trial
+implementation has tests for it that lose the response of the first attempt, as a
+send error and as `StaleCommand`; without the rule they show the unknown lock and
+the two primaries described above.
 
 Two contract details implementations must uphold:
 
@@ -271,10 +290,24 @@ does today).
   starts when a primary is known.
 - `kv.LockCtx` gains `SkipLockedLimit`, and `kv.ReturnedValue` gains `NotAttempted`.
   The limit counts over the whole call. With a limit the client keeps the order of
-  the keys given by the caller instead of sorting them, sends the regions in that
-  order, lowers the limit by the number of keys locked so far and reports the keys
-  of the regions it did not send as `NotAttempted`. `NotAttempted` keys are treated
-  like skipped keys in the accounting above.
+  the keys given by the caller instead of sorting them, lowers the limit by the
+  number of keys locked so far and reports the keys it did not send as
+  `NotAttempted`. `NotAttempted` keys are treated like skipped keys in the
+  accounting above.
+    - A request carries keys that follow each other in the caller's order and are
+      in the same region. Keys of one region that are separated by a key of another
+      region go into separate requests, because the limit must be applied in the
+      caller's order. A statement whose order is not the order of the row keys (an
+      index order) therefore needs more requests when the table has several
+      regions, up to one per candidate.
+    - A key the transaction already holds is not sent, as for any `LockKeys` call,
+      but it counts towards the limit at its position. Otherwise a statement that
+      reads rows it locked earlier would lock more rows than it returns.
+    - Requests with a limit or without a primary are sent one after another, and
+      never through the existing path that splits a batch after a region error and
+      sends the parts in parallel: each part would carry the whole limit, or select
+      its own primary. After a region error the client locates the remaining keys
+      again and continues in order.
 - New public API `KVTxn.PessimisticRollbackKeys(ctx, keys)`: statement-scope rollback
   of locks on specific keys (async, like the internal failure cleanup), reverting
   membuffer lock flags and `lockedCnt`. Needed by TiDB's unique-index executors: if
@@ -574,13 +607,18 @@ Limits of the measurement: CPU usage was recorded for the "After" runs of the
 second table only. There the machine was at about 900% of 1000% with 32 workers
 and more, so those rows show the limit of the machine at least as much as the
 design. The prototype handles ascending scans in one region only, and it does not
-implement the rule for sending a request without a primary a second time.
+implement the rule for sending a request without a primary a second time. The
+numbers do not cover a statement in index order on a table with several regions,
+where a request carries fewer keys (see Transaction Client).
 
 ## Impacts & Risks
 
 - A skip-locked statement sends one lock request per buffered candidate chunk and
-  region. Rows skipped before the first locked row no longer cost one request each
-  (see [Benchmark results](#benchmark-results-prototype)). The unique-index path
+  run of candidates in the same region. Rows skipped before the first locked row no
+  longer cost one request each
+  (see [Benchmark results](#benchmark-results-prototype)). In index order on a
+  table with several regions the runs are short, and the number of requests
+  approaches one per candidate. The unique-index path
   for a transaction without a primary still goes row by row.
 - A `WriteConflict` on one key retries the whole statement (Semantics 2). With
   short hold times it is the main cost left: in the benchmark, 64 workers with a
@@ -628,7 +666,7 @@ implement the rule for sending a request without a primary a second time.
   skipped keys (no lock is written, so presumably not).
 - Exact minimum TiKV version constant (set when the TiKV PR lands in a release).
 - How client-go sends a request with a limit or without a primary a second time (see
-  Protocol). The rule there is not prototyped. The alternative is that TiKV, before
+  Protocol). The alternative to the rule there is that TiKV, before
   it locks anything, looks for locks of the same transaction on the keys of the
   request, counts them towards the limit and uses their primary. It costs one read
   of the lock CF for each key of the request, including the keys after the limit.
@@ -637,6 +675,17 @@ implement the rule for sending a request without a primary a second time.
   lock it leaves when it is executed after the second attempt. A fence would change
   every pessimistic lock request, not only skip-locked ones, so it is left to the
   TiKV and client-go PRs.
+- What TiKV does when a skip-locked request meets a lock of its own transaction
+  whose primary is not the primary the request uses. The client does not send keys
+  it holds, so this is a lock the client does not know about (a first attempt that
+  was executed late). Today the lock keeps its primary unless the request has a
+  larger `for_update_ts`. A request without a primary then reports that key as the
+  first locked key, while the lock points elsewhere. The proposal is that a
+  skip-locked request writes such a lock again with the primary it uses.
+- How many candidates one request may carry. The executor passes the rows the
+  child returned, and TiKV takes the latches of all keys of a request, including
+  the keys after the limit. Requests of concurrent queue pops that carry the same
+  candidates therefore run one after another in the TiKV scheduler. Not measured.
 - `skip_locked` together with `is_shared_lock_upgrade` (added to the request for
   `SELECT ... FOR SHARE` after this document was written): a skip-locked statement
   on a row the transaction holds in shared mode. Not defined yet.
