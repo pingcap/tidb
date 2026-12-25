@@ -117,6 +117,12 @@ type IndexLookUpJoin struct {
 	eagerHelperPending bool
 	workerCtx          context.Context
 	lazy               *indexJoinLazyHelper
+	// pace bounds the helper by the work of the outer scan. A pointer for the same reason
+	// as helper; nil leaves the helper unbounded (tests that finish it first).
+	pace *indexJoinHelperPace
+	// outerRowsRead counts the outer rows the outer worker has read since Open. A pointer
+	// for the same reason as helper. A parent join's pace reads it, see newIndexJoinHelperPace.
+	outerRowsRead *atomic.Int64
 	// helper is a pointer because IndexNestedLoopHashJoin copies this struct by value.
 	helper *atomic.Pointer[indexJoinHelperResult]
 
@@ -143,6 +149,100 @@ const fallbackLookupCost = 25
 // fallbackMinObserved is how many outer rows the join must have consumed before the observed
 // match rate is used in the fallback decision.
 const fallbackMinObserved = 1024
+
+// indexJoinHelperFreeRows is how many rows the helper may read before its reading is tied to
+// the progress of the outer scan, see indexJoinHelperPace.
+const indexJoinHelperFreeRows = 16384
+
+// indexJoinHelperPace bounds the helper by the work the join has done without it. The helper
+// is extra work that pays off only if the ordered outer scan turns out to be long. So it may
+// cost at most what that scan has cost so far: one unit per outer row read plus the inner
+// lookup that row leads to. The statement then never uses more than about twice the
+// resources of the join alone, however long both run, and a join that is slowed down by a
+// busy cluster slows its helper down with it. A helper row is counted as one unit whatever
+// the helper plan does to produce it.
+//
+// When the outer side is itself an index join, an outer row of this join costs the outer
+// rows and lookups that the child join spent on it, and they arrive far more slowly than
+// rows from a scan. The work of the chain of index joins below is therefore counted too.
+type indexJoinHelperPace struct {
+	// outerRows are the outer row counters of this join and of the index joins that form
+	// its outer side, top down.
+	outerRows []*atomic.Int64
+	// progress wakes a waiting helper after the outer worker has read more rows; outerDone
+	// is closed when the outer worker ends.
+	progress  chan struct{}
+	outerDone chan struct{}
+}
+
+// indexJoinHelperPollInterval is how often a waiting helper looks at the progress of the
+// joins below, which do not wake it.
+const indexJoinHelperPollInterval = 5 * time.Millisecond
+
+// newIndexJoinHelperPace is called after Open, which has set outerRowsRead in e and in
+// every index join of its outer side.
+func newIndexJoinHelperPace(e *IndexLookUpJoin) *indexJoinHelperPace {
+	p := &indexJoinHelperPace{progress: make(chan struct{}, 1), outerDone: make(chan struct{})}
+	for join := e; join != nil && join.outerRowsRead != nil; {
+		p.outerRows = append(p.outerRows, join.outerRowsRead)
+		if join.ChildrenLen() == 0 {
+			break
+		}
+		join, _ = join.Children(0).(*IndexLookUpJoin)
+	}
+	return p
+}
+
+// wake is called by the outer worker after it has read more outer rows.
+func (p *indexJoinHelperPace) wake() {
+	if p == nil {
+		return
+	}
+	select {
+	case p.progress <- struct{}{}:
+	default:
+	}
+}
+
+// budget is the number of rows the helper may have read by now.
+func (p *indexJoinHelperPace) budget() int64 {
+	var rows int64
+	for _, counter := range p.outerRows {
+		rows += counter.Load()
+	}
+	return indexJoinHelperFreeRows + rows*(1+fallbackLookupCost)
+}
+
+// waitForBudget blocks the helper while it is ahead of its budget. It returns false when the
+// helper should end: the outer worker is done, so no outer row is left for a helper result
+// to answer, or the statement is.
+func (p *indexJoinHelperPace) waitForBudget(ctx context.Context, read int64) bool {
+	if p == nil {
+		return true
+	}
+	for {
+		select {
+		case <-p.outerDone:
+			return false
+		default:
+		}
+		if read < p.budget() {
+			return true
+		}
+		var poll <-chan time.Time
+		if len(p.outerRows) > 1 {
+			poll = time.After(indexJoinHelperPollInterval)
+		}
+		select {
+		case <-p.progress:
+		case <-poll:
+		case <-p.outerDone:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
 
 // loadHelper returns the finished helper result, or nil while there is none.
 func (e *IndexLookUpJoin) loadHelper() *indexJoinHelperResult {
@@ -314,8 +414,23 @@ func (e *IndexLookUpJoin) runHelper(ctx context.Context, wg *sync.WaitGroup) {
 	}
 	tz := e.Ctx().GetSessionVars().StmtCtx.TimeZone()
 	keyBuf := make([]byte, 0, 64)
+	pace := e.pace
+	var read int64
+	var waited time.Duration
 	for {
 		if ctx.Err() != nil {
+			return
+		}
+		behind := pace != nil && read >= pace.budget()
+		waitStart := time.Now()
+		ok := pace.waitForBudget(ctx, read)
+		if behind {
+			waited += time.Since(waitStart)
+		}
+		if !ok {
+			if e.stats != nil && ctx.Err() == nil {
+				atomic.StoreInt64(&e.stats.helperOuterEnded, 1)
+			}
 			return
 		}
 		var chk *chunk.Chunk
@@ -331,6 +446,7 @@ func (e *IndexLookUpJoin) runHelper(ctx context.Context, wg *sync.WaitGroup) {
 		if chk.NumRows() == 0 {
 			break
 		}
+		read += int64(chk.NumRows())
 		chk = e.helperChunkAsInner(chk)
 		chkIdx := uint32(res.rows.NumChunks())
 		res.rows.Add(chk)
@@ -354,6 +470,7 @@ func (e *IndexLookUpJoin) runHelper(ctx context.Context, wg *sync.WaitGroup) {
 	if e.stats != nil {
 		atomic.StoreInt64(&e.stats.helperBuild, int64(time.Since(start)))
 		atomic.StoreInt64(&e.stats.helperRows, int64(res.rows.Len()))
+		atomic.StoreInt64(&e.stats.helperWait, int64(waited))
 	}
 	e.helper.Store(res)
 }
@@ -513,6 +630,7 @@ func (e *IndexLookUpJoin) Open(ctx context.Context) error {
 		e.stats = &indexLookUpJoinRuntimeStats{}
 	}
 	e.Joiner.resetJoinedRows(e.RuntimeStats() != nil)
+	e.outerRowsRead = new(atomic.Int64)
 	err := exec.Open(ctx, e.Children(0))
 	if err != nil {
 		return err
@@ -550,7 +668,9 @@ func (e *IndexLookUpJoin) startWorkers(ctx context.Context, initBatchSize int) {
 			e.runHelper(workerCtx, e.WorkerWg)
 		}
 	})
+	e.pace = nil
 	if e.HelperExec != nil && !helperStarted {
+		e.pace = newIndexJoinHelperPace(e)
 		if e.HelperLazy {
 			e.lazy = new(indexJoinLazyHelper)
 		} else {
@@ -828,6 +948,10 @@ func (ow *outerWorker) run(ctx context.Context, wg *sync.WaitGroup) {
 			task.doneCh <- err
 			ow.pushToChan(ctx, task, ow.resultCh)
 		}
+		if pace := ow.lookup.pace; pace != nil {
+			// No outer row is left for a helper result to answer.
+			close(pace.outerDone)
+		}
 		close(ow.resultCh)
 		close(ow.innerCh)
 		wg.Done()
@@ -845,6 +969,10 @@ func (ow *outerWorker) run(ctx context.Context, wg *sync.WaitGroup) {
 		if task == nil {
 			return
 		}
+		if counter := ow.lookup.outerRowsRead; counter != nil {
+			counter.Add(int64(task.outerResult.Len()))
+		}
+		ow.lookup.pace.wake()
 		ow.lookup.maybeStartHelper(ctx, wg, task.outerResult.Len())
 
 		if finished := ow.pushToChan(ctx, task, ow.innerCh); finished {
@@ -1362,6 +1490,7 @@ func (e *IndexLookUpJoin) Close() error {
 	e.WorkerWg.Wait()
 	e.helper = nil
 	e.lazy = nil
+	e.pace = nil
 	e.fallbackActive, e.fallbackList, e.fallbackRows = false, nil, nil
 	e.fallbackCursor, e.returnedRows, e.consumedOuterRows = 0, 0, 0
 	e.memTracker = nil
@@ -1383,6 +1512,9 @@ type indexLookUpJoinRuntimeStats struct {
 	helperBuild, helperRows, helperTasks int64
 	// helperStartRows is the number of outer rows read when a lazy helper was started.
 	helperStartRows int64
+	// helperWait is how long the helper waited for the outer scan because it was ahead of
+	// its budget; helperOuterEnded is set when it was given up because the outer scan ended.
+	helperWait, helperOuterEnded int64
 	// PROTOTYPE fallback: time to run and sort the fallback join, its rows, and how many of
 	// them had already been returned by the ordered scan.
 	fallbackTime, fallbackRows, fallbackSkipped int64
@@ -1429,11 +1561,17 @@ func (e *indexLookUpJoinRuntimeStats) String() string {
 		buf.WriteString("probe:")
 		buf.WriteString(execdetails.FormatDuration(time.Duration(e.probe)))
 	}
-	if e.helperBuild > 0 || e.helperTasks > 0 || e.helperStartRows > 0 {
+	if e.helperBuild > 0 || e.helperTasks > 0 || e.helperStartRows > 0 || e.helperOuterEnded > 0 {
 		if buf.Len() > 0 {
 			buf.WriteString(", ")
 		}
 		fmt.Fprintf(buf, "helper:{build:%s, rows:%d, tasks:%d", execdetails.FormatDuration(time.Duration(e.helperBuild)), e.helperRows, e.helperTasks)
+		if e.helperWait > 0 {
+			fmt.Fprintf(buf, ", wait:%s", execdetails.FormatDuration(time.Duration(e.helperWait)))
+		}
+		if e.helperOuterEnded > 0 {
+			buf.WriteString(", given up:outer scan ended")
+		}
 		if e.helperStartRows > 0 {
 			fmt.Fprintf(buf, ", started_at_outer_rows:%d", e.helperStartRows)
 		}
@@ -1490,6 +1628,8 @@ func (e *indexLookUpJoinRuntimeStats) Clone() execdetails.RuntimeStats {
 		helperRows:            e.helperRows,
 		helperTasks:           e.helperTasks,
 		helperStartRows:       e.helperStartRows,
+		helperWait:            e.helperWait,
+		helperOuterEnded:      e.helperOuterEnded,
 		fallbackTime:          e.fallbackTime,
 		fallbackRows:          e.fallbackRows,
 		fallbackSkipped:       e.fallbackSkipped,
@@ -1512,6 +1652,8 @@ func (e *indexLookUpJoinRuntimeStats) Merge(rs execdetails.RuntimeStats) {
 	e.helperRows += tmp.helperRows
 	e.helperTasks += tmp.helperTasks
 	e.helperStartRows += tmp.helperStartRows
+	e.helperWait += tmp.helperWait
+	e.helperOuterEnded += tmp.helperOuterEnded
 	e.fallbackTime += tmp.fallbackTime
 	e.fallbackRows += tmp.fallbackRows
 	e.fallbackSkipped += tmp.fallbackSkipped
