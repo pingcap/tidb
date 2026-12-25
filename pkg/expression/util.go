@@ -1573,7 +1573,9 @@ func CheckNonDeterministic(e Expression) bool {
 // CheckFuncInExpr checks whether there's a given function in the expression.
 func CheckFuncInExpr(e Expression, funcName string) bool {
 	switch x := e.(type) {
-	case *Constant, *Column, *CorrelatedColumn:
+	case *Constant:
+		return x.DeferredExpr != nil && CheckFuncInExpr(x.DeferredExpr, funcName)
+	case *Column, *CorrelatedColumn:
 		return false
 	case *ScalarFunction:
 		if x.FuncName.L == funcName {
@@ -2457,6 +2459,71 @@ func JoinKeyCollationCompatible(eq *ScalarFunction, col *Column) bool {
 	}
 	_, comparisonCollation := eq.CharsetAndCollation()
 	return collate.CompatibleCollate(comparisonCollation, col.RetType.GetCollate())
+}
+
+// IsInvariantUnderEquality reports whether expr returns the same result for any two values of its
+// columns that GROUP BY and PARTITION BY treat as equal, such as 'a' and 'A' under
+// utf8mb4_general_ci, the decimals 1.0 and 1.00, or 0 and -0. It is conservative: a column that can
+// have such values only qualifies when it is compared directly, and under its own collation.
+// It does not check whether the builtin functions in expr are deterministic.
+func IsInvariantUnderEquality(expr Expression) bool {
+	switch x := expr.(type) {
+	case *Column:
+		return !equalValuesCanDiffer(x)
+	case *ScalarFunction:
+		if _, ok := x.Function.(*extensionFuncSig); ok {
+			// An extension function can return a different result for each row.
+			return false
+		}
+		for _, arg := range x.GetArgs() {
+			if col, ok := arg.(*Column); ok && equalValuesCanDiffer(col) {
+				if !preservesEquality(x, col) {
+					return false
+				}
+			} else if !IsInvariantUnderEquality(arg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// equalValuesCanDiffer reports whether a function can tell apart two values of the column that are
+// equal. ENUM and SET are included because both the value 0 and a member can be an empty string.
+func equalValuesCanDiffer(col *Column) bool {
+	tp := col.RetType
+	switch tp.GetType() {
+	case mysql.TypeEnum, mysql.TypeSet:
+		return true
+	case mysql.TypeDate:
+		return false
+	}
+	switch tp.EvalType() {
+	case types.ETInt:
+		return false
+	case types.ETString:
+		return collate.NewCollationEnabled() &&
+			(!collate.IsBinCollation(tp.GetCollate()) || collate.IsPadSpaceCollation(tp.GetCollate()))
+	}
+	return true
+}
+
+// preservesEquality reports whether f, which has col as an argument, treats equal values of col alike.
+func preservesEquality(f *ScalarFunction, col *Column) bool {
+	switch f.FuncName.L {
+	case ast.IsNull:
+		return true
+	case ast.EQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.NullEQ, ast.In:
+		switch col.RetType.EvalType() {
+		case types.ETReal, types.ETDecimal, types.ETDatetime, types.ETTimestamp, types.ETDuration:
+			return true
+		case types.ETString:
+			_, comparisonCollation := f.CharsetAndCollation()
+			return collate.CompatibleCollate(comparisonCollation, col.RetType.GetCollate())
+		}
+		// JSON is not included: an integer and a double can be equal, but not equal to the same integers.
+	}
+	return false
 }
 
 // ExtractColumnsFromColOpCol is to extract columns from col op col condition.
