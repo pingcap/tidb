@@ -341,6 +341,14 @@ func (mgr *Mgr) ProcessTiKVConfigs(ctx context.Context, cfg *kvconfig.KVConfig, 
 		return
 	}
 
+	// The store with the fewest region split keys gives the most conservative
+	// thresholds. Track it separately from the user's values, so that an explicit
+	// key count does not change which store's size is used.
+	var (
+		tikvFound bool
+		tikvSize  uint64
+		tikvKeys  uint64
+	)
 	err := mgr.GetConfigFromTiKV(ctx, client, func(resp *http.Response) error {
 		respBytes, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -352,9 +360,15 @@ func (mgr *Mgr) ProcessTiKVConfigs(ctx context.Context, cfg *kvconfig.KVConfig, 
 				log.Warn("Failed to parse region split size and keys from config", logutil.ShortError(e))
 				return e
 			}
-			if mergeRegionKeyCount.Value == DefaultMergeRegionKeyCount || keys < mergeRegionKeyCount.Value {
-				mergeRegionSize.Value = size
-				mergeRegionKeyCount.Value = keys
+			if !tikvFound || keys < tikvKeys {
+				tikvFound, tikvSize, tikvKeys = true, size, keys
+			}
+			// Only fill in the thresholds the user did not set explicitly.
+			if !mergeRegionSize.Modified {
+				mergeRegionSize.Value = tikvSize
+			}
+			if !mergeRegionKeyCount.Modified {
+				mergeRegionKeyCount.Value = tikvKeys
 			}
 		}
 		if !importGoroutines.Modified {
@@ -367,16 +381,18 @@ func (mgr *Mgr) ProcessTiKVConfigs(ctx context.Context, cfg *kvconfig.KVConfig, 
 				importGoroutines.Value = max(importGoroutines.Value, threads+minRestoreConcurrencyOverImportThreads)
 			}
 		}
-		// replace the value
-		cfg.MergeRegionSize = mergeRegionSize
-		cfg.MergeRegionKeyCount = mergeRegionKeyCount
-		cfg.ImportGoroutines = importGoroutines
 		return nil
 	})
 
 	if err != nil {
 		log.Warn("Failed to get config from TiKV; using default", logutil.ShortError(err))
+		return
 	}
+	// Replace the values only after every store succeeds, so that a failure
+	// does not leave values taken from only some of the stores.
+	cfg.MergeRegionSize = mergeRegionSize
+	cfg.MergeRegionKeyCount = mergeRegionKeyCount
+	cfg.ImportGoroutines = importGoroutines
 }
 
 // IsLogBackupEnabled is used for br to check whether tikv has enabled log backup.
