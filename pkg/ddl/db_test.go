@@ -1064,6 +1064,46 @@ func TestSetInvalidDefaultValueAfterModifyColumn(t *testing.T) {
 	require.EqualError(t, checkErr, "[ddl:1101]BLOB/TEXT/JSON column 'a' can't have a default value")
 }
 
+func TestBinaryDefaultValueNonUTF8(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int primary key, b binary(3) default x'00FF41', v varbinary(8) default x'00FF41')")
+	tk.MustExec("insert into t(id) values (1)")
+	tk.MustExec("alter table t add column c varbinary(8) default x'FF00FE'")
+	tk.MustExec("insert into t(id) values (2)")
+	tk.MustQuery("select id, hex(b), hex(v), hex(c) from t order by id").Check(testkit.Rows(
+		"1 00FF41 00FF41 FF00FE",
+		"2 00FF41 00FF41 FF00FE",
+	))
+
+	// A literal shorter than BINARY(n) must be padded in the raw-bytes copy too.
+	tk.MustExec("create table t2(a binary(3) default 'a')")
+	tk.MustQuery("select hex(column_default) from information_schema.columns where table_schema = 'test' and table_name = 't2' and column_name = 'a'").Check(testkit.Rows("610000"))
+
+	// Dropping the default must not resurrect the previous raw bytes.
+	tk.MustExec("alter table t alter column v set default null")
+	tk.MustExec("insert into t(id) values (3)")
+	tk.MustQuery("select v is null from t where id = 3").Check(testkit.Rows("1"))
+	tk.MustExec("create table t4(id int primary key, a bit(8) default b'1', b bit(8) default b'1')")
+	tk.MustExec("alter table t4 alter column a set default null")
+	tk.MustExec("insert into t4(id) values (1)")
+	tk.MustQuery("select a is null, hex(b) from t4").Check(testkit.Rows("1 1"))
+	tk.MustExec("alter table t4 alter column b drop default")
+	tk.MustGetErrCode("insert into t4(id) values (2)", errno.ErrNoDefaultForField)
+
+	// MODIFY COLUMN without rewriting rows must keep the bytes of the origin default.
+	for _, tp := range []string{"varbinary(20)", "tinyblob", "blob", "mediumblob", "longblob"} {
+		tk.MustExec("drop table if exists t3")
+		tk.MustExec("create table t3(id int primary key)")
+		tk.MustExec("insert into t3 values (1)")
+		tk.MustExec("alter table t3 add column c varbinary(8) default x'FF00FE'")
+		tk.MustExec("alter table t3 modify column c " + tp)
+		tk.MustQuery("select hex(c) from t3").Check(testkit.Rows("FF00FE"))
+	}
+}
+
 func TestMDLTruncateTable(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 
