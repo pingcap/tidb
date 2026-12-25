@@ -73,7 +73,7 @@ const (
 	mscEdgeReleaseBeforeClaim
 	// DROP FOREIGN KEY fk must precede DROP INDEX ip so owner FK checks pass.
 	mscEdgeDropForeignKeyBeforeIndex
-	// Charset options retain statement order, and CONVERT TO follows column renames.
+	// Charset options retain statement order, and CONVERT TO follows column definitions.
 	mscEdgeCharsetOrder
 )
 
@@ -88,6 +88,7 @@ type mscEdge struct {
 }
 
 type multiSchemaPlanner struct {
+	schema                    string
 	origTable, projectedTable *model.TableInfo
 	objects                   map[mscObjKey]*mscObjEntry
 	origNames, finalNames     map[mscNameSlot]mscObjKey
@@ -96,8 +97,9 @@ type multiSchemaPlanner struct {
 	nextNewID                 int64
 }
 
-func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
+func newMultiSchemaPlanner(schema string, t *model.TableInfo) *multiSchemaPlanner {
 	p := &multiSchemaPlanner{
+		schema:         schema,
 		origTable:      t,
 		projectedTable: t.Clone(),
 		objects:        make(map[mscObjKey]*mscObjEntry),
@@ -229,6 +231,9 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 	})
 	for _, fk := range t.ForeignKeys {
 		p.projectForeignKeyColumns(fk.Cols)
+		if fk.RefSchema.L == p.schema && fk.RefTable.L == t.Name.L {
+			p.projectForeignKeyColumns(fk.RefCols)
+		}
 	}
 }
 
@@ -311,6 +316,15 @@ func (p *multiSchemaPlanner) bindReferences() {
 					continue
 				}
 				p.add(n, mscObjIndex, ast.NewCIStr(c.Name))
+			case ast.ConstraintForeignKey:
+				if c.Refer != nil && c.Refer.Table != nil && c.Refer.Table.Name.L == p.origTable.Name.L &&
+					(c.Refer.Table.Schema.L == "" || c.Refer.Table.Schema.L == p.schema) {
+					for _, part := range c.Refer.IndexPartSpecifications {
+						if part.Column != nil {
+							p.readColumn(n, part.Column.Name)
+						}
+					}
+				}
 			case ast.ConstraintPrimaryKey:
 				p.add(n, mscObjIndex, ast.NewCIStr(mysql.PrimaryKeyName))
 			}
@@ -369,13 +383,13 @@ func (p *multiSchemaPlanner) buildGraph() error {
 	writers := make(map[mscObjKey]*mscNode)
 	claims := make(map[mscNameSlot]*mscNode)
 	releases := make(map[mscNameSlot]*mscNode)
-	var dropForeignKeys, renameColumns []int
+	var dropForeignKeys, columnDefinitions []int
 	for _, n := range p.nodes {
 		switch n.spec.Tp {
 		case ast.AlterTableDropForeignKey:
 			dropForeignKeys = append(dropForeignKeys, n.id)
-		case ast.AlterTableRenameColumn:
-			renameColumns = append(renameColumns, n.id)
+		case ast.AlterTableAddColumns, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn, ast.AlterTableRenameColumn:
+			columnDefinitions = append(columnDefinitions, n.id)
 		}
 		for _, key := range n.writes {
 			if writers[key] != nil {
@@ -402,13 +416,14 @@ func (p *multiSchemaPlanner) buildGraph() error {
 				p.edges = append(p.edges, mscEdge{prevCharset.id, n.id, mscEdgeCharsetOrder})
 			}
 			prevCharset = n
-			// A rename publishes a column definition built with the old charset.
+			// Collect complete column definitions before checking whether CONVERT TO is a no-op.
+			// A rename also publishes a definition built with the old charset.
 			// TODO(joechenrh): Once RENAME COLUMN updates only the column name on the
 			// owner (e.g. via a RenameOnly flag in ModifyColumnArgs), remove these
 			// rename -> CONVERT TO edges and the key-flag preservation in
 			// adjustTableInfoAfterModifyColumn.
 			if NeedToOverwriteColCharset(n.spec.Options) {
-				for _, id := range renameColumns {
+				for _, id := range columnDefinitions {
 					p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeCharsetOrder})
 				}
 			}
@@ -878,6 +893,22 @@ func (p *multiSchemaPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 	t.Indices = append(t.Indices, idx)
 }
 
+// Index backfill precedes conversion. Check dependencies even when the index
+// has not yet been collected into the projected table.
+func (p *multiSchemaPlanner) checkIndexCharsetConversion(toCharset, toCollate string) error {
+	for _, edge := range p.edges {
+		if edge.kind != mscEdgeCreateBeforeUse || p.nodes[edge.to].spec.Tp != ast.AlterTableAddConstraint {
+			continue
+		}
+		name := p.nodes[edge.from].spec.NewColumns[0].Name.Name
+		col := model.FindColumnInfo(p.projectedTable.Columns, name.L)
+		if isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("charset conversion of newly indexed column " + name.O)
+		}
+	}
+	return nil
+}
+
 func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema.InfoSchema, sctx sessionctx.Context, schema ast.CIStr, baseTable *model.TableInfo) error {
 	t := p.projectedTable
 	if err := checkVisibleColumnCnt(t, 0, 0); err != nil {
@@ -909,10 +940,10 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 		if p.objects[mscObjKey{mscObjIndex, idx.ID}].dropped {
 			drop := idx.Clone()
 			p.projectIndexColumns(drop)
-			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, p); err != nil {
+			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, true); err != nil {
 				return err
 			}
 		}
 	}
-	return checkMViewMinMaxIndexes(is, sctx, schema, baseTable, t, info)
+	return checkMViewMinMaxIndexes(is, sctx, schema, baseTable, t, info, nil)
 }
