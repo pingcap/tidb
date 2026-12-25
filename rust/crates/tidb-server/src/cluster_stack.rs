@@ -378,6 +378,7 @@ pub fn cluster_session_stack(
     // Go `BootstrapSession`: the plan replayer handle and the dump-file GC
     // loop start before the historical stats worker.
     tidb_session::domain::cluster_session_node::start_plan_replayer_handle(&factory);
+    tidb_session::domain::cluster_session_node::bootstrap_sql_file(&factory);
     tidb_session::domain::cluster_session_node::setup_extract_handle(&factory);
     // Go `initResourceGroupsController`'s runaway manager, whose loops
     // `Domain.Start` runs.
@@ -1238,10 +1239,13 @@ fn new_cluster_domain(
     // Go `InfoSyncer.initTiFlashReplicaManager`: the TiFlash placement rules
     // DDL jobs set and the GC worker deletes.
     tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(pd_http_client.as_ref().map(|client| {
-        Arc::new(tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(
-            client,
-            &config.cluster_security,
-        ))
+        Arc::new(
+            tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(
+                client,
+                &config.cluster_security,
+            )
+            .with_codec(authority.tikv_store().store().keyspace()),
+        )
             as Arc<dyn tidb_domain_infosync::tiflash_manager::TiFlashReplicaManager>
     }));
     // One DDL-gated worker. Its guard joins before the node releases DDL/PD.

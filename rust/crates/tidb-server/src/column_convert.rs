@@ -19,6 +19,8 @@ use tidb_datatype::FieldTypeCode;
 use tidb_charset::Charset;
 use tidb_charset::Collation;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata, NOT_FIXED_DEC};
+use tidb_model::go_any::GoAnyView;
+use tidb_server_internal_column::ColumnDefault;
 use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_column::TYPE_VAR_STRING;
 
@@ -53,10 +55,30 @@ pub fn convert_column_info(field: &ResultFieldMetadata) -> ColumnInfo {
         flag: field.field_type.flags,
         decimal: decimal_places(&field.field_type),
         type_code,
-        // Go `ConvertColumnInfo` also carries `fld.Column.GetDefaultValue()` for
-        // `COM_FIELD_LIST`; the result fields do not carry the column's default yet.
+        // Only `COM_FIELD_LIST` writes the default: `convert_field_list_column`.
         default_value: None,
     }
+}
+
+/// Go `ConvertColumnInfo` of a `COM_FIELD_LIST` field: [`convert_column_info`]
+/// with the column's `GetDefaultValue()`. A view's column has no charset,
+/// whose collation ID is 0.
+pub fn convert_field_list_column(
+    field: &ResultFieldMetadata,
+    column: &tidb_model::ColumnInfo,
+) -> ColumnInfo {
+    let mut info = convert_column_info(field);
+    if column.field_type.charset_name().is_empty() {
+        info.charset = 0;
+    }
+    let default = column.get_default_value();
+    info.default_value = Some(match default.view() {
+        None => ColumnDefault::Null,
+        Some(GoAnyView::String(text)) if text.as_bytes() == b"CURRENT_TIMESTAMP" => ColumnDefault::CurrentTimestamp,
+        Some(GoAnyView::String(text)) if text.as_bytes() == b"CURRENT_DATE" => ColumnDefault::CurrentDate,
+        Some(_) => ColumnDefault::Bytes(default.go_format_bytes()),
+    });
+    info
 }
 
 /// Owned counterpart of [`convert_column_info`] that moves string fields

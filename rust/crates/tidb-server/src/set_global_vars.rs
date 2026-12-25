@@ -123,6 +123,11 @@ pub fn set_global_vars(config: &NodeConfig, globals: &GlobalSysvars) {
         std::sync::atomic::Ordering::Relaxed,
     );
     tikv_client::set_region_cache_ttl_secs(i64::from(source.tikv_client.region_cache_ttl));
+    // Go `tikv.SetStoreLivenessTimeout`; the value was checked with the
+    // configuration.
+    if let Ok(timeout) = source.tikv_client.store_liveness_timeout_duration() {
+        tikv_client::set_store_liveness_timeout(timeout);
+    }
     tidb_datatype::set_strict_integer_display_width(source.deprecate_integer_display_width);
     tidb_chunk::alloc::init_chunk_alloc_size(source.tidb_max_reuse_chunk, source.tidb_max_reuse_column);
     let on_off = |enabled: bool| if enabled { "ON" } else { "OFF" }.to_owned();

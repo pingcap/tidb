@@ -1056,6 +1056,7 @@ pub fn serve_mysql_connection_with_tls<F: QuerySessionFactory>(
             max_allowed_packet,
             tls,
             server_port: None,
+            proxy_protocol: None,
             client_registration: None,
         },
     )
@@ -1114,6 +1115,8 @@ pub(crate) struct MysqlConnectionRuntime<'a> {
     pub(crate) server_port: Option<u16>,
     pub(crate) max_allowed_packet: usize,
     pub(crate) tls: Option<&'a MysqlServerTls>,
+    /// The connection's peer may send a PROXY protocol header.
+    pub(crate) proxy_protocol: Option<&'a crate::proxy_protocol::ProxyProtocolListener>,
     /// The connection's entry in the server's drained and killed clients
     /// (Go `s.clients`), which the connection leaves as it closes.
     pub(crate) client_registration: Option<crate::sql_node::ActiveSocketRegistration>,
@@ -1196,6 +1199,55 @@ fn check_auth_plugin(
         }
     }
     Ok(AuthPluginDecision::Keep)
+}
+
+/// Go `clientConn.matchIdentityWithVariants` with `checkUserVariantMismatch`:
+/// takes the first spelling of `user` under `policy` that names an account.
+/// Without one the name stays, unless it carries another keyspace's prefix.
+fn match_identity_with_variants(
+    users: &ConfiguredUserStore,
+    policy: &tidb_keyspace::UsernamePolicy,
+    user: &mut String,
+    host: &str,
+) -> Result<(), SqlQueryError> {
+    let log = |name: &str, value: &str| tidb_log::Field::new(name, tidb_log::Value::Str(value.to_owned()));
+    for variant in policy.get_username_variants(user) {
+        if users.match_identity_account(&variant, host).is_some() {
+            tidb_logutil::bg_logger().info(
+                "found user identity with variants",
+                &[log("user", user), log("matched-user", &variant), log("host", host)],
+            );
+            *user = variant;
+            return Ok(());
+        }
+    }
+    if policy.validate_username(user).is_err() && policy.validate_username_format(user) {
+        tidb_logutil::bg_logger().warn(
+            "username variants mismatch",
+            &[log("user", user), log("assigned-keyspace", &tidb_keyspace::get_keyspace_name_by_settings())],
+        );
+        return Err(tidb_terror::MysqlError::from_terror(&tidb_server_err::ERR_USER_PREFIX_MISMATCH).into());
+    }
+    Ok(())
+}
+
+/// Go's `json.Unmarshal` of the gateway's connection attribute into a
+/// `tls.ConnectionState`: the TLS connection the gateway terminated, `None`
+/// unless it names a version and a cipher suite.
+fn gateway_tls_state(attr_value: &str) -> Option<tidb_variable::vars::TlsConnectionState> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase", default)]
+    #[derive(Default)]
+    struct State {
+        version: u16,
+        cipher_suite: u16,
+    }
+    let state: State = serde_json::from_str(attr_value).ok()?;
+    (state.version != 0 && state.cipher_suite != 0).then(|| tidb_variable::vars::TlsConnectionState {
+        version: state.version,
+        cipher_suite: state.cipher_suite,
+        peer_certificates: Vec::new(),
+    })
 }
 
 /// An authentication refusal: the error packet, then the connection's end.
@@ -1310,6 +1362,35 @@ pub(crate) fn serve_mysql_connection_with_runtime<F: QuerySessionFactory>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Reads one handshake response. Go `readOptionalSSLRequestAndHandshakeResponse`
+/// answers a packet whose sequence is not `sequence` before the connection
+/// ends; only a client past its SSLRequest has negotiated the SQL state.
+fn read_handshake_response<R: std::io::Read, O: ConnectionPacketOutput + ?Sized>(
+    reader: &mut PacketReader<R>,
+    output: &mut O,
+    socket: &ClientSocket,
+    sequence: u8,
+) -> Result<Vec<u8>, MysqlConnectionError> {
+    let error = match reader.read_packet() {
+        Ok(payload) => return Ok(payload),
+        Err(error) => error,
+    };
+    if let PacketError::InvalidSequence { expected, received } = &error {
+        write_error(
+            output,
+            sequence,
+            tidb_errno::errcode::ErrInvalidSequence,
+            *b"HY000",
+            format!("invalid sequence, received {received} while expecting {expected}"),
+            sequence > 1,
+        )?;
+        // Go's buffered reader already took what the client sent: closing a
+        // socket with unread bytes resets it, which can drop the answer.
+        let _ = socket.recv_nonblocking(&mut [0; 16 << 10]);
+    }
+    Err(error.into())
+}
+
 fn serve_connection_inner<F: QuerySessionFactory>(
     stream: ClientSocket,
     identity: AcceptedConnectionIdentity,
@@ -1372,10 +1453,27 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         .map_err(MysqlConnectionError::Io)?;
     output.flush().map_err(MysqlConnectionError::Io)?;
 
+    let peer_addr = match runtime.proxy_protocol {
+        None => peer_addr,
+        // Go's lazy PROXY protocol listener reads the header with the
+        // connection's first bytes.
+        Some(proxy_protocol) => {
+            let client = proxy_protocol
+                .read_client_addr_behind_proxy(&stream_for_watch, peer_addr)
+                .map_err(MysqlConnectionError::Io)?;
+            output.host = client.host();
+            events.info.connection_info.host = client.host();
+            events.info.connection_info.client_ip = client.host();
+            if let PeerAddress::Tcp(address) = client {
+                events.info.connection_info.client_port = address.port().to_string();
+            }
+            client
+        }
+    };
     let mut reader =
         PacketReader::with_max_allowed_packet(socket.clone(), runtime.max_allowed_packet);
     reader.set_sequence(1);
-    let mut auth_payload = reader.read_packet()?;
+    let mut auth_payload = read_handshake_response(&mut reader, &mut output, &stream_for_watch, 1)?;
     // Go rejects a pre-4.1 client from the two-byte capability prefix before
     // attempting to parse Response41. Keeping this boundary ahead of TLS and
     // body parsing also preserves the source error when the remaining bytes
@@ -1410,7 +1508,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             socket
                 .upgrade_to_tls(tls)
                 .map_err(MysqlConnectionError::Io)?;
-            auth_payload = reader.read_packet()?;
+            auth_payload = read_handshake_response(&mut reader, &mut output, &stream_for_watch, 2)?;
             reply_sequence = 3;
         }
     }
@@ -1439,7 +1537,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // configured account/session owners are UTF-8-native today, so conversion
     // is explicit at that boundary rather than silently replacing bytes in
     // the protocol parser.
-    let response_user = response.user.to_string_lossy().into_owned();
+    let mut response_user = response.user.to_string_lossy().into_owned();
     let response_db_name = response.db_name.to_string_lossy().into_owned();
     output.set_user(response_user.clone());
     // Go rejects an insecure transport immediately after parsing the full
@@ -1447,10 +1545,20 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // AuthSwitchRequest. Keep the returned token so the account verifier
     // consumes this exact live-global decision instead of reading it again
     // after an interactive auth exchange.
+    let gateway_tls = (response.capability & CLIENT_SSL == 0 && tidb_config_deploymode::is_starter())
+        .then(|| std::env::var("GATEWAY_SECURECONN_ATTR_KEY").ok())
+        .flatten()
+        .filter(|key| !key.is_empty())
+        .and_then(|key| response.attrs.iter().find(|(name, _)| name.to_string_lossy() == key))
+        .and_then(|(_, value)| gateway_tls_state(&value.to_string_lossy()));
+    // Go `cc.tlsConnState`.
+    let tls_state = gateway_tls.clone().or_else(|| socket.tls_connection_state());
     let transport = if peer_addr.is_unix_socket() {
         TransportKind::UnixSocket
     } else if socket.is_tls() {
         TransportKind::DirectTls
+    } else if gateway_tls.is_some() {
+        TransportKind::GatewayTls
     } else {
         TransportKind::PlainTcp
     };
@@ -1516,7 +1624,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             )
         })
         .collect();
-    if let Some((_, version)) = socket.negotiated_tls() {
+    if let Some(version) = tls_state.as_ref().map(|state| state.version) {
         events.info.connection_info.connection_type = "SSL/TLS".into();
         events.info.connection_info.ssl_version = match version {
             0x0303 => "TLSv1.2".into(),
@@ -1537,7 +1645,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         clients,
         user_resource,
         transport_admission: transport_admission.clone(),
-        tls_state: socket.tls_connection_state(),
+        tls_state: tls_state.clone(),
     };
     let authenticated = authenticate(
         &mut AuthExchange {
@@ -1547,7 +1655,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         },
         &facts,
         true,
-        &response_user,
+        &mut response_user,
         &response.auth,
         String::from_utf8_lossy(response.auth_plugin.as_bytes()).into_owned(),
         plugin_auth,
@@ -1629,7 +1737,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         peer_addr,
         identity,
         client_capability: capabilities,
-        tls_state: socket.tls_connection_state(),
+        tls_state: tls_state.clone(),
         compression_algorithm,
         compression_level: zstd_level,
         cancellation: cancellation.clone(),
@@ -1642,7 +1750,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         Ok(session) => {
             // Go `server.go:1329`-adjacent TLS accounting: every TLS
             // handshake counts its negotiated version and cipher.
-            if let Some((cipher, version)) = socket.negotiated_tls() {
+            if let Some((cipher, version)) = tls_state.map(|state| (state.cipher_suite, state.version)) {
                 tidb_metrics::server::TLS_CIPHER
                     .with_label_values(&[&tidb_tls::cipher_suite_name(cipher)])
                     .inc();
@@ -1716,6 +1824,19 @@ fn serve_connection_inner<F: QuerySessionFactory>(
                 exit: ConnectionExit::SessionRejected,
             });
         }
+    }
+    // Go `handshake`: the client is disconnected when `init_connect` fails.
+    if let Err(error) =
+        crate::init_connect::init_connect(&mut engine, connection_id, &response_user, &peer_addr.host())
+    {
+        events.info.error = Some(error.error_string());
+        write_query_error_at(&mut output, response_sequence, &error, protocol_41)?;
+        return Ok(ConnectionReport {
+            connection_id,
+            queries: 0,
+            commands: *commands,
+            exit: ConnectionExit::SessionRejected,
+        });
     }
     write_ok(
         &mut output,
@@ -1808,7 +1929,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             write_error(output, 1, ER_UNKNOWN_ERROR, *b"HY000", tidb_mysql::errors::ERR_MALFORM_PACKET, protocol_41)
         };
         let (user, data) = parse_null_term_string(data);
-        let new_user = String::from_utf8_lossy(user).into_owned();
+        let mut new_user = String::from_utf8_lossy(user).into_owned();
         let Some((&pass_len, data)) = data.split_first() else {
             return malformed(output).map(|()| None);
         };
@@ -1859,7 +1980,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             },
             &facts,
             false,
-            &new_user,
+            &mut new_user,
             pass,
             plugin_name,
             capabilities & CLIENT_PLUGIN_AUTH != 0,
@@ -2100,7 +2221,7 @@ fn attach_dispatch_labels<S: QuerySession>(
             ctx = Some(tidb_topsql::attach_and_register_process_info(ctx, connection_id, sql_id));
         }
     }
-    if tidb_config::config_tree::config::get_global_config().instance.enable_pprof_sql_cpu {
+    if tidb_vardef::ENABLE_P_PROF_SQLCPU.load(std::sync::atomic::Ordering::SeqCst) {
         let label = pprof_label(engine, payload, prepared);
         if !label.is_empty() {
             restore.get_or_insert_with(|| raw.clone());
@@ -2610,6 +2731,19 @@ fn run_connection_commands<S: QuerySession>(
                 );
                 return Err(PacketError::Io(error).into());
             }
+            // Go `clientConn.handleReadPacketError` answers a packet over
+            // `max_allowed_packet` before the connection ends.
+            Err(error @ PacketError::PacketTooLarge { .. }) => {
+                let refused = SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+                    &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE.gen_with_stack_by_args(&[]),
+                ));
+                output.set_sequence(reader.sequence());
+                if let Some(sequence) = reader.compressed_sequence() {
+                    output.set_compressed_sequence(sequence);
+                }
+                write_query_error_at(output, reader.sequence(), &refused, protocol_41)?;
+                return Err(error.into());
+            }
             Err(error) => return Err(error.into()),
         };
         if let Some(registration) = client_registration {
@@ -2898,7 +3032,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // One COM_QUERY, one packet numbering: the chained results
                     // CONTINUE the sequence rather than restarting at 1.
                     let mut sequence: u8 = 1;
-                    let mut aborted = false;
                     'statements: for (statement_index, sql) in statements.iter().enumerate() {
                         // Go `conn.go:1936`: the statement's prefetched point
                         // plan, so it is not built again.
@@ -2931,7 +3064,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     Some(&error.error_string()),
                                 );
                                 write_query_error_at(output, sequence, &error, protocol_41)?;
-                                aborted = true;
                                 break;
                             }
                         };
@@ -2949,7 +3081,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 Some(&error.error_string()),
                             );
                             write_query_error_at(output, sequence, &error, protocol_41)?;
-                            aborted = true;
                             break;
                         }
                         command_metrics.sql_type = stmt.label();
@@ -3023,7 +3154,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                                 Some(&error.error_string()),
                                             );
                                         record_client_warnings(&*output, &*engine);
-                                        aborted = true;
                                         break 'statements;
                                     }
                                     if engine.take_local_infile_request().is_some() {
@@ -3055,7 +3185,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                                     Some(&error.error_string()),
                                                 );
                                             record_client_warnings(&*output, &*engine);
-                                            aborted = true;
                                             break 'statements;
                                         }
                                         let finished;
@@ -3083,7 +3212,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                                     Some(&error.error_string()),
                                                 );
                                             record_client_warnings(&*output, &*engine);
-                                            aborted = true;
                                             break 'statements;
                                         }
                                     }
@@ -3182,7 +3310,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                         Some(&error.message),
                                     );
                                 record_client_warnings(&*output, &*engine);
-                                aborted = true;
                                 break 'statements;
                             }
                         }
@@ -3194,9 +3321,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         record_client_warnings(&*output, &*engine);
                     }
                     engine.set_point_plan_value(None);
-                    if !aborted {
-                        engine.flush_multi_statement_warning();
-                    }
+                    engine.finish_multi_statements();
                     engine.finish_execute_stmt(query_started.elapsed());
                 
 
@@ -3242,6 +3367,30 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // The marker count is per statement: a point read owns one, a
                     // write owns one per bound column plus its handle.
                     let parameter_count = prepared_statement.parameter_count();
+                    // The packet's flags, NULL bitmap and types come first in Go:
+                    // an error here returns before `stmt.Reset()`, so the long
+                    // data and the open cursor survive it.
+                    let execute_packet = match split_prepared_statement_execute(
+                        &bytes,
+                        parameter_count,
+                        statement.parameter_types.as_deref(),
+                    ) {
+                        Ok(packet) => packet,
+                        Err(error) => {
+                            write_error(
+                                output,
+                                1,
+                                error.mysql_error_code().unwrap_or(ER_UNKNOWN_ERROR),
+                                *b"HY000",
+                                error.to_string(),
+                                protocol_41,
+                            )?;
+                            return Ok(None);
+                        }
+                    };
+                    if let PreparedParameterTypes::New(types) = execute_packet.parameter_types() {
+                        statement.parameter_types = Some(types.clone());
+                    }
                     // Go reads `stmt.BoundParams()` into `parseBinaryParams` and
                     // then calls `stmt.Reset()` unconditionally -- on the decode
                     // error path too (`pkg/server/conn_stmt.go:212-217`), so a
@@ -3281,52 +3430,19 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         write_query_error(output, &error, protocol_41)?;
                         return Ok(None);
                     }
-                    let execute_packet = match split_prepared_statement_execute(
-                        &bytes,
-                        parameter_count,
-                        statement.parameter_types.as_deref(),
-                    ) {
-                        Ok(packet) => packet,
-                        Err(error) => {
-                            write_error(
-                                output,
-                                1,
-                                error.mysql_error_code().unwrap_or(ER_UNKNOWN_ERROR),
-                                *b"HY000",
-                                error.to_string(),
-                                protocol_41,
-                            )?;
-                            return Ok(None);
-                        }
-                    };
-                    if execute_packet.statement_id() != statement_id {
-                        write_error(
-                            output,
-                            1,
-                            ER_UNKNOWN_ERROR,
-                            *b"HY000",
-                            "prepared statement ID changed during decode",
-                            protocol_41,
-                        )?;
-                        return Ok(None);
-                    }
-                    if let PreparedParameterTypes::New(types) = execute_packet.parameter_types() {
-                        statement.parameter_types = Some(types.clone());
-                    }
                     let input_charset = engine.input_charset();
                     let execute = match execute_packet
                         .decode_with_owned_bound_params(bound_params, input_charset.as_ref())
                     {
                         Ok(execute) => execute,
                         Err(error) => {
-                            write_error(
-                                output,
-                                1,
-                                error.mysql_error_code().unwrap_or(ER_UNKNOWN_ERROR),
-                                *b"HY000",
-                                error.to_string(),
-                                protocol_41,
-                            )?;
+                            let code = error.mysql_error_code().unwrap_or(ER_UNKNOWN_ERROR);
+                            // Go `ExecBinaryParam` runs inside the statement,
+                            // whose error a later OK packet still counts.
+                            if error == crate::prepared_statement::PreparedStatementError::MalformPacket {
+                                engine.record_parse_failure(&SqlQueryError::unknown(error.to_string()));
+                            }
+                            write_error(output, 1, code, *b"HY000", error.to_string(), protocol_41)?;
                             return Ok(None);
                         }
                     };
@@ -3991,7 +4107,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     if result.is_ok() {
                         conn_info.db.clone_from(&name);
                     }
-                    let sql = format!("use `{}`", name.replace('`', "``"));
+                    let sql = format!("use `{name}`");
                     let node = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Use(
                         name.clone(),
                     )));
@@ -4017,23 +4133,19 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // Go `handleSetOption` (conn_stmt.go:651-672): the two-byte
                     // option word toggles CLIENT_MULTI_STATEMENTS (0 = on, 1 =
                     // off) and the reply is an EOF packet carrying the live
-                    // status -- never an ERR. JDBC sends this during connection
+                    // status. JDBC sends this during connection
                     // setup with `allowMultiQueries=true`; answering ERR there
                     // fails the whole connection.
                     if data.len() < 2 {
-                        return Err(MysqlConnectionError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "malform packet error",
-                        )));
+                        write_malformed_packet(output, protocol_41)?;
+                        return Ok(None);
                     }
                     match u16::from_le_bytes([data[0], data[1]]) {
                         0 => *capabilities |= CLIENT_MULTI_STATEMENTS,
                         1 => *capabilities &= !CLIENT_MULTI_STATEMENTS,
                         _ => {
-                            return Err(MysqlConnectionError::Io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "malform packet error",
-                            )));
+                            write_malformed_packet(output, protocol_41)?;
+                            return Ok(None);
                         }
                     }
                     write_eof_or_ok(
@@ -4046,8 +4158,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         ),
                     )?;
                 }
-                // Go answers COM_SHUTDOWN with handleQuery("SHUTDOWN"), which
-                // needs the full server this node does not implement yet.
                 Command::ResetConnection => match reset_session(engine, prepared, &conn_info.db) {
                     Ok(()) => {
                         let mut info = events.info.connection_info.clone();
@@ -4073,14 +4183,43 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         conn_info.db = db;
                     }
                 }
-                Command::FieldList(_) | Command::Shutdown => write_error(
-                    output,
-                    1,
-                    ER_UNKNOWN_COM_ERROR,
-                    ER_UNKNOWN_COM_ERROR_STATE,
-                    "command is not supported by the read-only Rust SQL node",
-                    protocol_41,
-                )?,
+                Command::FieldList(data) => {
+                    // Go `handleFieldList`: the table's name ends at the
+                    // first NUL; the column pattern after it is not read.
+                    let table = data.split(|byte| *byte == 0).next().unwrap_or_default();
+                    match engine.field_list(&String::from_utf8_lossy(table)) {
+                        Ok(columns) => {
+                            let mut sequence = 1_u8;
+                            let mut packet = Vec::new();
+                            for column in &columns {
+                                packet.clear();
+                                column.dump_with_default(&mut packet, &result_encoder);
+                                sequence = ConnectionPacketOutput::write_packet(&mut *output, sequence, &packet)?;
+                            }
+                            write_eof_or_ok(
+                                output,
+                                sequence,
+                                framing.result_set(engine.wire_status(), engine.warning_count(), result_encoder),
+                            )?;
+                        }
+                        Err(error) => write_query_error(output, &error, protocol_41)?,
+                    }
+                }
+                Command::Shutdown => {
+                    // Go redirects COM_SHUTDOWN to `handleQuery("SHUTDOWN")`,
+                    // whose own OK precedes the command's.
+                    const SHUTDOWN: &str = "SHUTDOWN";
+                    let executed = engine
+                        .parse_statement(SHUTDOWN)
+                        .and_then(|stmt| engine.execute_stmt(SHUTDOWN, &stmt).map(drop));
+                    if let Err(error) = executed {
+                        write_query_error(output, &error, protocol_41)?;
+                        return Ok(None);
+                    }
+                    write_ok(output, 1, &*engine, protocol_41)?;
+                    *queries += 1;
+                    write_ok(output, 2, &*engine, protocol_41)?;
+                }
                 Command::Unknown { code, .. } => {
                     // Go's default dispatch arm answers a genuinely unknown
                     // command with generic 1105/HY000 and the command byte in the
@@ -4479,6 +4618,40 @@ mod check_auth_plugin_tests {
         assert!(matches!(decision, Ok(AuthPluginDecision::Keep)));
     }
 
+    /// Go `TestMatchIdentityWithVariantsStarter`: the prefixed account serves
+    /// the plain name, and another keyspace's prefix is refused.
+    #[test]
+    fn a_starter_login_matches_the_prefixed_account() {
+        use tidb_privilege::loaded::LoadedUser;
+        let users = ConfiguredUserStore::from_accounts(tidb_privilege::load::registry_from_user_rows(
+            ["SYSTEM.test_user", "SYSTEM.keao.yang", "OTHER.test_user"]
+                .map(|user| LoadedUser::new(user, "%", "mysql_native_password", "")),
+        ));
+        let policy = tidb_keyspace::UsernamePolicy::Prefix { user_prefix: "SYSTEM".to_owned() };
+        let login = |user: &str| {
+            let mut user = user.to_owned();
+            super::match_identity_with_variants(&users, &policy, &mut user, "localhost").map(|()| user)
+        };
+        assert_eq!(login("test_user").unwrap(), "SYSTEM.test_user");
+        assert_eq!(login("keao.yang").unwrap(), "SYSTEM.keao.yang");
+        assert_eq!(login("SYSTEM.test_user").unwrap(), "SYSTEM.test_user");
+        assert_eq!(login("nobody").unwrap(), "nobody");
+        assert_eq!(
+            login("OTHER.test_user").unwrap_err().code,
+            tidb_server_err::ERR_USER_PREFIX_MISMATCH.code().value() as u16
+        );
+    }
+
+    /// Go `TestReadHandshakeGatewayTLSAttrStarter`'s attribute.
+    #[test]
+    fn the_gateway_attribute_names_its_tls_connection() {
+        let state = super::gateway_tls_state(r#"{"CipherSuite":4865,"Version":771}"#).unwrap();
+        assert_eq!((state.version, state.cipher_suite), (771, 4865));
+        for value in ["", "{}", r#"{"Version":771}"#, r#"{"CipherSuite":4865}"#, "x"] {
+            assert!(super::gateway_tls_state(value).is_none(), "{value}");
+        }
+    }
+
     /// Go `TestLDAPAuthSwitch` (`server/conn_test.go:2501`): an LDAP simple
     /// account is switched to its plugin, which the client is asked for as
     /// `mysql_clear_password`.
@@ -4860,7 +5033,7 @@ fn authenticate<R: AuthPacketReader, O: ConnectionPacketOutput + ?Sized>(
     exchange: &mut AuthExchange<'_, R, O>,
     facts: &AuthFacts<'_>,
     handshake: bool,
-    user: &str,
+    user: &mut String,
     auth: &[u8],
     mut client_plugin: String,
     plugin_auth: bool,
@@ -4869,6 +5042,11 @@ fn authenticate<R: AuthPacketReader, O: ConnectionPacketOutput + ?Sized>(
 ) -> Result<AuthenticatedIdentity, AuthRefusal> {
     let host = facts.peer_addr.host();
     let mut auth_response = auth.to_vec();
+    if tidb_config_deploymode::is_starter() && client_plugin != tidb_mysql::consts::AuthTiDBSessionToken {
+        match_identity_with_variants(facts.users, &tidb_keyspace::get_username_policy(), user, &host)
+            .map_err(AuthRefusal::Query)?;
+    }
+    let user = user.as_str();
     let new_auth = match check_auth_plugin(
         auth_plugin,
         &mut client_plugin,

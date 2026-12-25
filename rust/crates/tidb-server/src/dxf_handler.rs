@@ -125,7 +125,7 @@ pub(crate) fn serve_with_context(
     if !tidb_config_kerneltype::is_next_gen() || domain.store_keyspace() != "SYSTEM" {
         return None;
     }
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
     let method = request.split_whitespace().next().unwrap_or("");
     let task_id = route
         .strip_prefix("/dxf/task/")
@@ -286,13 +286,7 @@ pub(crate) fn serve_with_context(
             }
             _ if history_job.is_some() => {
                 let (keyspace, id) = history_job.unwrap();
-                let keyspace = percent_encoding::percent_decode_str(keyspace)
-                    .decode_utf8()
-                    .map_err(|error| (Code::BAD_REQUEST, error.to_string()))?;
-                let id = percent_encoding::percent_decode_str(id)
-                    .decode_utf8()
-                    .map_err(|error| (Code::BAD_REQUEST, error.to_string()))?;
-                if keyspace.is_empty() || tidb_naming::check_keyspace_name(&keyspace).is_err() {
+                if keyspace.is_empty() || tidb_naming::check_keyspace_name(keyspace).is_err() {
                     return Err((
                         Code::BAD_REQUEST,
                         format!("invalid or empty target keyspace {keyspace}"),
@@ -306,7 +300,7 @@ pub(crate) fn serve_with_context(
                 let manager = tidb_dxf_storage::get_dxf_svc_task_mgr()
                     .map_err(|error| (Code::INTERNAL_SERVER_ERROR, error.to_string()))?;
                 let info = tidb_dxf_importinto_jobhistory::get_from_history(
-                    &ctx, &manager, &keyspace, job_id,
+                    &ctx, &manager, keyspace, job_id,
                 )
                 .map_err(|error| {
                     let code = if error.is(&tidb_dxf_storage::StorageError::TaskNotFound) {

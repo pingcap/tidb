@@ -260,11 +260,44 @@ fn execute_rejects_malformed_headers_cursor_modes_and_values() {
             decode_prepared_statement_execute(&packet, 1, None),
             Err(PreparedStatementError::UnsupportedCursorFlag(flag))
         );
+        assert_eq!(
+            PreparedStatementError::UnsupportedCursorFlag(flag).to_string(),
+            if flag & 2 != 0 { "unsupported flag: CursorTypeForUpdate" } else { "unsupported flag: CursorTypeScrollable" }
+        );
     }
+    // Go `parseBinaryParams`: types no execute has sent are malformed only
+    // for a parameter that needs its type, which a NULL does not.
+    let mut reuse = execute_payload(1, false, 1);
     assert_eq!(
-        decode_prepared_statement_execute(&execute_payload(1, false, 1), 1, None),
-        Err(PreparedStatementError::MissingPreviousTypeVector)
+        decode_prepared_statement_execute(&reuse, 1, None),
+        Err(PreparedStatementError::BinaryParameter(
+            tidb_server::binary_params::BinaryParamError::MalformedPacket
+        ))
     );
+    reuse[9] = 1;
+    assert_eq!(
+        decode_prepared_statement_execute(&reuse, 1, None).unwrap().values,
+        vec![PreparedValue::Null]
+    );
+    // A packet that ends in its NULL bitmap, its new-types flag or its type
+    // vector is Go's `mysql.ErrMalformPacket`.
+    for length in [9, 10, 11, 12] {
+        assert_eq!(
+            decode_prepared_statement_execute(&execute_payload(1, true, 1)[..length], 1, None),
+            Err(PreparedStatementError::MalformPacket),
+            "{length} bytes"
+        );
+    }
+    // Go `expression.ExecBinaryParam`: a temporal value of a length or sign
+    // it does not know is malformed too.
+    for (type_code, value) in [(0x0c, &[1_u8, 9][..]), (0x0b, &[1, 9]), (0x0b, &[8, 2, 0, 0, 0, 0, 0, 0, 0])] {
+        assert_eq!(
+            decode_prepared_statement_execute(&execute_payload_typed(1, type_code, 0, value), 1, None)
+                .unwrap_err()
+                .to_string(),
+            "malform packet error"
+        );
+    }
     assert_eq!(
         decode_prepared_statement_execute(&execute_payload(1, true, 1)[..15], 1, None),
         Err(PreparedStatementError::BinaryParameter(

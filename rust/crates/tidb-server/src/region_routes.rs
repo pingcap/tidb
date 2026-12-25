@@ -241,7 +241,7 @@ pub fn region_response(
     schema: &Schema,
     security: &tidb_pd_client::ClusterSecurity,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     if let Some(rest) = route.strip_prefix("/regions/") {
         if rest.contains('/') {
             return None;
@@ -383,6 +383,7 @@ fn table_response(
     table_name: &str,
     op: &str,
 ) -> Result<String, String> {
+    let (table_name, _) = crate::mvcc_routes::extract_table_and_partition_name(table_name);
     let catalog = schema();
     let Some((_, table)) = catalog.table_info_by_name(db_name, table_name) else {
         return Err(format!("[schema:1146]Table '{db_name}.{table_name}' doesn't exist"));
@@ -734,6 +735,20 @@ pub(crate) mod hot_scatter_tests {
                 1,
             )
         }
+    }
+
+    /// Go `TableHandler.ServeHTTP` drops the partition of `table(partition)`
+    /// before it looks the table up.
+    #[test]
+    fn a_table_route_takes_a_partition_name() {
+        let store = Store { pd_http: None, pd_addrs: Vec::new(), regions: Vec::new() };
+        let schema = schema_with(table(41, "t", &[(1, "idx")]));
+        let security = tidb_pd_client::ClusterSecurity::plaintext();
+        let ranges = |path: &str| region_response(path, &store, &schema, &security).unwrap();
+        let whole = ranges("/tables/test/t/ranges");
+        assert!(whole.is_ok(), "{whole:?}");
+        assert_eq!(ranges("/tables/test/t(p0)/ranges"), whole);
+        assert!(ranges("/tables/test/u(p0)/ranges").is_err());
     }
 
     /// Go `TableHandler.handleScatterTableRequest` and

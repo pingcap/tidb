@@ -305,6 +305,9 @@ impl Session {
                 message,
             ));
         }
+        if self.multi_statements_left > 0 {
+            self.defer_multi_statement_parse_warnings(parse_warnings_start);
+        }
         // Go's connection appends the parser's warnings after the statement
         // has run (`handleStmt`); they are recorded here and moved behind the
         // execution's own warnings when the statement completes.
@@ -312,6 +315,30 @@ impl Session {
         self.statement_parse_warnings.clone_from(&parsed);
         self.parse_warnings = (!parsed.is_empty()).then_some((parse_warnings_start, parsed));
         Ok(stmt)
+    }
+
+    /// Go `clientConn.handleQuery` parses a multi-statement text once, and
+    /// `handleStmt` appends its `parserWarns` -- the parser warnings of every
+    /// statement, then 8130 when `tidb_multi_statement_mode` warns -- to the
+    /// last statement only. The parser warnings of the statement that starts
+    /// here begin at `start`.
+    fn defer_multi_statement_parse_warnings(&mut self, start: usize) {
+        self.multi_statements_left -= 1;
+        let parsed = self.warnings.split_off(start.min(self.warnings.len()));
+        self.multi_statement_parse_warnings.extend(parsed);
+        if self.multi_statements_left > 0 {
+            return;
+        }
+        self.warnings.append(&mut self.multi_statement_parse_warnings);
+        if std::mem::take(&mut self.deferred_multi_statement_warning) {
+            self.append_warning(
+                WarningLevel::Warning,
+                8130,
+                "client has multi-statement capability disabled. Run SET GLOBAL \
+                 tidb_multi_statement_mode='ON' after you understand the security risk"
+                    .to_owned(),
+            );
+        }
     }
 
     /// Go `clientConn.handleQuery` re-running a statement that failed before
@@ -494,8 +521,11 @@ impl Session {
         self.in_show_warning = false;
     }
 
-    fn install_statement_warning_state(&mut self, stmt: &Stmt, previous: Vec<SqlWarn>) {
+    fn install_statement_warning_state(&mut self, stmt: &Stmt, mut previous: Vec<SqlWarn>) {
         self.restore_statement_variables();
+        // Go restores before it replaces `StmtCtx`: the warnings of that are
+        // the ending statement's.
+        previous.append(&mut self.warnings);
         // Go `ResetContextOfStmt` resolves an EXECUTE's prepared statement
         // (`GetPreparedStmt`) before it counts the previous warnings and
         // installs the new statement context, so an unknown name fails with
@@ -549,8 +579,19 @@ impl Session {
     /// entering execution call this after parsing, before those decisions.
     /// Finish/Close continue to use the producing statement's variables.
     pub fn restore_statement_variables(&mut self) {
-        self.vars
-            .restore_set_var_hints(std::mem::take(&mut self.set_var_hint_restore));
+        let restored = std::mem::take(&mut self.set_var_hint_restore);
+        if restored.is_empty() {
+            self.vars.restore_set_var_hints(restored);
+            return;
+        }
+        let names: Vec<String> = restored.iter().map(|(name, _)| name.clone()).collect();
+        self.vars.restore_set_var_hints(restored);
+        // Go restores through `SetSystemVar`, whose `Validation` warns into
+        // the statement that is ending.
+        for name in &names {
+            self.vars.validate_restored_system_var(name);
+        }
+        self.take_var_warnings();
     }
 
     /// Go `ResetContextOfStmt`'s new `StmtCtx` carries a fresh

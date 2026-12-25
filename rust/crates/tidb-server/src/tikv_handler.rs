@@ -76,7 +76,7 @@ pub fn flash_replica_deprecated_response(
     request: &str,
     handler: Option<&FlashReplicaDeprecated>,
 ) -> Option<Result<Option<String>, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     if route != "/tiflash/replica-deprecated" {
         return None;
     }
@@ -273,7 +273,7 @@ fn local_profile_time(time: chrono::DateTime<chrono::FixedOffset>) -> tidb_execu
 /// `count`), as graphviz `dot`. Go `handler.WriteError` answers 400 with the
 /// error text.
 pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfileSession>) -> Option<(u16, String)> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
     if route != "/metrics/profile" {
         return None;
     }

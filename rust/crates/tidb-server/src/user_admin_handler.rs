@@ -62,7 +62,7 @@ pub(crate) fn serve(
     domain: Option<&std::sync::Arc<Domain>>,
     peer: &StatusPeer,
 ) -> Option<axum::response::Response> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     let rest = route.strip_prefix(INTERNAL_USER_PARAM_ROUTE)?;
     let handler = if rest.is_empty() {
         Handler::Create
@@ -73,7 +73,7 @@ pub(crate) fn serve(
         if username.is_empty() {
             return None;
         }
-        let username = percent_decode(username);
+        let username = username.to_owned();
         match tail {
             "" => Handler::Delete(username),
             "reset-password" => Handler::ResetPassword(username),
@@ -672,25 +672,6 @@ fn split_host_port(addr: &str) -> (String, String) {
     }
 }
 
-/// Gorilla's path variable, percent-decoded as `r.URL.Path` is.
-fn percent_decode(segment: &str) -> String {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 3 <= bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&segment[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Go `userAdminStmtEventInfo`.
 struct UserAdminStmtEventInfo {
     user: Option<tidb_parser::auth::UserIdentity>,
@@ -785,6 +766,5 @@ mod tests {
         for bad in ["@h", "r@", "a@b@c"] {
             assert_eq!(split_role(bad), Err(format!("invalid role format {bad:?}")));
         }
-        assert_eq!(percent_decode("a%40b"), "a@b");
     }
 }

@@ -43,10 +43,10 @@ fn to_json(value: &impl Serialize) -> Result<String, String> {
 
 /// Go `MvccTxnHandler.ServeHTTP` for the routes this module serves.
 pub fn mvcc_response(path: &str, store: &dyn RegionStore, schema: &Schema) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     let rest = route.strip_prefix("/mvcc/")?;
     let parts: Vec<&str> = rest.split('/').collect();
-    let raw_query = path.split_once('?').map_or("", |(_, query)| query);
+    let raw_query = crate::http_status::raw_query(path);
     match parts.as_slice() {
         ["hex", hex_key] => Some(handle_mvcc_get_by_hex(store, hex_key)),
         ["key", db_name, table_name] => Some(parse_query(raw_query, true).and_then(|values| {
@@ -83,7 +83,7 @@ pub fn delete_key_response(
     schema: &Schema,
     transactions: &std::sync::Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     let (db_name, table_name, index_name) = match route.split('/').collect::<Vec<_>>().as_slice() {
         ["", "test", "delete", "rowkey", db_name, table_name] => (*db_name, *table_name, ""),
         ["", "test", "delete", "indexkey", db_name, table_name, index_name] => (*db_name, *table_name, *index_name),
@@ -93,7 +93,7 @@ pub fn delete_key_response(
     if request.split(' ').next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
-    let raw_query = path.split_once('?').map_or("", |(_, query)| query);
+    let raw_query = crate::http_status::raw_query(path);
     Some(parse_query(raw_query, true).and_then(|values| {
         handle_delete_key(schema, transactions, db_name, table_name, index_name, &values)
     }))
@@ -254,14 +254,14 @@ fn handle_mvcc_get_by_hex(store: &dyn RegionStore, hex_key: &str) -> Result<Stri
 }
 
 /// Go `ExtractTableAndPartitionName`: `table(partition)`.
-fn extract_table_and_partition_name(text: &str) -> (&str, &str) {
+pub(crate) fn extract_table_and_partition_name(text: &str) -> (&str, &str) {
     let Some(start) = text.find('(') else {
         return (text, "");
     };
     let Some(end) = text.find(')') else {
         return (text, "");
     };
-    (&text[..start], &text[start + 1..end])
+    (&text[..start], text.get(start + 1..end).unwrap_or_default())
 }
 
 /// Go `TikvHandlerTool.GetTable` + `GetPartition`: the physical table's

@@ -111,6 +111,18 @@ fn test_activate_requires_keyspace_name() {
     assert_eq!(400, resp.status);
 }
 
+/// Go decodes the first JSON value of the body, and `null` leaves a map empty.
+#[test]
+fn activate_takes_null_metadata_and_trailing_data() {
+    let _guard = reset_standby_test_state();
+    let controller = LoadKeyspaceController::new(None);
+    controller.end_standby(None);
+    let body = br#"{"keyspace_name":"ks","metadata":null} trailing"#;
+    let resp = controller.serve(None, &request("/tidb-pool/activate", &[], body)).unwrap();
+    assert_eq!(200, resp.status);
+    assert_eq!("ks", shared().activate_request.keyspace_name);
+}
+
 #[test]
 fn test_activate_waits_until_server_ready() {
     let _guard = reset_standby_test_state();

@@ -142,8 +142,6 @@ fn pem_certificates(mut pem: &[u8]) -> impl Iterator<Item = Result<X509, MysqlTl
 pub struct MysqlServerTls {
     context: SslContext,
     certificate: Arc<ServerCertificate>,
-    /// The pair this configuration was loaded with.
-    loaded: Arc<KeyPair>,
     verifies_client_certificates: bool,
 }
 
@@ -189,10 +187,11 @@ impl std::fmt::Debug for MysqlServerTls {
 }
 
 impl MysqlServerTls {
-    /// The leaf certificate's `(NotBefore, NotAfter)` in Unix seconds, which
-    /// Go's `Server.Stats` reads through `x509.ParseCertificate`.
+    /// The `(NotBefore, NotAfter)` in Unix seconds of the certificate a
+    /// handshake serves now, which Go's `Server.Stats` reads through
+    /// `GetCertificate` and `x509.ParseCertificate`.
     pub(crate) fn certificate_validity(&self) -> Result<(i64, i64), String> {
-        let leaf = self.loaded.chain[0].to_der().map_err(|error| error.to_string())?;
+        let leaf = self.certificate.get().chain[0].to_der().map_err(|error| error.to_string())?;
         let (_, certificate) =
             x509_parser::parse_x509_certificate(&leaf).map_err(|error| error.to_string())?;
         let validity = certificate.validity();
@@ -276,11 +275,9 @@ impl MysqlServerTls {
         }
         let context = context.build();
         pair.use_in(&mut Ssl::new(&context)?)?;
-        let loaded = Arc::new(pair);
         Ok(Self {
             context,
-            certificate: Arc::new(ServerCertificate { paths, current: Mutex::new(Arc::clone(&loaded)) }),
-            loaded,
+            certificate: Arc::new(ServerCertificate { paths, current: Mutex::new(Arc::new(pair)) }),
             verifies_client_certificates,
         })
     }
@@ -953,7 +950,7 @@ mod account_tls_batch_tests {
     use super::*;
 
     fn leaf(tls: &MysqlServerTls) -> Vec<u8> {
-        tls.loaded.chain[0].to_der().unwrap()
+        tls.certificate.get().chain[0].to_der().unwrap()
     }
 
     fn generated_config() -> crate::NodeConfig {
@@ -1059,11 +1056,11 @@ mod account_tls_batch_tests {
         );
         let original = leaf(&manager.current().unwrap());
         session.run("ALTER INSTANCE RELOAD TLS").unwrap();
-        let reloaded = leaf(&manager.current().unwrap());
-        assert_ne!(original, reloaded);
+        let reloaded = manager.current().unwrap();
+        assert_ne!(original, leaf(&reloaded));
         fs::remove_file(&ca).unwrap();
         assert!(session.run("ALTER INSTANCE RELOAD TLS").is_err());
-        assert_eq!(leaf(&manager.current().unwrap()), reloaded);
+        assert!(Arc::ptr_eq(&manager.current().unwrap().certificate, &reloaded.certificate));
         session.attach_privileges(tidb_privilege::PrivilegeRegistry::default());
         session.set_user("limited@%".into(), "limited@localhost".into());
         let error = session
@@ -1554,6 +1551,25 @@ mod go_accepted_material_tests {
         (config.ssl_cert, config.ssl_key) = (Some(cert), Some(key));
         config.ssl_ca = ca.map(|ca| files.write("ca", ca).0);
         resolve_server_tls(&config).unwrap().unwrap()
+    }
+
+    /// Go `Server.Stats` reads the certificate `GetCertificate` answers with,
+    /// so replaced files show at once.
+    #[test]
+    fn the_validity_follows_replaced_files() {
+        let files = Files::new("validity");
+        let tls = configured(&files, &certificate("a", 2, 2048, None), None);
+        let before = tls.certificate_validity().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 1, 2);
+        params.not_after = rcgen::date_time_ymd(2027, 11, 12);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let replaced =
+            KeyPair::from_pem(certificate.pem().as_bytes(), key.serialize_pem().as_bytes()).unwrap();
+        files.write("server", &replaced);
+        assert_ne!(before, (1_767_312_000, 1_825_977_600));
+        assert_eq!(tls.certificate_validity(), Ok((1_767_312_000, 1_825_977_600)));
     }
 
     struct Client {

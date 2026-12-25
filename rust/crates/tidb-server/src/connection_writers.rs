@@ -29,8 +29,6 @@ use crate::resultset::OkPacket;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketWriter;
 use crate::resultset::ResultSetOptions;
-use tidb_server_internal_column::BINARY_DEFAULT_COLLATION_ID;
-use crate::prepared_statement::MYSQL_TYPE_LONGLONG;
 
 use crate::mysql_connection::MysqlConnectionError;
 use crate::mysql_connection::ER_UNKNOWN_STMT_HANDLER;
@@ -112,18 +110,20 @@ pub(crate) fn write_malformed_packet<O: ConnectionPacketOutput + ?Sized>(
     write_error(output, 1, crate::mysql_connection::ER_UNKNOWN_ERROR, *b"HY000", tidb_mysql::errors::ERR_MALFORM_PACKET, protocol_41)
 }
 
+/// Go `TiDBContext.Prepare`: every parameter is described by
+/// `&column.Info{Type: mysql.TypeBlob}`.
 pub(crate) fn prepared_parameter_column() -> ColumnInfo {
     ColumnInfo {
         schema: Default::default(),
         table: Default::default(),
         org_table: Default::default(),
-        name: "?".into(),
+        name: Default::default(),
         org_name: Default::default(),
-        column_length: 20,
-        charset: BINARY_DEFAULT_COLLATION_ID,
+        column_length: 0,
+        charset: 0,
         flag: 0,
         decimal: 0,
-        type_code: MYSQL_TYPE_LONGLONG,
+        type_code: tidb_server_internal_column::TYPE_BLOB,
         default_value: None,
     }
 }

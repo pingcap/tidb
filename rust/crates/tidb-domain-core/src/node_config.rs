@@ -353,14 +353,35 @@ impl NodeConfig {
             store => return Err(NodeConfigError::UnsupportedStore(store.to_owned())),
         };
         let skip_grant_table = global_config.security.skip_grant_table;
-        let host = nonempty(global_config.host.clone()).ok_or_else(|| invalid("--host", "must not be empty"))?;
+        // Go `plugin.Load` in `BootstrapSession` ends the start when a listed
+        // plugin cannot be opened, and a Go shared object never can here.
+        if let Some(plugin) =
+            global_config.instance.plugin_load.split(',').map(str::trim).find(|plugin| !plugin.is_empty())
+        {
+            return Err(invalid(
+                "instance.plugin_load",
+                &format!("plugin `{plugin}` cannot be loaded: this server does not load Go plugins"),
+            ));
+        }
+        // An empty host leaves the server to its socket (Go `NewServer`).
+        let host = global_config.host.clone();
         let port = u16::try_from(global_config.port)
             .map_err(|_| invalid("-P", "expected a port number"))?;
         let pd_endpoints = match store_kind {
             StoreKind::TiKv if global_config.path.is_empty() => {
                 return Err(NodeConfigError::MissingOption("--path"));
             }
-            StoreKind::TiKv => parse_pd_endpoints(global_config.path.clone())?,
+            StoreKind::TiKv => {
+                // Go `TiKVDriver.OpenWithOptions`: the options of the path.
+                let (endpoints, disable_gc, keyspace_name) =
+                    tidb_config::tikvcfg::parse_path(&format!("tikv://{}", global_config.path))
+                        .map_err(|error| invalid("--path", &error))?;
+                global_config.disable_gc |= disable_gc;
+                if global_config.keyspace_name.is_empty() {
+                    global_config.keyspace_name = keyspace_name;
+                }
+                parse_pd_endpoints(&endpoints)?
+            }
             StoreKind::Unistore => Vec::new(),
         };
         let schema_lease = parse_file_schema_lease(&global_config.lease)?;
@@ -472,12 +493,8 @@ impl NodeConfig {
     }
 }
 
-fn parse_pd_endpoints(value: String) -> Result<Vec<String>, NodeConfigError> {
-    let endpoints = value
-        .split(',')
-        .map(str::trim)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+fn parse_pd_endpoints(addresses: &[String]) -> Result<Vec<String>, NodeConfigError> {
+    let endpoints = addresses.iter().map(|address| address.trim().to_owned()).collect::<Vec<_>>();
     if endpoints.is_empty() || endpoints.iter().any(String::is_empty) {
         return Err(invalid(
             "--path",
@@ -507,7 +524,55 @@ pub fn invalid(option: &str, reason: &str) -> NodeConfigError {
 mod tests {
     use std::time::Duration;
 
-    use super::{parse_lease_duration, parse_stats_lease, StatsLease};
+    use super::{parse_lease_duration, parse_stats_lease, NodeConfig, NodeOptions, StatsLease};
+
+    /// Go `NewServer` listens on TCP only `if s.cfg.Host != "" ...`: a node
+    /// may have its socket alone.
+    #[test]
+    fn an_empty_host_leaves_the_socket() {
+        let config = NodeConfig::with_defaults(
+            |config| {
+                config.host = String::new();
+                config.socket = "/tmp/a16.sock".to_owned();
+            },
+            NodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!((config.host.as_str(), config.socket.as_str()), ("", "/tmp/a16.sock"));
+    }
+
+    /// Go `config.ParsePath` as `TiKVDriver` reads a store path.
+    #[test]
+    fn the_path_carries_store_options() {
+        let node = |path: &str| {
+            NodeConfig::with_defaults(
+                |config| {
+                    config.store = tidb_config::store::StoreType("tikv".to_owned());
+                    config.path = path.to_owned();
+                },
+                NodeOptions::default(),
+            )
+        };
+        let config = node("127.0.0.1:1,127.0.0.1:2?disableGC=true&keyspaceName=ks").unwrap();
+        assert_eq!(config.pd_endpoints, ["127.0.0.1:1", "127.0.0.1:2"]);
+        assert!(config.global_config.disable_gc);
+        assert_eq!(config.global_config.keyspace_name, "ks");
+        assert!(!node("127.0.0.1:1").unwrap().global_config.disable_gc);
+        let error = node("127.0.0.1:1?disableGC=maybe").unwrap_err().to_string();
+        assert!(error.contains("disableGC flag should be true/false"), "{error}");
+    }
+
+    /// Go ends the start when `plugin.Load` cannot open a listed plugin.
+    #[test]
+    fn a_plugin_to_load_stops_the_start() {
+        let error = NodeConfig::with_defaults(
+            |config| config.instance.plugin_load = "audit-1".to_owned(),
+            NodeOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("audit-1"), "{error}");
+    }
 
     #[test]
     fn plan_replayer_gc_lease_follows_gos_main_parse_duration() {

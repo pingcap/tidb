@@ -683,11 +683,15 @@ pub struct Session {
     /// The warnings the last statement produced, which Go keeps in
     /// `StmtCtx.warnings` and `SHOW WARNINGS` reads.
     warnings: Vec<SqlWarn>,
-    /// Go `handleQuery`'s `parserWarns`: the multi-statement 8130 warning is
-    /// carried OUTSIDE the per-statement warning buffer and appended to the
-    /// LAST statement's context after it runs (`conn.go:2262`), so the reset
-    /// each statement performs cannot clear it.
+    /// Go `handleQuery`'s `parserWarns`: the 8130 warning of a
+    /// multi-statement text joins the parser warnings of its last statement.
     deferred_multi_statement_warning: bool,
+    /// How many statements of the multi-statement text are still to start.
+    multi_statements_left: usize,
+    /// The parser warnings of the multi-statement text's statements that
+    /// have started; the last statement's context gets them (Go `handleStmt`
+    /// appends `parserWarns` for `lastStmt` only).
+    multi_statement_parse_warnings: Vec<SqlWarn>,
     /// Why Go's prepared plan cache refused the running EXECUTE (`hint_only`
     /// without `use_plan_cache()`, or an `ignore_plan_cache()` hint),
     /// reported after the uncached statement's boundary.
@@ -1279,6 +1283,8 @@ impl Session {
             statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
             deferred_multi_statement_warning: false,
+            multi_statements_left: 0,
+            multi_statement_parse_warnings: Vec::new(),
             pending_plan_cache_refusal: None,
             hints_from_cached_plan: false,
             in_show_warning: false,
@@ -1550,6 +1556,7 @@ mod compiler_session;
 mod stmt_ctx_session;
 mod tiflash_cluster;
 mod execute_prepared;
+mod field_list;
 mod prepare_build;
 pub use binding_arm::GlobalBindingWriter;
 use tidb_executor::blacklist;
@@ -2869,6 +2876,7 @@ impl Session {
         // Go `handleQuery` clears `InMultiStmts` for every COM_QUERY and sets
         // it once a multi-statement text is admitted.
         self.vars.in_multi_stmts = false;
+        self.finish_multi_statements();
         // Go parses this text ONCE; the admission parse below is this tier's
         // second pass over every COM_QUERY. A text that provably holds exactly
         // one statement needs no admission answer from a parser -- the
@@ -2908,6 +2916,7 @@ impl Session {
                 _ => self.deferred_multi_statement_warning = true,
             }
         }
+        self.multi_statements_left = statements.len();
         // Each statement's exact source bytes (Go `OriginalText`), carried as
         // the whole text was for the parse each one gets again.
         Ok(statements
@@ -2918,21 +2927,13 @@ impl Session {
             .collect())
     }
 
-    /// Go `conn.go:2262`: after the LAST statement of a multi-statement
-    /// COM_QUERY runs, the parser-level warnings its admission produced are
-    /// appended to that statement's context, where the next `SHOW WARNINGS`
-    /// reads them. An aborted chain never reaches this, exactly as Go's
-    /// error return drops `parserWarns`.
-    pub fn flush_multi_statement_warning(&mut self) {
-        if std::mem::take(&mut self.deferred_multi_statement_warning) {
-            self.append_warning(
-                WarningLevel::Warning,
-                8130,
-                "client has multi-statement capability disabled. Run SET GLOBAL \
-                 tidb_multi_statement_mode='ON' after you understand the security risk"
-                    .to_owned(),
-            );
-        }
+    /// The end of a multi-statement COM_QUERY, complete or aborted: Go's
+    /// `parserWarns` lives as long as `handleQuery`, so what an aborted text
+    /// did not hand to its last statement is dropped.
+    pub fn finish_multi_statements(&mut self) {
+        self.deferred_multi_statement_warning = false;
+        self.multi_statements_left = 0;
+        self.multi_statement_parse_warnings.clear();
     }
 
     /// Go `ExecStmt.OutputNames` of the last statement's materialized query

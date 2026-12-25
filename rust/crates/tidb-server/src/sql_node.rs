@@ -44,7 +44,16 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// same wake for a listener the loop keeps owning.
 #[derive(Clone, Debug, Default)]
 struct AcceptWaker {
-    address: Arc<tidb_goruntime::sync::Mutex<Option<SocketAddr>>>,
+    address: Arc<tidb_goruntime::sync::Mutex<Option<WakeAddress>>>,
+}
+
+/// The listener a wake connects to: the TCP one, or `socket` when the node
+/// has no other.
+#[derive(Clone, Debug)]
+enum WakeAddress {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
 }
 
 impl AcceptWaker {
@@ -61,16 +70,32 @@ impl AcceptWaker {
         *self
             .address
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WakeAddress::Tcp(address));
+    }
+
+    #[cfg(unix)]
+    fn bind_to_socket(&self, path: &std::path::Path) {
+        *self
+            .address
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WakeAddress::Unix(path.to_owned()));
     }
 
     fn wake(&self) {
-        let address = *self
+        let address = self
             .address
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(address) = address {
-            let _ = TcpStream::connect_timeout(&address, Duration::from_millis(500));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match address {
+            Some(WakeAddress::Tcp(address)) => {
+                let _ = TcpStream::connect_timeout(&address, Duration::from_millis(500));
+            }
+            #[cfg(unix)]
+            Some(WakeAddress::Unix(path)) => {
+                let _ = std::os::unix::net::UnixStream::connect(path);
+            }
+            None => {}
         }
     }
 }
@@ -366,6 +391,10 @@ struct WorkerConnectionConfig {
     server_port: u16,
     max_allowed_packet: usize,
     tls: Option<Arc<MysqlTlsManager>>,
+    /// The PROXY protocol of the listener Go wraps: the TCP one, or `socket`
+    /// when there is no other.
+    proxy_protocol: Option<Arc<crate::proxy_protocol::ProxyProtocolListener>>,
+    proxy_unix: bool,
 }
 
 struct WorkerHandle {
@@ -602,7 +631,11 @@ impl ActiveSockets {
 /// -- Go's `go s.onConn(clientConn)` per accept -- under a bounded
 /// accepted-socket queue.
 pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
-    listener: TcpListener,
+    /// Go's TCP listener, when `host` is configured.
+    listener: Option<TcpListener>,
+    /// Go `proxyprotocol.NewLazyListener` around the first listener, when
+    /// `proxy-protocol.networks` is configured.
+    proxy_protocol: Option<Arc<crate::proxy_protocol::ProxyProtocolListener>>,
     /// Go `Server.cfg.Port`, also reported for Unix connections.
     server_port: u16,
     /// Go's `socket` listener, when `socket` is configured.
@@ -709,7 +742,16 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             MysqlTlsManager::new(config).map_err(|error| SqlNodeError::Tls(error.to_string()))?;
         // Go's listener blocks in `Accept`; shutdown and a panicked serving
         // thread wake it (`AcceptWaker`).
-        let bound = crate::net_listen::listen_tcp(&config.host, config.port, config.global_config.enable_tcp4_only);
+        // Go `initTiDBListener`: an empty `host` is no TCP listener.
+        let bound = if !config.host.is_empty() {
+            crate::net_listen::listen_tcp(&config.host, config.port, config.global_config.enable_tcp4_only).map(Some)
+        } else if config.socket.is_empty() {
+            Err(std::io::Error::other(
+                "Server not configured to listen on either -socket or -host and -port",
+            ))
+        } else {
+            Ok(None)
+        };
         // Go `standbyController.PrepareForActivation(svr)`: the activation
         // API answers once the listener is bound (or with its failure).
         if let Some(controller) = crate::standby_node::standby_controller() {
@@ -730,10 +772,31 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 )],
             );
         }
-        crate::log_mysql_listening(&config.host, config.port);
+        if listener.is_some() {
+            crate::log_mysql_listening(&config.host, config.port);
+        }
         let socket = (!config.socket.is_empty())
             .then(|| SocketListener::bind(&config.socket))
             .transpose()?;
+        let proxy_config = &config.global_config.proxy_protocol;
+        let proxy_protocol = (!proxy_config.networks.is_empty())
+            .then(|| {
+                crate::proxy_protocol::ProxyProtocolListener::new(&proxy_config.networks, proxy_config.fallbackable)
+                    .map(Arc::new)
+                    .map_err(|error| {
+                        tidb_logutil::bg_logger().error("ProxyProtocol networks parameter invalid", &[]);
+                        SqlNodeError::Bind(std::io::Error::other(error))
+                    })
+            })
+            .transpose()?;
+        if proxy_protocol.is_some() {
+            let (name, value) =
+                if listener.is_some() { ("host", &config.host) } else { ("socket", &config.socket) };
+            tidb_logutil::bg_logger().info(
+                "server is running MySQL protocol (through PROXY protocol)",
+                &[tidb_log::Field::new(name, tidb_log::Value::Str(value.clone()))],
+            );
+        }
         factory.install_tls_manager(tls.clone(), tls_variables);
         // Go `NewServer`: `variable.RegisterStatistics(s)`.
         let statistics = crate::stat::RegisteredStatistics::register(Arc::new(
@@ -753,7 +816,13 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         let standby_session_manager = session_manager.clone();
         let memory_usage_alarm = session_manager.map(MemoryUsageAlarmRunner::start);
         let shutdown = ShutdownHandle::default();
-        shutdown.waker.bind_to(&listener);
+        if let Some(listener) = &listener {
+            shutdown.waker.bind_to(listener);
+        }
+        #[cfg(unix)]
+        if let (None, Some(socket)) = (&listener, &socket) {
+            shutdown.waker.bind_to_socket(&socket.path);
+        }
         // Go `main`: `if deploymode.IsStarter() && cfg.KeyspaceActivateMode {
         // exitAfterKeyspaceActivate(svr, storage, dom) }` -- the node closes
         // as soon as its server is created, and the process exits cleanly.
@@ -778,6 +847,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         }
         Ok(Self {
             listener,
+            proxy_protocol,
             server_port: config.port,
             socket,
             factory,
@@ -797,9 +867,13 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         })
     }
 
-    /// Returns the operating-system-selected listener address.
+    /// Returns the operating-system-selected listener address: `0.0.0.0:0`
+    /// for a node that serves its `socket` only.
     pub fn local_addr(&self) -> Result<SocketAddr, SqlNodeError> {
-        self.listener.local_addr().map_err(SqlNodeError::Listener)
+        match &self.listener {
+            Some(listener) => listener.local_addr().map_err(SqlNodeError::Listener),
+            None => Ok((std::net::Ipv4Addr::UNSPECIFIED, 0).into()),
+        }
     }
 
     /// Returns shared exact connection lifecycle counters.
@@ -901,7 +975,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             waker: self.shutdown.waker.clone(),
         };
 
-        let (acceptors, incoming) = Acceptors::start(&self.listener, self.socket.as_ref())?;
+        let (acceptors, incoming) = Acceptors::start(self.listener.as_ref(), self.socket.as_ref())?;
         let mut accepted = 0_usize;
         let mut dedicated_workers: Vec<WorkerHandle> = Vec::new();
         let mut next_worker_index = 0;
@@ -909,6 +983,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             server_port: self.server_port,
             max_allowed_packet: self.max_allowed_packet,
             tls: Some(Arc::clone(&self.tls)),
+            proxy_protocol: self.proxy_protocol.clone(),
+            proxy_unix: self.listener.is_none(),
         };
         let accept_result = (|| loop {
             if limit == Some(accepted) || self.shutdown.is_shutdown_requested() {
@@ -1109,17 +1185,19 @@ struct Acceptors {
 
 impl Acceptors {
     fn start(
-        listener: &TcpListener,
+        listener: Option<&TcpListener>,
         socket: Option<&SocketListener>,
     ) -> Result<(Self, mpsc::Receiver<Accepted>), SqlNodeError> {
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, incoming) = mpsc::unbounded::<Accepted>();
         let mut threads = Vec::new();
-        let tcp = listener.try_clone().map_err(SqlNodeError::Listener)?;
-        threads.push(Self::spawn(&stop, &sender, move || {
-            tcp.accept()
-                .map(|(stream, address)| (ClientSocket::from(stream), PeerAddress::Tcp(crate::net_listen::canonical_peer(address))))
-        })?);
+        if let Some(listener) = listener {
+            let tcp = listener.try_clone().map_err(SqlNodeError::Listener)?;
+            threads.push(Self::spawn(&stop, &sender, move || {
+                tcp.accept()
+                    .map(|(stream, address)| (ClientSocket::from(stream), PeerAddress::Tcp(crate::net_listen::canonical_peer(address))))
+            })?);
+        }
         #[cfg(unix)]
         if let Some(socket) = socket {
             let unix = socket.listener.try_clone().map_err(SqlNodeError::Listener)?;
@@ -1228,6 +1306,10 @@ fn serve_connection_work<F: QuerySessionFactory>(
             server_port: Some(connection.server_port),
             max_allowed_packet: connection.max_allowed_packet,
             tls: tls.as_ref(),
+            proxy_protocol: connection
+                .proxy_protocol
+                .as_deref()
+                .filter(|_| peer_addr.is_unix_socket() == connection.proxy_unix),
             client_registration: Some(registration),
         },
     ) {
@@ -1662,6 +1744,77 @@ mod tests {
             },
             global_config: tidb_config::config_tree::Config::default(),
         }
+    }
+
+    /// The first packet's payload.
+    fn read_payload(client: &mut impl std::io::Read) -> Vec<u8> {
+        let mut header = [0; 4];
+        client.read_exact(&mut header).unwrap();
+        let mut payload = vec![0; usize::from(header[0]) | usize::from(header[1]) << 8];
+        client.read_exact(&mut payload).unwrap();
+        payload
+    }
+
+    /// Go `NewServer` with an empty `host`: the Unix socket is the only
+    /// listener; with neither the server does not start.
+    #[cfg(unix)]
+    #[test]
+    fn a_node_serves_its_socket_without_a_host() {
+        let users = || Arc::new(ConfiguredUserStore::parse(
+            "root\t127.0.0.1\tmysql_native_password\t*0000000000000000000000000000000000000000\n",
+        )
+        .unwrap());
+        let mut config = test_config();
+        config.host = String::new();
+        let error = ConcurrentSqlNode::bind(&config, Arc::new(UnusedFactory), users()).err().unwrap();
+        assert!(
+            error.to_string().contains("Server not configured to listen on either -socket or -host and -port"),
+            "{error}"
+        );
+        let path = std::path::PathBuf::from(format!("/tmp/tidb-a16-{}.sock", std::process::id()));
+        config.socket = path.to_string_lossy().into_owned();
+        let node = ConcurrentSqlNode::bind(&config, Arc::new(UnusedFactory), users()).unwrap();
+        let shutdown = node.shutdown_handle();
+        let server = std::thread::spawn(move || node.run());
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        assert_eq!(read_payload(&mut client)[0], 10, "the greeting");
+        drop(client);
+        shutdown.shutdown();
+        server.join().unwrap().unwrap();
+    }
+
+    /// Go `proxyprotocol.NewLazyListener`: a PROXY header names the client the
+    /// login is checked for.
+    #[test]
+    fn a_proxy_header_names_the_client() {
+        let users = ConfiguredUserStore::parse(
+            "root\t127.0.0.1\tmysql_native_password\t*0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        let mut config = test_config();
+        config.global_config.proxy_protocol.networks = "nothost".to_owned();
+        assert!(ConcurrentSqlNode::bind(&config, Arc::new(UnusedFactory), Arc::new(users.clone())).is_err());
+        config.global_config.proxy_protocol.networks = "*".to_owned();
+        let node = ConcurrentSqlNode::bind(&config, Arc::new(UnusedFactory), Arc::new(users)).unwrap();
+        let address = node.local_addr().unwrap();
+        let shutdown = node.shutdown_handle();
+        let server = std::thread::spawn(move || node.run());
+        let mut client = TcpStream::connect(address).unwrap();
+        read_payload(&mut client);
+        // CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION and CLIENT_PLUGIN_AUTH.
+        let mut response = 0x0008_8200_u32.to_le_bytes().to_vec();
+        response.extend_from_slice(&[0, 0, 0, 1, 46]);
+        response.extend_from_slice(&[0; 23]);
+        response.extend_from_slice(b"nobody\0\0mysql_native_password\0");
+        let mut bytes = b"PROXY TCP4 192.168.1.100 192.168.1.50 5678 3306\r\n".to_vec();
+        bytes.extend_from_slice(&[u8::try_from(response.len()).unwrap(), 0, 0, 1]);
+        bytes.extend_from_slice(&response);
+        std::io::Write::write_all(&mut client, &bytes).unwrap();
+        let answer = String::from_utf8_lossy(&read_payload(&mut client)).into_owned();
+        assert!(answer.contains("Access denied for user 'nobody'@'192.168.1.100'"), "{answer}");
+        drop(client);
+        shutdown.shutdown();
+        server.join().unwrap().unwrap();
     }
 
     /// Go `newConn` only logs a socket option it could not set: the

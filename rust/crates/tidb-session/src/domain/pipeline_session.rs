@@ -192,7 +192,7 @@ pub fn result_set_fields(
     )
 }
 
-fn result_field_type(field_type: &FieldType) -> ResultFieldTypeMetadata {
+pub(crate) fn result_field_type(field_type: &FieldType) -> ResultFieldTypeMetadata {
     // Go `ConvertColumnInfo` of a string type without a charset
     // (`first_value(enum_column)`): charset ID 0, which the result encoder
     // replaces by the results' charset, and four bytes a character.

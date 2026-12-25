@@ -389,6 +389,28 @@ pub fn wait_for_activate_if_standby(starter_additional_params: &str) -> Result<b
     Ok(true)
 }
 
+/// Go `prepareKeyspaceObservabilityForStarter`: the labels and log fields a
+/// starter node takes from its keyspace's metadata, on the global
+/// configuration.
+///
+/// # Errors
+///
+/// A required metadata value is missing.
+pub fn prepare_keyspace_observability_for_starter(
+    metadata: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
+    if config.store.0 != "tikv" {
+        return Ok(());
+    }
+    config.resolve_keyspace_observability(metadata)?;
+    let mut values = config.keyspace_observability_values;
+    // Go `keyspaceNameMetricLabel`; a configured label of the name wins.
+    values.metric_labels.entry("keyspace_name".to_owned()).or_insert(config.keyspace_name);
+    tidb_config::config_tree::config::update_global(|config| config.keyspace_observability_values = values);
+    Ok(())
+}
+
 /// Go `main` after `WaitForActivate`: "need to validate config again in case
 /// of config change via standby", then the node's configuration from the
 /// activated global one.
@@ -644,7 +666,7 @@ impl StandbyServer for NodeServer {
 /// `/tidb-pool/` API of an activated node.
 pub(crate) fn serve(path: &str, body: &str, is_auto_id_owner: bool) -> Option<axum::response::Response> {
     let controller = standby_controller()?;
-    let (route, raw_query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, raw_query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
     let query = decode_query(raw_query);
     let response = controller.serve(
         Some(&NodeServer(is_auto_id_owner)),
@@ -700,6 +722,48 @@ mod tests {
             install_and_check_kernel_config(&config),
             Err("invalid config: keyspace name or standby mode is required for nextgen TiDB")
         );
+    }
+
+    /// Go `TestSetupKeyspaceObservabilityForStarter` and
+    /// `TestSetupKeyspaceObservabilityForStarterSkipsNonTiKV`.
+    #[test]
+    fn starter_observability_comes_from_the_activation_metadata() {
+        if crate::isolate_process_globals() {
+            return;
+        }
+        use std::collections::HashMap;
+        use tidb_config::config_tree::config::{get_global_config, update_global};
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
+        };
+        update_global(|config| config.keyspace_name = "ks".to_owned());
+        prepare_keyspace_observability_for_starter(&HashMap::new()).unwrap();
+        assert!(get_global_config().get_keyspace_observability_metric_labels().is_empty(), "not TiKV");
+        update_global(|config| config.store = tidb_config::store::StoreType("tikv".to_owned()));
+        prepare_keyspace_observability_for_starter(&HashMap::new()).unwrap();
+        assert_eq!(
+            *get_global_config().get_keyspace_observability_metric_labels(),
+            map(&[("keyspace_name", "ks")])
+        );
+        update_global(|config| {
+            config.keyspace_observability.fields = vec![tidb_config::keyspace_observability::KeyspaceObservabilityField {
+                source: "meta_a".to_owned(),
+                metric_label: "keyspace_meta_label_a".to_owned(),
+                slow_log_field: "Keyspace_meta_slow_a".to_owned(),
+                stmt_log_field: "stmt_meta_a".to_owned(),
+                required: true,
+            }];
+        });
+        assert!(prepare_keyspace_observability_for_starter(&HashMap::new()).is_err(), "a required value");
+        prepare_keyspace_observability_for_starter(&map(&[("meta_a", "value_a")])).unwrap();
+        let config = get_global_config();
+        assert_eq!(
+            *config.get_keyspace_observability_metric_labels(),
+            map(&[("keyspace_name", "ks"), ("keyspace_meta_label_a", "value_a")])
+        );
+        let fields = config.get_keyspace_observability_slow_log_fields();
+        assert_eq!((fields.len(), &*fields[0].name, &*fields[0].value), (1, "Keyspace_meta_slow_a", "value_a"));
+        assert_eq!(*config.get_keyspace_observability_stmt_log_fields(), map(&[("stmt_meta_a", "value_a")]));
     }
 
     /// Go `AutoIDOwnerHandler`.

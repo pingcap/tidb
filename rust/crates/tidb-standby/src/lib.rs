@@ -97,7 +97,7 @@ pub struct ActivateRequest {
     pub max_idle_seconds: usize,
     /// Keyspace metadata sent by the manager during activation, such as
     /// tenant, project, and cluster identifiers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "map_or_null")]
     pub metadata: BTreeMap<String, String>,
     #[serde(default)]
     /// Go `RunAutoAnalyze`.
@@ -105,6 +105,11 @@ pub struct ActivateRequest {
     #[serde(default)]
     /// Go `TidbEnableDdl`.
     pub tidb_enable_ddl: bool,
+}
+
+/// Go's `null` leaves a map empty.
+fn map_or_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    Ok(<Option<_> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Go's package state (`mu`, `state`, `activateRequest`, `activationTimeout`,
@@ -295,7 +300,9 @@ impl LoadKeyspaceController {
     }
 
     fn activate(&self, svr: Option<&dyn StandbyServer>, request: &Request<'_>) -> Response {
-        let Ok(req) = serde_json::from_slice::<ActivateRequest>(request.body) else {
+        // Go `json.NewDecoder(body).Decode`: the first value of the body.
+        let mut values = serde_json::Deserializer::from_slice(request.body).into_iter::<ActivateRequest>();
+        let Some(Ok(req)) = values.next() else {
             return Response::status(400);
         };
         if req.keyspace_name.is_empty() {

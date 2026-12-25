@@ -227,10 +227,16 @@ pub trait QuerySession {
     /// prefetch built no point plans.
     fn set_point_plan_value(&mut self, _index: Option<usize>) {}
 
-    /// Called once after a multi-statement chain's LAST statement completes;
-    /// Go appends the admission's parser warnings there (`conn.go:2262`).
-    /// An aborted chain is never flushed, as Go's error return drops them.
-    fn flush_multi_statement_warning(&mut self) {}
+    /// The end of a COM_QUERY's statements, complete or aborted: the parser
+    /// warnings Go's `handleQuery` still holds go with it.
+    fn finish_multi_statements(&mut self) {}
+
+    /// Go `QueryCtx.FieldList`: the columns of a table of the current
+    /// database, with their defaults. Default: none, for sessions without a
+    /// catalog.
+    fn field_list(&mut self, _table: &str) -> Result<Vec<tidb_server_internal_column::ColumnInfo>, SqlQueryError> {
+        Ok(Vec::new())
+    }
 
     /// The command-scoped cancellation authority installed before parsing.
     fn query_cancellation(&self) -> Option<Arc<dyn ActiveQueryCancellation>> {

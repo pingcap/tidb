@@ -37,7 +37,7 @@ pub fn extract_task_serve_response(
     path: &str,
     handler: Option<&Arc<ExtractHandle>>,
 ) -> Option<axum::response::Response> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
     if route != "/extract_task/dump" {
         return None;
     }
@@ -52,7 +52,7 @@ pub fn extract_task_serve_response(
         builder.body(axum::body::Body::from(body)).expect("status response headers")
     };
     // Go `handler.WriteError`.
-    let write_error = |message: String| respond(400, "text/plain", None, message.into_bytes());
+    let write_error = |message: String| respond(400, "text/plain; charset=utf-8", None, message.into_bytes());
     let values = crate::mvcc_routes::url_query(query);
     let (task, is_dump) = match build_extract_task(&values) {
         Ok(built) => built,

@@ -5066,3 +5066,224 @@ fn load_data_local_reads_the_file_from_the_connection() {
     node.shutdown.shutdown();
     node.server.join().unwrap();
 }
+
+/// Serves `connections` clients in turn from one node over an embedded store,
+/// each with `max_allowed_packet`.
+fn serve_clients(connections: usize) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let store = users();
+        let node = node_over(&store);
+        let tracker = Arc::new(ConnectionTracker::default());
+        for _ in 0..connections {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            // Some of the clients end their connection with an error.
+            let _ = serve_mysql_connection(
+                stream,
+                peer_addr,
+                ConnectionCancellation::default(),
+                node.factory().as_ref(),
+                &store,
+                &tracker,
+                DEFAULT_MAX_ALLOWED_PACKET,
+            );
+        }
+    });
+    (address, worker)
+}
+
+fn connect(address: std::net::SocketAddr) -> (TcpStream, PacketReader<TcpStream>) {
+    let client = TcpStream::connect(address).unwrap();
+    let reader = PacketReader::new(client.try_clone().unwrap());
+    (client, reader)
+}
+
+/// The first packet a command is answered with.
+fn command(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, payload: &[u8]) -> Vec<u8> {
+    write_packet(client, 0, payload);
+    reader.set_sequence(1);
+    reader.read_packet().unwrap()
+}
+
+/// The warning count COM_PING's OK packet carries.
+fn ping_warnings(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>) -> u16 {
+    let packet = command(client, reader, &[COM_PING]);
+    assert_eq!(packet[..3], [0, 0, 0], "{packet:?}");
+    u16::from_le_bytes([packet[5], packet[6]])
+}
+
+/// Go `clientConn.handleFieldList`: one definition with its default value for
+/// each column, then an EOF; the wildcard is not read.
+#[test]
+fn com_field_list_answers_the_columns_like_go() {
+    const COM_FIELD_LIST: u8 = 0x04;
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    run_write(
+        &mut client,
+        &mut reader,
+        "create table t(a int primary key auto_increment, b varchar(10) not null default 'xy')",
+    );
+    run_write(&mut client, &mut reader, "create view v as select a from t");
+    let mut columns = |name: &[u8]| {
+        let mut payload = vec![COM_FIELD_LIST];
+        payload.extend_from_slice(name);
+        let mut packets = vec![command(&mut client, &mut reader, &payload)];
+        while !matches!(packets.last().unwrap()[0], 0xfe | 0xff) {
+            packets.push(reader.read_packet().unwrap());
+        }
+        packets
+    };
+    let a = |table: &[u8]| {
+        [b"\x03def\x04test\x01", table, b"\x01t\x01a\x01a\x0c\x3f\0\x0b\0\0\0\x03\x03\x02\0\0\0\xfb"].concat()
+    };
+    let b = |table: &[u8]| {
+        [b"\x03def\x04test\x01", table, b"\x01t\x01b\x01b\x0c\x2e\0\x28\0\0\0\xfd\x01\0\0\0\0\x02xy"].concat()
+    };
+    let eof = b"\xfe\0\0\x02\0\0\0".to_vec();
+    for name in [&b"t\0"[..], b"t\0b%", b"t"] {
+        assert_eq!(columns(name), [a(b"t"), b(b"t"), eof.clone()], "{name:?}");
+    }
+    // The table is found in any letter case and named as the client wrote it.
+    assert_eq!(columns(b"T\0"), [a(b"T"), b(b"T"), eof.clone()]);
+    // A view's stored columns have no type.
+    assert_eq!(
+        columns(b"v\0"),
+        [b"\x03def\x04test\x01v\x01v\x01a\x01a\x0c\0\0\0\0\0\0\0\0\0\0\0\0\xfb".to_vec(), eof]
+    );
+    let missing = columns(b"nosuch\0");
+    assert_error_packet_exact(&missing[0], 1146, b"42S02", "Table 'test.nosuch' doesn't exist");
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+fn command_quit(mut client: TcpStream, reader: PacketReader<TcpStream>) {
+    write_packet(&mut client, 0, &[0x01]);
+    drop((client, reader));
+}
+
+/// Go `dispatch` runs COM_SHUTDOWN as the `SHUTDOWN` statement, with its
+/// privilege.
+#[test]
+fn com_shutdown_runs_the_statement_like_go() {
+    const COM_SHUTDOWN: u8 = 0x08;
+    let (address, worker) = serve_clients(2);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    run_write(&mut client, &mut reader, "create user bob");
+    command_quit(client, reader);
+
+    let (mut client, mut reader) = connect(address);
+    let reply = handshake_reply_with_password(&mut client, &mut reader, b"bob", b"", 0, 46);
+    assert_eq!(reply[0], 0, "{reply:?}");
+    assert_error_packet_exact(
+        &command(&mut client, &mut reader, &[COM_SHUTDOWN]),
+        8121,
+        b"HY000",
+        "privilege check for 'SHUTDOWN' fail",
+    );
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `clientConn.handleReadPacketError`: a packet over `max_allowed_packet`
+/// is answered with 1153 before the connection ends.
+#[test]
+fn a_packet_over_the_limit_is_answered_before_the_close_like_go() {
+    let (address, worker) = serve_clients(2);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    run_write(&mut client, &mut reader, "set global max_allowed_packet = 4096");
+    command_quit(client, reader);
+
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    let packet = command(&mut client, &mut reader, &[&[COM_QUERY][..], &[b' '; 5000]].concat());
+    assert_error_packet_exact(&packet, 1153, b"08S01", "Got a packet bigger than 'max_allowed_packet' bytes");
+    assert!(reader.read_packet().is_err(), "the connection is closed");
+    worker.join().unwrap();
+}
+
+/// Go `useDB` parses ``use `<name>` `` and runs its first statement, and the
+/// error it ends with is the one warning of a later OK packet.
+#[test]
+fn com_init_db_parses_the_name_like_go() {
+    const COM_INIT_DB: u8 = 0x02;
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    let mut init_db =
+        |name: &str| command(&mut client, &mut reader, &[&[COM_INIT_DB], name.as_bytes()].concat());
+    let error = init_db("a`b");
+    assert_error_packet(&error, 1064, b"42000");
+    assert!(String::from_utf8_lossy(&error).contains("line 1 column 8 near \"b`\""), "{error:?}");
+    assert_error_packet_exact(&init_db("a``b"), 1049, b"42000", "Unknown database 'a`b'");
+    assert_error_packet_exact(&init_db(""), 1046, b"3D000", "No database selected");
+    assert_eq!(init_db("mysql`; select 1 -- ")[0], 0);
+    assert_error_packet_exact(&init_db("nosuch"), 1049, b"42000", "Unknown database 'nosuch'");
+    assert_eq!(ping_warnings(&mut client, &mut reader), 1);
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `handleSetOption` answers a short or unknown option and stays connected.
+#[test]
+fn a_malformed_set_option_keeps_the_connection_like_go() {
+    const COM_SET_OPTION: u8 = 0x1b;
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    for payload in [&[COM_SET_OPTION, 1][..], &[COM_SET_OPTION, 5, 0]] {
+        assert_error_packet_exact(
+            &command(&mut client, &mut reader, payload),
+            1105,
+            b"HY000",
+            "malform packet error",
+        );
+    }
+    assert_eq!(command(&mut client, &mut reader, &[COM_SET_OPTION, 1, 0])[0], 0xfe);
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `ExecBinaryParam` fails inside the statement: the error is the one
+/// warning of a later OK packet.
+#[test]
+fn a_malformed_binary_parameter_is_counted_as_a_warning_like_go() {
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    let prepared = command(&mut client, &mut reader, &[&[COM_STMT_PREPARE][..], b"select ?"].concat());
+    // Under CLIENT_DEPRECATE_EOF: one parameter, one column.
+    let parameter = reader.read_packet().unwrap();
+    assert_eq!(parameter, b"\x03def\0\0\0\0\0\x0c\x2e\0\0\0\0\0\xfc\0\0\0\0\0");
+    reader.read_packet().unwrap();
+    // No cursor, one iteration, no NULL, new types: a DATETIME of 5 bytes.
+    let execute =
+        [&[COM_STMT_EXECUTE][..], &prepared[1..5], &[0, 1, 0, 0, 0, 0, 1, 12, 0, 5, 1, 2, 3, 4, 5]].concat();
+    assert_error_packet_exact(
+        &command(&mut client, &mut reader, &execute),
+        1105,
+        b"HY000",
+        "malform packet error",
+    );
+    assert_eq!(ping_warnings(&mut client, &mut reader), 1);
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `packetIO.readOnePacket` on the handshake response: a wrong sequence is
+/// answered, without an SQL state as no capabilities are known yet.
+#[test]
+fn a_handshake_response_out_of_sequence_is_answered_like_go() {
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    reader.read_packet().unwrap();
+    write_packet(&mut client, 5, &[0; 40]);
+    let mut answer = Vec::new();
+    std::io::Read::read_to_end(&mut client, &mut answer).unwrap();
+    assert_eq!(answer[4..], *b"\xff\x74\x1finvalid sequence, received 5 while expecting 1");
+    worker.join().unwrap();
+}

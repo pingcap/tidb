@@ -114,21 +114,38 @@ fn main() -> ExitCode {
                 eprintln!("{message}");
                 return ExitCode::SUCCESS;
             }
-            let config = match tidb_server::standby_node::wait_for_activate_if_standby(
+            let activated = match tidb_server::standby_node::wait_for_activate_if_standby(
                 flags.starter_additional_params.as_deref().unwrap_or_default(),
             ) {
-                Ok(false) => config,
-                Ok(true) => match tidb_server::standby_node::activated_node_config(&config) {
+                Ok(activated) => activated,
+                Err(error) => {
+                    eprintln!("tidb-server startup/runtime failure: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let starter = tidb_config_deploymode::is_starter();
+            if starter {
+                let metadata = tidb_server::standby_node::standby_controller()
+                    .and_then(|controller| controller.activation_metadata())
+                    .unwrap_or_default();
+                if let Err(error) = tidb_server::standby_node::prepare_keyspace_observability_for_starter(
+                    &metadata.into_iter().collect(),
+                ) {
+                    eprintln!("tidb-server startup/runtime failure: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            // Both rewrite the global configuration.
+            let config = if activated || starter {
+                match tidb_server::standby_node::activated_node_config(&config) {
                     Ok(config) => config,
                     Err(error) => {
                         eprintln!("tidb-server configuration failure: {error}");
                         return ExitCode::from(2);
                     }
-                },
-                Err(error) => {
-                    eprintln!("tidb-server startup/runtime failure: {error}");
-                    return ExitCode::FAILURE;
                 }
+            } else {
+                config
             };
             let result = run_configured_node(config);
             // Go's deferred `standbyController.EndStandby(err)`: a failure

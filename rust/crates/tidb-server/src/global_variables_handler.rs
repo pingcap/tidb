@@ -32,7 +32,7 @@ pub(crate) fn serve(
     request: &str,
     domain: Option<&std::sync::Arc<Domain>>,
 ) -> Option<axum::response::Response> {
-    if !tidb_config_kerneltype::is_next_gen() || path.split_once('?').map_or(path, |(route, _)| route) != ROUTE {
+    if !tidb_config_kerneltype::is_next_gen() || crate::http_status::url_path(path) != ROUTE {
         return None;
     }
     // Gorilla's route matches the path but not another method: 405 with no

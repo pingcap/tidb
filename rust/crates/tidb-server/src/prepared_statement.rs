@@ -150,23 +150,15 @@ pub enum PreparedStatementError {
         /// Invalid value.
         value: u8,
     },
-    /// Go `handleStmtExecute`'s `len(data) < 9` gate: an execute payload too
-    /// short to carry its fixed header is `mysql.ErrMalformPacket` — a plain
-    /// uncoded error, so the wire answer is 1105 with Go's exact message.
+    /// Go `mysql.ErrMalformPacket`: an execute payload too short for its
+    /// header, NULL bitmap or type vector, or a temporal parameter
+    /// `expression.ExecBinaryParam` cannot read. It is a plain uncoded error,
+    /// so the wire answer is 1105 with Go's exact message.
     MalformPacket,
     /// A statement handle was zero, which this bounded server never allocates.
     ZeroStatementId,
-    /// The packet requested a cursor, which the bounded protocol does not own.
+    /// The packet's cursor flags ask for an update or a scrollable cursor.
     UnsupportedCursorFlag(u8),
-    /// A type-reuse execute arrived before the connection had saved a vector.
-    MissingPreviousTypeVector,
-    /// The saved type vector did not match the prepared parameter count.
-    PreviousTypeVectorLength {
-        /// Expected type count.
-        expected: usize,
-        /// Saved type count.
-        actual: usize,
-    },
     /// The package-level raw parameter splitter rejected the value section.
     BinaryParameter(crate::binary_params::BinaryParamError),
     /// The packet contained bytes after every declared value was decoded.
@@ -220,18 +212,10 @@ impl std::fmt::Display for PreparedStatementError {
             }
             Self::MalformPacket => formatter.write_str("malform packet error"),
             Self::ZeroStatementId => formatter.write_str("prepared statement ID must be nonzero"),
-            Self::UnsupportedCursorFlag(flag) => {
-                write!(
-                    formatter,
-                    "unsupported prepared-statement cursor flag: {flag}"
-                )
-            }
-            Self::MissingPreviousTypeVector => {
-                formatter.write_str("prepared-statement type reuse has no prior type vector")
-            }
-            Self::PreviousTypeVectorLength { expected, actual } => write!(
+            Self::UnsupportedCursorFlag(flag) => write!(
                 formatter,
-                "prepared-statement prior type vector has {actual} types, expected {expected}"
+                "unsupported flag: {}",
+                if flag & CURSOR_TYPE_FOR_UPDATE != 0 { "CursorTypeForUpdate" } else { "CursorTypeScrollable" }
             ),
             Self::BinaryParameter(error) => error.fmt(formatter),
             Self::TrailingBytes { bytes } => {
@@ -290,6 +274,7 @@ impl From<crate::binary_params::BinaryParamError> for PreparedStatementError {
 pub struct PreparedStatementExecutePacket<'a> {
     statement_id: u32,
     cursor_flags: u8,
+    parameter_count: usize,
     parameter_types: PreparedParameterTypes,
     types: Vec<PreparedParameterType>,
     null_bitmap: &'a [u8],
@@ -357,7 +342,7 @@ impl<'a> PreparedStatementExecutePacket<'a> {
             &encoded_heap
         };
         let values = crate::binary_params::split_binary_params(
-            self.types.len(),
+            self.parameter_count,
             bound_params,
             self.null_bitmap,
             encoded_types,
@@ -382,7 +367,9 @@ impl<'a> PreparedStatementExecutePacket<'a> {
 /// The iteration count, unused NULL-bitmap padding, unrecognized type-flag
 /// bits, and bytes after the declared values are ignored because Go ignores
 /// them. Only the forward-only read cursor bit is observed; the two cursor
-/// modes Go explicitly rejects remain errors.
+/// modes Go explicitly rejects remain errors. A packet that reuses types no
+/// execute has sent carries none: only a parameter that needs its type is
+/// then malformed (Go `parseBinaryParams`).
 pub fn split_prepared_statement_execute<'a>(
     payload: &'a [u8],
     parameter_count: usize,
@@ -399,45 +386,41 @@ pub fn split_prepared_statement_execute<'a>(
         return Err(PreparedStatementError::ZeroStatementId);
     }
     let cursor_flags = cursor.read_u8("cursor flags")?;
-    if cursor_flags & 0x06 != 0 {
+    if cursor_flags & (CURSOR_TYPE_FOR_UPDATE | CURSOR_TYPE_SCROLLABLE) != 0 {
         return Err(PreparedStatementError::UnsupportedCursorFlag(cursor_flags));
     }
     let _iteration_count = cursor.read_u32("iteration count")?;
-    let null_bitmap = cursor.read_exact(parameter_count.div_ceil(8), "null bitmap")?;
 
     if parameter_count == 0 {
         return Ok(PreparedStatementExecutePacket {
             statement_id,
             cursor_flags,
+            parameter_count,
             parameter_types: PreparedParameterTypes::New(Vec::new()),
             types: Vec::new(),
-            null_bitmap,
+            null_bitmap: &[],
             parameter_values: cursor.remaining_bytes(),
         });
     }
 
-    let new_types = cursor.read_u8("new parameter bound flag")?;
+    let malformed = |_| PreparedStatementError::MalformPacket;
+    let null_bitmap = cursor.read_exact(parameter_count.div_ceil(8), "null bitmap").map_err(malformed)?;
+    let new_types = cursor.read_u8("new parameter bound flag").map_err(malformed)?;
     let (parameter_types, types) = if new_types == 1 {
-        let encoded = cursor.read_exact(parameter_count * 2, "parameter type vector")?;
+        let encoded = cursor.read_exact(parameter_count * 2, "parameter type vector").map_err(malformed)?;
         let types: Vec<_> = encoded
             .chunks_exact(2)
             .map(|bytes| PreparedParameterType::new(bytes[0], bytes[1] & MYSQL_UNSIGNED_FLAG != 0))
             .collect();
         (PreparedParameterTypes::New(types.clone()), types)
     } else {
-        let types = previous_types.ok_or(PreparedStatementError::MissingPreviousTypeVector)?;
-        if types.len() != parameter_count {
-            return Err(PreparedStatementError::PreviousTypeVectorLength {
-                expected: parameter_count,
-                actual: types.len(),
-            });
-        }
-        (PreparedParameterTypes::Reuse, types.to_vec())
+        (PreparedParameterTypes::Reuse, previous_types.unwrap_or_default().to_vec())
     };
 
     Ok(PreparedStatementExecutePacket {
         statement_id,
         cursor_flags,
+        parameter_count,
         parameter_types,
         types,
         null_bitmap,
@@ -547,6 +530,10 @@ fn prepared_value_from_binary_param(
 
 /// `CURSOR_TYPE_READ_ONLY`: the one cursor kind Go supports.
 pub const CURSOR_TYPE_READ_ONLY: u8 = 0x01;
+/// `CURSOR_TYPE_FOR_UPDATE`, which Go refuses.
+const CURSOR_TYPE_FOR_UPDATE: u8 = 0x02;
+/// `CURSOR_TYPE_SCROLLABLE`, which Go refuses.
+const CURSOR_TYPE_SCROLLABLE: u8 = 0x04;
 
 /// Maximum row count accepted from one `COM_STMT_FETCH` request.
 ///
@@ -1522,10 +1509,7 @@ fn render_binary_datetime(payload: &[u8]) -> Result<String, PreparedStatementErr
         return Ok("0000-00-00 00:00:00".to_owned());
     }
     if !matches!(length, 4 | 7 | 11 | 13) {
-        return Err(PreparedStatementError::InvalidField {
-            field: "temporal payload length",
-            value: u8::try_from(length).unwrap_or(u8::MAX),
-        });
+        return Err(PreparedStatementError::MalformPacket);
     }
     let mut cursor = PacketCursor::new(payload);
     let year = cursor.read_u16("temporal year")?;
@@ -1561,18 +1545,12 @@ fn render_binary_duration(payload: &[u8]) -> Result<String, PreparedStatementErr
         return Ok("0".to_owned());
     }
     if !matches!(length, 8 | 12) {
-        return Err(PreparedStatementError::InvalidField {
-            field: "duration payload length",
-            value: u8::try_from(length).unwrap_or(u8::MAX),
-        });
+        return Err(PreparedStatementError::MalformPacket);
     }
     let mut cursor = PacketCursor::new(payload);
     let negative = cursor.read_u8("duration sign")?;
     if negative > 1 {
-        return Err(PreparedStatementError::InvalidField {
-            field: "duration sign",
-            value: negative,
-        });
+        return Err(PreparedStatementError::MalformPacket);
     }
     let days = cursor.read_u32("duration days")?;
     let hours = cursor.read_u8("duration hours")?;

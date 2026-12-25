@@ -173,7 +173,7 @@ pub fn cluster_upgrade_response(
     request: &str,
     upgrade: Option<&ClusterUpgrade>,
 ) -> Option<Result<Vec<String>, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     let op = route.strip_prefix("/upgrade/")?;
     if op.is_empty() || op.contains('/') {
         return None;

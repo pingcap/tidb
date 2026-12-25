@@ -21,7 +21,7 @@ use tidb_datatype::Datum;
 use tidb_domain_core::sys_session::{stats_session_error, DomainSysSession};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
-use super::sessions::cluster_stats_session;
+use super::sessions::{cluster_stats_session, DomainSessions};
 use super::Domain;
 use crate::bootstrap::{UpgradeSession, UpgradeStore};
 
@@ -203,6 +203,72 @@ pub fn do_dml_works(
     let mut session = bootstrap_session(domain, store, state_syncer)?;
     crate::upgrade_def::insert_builtin_bind_info_row(&mut session)?;
     crate::bootstrap::do_dml_works(&mut session)
+}
+
+/// Go `BootstrapSession`'s `if runBootstrapSQLFile { doBootstrapSQLFile(..) }`:
+/// a file that cannot be read or parsed ends the process.
+pub fn bootstrap_sql_file(domain: &Arc<Domain>) {
+    if !crate::bootstrap_publish::run_bootstrap_sql_file() {
+        return;
+    }
+    if let Err((message, error)) = do_bootstrap_sql_file(domain) {
+        tidb_logutil::bg_logger().fatal(message, &[tidb_log::Field::new("error", tidb_log::Value::Str(error))]);
+    }
+}
+
+/// Go `doBootstrapSQLFile`: runs the statements of `initialize-sql-file`, the
+/// last stage of the bootstrap. A statement that fails is logged and the
+/// next one runs.
+///
+/// # Errors
+///
+/// The fatal message and its cause: the file cannot be read or parsed.
+pub fn do_bootstrap_sql_file(domain: &Arc<Domain>) -> Result<(), (&'static str, String)> {
+    const UNABLE_TO_READ: &str = "unable to read InitializeSQLFile";
+    const UNABLE_TO_PARSE: &str = "unable to parse InitializeSQLFile";
+    let sql_file = tidb_config::config_tree::config::get_global_config().initialize_sql_file.clone();
+    if sql_file.is_empty() {
+        return Ok(());
+    }
+    tidb_logutil::bg_logger().info(
+        "executing -initialize-sql-file",
+        &[tidb_log::Field::new("file", tidb_log::Value::Str(sql_file.clone()))],
+    );
+    let text = std::fs::read_to_string(&sql_file).map_err(|error| (UNABLE_TO_READ, error.to_string()))?;
+    // Go `createSession(store)`: unlike a pooled session it loads the global
+    // variables, so the statements run under the global `sql_mode`.
+    let session = domain
+        .open_session(super::SessionContext {
+            connection_id: 0,
+            peer_addr: crate::domain::peer_address::PeerAddress::Tcp(([127, 0, 0, 1], 0).into()),
+            identity: crate::domain::configured_user_store::AuthenticatedIdentity::internal(),
+            client_capability: 0,
+            tls_state: None,
+            compression_algorithm: tidb_mysql::consts::CompressionNone,
+            compression_level: 0,
+            cancellation: crate::domain::session_api::ConnectionCancellation::default(),
+            close: crate::domain::session_api::ConnectionClose::default(),
+        })
+        .map_err(|error| ("open session", error.message))?;
+    let session = super::ClusterStatsSessionContext::new(session, domain.global_vars.clone());
+    session.state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_BOOTSTRAP);
+    session
+        .with_session(|session| {
+            let stmts = session
+                .session
+                .parse_statements(&text)
+                .map_err(|error| stats_session_error(crate::store_session::sql_query_error(error).error_string()))?;
+            for stmt in &stmts {
+                if let Err(error) = session.execute_internal(&String::from_utf8_lossy(stmt.original_text())) {
+                    tidb_logutil::bg_logger().warn(
+                        "InitializeSQLFile error",
+                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string()))],
+                    );
+                }
+            }
+            Ok(())
+        })
+        .map_err(|error| (UNABLE_TO_PARSE, error.to_string()))
 }
 
 /// Go `runInBootstrapSession`'s `createSession(store)` and the settings it

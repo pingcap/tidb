@@ -54,7 +54,7 @@ pub(crate) fn serve(
         return None;
     }
     let domain = domain?;
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     let ["", "ddl", "check", db, table, index] = route.split('/').collect::<Vec<_>>()[..] else {
         return None;
     };
@@ -62,14 +62,6 @@ pub(crate) fn serve(
         if request.split_whitespace().next() != Some("POST") {
             return Err("This api only support POST method".to_owned());
         }
-        // Go's mux decodes path parameters before handing them to the handler.
-        let decode = |s: &str| {
-            percent_encoding::percent_decode_str(s)
-                .decode_utf8()
-                .map(|s| s.into_owned())
-                .map_err(|e| e.to_string())
-        };
-        let (db, table, index) = (decode(db)?, decode(table)?, decode(index)?);
         if db.is_empty() || table.is_empty() || index.is_empty() {
             return Err("db, table and index are required".into());
         }
@@ -82,9 +74,9 @@ pub(crate) fn serve(
         let quote = |s: &str| format!("`{}`", s.replace('`', "``"));
         let sql = format!(
             "admin check index {}.{} {}",
-            quote(&db),
-            quote(&table),
-            quote(&index)
+            quote(db),
+            quote(table),
+            quote(index)
         );
         let executed = session
             .parse_at_statement_boundary(&sql)
