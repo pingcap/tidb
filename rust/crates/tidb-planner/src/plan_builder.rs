@@ -3881,7 +3881,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:4945` "For tables in view, always ignore local temporary table":
         // a view keeps reading the permanent table a temporary one shadows.
         let in_view = !self.building_view_stack.is_empty();
-        let found_view = if in_view {
+        let found = if in_view {
+            self.source
+                .try_find_table_ignoring_local_temporary(&db_name, &table_name)?
+        } else {
+            self.source.try_find_table(&db_name, &table_name)?
+        };
+        // A name is a table or a view: only one that is no table is looked up
+        // as a view.
+        let found_view = if found.is_some() {
+            None
+        } else if in_view {
             self.source
                 .try_find_view_ignoring_local_temporary(&db_name, &table_name)?
         } else {
@@ -3934,12 +3944,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 inherited,
             );
         }
-        let found = if in_view {
-            self.source
-                .try_find_table_ignoring_local_temporary(&db_name, &table_name)?
-        } else {
-            self.source.try_find_table(&db_name, &table_name)?
-        };
         let Some(table) = found else {
             if let Some(sequence_name) = self.source.find_sequence(&db_name, &table_name) {
                 let sequence_name = sequence_name.to_owned();
@@ -4242,12 +4246,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         // `:5221` "We append an extra handle column to the schema when the
         // handle column is not the primary key."
-        if table.handle_col_offsets().is_empty() && table.is_cluster_table {
+        let handle_col_offsets = table.handle_col_offsets();
+        if handle_col_offsets.is_empty() && table.is_cluster_table {
             // "Cluster tables are memory tables that don't support
             // ExtraHandleID": `ds.HandleCols` stays nil.
             handle_cols = Vec::new();
             handle_is_int = true;
-        } else if table.handle_col_offsets().is_empty() {
+        } else if handle_col_offsets.is_empty() {
             let mut ret_type = FieldType::new(FieldTypeCode::LongLong);
             ret_type
                 .set_flag(ret_type.flags() | FieldTypeFlags::NOT_NULL | FieldTypeFlags::PRI_KEY);
@@ -4276,8 +4281,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             schema_columns.push(extra);
             names.push(name);
         } else {
-            handle_cols = table
-                .handle_col_offsets()
+            handle_cols = handle_col_offsets
                 .iter()
                 .filter_map(|offset| schema_columns.get(*offset).cloned())
                 .collect();
