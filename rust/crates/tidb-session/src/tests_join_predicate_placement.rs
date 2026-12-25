@@ -542,11 +542,9 @@ const JOIN_PREDICATE_PUSH_DOWN: &[PushDownCase] = &[
     (
         "select * from t as t1 join t as t2 on t1.b = t2.b \
          where (t1.c=1 and ((t1.a=3 and t2.a=3) or (t1.a=4 and t2.a=4)))",
-        // Live Go: the c=1 residual rides as a Selection above the
-        // Batch_Point_Get; the corpus parser clears pending at the
-        // anonymous `table:t` point-get row, so the parsed per-side
-        // contract here is empty on both sides.
-        "[]",
+        // Live Go: the c=1 residual rides as a Selection above the left
+        // Batch_Point_Get, which prints the base table `t`.
+        "[eq(test.t.c, 1)]",
         "[]",
         &[],
     ),

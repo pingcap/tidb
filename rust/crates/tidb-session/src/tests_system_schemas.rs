@@ -624,9 +624,10 @@ fn tidb_index_usage_reads_the_shared_collector_for_every_catalog_index() {
     collector.close();
 
     assert_eq!(rows.len(), 2);
-    assert_eq!(&rows[0][..5], ["mixedcase", "7", "11", "13", "1"]);
-    assert_ne!(rows[0][5], "<nil>");
-    assert_eq!(rows[1], ["primary", "0", "0", "0", "0", "<nil>"]);
+    // Go prints `PRIMARY` for the primary key and orders by the binary name.
+    assert_eq!(rows[0], ["PRIMARY", "0", "0", "0", "0", "<nil>"]);
+    assert_eq!(&rows[1][..5], ["mixedcase", "7", "11", "13", "1"]);
+    assert_ne!(rows[1][5], "<nil>");
 }
 
 /// Go `TestIndexUsageReporterWithRealData` exercises the reporter through a
