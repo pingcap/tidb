@@ -675,6 +675,14 @@ func init() {
 			return nil, err
 		}
 
+		// Share one counter across subqueries evaluated before prepareRunaway
+		// installs the write checker. Keep an existing execution checker intact.
+		vars := sctx.GetSessionVars()
+		sc := vars.StmtCtx
+		if sc.RunawayChecker == nil && (sc.InInsertStmt || sc.InUpdateStmt || sc.InDeleteStmt) &&
+			vars.IsAutocommit() && !vars.InTxn() && vardef.EnableResourceControl.Load() {
+			sc.RunawayChecker = &subqueryKeyCounter{}
+		}
 		e := newExecutorBuilder(ctx, sctx, is, nil)
 		e.evalSubqueryFirstRow = true
 		executor := e.build(p)

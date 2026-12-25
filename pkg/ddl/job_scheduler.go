@@ -113,6 +113,7 @@ func (l *ownerListener) OnBecomeOwner() {
 		eventPublishStore:             l.ddl.eventPublishStore,
 		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
 		storageClassTransitionReadyCh: make(chan struct{}),
+		affinityReconciler:            l.ddl.affinityReconciler,
 		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
 			infoCache: l.ddl.infoCache,
 			executor:  l.ddlExecutor,
@@ -155,6 +156,7 @@ type jobScheduler struct {
 	storageClassTransitionManager *storageClassTransitionManager
 	storageClassTransitionReady   atomic.Bool
 	storageClassTransitionReadyCh chan struct{}
+	affinityReconciler            *affinityReconciler
 	// storageClassIntervalRecalculator runs separately from the transition
 	// poller so a slow round does not delay transition progress.
 	storageClassIntervalRecalculator *storageClassIntervalRecalculator
@@ -193,7 +195,7 @@ func (s *jobScheduler) start() {
 	}
 	// reorg worker count at least 1 at most 10.
 	reorgCnt := min(max(runtime.GOMAXPROCS(0)/4, 1), reorgWorkerCnt)
-	s.reorgWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(addIdxWorker), reorgCnt, reorgCnt, 0), jobTypeReorg)
+	s.reorgWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(addIdxWorker), reorgCnt, vardef.MaxDDLReorgTaskConcurrency, 0), jobTypeReorg)
 	s.generalDDLWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(generalWorker), generalWorkerCnt, generalWorkerCnt, 0), jobTypeGeneral)
 	if kerneltype.IsNextGen() {
 		s.bgJobWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(backgroundWorker), 20, 20, 0), jobTypeReorg)
@@ -211,6 +213,9 @@ func (s *jobScheduler) start() {
 			}
 		})
 	}
+	s.wg.RunWithLog(func() {
+		s.affinityReconciler.run(s.schCtx, s.sessPool)
+	})
 	// Unlike the transition poller, recalculation only submits DDL jobs, so it
 	// runs in both kernels; the jobs stage TiKV transitions only in next-gen.
 	if s.storageClassIntervalRecalculator != nil {
@@ -428,6 +433,9 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) (bool, error)
 func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session) error {
 	r := tracing.StartRegion(ctx, "jobScheduler.loadAndDeliverJobs")
 	defer r.End()
+	if err := s.reorgWorkerPool.resize(int(vardef.DDLReorgTaskConcurrencyLimit.Load())); err != nil {
+		return err
+	}
 	if s.workerPoolExhausted() {
 		return nil
 	}
@@ -577,6 +585,7 @@ func (s *jobScheduler) deliveryJob(ctx context.Context, wk *worker, pool *worker
 			asyncNotify(s.ddlJobNotifyCh)
 			metrics.DDLRunningJobCount.WithLabelValues(pool.tp().String()).Dec()
 			pool.put(wk)
+			failpoint.InjectCall("afterDDLWorkerReturned", pool == s.reorgWorkerPool)
 		}()
 
 		trace := traceevent.NewTrace()
@@ -689,6 +698,17 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 			}
 		}
 		jobCtx.setAlreadyRunOnce(job.ID)
+	}
+
+	// Wait for any in-flight affinity reconciliation round on this owner before
+	// executing DDLs that can claim or reuse leftover PD affinity groups without
+	// first bumping schema version (FLASHBACK CLUSTER StateDeleteOnly validation
+	// and ALTER TABLE ... AFFINITY).
+	if (job.Type == model.ActionFlashbackCluster && job.SchemaState == model.StateDeleteOnly) ||
+		job.Type == model.ActionAlterTableAffinity {
+		if err := s.affinityReconciler.waitIdle(s.schCtx); err != nil {
+			return err
+		}
 	}
 
 	schemaVer, err := wk.transitOneJobStep(jobCtx, jobW)

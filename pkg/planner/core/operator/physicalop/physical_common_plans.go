@@ -412,37 +412,54 @@ func (p *Insert) ResolveIndices() (err error) {
 	return
 }
 
+// INSERT evaluates the resolved expressions without rewriting them. Keep unchanged
+// subtrees and copy only the path to a column whose position differs in this schema.
+// When ODKU reuse is enabled, memo also preserves sharing along copied paths.
 func resolveExprIndicesWithMemo(expr expression.Expression, schema *expression.Schema, memo map[expression.Expression]expression.Expression) (expression.Expression, error) {
 	if expr == nil {
 		return nil, nil
 	}
-	if memo == nil {
-		return expr.ResolveIndices(schema)
-	}
 	if resolved, ok := memo[expr]; ok {
 		return resolved, nil
 	}
-	var (
-		resolved expression.Expression
-		err      error
-	)
+	resolved := expr
 	switch x := expr.(type) {
+	case *expression.Column:
+		idx := schema.ColumnIndex(x)
+		if idx < 0 {
+			return x.ResolveIndices(schema)
+		}
+		if idx != x.Index {
+			col := x.Clone().(*expression.Column)
+			col.Index = idx
+			resolved = col
+		}
 	case *expression.ScalarFunction:
-		args := make([]expression.Expression, len(x.GetArgs()))
+		sf := x
 		for i, arg := range x.GetArgs() {
-			args[i], err = resolveExprIndicesWithMemo(arg, schema, memo)
+			newArg, err := resolveExprIndicesWithMemo(arg, schema, memo)
 			if err != nil {
 				return nil, err
 			}
+			if newArg == arg {
+				continue
+			}
+			if sf == x {
+				sf = x.CloneWithArgs(x.GetArgs()).(*expression.ScalarFunction)
+			}
+			sf.GetArgs()[i] = newArg
 		}
-		resolved = x.CloneWithArgs(args)
+		resolved = sf
 	default:
+		var err error
 		resolved, err = expr.ResolveIndices(schema)
 		if err != nil {
 			return nil, err
 		}
 	}
-	memo[expr] = resolved
+	if memo != nil {
+		memo[expr] = resolved
+	}
 	return resolved, nil
 }
 

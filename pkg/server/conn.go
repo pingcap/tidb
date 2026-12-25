@@ -182,6 +182,7 @@ type clientConn struct {
 	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
 	chunkAlloc   chunk.Allocator
 	lastCommand  packetio.Command // latest command, currently used for logging errors.
+	querySQLType string           // SQL type of the current command, if known.
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
@@ -1420,25 +1421,34 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 
 	vars := cc.getCtx().GetSessionVars()
 	resourceGroupName := vars.ResourceGroupName
-	var counter prometheus.Counter
+	result := "OK"
+	if err != nil {
+		result = "Error"
+	}
+	querySQLType := server_metrics.QuerySQLType(cc.querySQLType)
+	var counter, sqlTypeCounter prometheus.Counter
 	if len(resourceGroupName) == 0 || resourceGroupName == resourcegroup.DefaultResourceGroupName {
 		if err != nil && int(cmd) < len(server_metrics.QueryTotalCountErr) {
 			counter = server_metrics.QueryTotalCountErr[cmd]
 		} else if err == nil && int(cmd) < len(server_metrics.QueryTotalCountOk) {
 			counter = server_metrics.QueryTotalCountOk[cmd]
 		}
-	}
-
-	if counter != nil {
-		counter.Inc()
-	} else {
-		label := server_metrics.CmdToString(cmd)
-		if err != nil {
-			metrics.QueryTotalCounter.WithLabelValues(label, "Error", resourceGroupName).Inc()
-		} else {
-			metrics.QueryTotalCounter.WithLabelValues(label, "OK", resourceGroupName).Inc()
+		if counter != nil {
+			resourceGroupName = resourcegroup.DefaultResourceGroupName
+			sqlTypeCounter = server_metrics.CachedQueryTotalCountBySQLType(cmd, result, querySQLType)
 		}
 	}
+	if counter == nil || sqlTypeCounter == nil {
+		command := server_metrics.CmdToString(cmd)
+		if counter == nil {
+			counter = metrics.QueryTotalCounter.WithLabelValues(command, result, resourceGroupName)
+		}
+		if sqlTypeCounter == nil {
+			sqlTypeCounter = metrics.QueryBySQLTypeTotalCounter.WithLabelValues(command, result, resourceGroupName, querySQLType)
+		}
+	}
+	counter.Inc()
+	sqlTypeCounter.Inc()
 
 	cost := time.Since(startTime)
 	sessionVar := cc.ctx.GetSessionVars()
@@ -1478,6 +1488,9 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 // It also gets a token from server which is used to limit the concurrently handling clients.
 // The most frequently used command is ComQuery.
 func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) error {
+	// clear SQL type set by the previous call
+	cc.querySQLType = ""
+
 	defer func() {
 		// reset killed for each request
 		cc.ctx.GetSessionVars().SQLKiller.Reset()
@@ -1919,6 +1932,14 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	if len(stmts) == 0 {
 		return cc.writeOK(ctx)
 	}
+	if len(stmts) == 1 {
+		if execute, ok := stmts[0].(*ast.ExecuteStmt); ok {
+			prepared, _ := sessVars.GetPreparedStmtByName(execute.Name)
+			cc.querySQLType = preparedQuerySQLType(prepared)
+		} else {
+			cc.querySQLType = queryMetricSQLType(stmts[0], ast.GetStmtLabel(stmts[0]))
+		}
+	}
 
 	warns := sc.GetWarnings()
 	// Execution retries can reset and reuse this statement context's warning buffer.
@@ -1978,13 +1999,13 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 			// Save the point plan in Session, so we don't need to build the point plan again.
 			cc.ctx.SetValue(plannercore.PointPlanKey, plannercore.PointPlanVal{Plan: pointPlans[i]})
 		}
-		err = cc.runStmtWithRetry(ctx, func(tiFlashErr error) (stmtRetrySafety, error) {
+		err = cc.runStmtWithRetry(ctx, func(stmtCtx context.Context, tiFlashErr error) (stmtRetrySafety, error) {
 			warns := parserWarns
 			if tiFlashErr != nil {
 				// Text execution attaches fallback and parser warnings before writing results.
 				warns = append(warns, contextutil.SQLWarn{Level: contextutil.WarnLevelError, Err: tiFlashErr})
 			}
-			return cc.handleStmt(ctx, stmt, warns, i == len(stmts)-1)
+			return cc.handleStmt(stmtCtx, stmt, warns, i == len(stmts)-1)
 		})
 		if err != nil {
 			break
@@ -2271,7 +2292,6 @@ func (cc *clientConn) handleStmt(
 	ctx context.Context, stmt ast.StmtNode,
 	warns []contextutil.SQLWarn, lastStmt bool,
 ) (stmtRetrySafety, error) {
-	ctx = execdetails.ContextWithInitializedExecDetails(ctx)
 	reg := trace.StartRegion(ctx, "ExecuteStmt")
 	cc.audit(context.Background(), plugin.Starting)
 	retrySafety := stmtRetrySafe
@@ -2784,9 +2804,7 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	restoreOldSession := func() {
 		newResourceGroup := cc.currentResourceGroupName()
 		if newCtx := cc.getCtx(); newCtx != nil && newCtx != oldCtx {
-			if err := newCtx.Close(); err != nil {
-				logutil.Logger(ctx).Debug("close new context failed", zap.Error(err))
-			}
+			newCtx.CloseForReset()
 		}
 		cc.SetCtx(oldCtx)
 		cc.moveResourceGroupCounter(newResourceGroup)
@@ -2833,37 +2851,32 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 		return err
 	}
 	if oldCtx != nil {
-		if err := oldCtx.Close(); err != nil {
-			logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
-		}
+		oldCtx.CloseForReset()
 	}
 	return cc.handleCommonConnectionReset(ctx)
 }
 
 func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	oldResourceGroup := cc.currentResourceGroupName()
-	user := cc.ctx.GetSessionVars().User
-	err := cc.ctx.Close()
-	if err != nil {
-		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
+	oldCtx := cc.getCtx()
+	if oldCtx == nil || oldCtx.GetSessionVars().User == nil {
+		return errors.New("Could not reset connection")
 	}
+
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	if err != nil {
 		return err
 	}
+	// Keep the old session until both account and database restoration succeed.
+	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
+		tidbCtx.CloseForReset()
+		return err
+	}
+
+	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
-	if !cc.ctx.AuthWithoutVerification(ctx, user) {
-		return errors.New("Could not reset connection")
-	}
-	if cc.dbname != "" { // Restore the current DB
-		_, err = cc.useDB(context.Background(), cc.dbname)
-		if err != nil {
-			return err
-		}
-	}
-	cc.ctx.SetSessionManager(cc.server)
-
+	oldCtx.CloseForReset()
 	return cc.handleCommonConnectionReset(ctx)
 }
 

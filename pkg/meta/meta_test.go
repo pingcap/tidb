@@ -242,6 +242,41 @@ func TestResourceGroup(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestAffinityTableGroup(t *testing.T) {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, txn.Rollback()) }()
+	m := meta.NewMutator(txn)
+
+	group := &model.AffinityTableGroupInfo{
+		ID: 10, Name: ast.NewCIStr("G1"), Partitions: 2, MemberSlots: 4, StartID: 11, State: model.StatePublic,
+	}
+	got, err := m.GetAffinityTableGroup(group.ID)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.Error(t, m.UpdateAffinityTableGroup(group))
+	require.Error(t, m.CreateAffinityTableGroup(&model.AffinityTableGroupInfo{}))
+
+	require.NoError(t, m.CreateAffinityTableGroup(group))
+	require.Error(t, m.CreateAffinityTableGroup(group))
+	group.State = model.StateDeleteOnly
+	require.NoError(t, m.UpdateAffinityTableGroup(group))
+	got, err = m.GetAffinityTableGroup(group.ID)
+	require.NoError(t, err)
+	require.Equal(t, group, got)
+	groups, err := m.ListAffinityTableGroups()
+	require.NoError(t, err)
+	require.Equal(t, []*model.AffinityTableGroupInfo{group}, groups)
+
+	require.NoError(t, m.DropAffinityTableGroup(group.ID))
+	groups, err = m.ListAffinityTableGroups()
+	require.NoError(t, err)
+	require.Empty(t, groups)
+}
+
 type cancelingMetaSnapshot struct {
 	kv.Snapshot
 	cancel        context.CancelFunc
