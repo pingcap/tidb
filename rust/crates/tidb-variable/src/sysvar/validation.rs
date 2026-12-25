@@ -611,6 +611,12 @@ pub(super) fn tidb_analyze_column_options(
     )))
 }
 
+/// Go's refusal of `tidb_auto_analyze_concurrency` while auto analyze is off.
+#[must_use]
+pub fn auto_analyze_concurrency_needs_auto_analyze(name: &str) -> String {
+    format!("cannot set {name}: requires tidb_enable_auto_analyze to be true")
+}
+
 /// Direct registry users (including Go's validation unit tests) may
 /// toggle the process-wide scheduler products without a GLOBAL table.
 /// Preserve the source closure's prerequisite check here; SQL writes
@@ -623,10 +629,7 @@ pub(super) fn tidb_auto_analyze_concurrency(
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
     if !tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err(ValidationError::Refused(format!(
-            "cannot set {}: requires tidb_enable_auto_analyze to be true",
-            def.name
-        )));
+        return Err(ValidationError::Refused(auto_analyze_concurrency_needs_auto_analyze(def.name)));
     }
     Ok(validated)
 }

@@ -923,6 +923,7 @@ pub fn generate_binary_plan() -> bool {
     process_hooks::GENERATE_BINARY_PLAN.load(std::sync::atomic::Ordering::SeqCst)
 }
 mod validation;
+pub use validation::auto_analyze_concurrency_needs_auto_analyze;
 
 pub use catalog::SYS_VARS;
 

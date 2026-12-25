@@ -379,6 +379,12 @@ pub fn go_time_string(time: chrono::DateTime<chrono::Local>) -> String {
     out
 }
 
+/// Go `time.Now().Format(time.RFC3339)`, in the local zone.
+#[must_use]
+pub fn now_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 /// Go `time.UnixMilli(millis).String()`: a Unix millisecond instant as a
 /// `time.Local` value (`oracle.GetTimeFromTS`, `model.TSConvert2Time`).
 #[must_use]

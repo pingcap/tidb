@@ -64,18 +64,7 @@ pub fn parse_engine_attribute_from_string(input: &str) -> Result<EngineAttribute
         return Ok(EngineAttribute::default());
     }
     crate::go_json_scanner::check_valid(input.as_bytes())?;
-    let kind = match input
-        .trim_start_matches([' ', '\t', '\r', '\n'])
-        .as_bytes()
-        .first()
-    {
-        Some(b'[') => Some("array"),
-        Some(b'"') => Some("string"),
-        Some(b't' | b'f') => Some("bool"),
-        Some(b'{' | b'n') => None,
-        _ => Some("number"),
-    };
-    if let Some(kind) = kind {
+    if let Some(kind) = crate::go_json_scanner::non_object_kind(input) {
         return Err(format!(
             "json: cannot unmarshal {kind} into Go value of type model.EngineAttribute"
         ));

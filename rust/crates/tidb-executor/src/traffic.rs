@@ -132,9 +132,7 @@ pub fn get_tiproxy_addrs(servers: &[ClusterServer]) -> Result<Vec<String>, Drive
     Ok(addrs)
 }
 
-fn now_rfc3339() -> String {
-    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
+use tidb_go_time_layout::now_rfc3339;
 
 /// Go `TrafficCaptureExec.Next`.
 ///

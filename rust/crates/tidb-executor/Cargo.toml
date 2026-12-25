@@ -126,6 +126,7 @@ tidb-topsql = { path = "../tidb-topsql" }
 tidb-tracing = { path = "../tidb-tracing" }
 tidb-ranger = { path = "../tidb-ranger" }
 tidb-fixcontrol = { path = "../tidb-fixcontrol" }
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-stats-handle-usage-predicatecolumn = { path = "../tidb-stats-handle-usage-predicatecolumn" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }

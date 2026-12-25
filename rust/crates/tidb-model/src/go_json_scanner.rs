@@ -312,6 +312,23 @@ impl Scanner {
     }
 }
 
+/// The `SyntaxError` message of a text that ends inside a value.
+pub const UNEXPECTED_END: &str = "unexpected end of JSON input";
+
+/// What Go's `UnmarshalTypeError.Value` calls the top-level value of a valid
+/// JSON `text` that is not an object: `None` for an object and for `null`,
+/// which leaves a struct untouched.
+#[must_use]
+pub fn non_object_kind(text: &str) -> Option<&'static str> {
+    match text.trim_start_matches([' ', '\t', '\r', '\n']).as_bytes().first() {
+        Some(b'[') => Some("array"),
+        Some(b'"') => Some("string"),
+        Some(b't' | b'f') => Some("bool"),
+        Some(b'{' | b'n') | None => None,
+        Some(_) => Some("number"),
+    }
+}
+
 /// Go `checkValid`: `Ok` for one well-formed JSON value, otherwise the
 /// `SyntaxError` message `json.Unmarshal` would return.
 pub fn check_valid(data: &[u8]) -> Result<(), String> {
@@ -331,7 +348,7 @@ pub fn check_valid(data: &[u8]) -> Result<(), String> {
     if scanner.state == State::EndTop {
         return Ok(());
     }
-    Err("unexpected end of JSON input".to_owned())
+    Err(UNEXPECTED_END.to_owned())
 }
 
 #[cfg(test)]

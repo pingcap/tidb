@@ -1253,10 +1253,11 @@ impl GlobalSysvars {
                 tidb_vardef::defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE,
             )
         {
-            return Err(tidb_terror::MysqlError::unknown(format!(
-                "cannot set {}: requires tidb_enable_auto_analyze to be true",
-                tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY,
-            )));
+            return Err(tidb_terror::MysqlError::unknown(
+                tidb_variable::sysvar::auto_analyze_concurrency_needs_auto_analyze(
+                    tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY,
+                ),
+            ));
         }
         if key == tidb_vardef::tidb_vars::TIDB_OPT_FIX_CONTROL {
             OptimizerFixControl::parse(&validated)

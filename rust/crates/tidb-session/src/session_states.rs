@@ -453,16 +453,9 @@ pub fn parse_session_states(text: &str) -> Result<SessionStates, DriverError> {
     // Go decodes with a `json.Decoder`, which reports a text that ends early
     // as `io.ErrUnexpectedEOF`.
     tidb_model::go_json_scanner::check_valid(text.as_bytes()).map_err(|error| {
-        invalid_state(if error == "unexpected end of JSON input" { "unexpected EOF" } else { error.as_str() })
+        invalid_state(if error == tidb_model::go_json_scanner::UNEXPECTED_END { "unexpected EOF" } else { error.as_str() })
     })?;
-    let kind = match text.trim_start().as_bytes().first() {
-        Some(b'[') => Some("array"),
-        Some(b'"') => Some("string"),
-        Some(b't' | b'f') => Some("bool"),
-        Some(b'{' | b'n') | None => None,
-        Some(_) => Some("number"),
-    };
-    if let Some(kind) = kind {
+    if let Some(kind) = tidb_model::go_json_scanner::non_object_kind(text) {
         return Err(invalid_state(format_args!(
             "json: cannot unmarshal {kind} into Go value of type sessionstates.SessionStates"
         )));

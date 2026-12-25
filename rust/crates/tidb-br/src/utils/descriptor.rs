@@ -217,7 +217,7 @@ fn write_message(out: &mut String, data: &[u8], message: &str) {
                 }
                 Payload::Bytes(data) if matches!(field.r#type(), TYPE_STRING | TYPE_BYTES) => {
                     let _ = write!(out, "{}:", field.name());
-                    write_string(out, data);
+                    tidb_redact::write_string(out, data);
                     out.push(' ');
                 }
                 // A packed list of numbers.
@@ -243,25 +243,6 @@ fn write_number(out: &mut String, field: &Field, n: u64) {
         3 | 5 => write!(out, "{}:{} ", field.name(), n as i64),
         _ => write!(out, "{}:{n} ", field.name()),
     };
-}
-
-/// Go `writeString`: C-style escapes, octal for the bytes that do not print.
-fn write_string(out: &mut String, s: &[u8]) {
-    out.push('"');
-    for &c in s {
-        match c {
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(char::from(c)),
-            _ => {
-                let _ = write!(out, "\\{c:03o}");
-            }
-        }
-    }
-    out.push('"');
 }
 
 #[cfg(test)]

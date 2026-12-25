@@ -35,6 +35,7 @@ use std::borrow::Cow;
 use tidb_proto::backup;
 
 mod compact_text;
+pub use compact_text::write_string;
 
 /// Go `redact.String`: redacts `input` according to `mode`.
 ///

@@ -8124,6 +8124,7 @@ dependencies = [
  "tidb-globalconn",
  "tidb-go-http",
  "tidb-go-strconv",
+ "tidb-go-time-layout",
  "tidb-go-url",
  "tidb-go-zoneinfo",
  "tidb-gocontext",

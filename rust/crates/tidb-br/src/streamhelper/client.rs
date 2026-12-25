@@ -202,10 +202,7 @@ fn hostname() -> String {
     tidb_sem::operating_system_hostname().unwrap_or_else(|| "[err: hostname unavailable]".to_owned())
 }
 
-/// Go `RFC3339Time.String` of `time.Now()` in the local zone.
-fn now_rfc3339() -> String {
-    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
+use tidb_go_time_layout::now_rfc3339;
 
 impl PauseV2 {
     /// Go `NewLocalPauseV2`.

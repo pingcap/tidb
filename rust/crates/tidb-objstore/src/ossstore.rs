@@ -42,11 +42,8 @@ const NO_SUCH_KEY: &str = "NoSuchKey";
 /// The OSS SDK V4 signer under `opendal`'s OSS service: Go's `client`
 /// upload options (the storage class on an upload) and its signature.
 struct Transport {
-    sender: opendal_http_transport_reqwest::ReqwestTransport,
-    credentials: Arc<tidb_oss_sdk::credentials::Credentials>,
-    region: String,
-    bucket: String,
-    path_style: bool,
+    /// The SDK's transport, which signs each request it sends.
+    signer: tidb_oss_sdk::Transport,
     class: String,
     /// Go `opts.AccessRecording`.
     access_rec: Option<Arc<AccessStats>>,
@@ -60,41 +57,19 @@ impl HttpTransport for Transport {
 }
 
 impl Transport {
-    /// One attempt, signed and counted.
+    /// One attempt, signed by the SDK's transport and counted.
     async fn send(&self, mut req: http::Request<opendal::Buffer>) -> opendal::Result<http::Response<HttpBody>> {
         let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "OSS request signing failed");
-        let mut url = url::Url::parse(&req.uri().to_string()).map_err(|_| error())?;
-        let upload = req.method() == http::Method::POST && url.query_pairs().any(|(key, _)| key == "uploads");
+        let upload = req.method() == http::Method::POST
+            && req.uri().query().is_some_and(|query| url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "uploads"));
         if !upload {
             req.headers_mut().remove("x-oss-server-side-encryption");
             req.headers_mut().remove("x-oss-server-side-encryption-key-id");
         } else if !self.class.is_empty() {
             req.headers_mut().insert("x-oss-storage-class", self.class.parse().map_err(|_| error())?);
         }
-        let path = percent_encoding::percent_decode_str(url.path()).decode_utf8().map_err(|_| error())?;
-        let key = if self.path_style {
-            path.strip_prefix(&format!("/{}/", self.bucket)).unwrap_or("")
-        } else {
-            path.trim_start_matches('/')
-        }
-        .to_owned();
-        let cred = self.credentials.load().await.map_err(|_| error())?.ok_or_else(error)?;
         let method = req.method().as_str().to_owned();
-        req.headers_mut().remove(http::header::AUTHORIZATION);
-        tidb_oss_sdk::signer::sign(
-            &method,
-            &mut url,
-            req.headers_mut(),
-            &self.bucket,
-            &key,
-            &self.region,
-            &cred,
-            None,
-            chrono::Utc::now(),
-        )
-        .map_err(|_| error())?;
-        *req.uri_mut() = url.as_str().parse().map_err(|_| error())?;
-        let response = self.sender.fetch(req).await?;
+        let response = self.signer.fetch(req).await?;
         // Go counts in a `ResponseHandlers` hook.
         if let Some(rec) = &self.access_rec {
             rec.rec_request(Some(&method));
@@ -397,11 +372,13 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         endpoint.clone()
     };
     let transport = Transport {
-        sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
-        credentials: Arc::clone(&credentials),
-        region: detected.clone(),
-        bucket: bucket.to_owned(),
-        path_style,
+        signer: tidb_oss_sdk::Transport {
+            sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
+            credentials: Arc::clone(&credentials),
+            region: detected.clone(),
+            bucket: bucket.to_owned(),
+            path_style,
+        },
         class: s3.storage_class.clone(),
         access_rec: opts.access_recording.clone(),
     };
