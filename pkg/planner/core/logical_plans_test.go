@@ -4291,3 +4291,42 @@ func TestPruneColumnsForDelete(t *testing.T) {
 		require.Equal(t, outputs[i].InsidePlan, ToString(deletePlan.SelectPlan), comment)
 	}
 }
+func TestOuterSemiApplyExtractFD(t *testing.T) {
+	s := createPlannerSuite()
+	defer s.Close()
+	var findApply func(base.LogicalPlan) *logicalop.LogicalApply
+	findApply = func(p base.LogicalPlan) *logicalop.LogicalApply {
+		if ap, ok := p.(*logicalop.LogicalApply); ok {
+			return ap
+		}
+		for _, ch := range p.Children() {
+			if ap := findApply(ch); ap != nil {
+				return ap
+			}
+		}
+		return nil
+	}
+	buildApply := func(sql string) *logicalop.LogicalApply {
+		stmt, err := s.GetParser().ParseOneStmt(sql, "", "")
+		require.NoError(t, err, sql)
+		p, err := BuildLogicalPlanForTest(context.Background(), s.GetSCtx(), resolve.NewNodeW(stmt), s.GetIS())
+		require.NoError(t, err, sql)
+		ap := findApply(p.(base.LogicalPlan))
+		require.NotNil(t, ap, sql)
+		return ap
+	}
+
+	// Scalarized IN/NOT IN produce conditional outer semi applies: the appended
+	// boolean column depends on the outer row and must not be marked constant.
+	for _, sql := range []string{
+		"select a in (select c from t) from t",
+		"select a not in (select c from t) from t",
+	} {
+		ap := buildApply(sql)
+		require.Contains(t, []logicalop.JoinType{logicalop.LeftOuterSemiJoin, logicalop.AntiLeftOuterSemiJoin}, ap.JoinType, sql)
+		require.NotEmpty(t, ap.EqualConditions, sql)
+		cols := ap.Schema().Columns
+		fds := ap.ExtractFD()
+		require.False(t, fds.ConstantCols().Has(int(cols[len(cols)-1].UniqueID)), sql)
+	}
+}
