@@ -18,6 +18,8 @@
 //! for every outer row. The same build reruns on plan-cache reuse
 //! (`mutableIndexJoinRange.Rebuild`) without the range memory limit.
 
+use tidb_planner_core_operator_logicalop::DataSource;
+use tidb_planner_core_operator_physicalop::enforce::get_expr_ctx;
 use tidb_planner_core_operator_physicalop::range_rebuild::IndexJoinPathRebuild;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
@@ -25,8 +27,13 @@ use tidb_expr::schema::Schema;
 
 use tidb_planner_core_operator_physicalop::{ColWithCmpFuncManager, IndexJoinCompareOp};
 use tidb_planner_core_base::PlanError;
+use tidb_planner_property::IndexJoinRuntimeProp;
+use tidb_planner_util::path::AccessPath;
 use tidb_ranger::points::ExpressionEvaluator;
 use tidb_ranger::types::{Range, Ranges};
+
+use super::candidate::{compare_candidates, get_index_candidate, has_stats_for_estimation, CandidateMetrics};
+use super::dispatch::DispatchContext;
 
 /// Go `indexJoinPathInfo`: what the join tells the inner path.
 #[derive(Clone, Copy)]
@@ -845,7 +852,227 @@ pub(crate) fn index_join_path_max_one_row(
     }
 }
 
+/// Go `indexJoinPathResult`: one inner path's index-join build together with
+/// what `indexJoinPathCompare` and the inner scan read of it.
+pub(super) struct IndexJoinPathResult<'a> {
+    /// Go `chosenPath`.
+    pub(super) path: &'a AccessPath,
+    pub(super) core: IndexJoinPathCore,
+    /// Go `candidate`; the common handle path, a table path, is the only
+    /// candidate of its probe and has none.
+    candidate: Option<CandidateMetrics>,
+    /// Go `eqUsedColsNDV`.
+    pub(super) eq_used_cols_ndv: f64,
+    /// Go `indexJoinPathGetRangeInfoAndMaxOneRow`'s `rangeInfo`.
+    pub(super) range_info: String,
+    /// Go `indexJoinPathGetRangeInfoAndMaxOneRow`'s `maxOneRow`.
+    pub(super) max_one_row: bool,
+    /// Go `mutableIndexJoinRange`, set when the accesses hold parameters.
+    pub(super) rebuild: Option<IndexJoinPathRebuild>,
+}
 
+/// Go `getBestIndexJoinPathResultByProp`: the winner of
+/// `indexJoinPathCompare` over the paths `check_path_valid` admits. An empty
+/// range on any path answers no index join at all.
+pub(super) fn get_best_index_join_path_result_by_prop<'a>(
+    inner_ds: &'a DataSource,
+    runtime: &IndexJoinRuntimeProp,
+    ctx: &DispatchContext<'_>,
+    check_path_valid: impl Fn(&AccessPath) -> bool,
+) -> Option<IndexJoinPathResult<'a>> {
+    let info = IndexJoinPathInfo {
+        other_conditions: &runtime.other_conditions,
+        outer_join_keys: &runtime.outer_join_keys,
+        inner_join_keys: &runtime.inner_join_keys,
+        inner_pushed_conditions: &inner_ds.pushed_down_conds,
+        inner_schema: inner_ds.base.base.schema()?,
+    };
+    let env = IndexJoinRangeEnv {
+        range_max_size: ctx.range_max_size,
+        fallback_handler: ctx.range_fallback_handler,
+        mem_tracker: ctx.stmt_mem_tracker.as_ref(),
+        opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan,
+        evaluate: ctx.expression_evaluator,
+        plan_cache_marker: ctx.plan_cache_marker.filter(|_| ctx.use_plan_cache),
+    };
+    let mut best: Option<IndexJoinPathResult<'a>> = None;
+    for path in inner_ds.possible_paths()?.filter(|path| check_path_valid(path)) {
+        let (idx_cols, idx_col_lens) = split_idx_cols(path);
+        let core = match index_join_path_build(info, &idx_cols, &idx_col_lens, env) {
+            Ok(IndexJoinPathOutcome::Built(core)) => core,
+            Ok(IndexJoinPathOutcome::EmptyRange) => return None,
+            Ok(IndexJoinPathOutcome::NotApplicable) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "build index join failed");
+                continue;
+            }
+        };
+        let current = IndexJoinPathResult {
+            path,
+            candidate: path
+                .index_info()
+                .and_then(|index| get_index_candidate_for_index_join(inner_ds, index, path, &idx_cols, &core)),
+            eq_used_cols_ndv: eq_used_cols_ndv(inner_ds, &idx_cols, &core, ctx),
+            core,
+            range_info: String::new(),
+            max_one_row: false,
+            rebuild: None,
+        };
+        if index_join_path_compare(inner_ds, best.as_ref(), &current, ctx) {
+            best = Some(current);
+        }
+    }
+    let mut best = best?;
+    let (idx_cols, idx_col_lens) = split_idx_cols(best.path);
+    best.range_info =
+        index_join_path_range_info(get_expr_ctx(ctx.mpp_warning_sink), &runtime.outer_join_keys, &idx_cols, &best.core);
+    best.max_one_row = best.path.index.as_ref().is_some_and(|index| {
+        let index = index.read();
+        // Go `len(FullIdxCols)`, which a table path keeps only as its
+        // index's own columns.
+        let full_idx_col_count = best.path.full_idx_cols.as_ref().map_or(index.columns.len(), Vec::len);
+        index_join_path_max_one_row(&best.core, index.unique || best.path.is_common_handle_path, full_idx_col_count)
+    });
+    best.rebuild =
+        tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(true, &best.core.chosen_access)
+            .then(|| index_join_path_rebuild(info, &idx_cols, &idx_col_lens, ctx.opt_prefix_index_single_scan));
+    Some(best)
+}
+
+/// Go `path.IdxCols` and `path.IdxColLens`.
+fn split_idx_cols(path: &AccessPath) -> (Vec<Column>, Vec<i64>) {
+    path.idx_cols.iter().cloned().unzip()
+}
+
+/// Go `indexJoinPathConstructResult`'s `eqUsedColsNDV`: read from the
+/// table's own statistics, unless they are pseudo.
+fn eq_used_cols_ndv(ds: &DataSource, idx_cols: &[Column], core: &IndexJoinPathCore, ctx: &DispatchContext<'_>) -> f64 {
+    ds.table_stats.as_ref().filter(|stats| stats.stats_version() != 0).map_or(0.0, |stats| {
+        let columns = idx_cols
+            .iter()
+            .take(core.eq_used_cols_len)
+            .map(|column| column.unique_id)
+            .collect::<Vec<_>>();
+        tidb_planner_cardinality::derive_stats::estimate_cols_ndv_with_matched_len_and_skew_ratio(
+            &columns,
+            stats,
+            ctx.group_ndv_skew_ratio,
+        )
+        .0
+    })
+}
+
+/// Go `getIndexCandidateForIndexJoin` (`find_best_task.go`): the
+/// DataSource cannot see the join keys, so every column the index join uses
+/// joins both coverage maps, and the equality count is that width.
+fn get_index_candidate_for_index_join(
+    ds: &DataSource,
+    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
+    path: &AccessPath,
+    idx_cols: &[Column],
+    core: &IndexJoinPathCore,
+) -> Option<CandidateMetrics> {
+    let mut candidate = get_index_candidate(ds, index, path, path.is_single_scan == Some(true), false)?;
+    for (column, length) in path.idx_cols.iter().take(core.index_join_cols) {
+        candidate.access_columns.insert(column.unique_id, *length);
+        candidate.index_columns.insert(column.unique_id, *length);
+    }
+    // Go evaluates `hasStatsForEstimation` in `compareCandidates`, over the
+    // widened access map.
+    candidate.pseudo = !has_stats_for_estimation(ds, index.read().id, idx_cols, &candidate.access_columns);
+    candidate.eq_or_in_count = core.index_join_cols;
+    candidate.index_join_cols = core.index_join_cols;
+    (candidate.count_after_access_4_index_join, candidate.count_after_access_4_index_join_ok) =
+        index_join_path_count_after_access_4_compare(
+            candidate.count_after_access,
+            ds.table_stats.as_ref(),
+            path.full_idx_cols.as_deref().unwrap_or_default(),
+            &path.const_cols,
+            &core.idx_off2_key_off,
+            core.index_join_cols,
+        );
+    candidate.range_count = core.ranges.len();
+    // Go `isFullIndexMatch` reads the static EqOrInCondCount with the widened
+    // index-condition map.
+    candidate.full_index_match =
+        path.eq_or_in_cond_count > 0 && candidate.index_columns.len() >= index.read().columns.len();
+    Some(candidate)
+}
+
+/// Go `indexJoinPathCompare`: reuse skyline pruning's `compareCandidates`
+/// under an unconstrained property, and fall back to
+/// `indexJoinPathCmp4UnComparableOnes` when it names no winner.
+fn index_join_path_compare(
+    ds: &DataSource,
+    best: Option<&IndexJoinPathResult<'_>>,
+    current: &IndexJoinPathResult<'_>,
+    ctx: &DispatchContext<'_>,
+) -> bool {
+    // There may be cases like `t1.a = t2.a and b > 2 and b < 1`, so ranges
+    // can be nil though the conditions are valid.
+    if current.core.ranges.is_empty() {
+        return false;
+    }
+    let Some(best) = best else {
+        return true;
+    };
+    if let (Some(current_candidate), Some(best_candidate)) = (&current.candidate, &best.candidate) {
+        let table_pseudo = ds
+            .table_stats
+            .as_ref()
+            .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
+            .is_none_or(|hist| hist.pseudo);
+        let comparison = compare_candidates(
+            current_candidate,
+            best_candidate,
+            table_pseudo,
+            f64::MAX,
+            ctx.index_join_skyline_threshold,
+            ctx.range_max_count,
+        );
+        match comparison.ordering {
+            1 => return true,
+            -1 => return false,
+            _ => {}
+        }
+    }
+    index_join_path_cmp_4_un_comparable_ones(best, current)
+}
+
+/// Go `indexJoinPathCmp4UnComparableOnes`.
+fn index_join_path_cmp_4_un_comparable_ones(best: &IndexJoinPathResult<'_>, current: &IndexJoinPathResult<'_>) -> bool {
+    if !is_ndv_close(current.eq_used_cols_ndv, best.eq_used_cols_ndv) {
+        return current.eq_used_cols_ndv > best.eq_used_cols_ndv;
+    }
+    if current.core.used_cols_len != best.core.used_cols_len {
+        return current.core.used_cols_len > best.core.used_cols_len;
+    }
+    let cover = |result: &IndexJoinPathResult<'_>| result.core.idx_off2_key_off.iter().filter(|off| **off != -1).count();
+    let (current_cover, best_cover) = (cover(current), cover(best));
+    if current_cover != best_cover {
+        return current_cover > best_cover;
+    }
+    current.eq_used_cols_ndv > best.eq_used_cols_ndv
+}
+
+/// Go `isNDVClose`.
+fn is_ndv_close(lhs: f64, rhs: f64) -> bool {
+    if lhs == 0.0 || rhs == 0.0 {
+        return lhs == rhs;
+    }
+    const NDV_FLOOR: f64 = 20.0;
+    const NDV_DIFF_THRESHOLD: f64 = 200.0;
+    let min = lhs.min(rhs);
+    let max = lhs.max(rhs);
+    let diff = (lhs - rhs).abs();
+    if max <= NDV_FLOOR {
+        return true;
+    }
+    if diff < NDV_DIFF_THRESHOLD && min >= NDV_FLOOR {
+        return true;
+    }
+    diff / max < 0.2
+}
 
 #[cfg(test)]
 mod tests {

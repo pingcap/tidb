@@ -134,7 +134,7 @@ commits.
 - [ ] F3 `convert_to_point_get` / `convert_to_batch_point_get` out of the loop.
 - [ ] F4 `convert_to_table_scan` (TiKV and TiFlash) and `convert_to_index_scan`,
   with `add_pushed_down_selection_4_physical_*`.
-- [ ] F5 `construct_ds_2_table_scan_task` / `construct_ds_2_index_scan_task`:
+- [x] F5 `construct_ds_2_table_scan_task` / `construct_ds_2_index_scan_task`:
   the index-join probe leaves the ordinary conversions.
 - [ ] F6 `find_best_task.go`, `exhaust_physical_plans.go` and `task.go`:
   one Rust file per Go file, functions under Go's names

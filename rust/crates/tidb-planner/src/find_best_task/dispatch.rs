@@ -408,7 +408,7 @@ impl<'a> DispatchContext<'a> {
     }
 
     /// Estimate only the predicates retained in the remote scan.
-    fn pushed_filter_stats(
+    pub(super) fn pushed_filter_stats(
         &self,
         source: &tidb_planner_core_operator_logicalop::DataSource,
         input: Option<&tidb_planner_property::stats_info::StatsInfo>,
@@ -2461,7 +2461,7 @@ pub(super) fn add_extra_phys_tbl_id_column(
 /// Go `ds.HandleCols` as `util.HandleCols`: the integer handle's column, or
 /// the clustered key's columns under the table's primary index; `None` once
 /// column pruning dropped the handle.
-pub(crate) fn data_source_handle_cols(
+pub(super) fn data_source_handle_cols(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
 ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
     let first = ds.handle_cols.first()?;
@@ -3128,8 +3128,8 @@ fn find_best_task_4_logical_data_source(
 ) -> Result<Task, PlanError> {
     // IndexJoinProp takes Go's earlier, dedicated runtime-range return and
     // therefore never enters the enforcer branch.
-    if prop.index_join_prop.is_some() {
-        return find_best_task_4_logical_data_source_without_enforcer(ds, prop, ctx);
+    if let Some(runtime) = &prop.index_join_prop {
+        return super::exhaust_physical_plans::get_best_index_join_inner_task_by_prop(ds, runtime, prop, ctx);
     }
     // Go `findBestTask4LogicalDataSource` handles `CanAddEnforcer` inside
     // the DataSource override, before entering the path loop.  First price
@@ -3486,6 +3486,7 @@ mod cross_estimate_dispatch_tests {
             table_stats: Some(stats),
             ..DataSource::default()
         };
+        let source = crate::find_best_task::test_fixtures::derive_paths(source);
         let property = PhysicalProperty {
             task_tp: TaskType::CopSingleRead,
             expected_cnt: 1.0,
@@ -3706,6 +3707,11 @@ fn find_best_task_4_logical_data_source_paths(
         _ => return Ok(Task::invalid_task()),
     };
     let cop_multi_read = prop.task_tp == TaskType::CopMultiRead;
+    // Go `ds.PossibleAccessPaths`, which `DeriveStats` fills before any
+    // physical search.
+    if ds.possible_access_paths.is_none() {
+        return Err(PlanError::internal("find_best_task: DataSource.possible_access_paths is not derived"));
+    }
     let table_pseudo = ds
         .table_stats
         .as_ref()
@@ -6605,6 +6611,7 @@ mod tests {
     // plans); these pin the transcreated control flow over a fixture coster.
 
     use super::*;
+    use crate::find_best_task::test_fixtures::{derive_paths, derive_paths_in, derived_source};
     use tidb_planner_core_operator_logicalop::mem_table::MemTableColumn;
     use tidb_planner_core_operator_logicalop::{
         BaseLogicalPlan, LogicalMaxOneRow, LogicalMemTable, LogicalSelection, LogicalTableDual,
@@ -6940,12 +6947,12 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
                 base,
                 physical_table_id: 42,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
-            }))
+            })
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
@@ -7122,14 +7129,14 @@ mod tests {
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
                 base,
                 pushed_down_conds: vec![Expression::Constant(Constant::new(
                     Datum::Int(0),
                     tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 ))].into(),
                 ..DataSource::default()
-            }))
+            })
         };
         let task =
             find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("answers");
@@ -7167,7 +7174,7 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
             let handle = Column::new(9, FieldType::new(FieldTypeCode::LongLong));
             base.base.set_schema(Some(Schema { columns: vec![handle.clone()], ..Schema::default() }));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
                 base,
                 handle_is_int: true,
@@ -7175,7 +7182,7 @@ mod tests {
                 handle_cols: vec![handle],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
-            }))
+            })
         };
 
         // ORDER BY pk DESC: admitted, KeepOrder + Desc.
@@ -7226,7 +7233,7 @@ mod tests {
             available: true,
             ..Default::default()
         }));
-        let source = LogicalPlan::DataSource(Box::new(ds));
+        let source = derived_source(ds);
 
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
@@ -7303,7 +7310,7 @@ mod tests {
             let mut schema = Schema::default();
             schema.columns = vec![pk.clone(), b.clone()];
             base.base.set_schema(Some(schema));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
                     id: 3,
                     name: tidb_ast::CiString::new("ib"),
@@ -7342,7 +7349,7 @@ mod tests {
                 pushed_down_conds: conds.into(),
                 all_possible_access_paths: paths,
                 ..DataSource::default()
-            }))
+            })
         };
 
         // Table path with pk > 5.
@@ -7432,6 +7439,8 @@ mod tests {
                 vec![parameter_predicate.clone()],
                 vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
             );
+            let LogicalPlan::DataSource(source) = source else { unreachable!() };
+            let source = LogicalPlan::DataSource(Box::new(derive_paths_in(*source, &parameters)));
             let task = find_best_task(&source, &PhysicalProperty::default(), &mut context).unwrap();
             let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
                 panic!("table reader")
@@ -7558,7 +7567,7 @@ mod tests {
                 }].into(),
                 ..tidb_model::IndexInfo::default()
             });
-        let source = LogicalPlan::DataSource({ let mut fixture = DataSource {
+        let source = derived_source({ let mut fixture = DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { is_common_handle: true, indices: tidb_model::GoSharedPointerSlice::from_handles((vec![index_0.clone()]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
             base,
             physical_table_id: 7,
@@ -7597,7 +7606,7 @@ mod tests {
             pushed_down_conds: vec![cond].into(),
             all_possible_access_paths: vec![tidb_planner_util::path::AccessPath::index_path(index_0.clone()).into()],
             ..DataSource::default()
-        }; fixture.set_table_id(7); Box::new(fixture) });
+        }; fixture.set_table_id(7); fixture });
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
 
         let index_plan = match task.plan().expect("physical plan") {
@@ -7886,7 +7895,7 @@ mod tests {
                 Column::new(12, FieldType::new(FieldTypeCode::LongLong)),
             ];
             base.base.set_schema(Some(schema));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![index_0.clone()]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
                 base,
                 physical_table_id: 7,
@@ -7915,7 +7924,7 @@ mod tests {
                     AccessPath { idx_cols, ..AccessPath::index_path(index_0.clone()) }.into(),
                 ],
                 ..DataSource::default()
-            }))
+            })
         };
         let order_by_b = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[12]), false, f64::MAX, false);
 
@@ -8050,6 +8059,7 @@ mod tests {
             all_possible_access_paths: vec![tidb_planner_util::path::AccessPath::index_path(index_0.clone()).into()],
             ..DataSource::default()
         };
+        source = derive_paths(source);
         let partial = PhysicalProperty {
             task_tp: TaskType::CopMultiRead,
             partial_order_info: Some(tidb_planner_property::PartialOrderInfo {
@@ -8174,6 +8184,7 @@ mod tests {
         covering.set_common_handle_version(1);
         covering.common_handle_cols = covering.base.base.schema().unwrap().columns.clone();
         covering.common_handle_lens = vec![-1];
+        let covering = derive_paths(covering);
         let mut ctx = DispatchContext::new(&allocator, &coster, 1.0)
             .with_column_ids(&column_ids)
             .with_partial_ordered_index_for_topn(true);
@@ -8213,6 +8224,7 @@ mod tests {
         );
         source.pushed_down_conds =
             vec![tidb_expr::expression::Expression::ScalarFunction(equality.into())].into();
+        let source = derive_paths(source);
         let mut unmatched = partial.clone();
         unmatched.partial_order_info.as_mut().unwrap().sort_items[0]
             .col
@@ -8367,12 +8379,12 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
-            }))
+            })
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalLimit::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(7.0, [])));
@@ -8430,7 +8442,7 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             let handle = Column::new(9, FieldType::new(FieldTypeCode::LongLong));
             base.base.set_schema(Some(Schema { columns: vec![handle.clone()], ..Schema::default() }));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
                 base,
                 physical_table_id: 5,
@@ -8439,7 +8451,7 @@ mod tests {
                 handle_cols: vec![handle],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
-            }))
+            })
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalTopN::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(3.0, [])));
@@ -8497,12 +8509,12 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
-            }))
+            })
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalTopN::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(4.0, [])));
@@ -8555,12 +8567,12 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
-            }))
+            })
         };
         let mut base = BaseLogicalPlan::new(&allocator, "HashAgg", 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
@@ -8631,12 +8643,12 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(250.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(Box::new(DataSource {
+            derived_source(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
-            }))
+            })
         };
         let mut base = BaseLogicalPlan::new(&allocator, "Aggregation", 0);
         base.base.set_stats(Some(StatsInfo::new(1.0, [])));

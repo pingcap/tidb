@@ -926,12 +926,16 @@ pub mod candidate;
 mod candidate_preparation;
 pub mod coster;
 pub mod dispatch;
+mod exhaust_physical_plans;
 pub mod index_join_path;
 pub mod index_merge_intersection;
 pub mod index_merge_union;
 pub mod match_property;
 mod mpp_join;
+mod scan;
 pub(crate) mod skip_scan;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 
 #[cfg(test)]
 mod tests {
