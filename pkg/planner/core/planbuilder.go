@@ -1898,26 +1898,34 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 		p.SetSchemaAndNames(buildShowSlowSchema())
 		ret = p
 	case ast.AdminReloadExprPushdownBlacklist:
+		b.requireReloadOrSuperPriv()
 		return &ReloadExprPushdownBlacklist{}, nil
 	case ast.AdminReloadOptRuleBlacklist:
+		b.requireReloadOrSuperPriv()
 		return &ReloadOptRuleBlacklist{}, nil
 	case ast.AdminPluginEnable:
 		return &AdminPlugins{Action: Enable, Plugins: as.Plugins}, nil
 	case ast.AdminPluginDisable:
 		return &AdminPlugins{Action: Disable, Plugins: as.Plugins}, nil
 	case ast.AdminFlushBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpFlushBindings}, nil
 	case ast.AdminCaptureBindings:
 		return nil, errors.Errorf("Auto Capture is not supported")
 	case ast.AdminEvolveBindings:
 		return nil, errors.Errorf("Cannot enable baseline evolution feature, it is not generally available now")
 	case ast.AdminReloadBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpReloadBindings}, nil
 	case ast.AdminReloadClusterBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpReloadClusterBindings}, nil
 	case ast.AdminReloadStatistics:
 		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
 	case ast.AdminFlushPlanCache:
+		if as.StatementScope == ast.StatementScopeInstance {
+			b.requireReloadOrSuperPriv()
+		}
 		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
 	case ast.AdminSetBDRRole, ast.AdminUnsetBDRRole:
 		ret = &Simple{Statement: as, ResolveCtx: b.resolveCtx}
@@ -1939,6 +1947,13 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 	// Admin command can only be executed by administrator.
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SuperPriv, "", "", "", nil)
 	return ret, nil
+}
+
+// requireReloadOrSuperPriv is for statements that refresh in-memory state, like FLUSH.
+// SUPER is sufficient too, because the other ADMIN statements require it.
+func (b *PlanBuilder) requireReloadOrSuperPriv() {
+	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RELOAD")
+	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReloadPriv|mysql.SuperPriv, "", "", "", err)
 }
 
 func (b *PlanBuilder) buildPhysicalIndexLookUpReader(_ context.Context, dbName ast.CIStr, tbl table.Table, idx *model.IndexInfo) (base.Plan, error) {
@@ -6408,6 +6423,18 @@ func (b *PlanBuilder) buildExplainFor(explainFor *ast.ExplainForStmt) (base.Plan
 func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (stmt ast.StmtNode, err error) {
 	err = domain.GetDomain(ctx).AdvancedSysSessionPool().WithSession(func(se *syssession.Session) error {
 		return se.WithSessionContext(func(sctx sessionctx.Context) error {
+			// Without the PROCESS privilege, a user can see only the statements that this user ran.
+			// The statement summary applies this rule if it is read as this user.
+			pm, vars := privilege.GetPrivilegeManager(ctx), ctx.GetSessionVars()
+			if pm != nil && !pm.RequestVerification(vars.ActiveRoles, "", "", "", mysql.ProcessPriv) {
+				defer func(pm privilege.Manager, user *auth.UserIdentity) {
+					privilege.BindPrivilegeManager(sctx, pm)
+					sctx.GetSessionVars().User = user
+				}(privilege.GetPrivilegeManager(sctx), sctx.GetSessionVars().User)
+				privilege.BindPrivilegeManager(sctx, pm)
+				sctx.GetSessionVars().User = vars.User
+			}
+
 			defer func(warnings []stmtctx.SQLWarn) {
 				sctx.GetSessionVars().StmtCtx.SetWarnings(warnings)
 			}(sctx.GetSessionVars().StmtCtx.GetWarnings())
@@ -6483,13 +6510,7 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("EXPLAIN EXPLORE REPLAYER")
 		}
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
-		// Restoring the archive disables global auto-analyze, so require the same privileges as SET GLOBAL.
-		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
-		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
-		if semv2.IsInvisibleSysVar(vardef.TiDBEnableAutoAnalyze) || semv2.IsReadOnlyVariable(vardef.TiDBEnableAutoAnalyze) {
-			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
-			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
-		}
+		b.requirePlanReplayerLoadPriv()
 	}
 
 	if explain.PlanDigest != "" { // explain [analyze] <SQLDigest>
@@ -6903,12 +6924,31 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 	return
 }
 
-func (*PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
+func (b *PlanBuilder) requirePlanReplayerLoadPriv() {
+	// Restoring the archive disables global auto-analyze, so require the same privileges as SET GLOBAL.
+	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+	b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
+	if semv2.IsInvisibleSysVar(vardef.TiDBEnableAutoAnalyze) || semv2.IsReadOnlyVariable(vardef.TiDBEnableAutoAnalyze) {
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
+	}
+}
+
+func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
 	if pc.HistoricalStatsInfo != nil {
 		return nil, errors.New("WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
 	}
 
+	if pc.Load {
+		b.requirePlanReplayerLoadPriv()
+	}
 	if pc.Capture || pc.Remove {
+		// CAPTURE reads this table to find a duplicate task, so REMOVE requires the same privilege.
+		var err error
+		if user := b.ctx.GetSessionVars().User; user != nil {
+			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, "plan_replayer_task")
+		}
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, mysql.SystemDB, "plan_replayer_task", "", err)
 		if !validPlanReplayerDigest(pc.SQLDigest) {
 			return nil, errors.New("invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters")
 		}

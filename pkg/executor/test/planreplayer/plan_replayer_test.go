@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,8 +32,11 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/replayer"
 	"github.com/stretchr/testify/require"
 )
@@ -235,7 +240,16 @@ func TestPlanReplayerCapture(t *testing.T) {
 	tk.MustExec("plan replayer capture '123' '123';")
 	tk.MustQuery("select sql_digest, plan_digest from mysql.plan_replayer_task;").Check(testkit.Rows("123 123"))
 	tk.MustGetErrMsg("plan replayer capture '123' '123';", "plan replayer capture task already exists")
-	tk.MustExec("plan replayer capture remove '123' '123'")
+	tk.MustExec("create user capture_user")
+	tkUser := testkit.NewTestKit(t, store)
+	require.NoError(t, tkUser.Session().Auth(&auth.UserIdentity{Username: "capture_user", Hostname: "%"}, nil, nil, nil))
+	// A local temporary table with the same name must not skip the check.
+	tk.MustExec("grant create temporary tables on mysql.* to capture_user")
+	tkUser.MustExec("create temporary table mysql.plan_replayer_task(sql_digest varchar(128), plan_digest varchar(128))")
+	require.ErrorIs(t, tkUser.ExecToErr("plan replayer capture '124' '124'"), plannererrors.ErrTableaccessDenied)
+	require.ErrorIs(t, tkUser.ExecToErr("plan replayer capture remove '123' '123'"), plannererrors.ErrTableaccessDenied)
+	tk.MustExec("grant select on mysql.plan_replayer_task to capture_user")
+	tkUser.MustExec("plan replayer capture remove '123' '123'")
 	tk.MustQuery("select count(*) from mysql.plan_replayer_task;").Check(testkit.Rows("0"))
 	tk.MustExec("create table t(id int)")
 	tk.MustExec("prepare stmt from 'update t set id = ?  where id = ? + 1';")
@@ -346,6 +360,26 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	for _, file := range reader.File {
 		require.True(t, checkFileName(file.Name), file.Name)
 	}
+
+	// The dump skips the data that the user has no privilege to read.
+	tk.MustExec("create user dump_user")
+	tk.MustExec("grant insert on test.t_dump_single to dump_user")
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "dump_user", Hostname: "%"}, nil, nil, nil))
+	res = tk.MustQuery("plan replayer dump explain insert into t_dump_single values (1)")
+	tk.MustQuery("show warnings").Check(testkit.Rows(
+		"Warning 1105 plan replayer: skipped the configuration, which requires the CONFIG privilege",
+		"Warning 1105 plan replayer: skipped the statistics of `test`.`t_dump_single`, which require the SELECT privilege"))
+	content, err = os.ReadFile(filepath.Join(tempDir, replayer.GetPlanReplayerDirName(), requirePlanReplayerFileToken(t, res.Rows())))
+	require.NoError(t, err)
+	reader, err = zip.NewReader(bytes.NewReader(content), int64(len(content)))
+	require.NoError(t, err)
+	_, err = reader.Open("stats/test.t_dump_single.json")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	_, err = reader.Open("config.toml")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	variables, err := fs.ReadFile(reader, "variables.toml")
+	require.NoError(t, err)
+	require.NotContains(t, string(variables), vardef.TiDBConfig)
 }
 
 func TestExplainExploreReplayer(t *testing.T) {
