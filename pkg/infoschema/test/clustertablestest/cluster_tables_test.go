@@ -670,7 +670,8 @@ func TestStmtSummaryResultRows(t *testing.T) {
 	defer s.rpcserver.Stop()
 
 	tk := s.newTestKitWithRoot(t)
-	tk.MustExec("set global tidb_stmt_summary_refresh_interval=999999999")
+	const interval = 999999999
+	tk.MustExec(fmt.Sprintf("set global tidb_stmt_summary_refresh_interval=%d", interval))
 	tk.MustExec("set global tidb_stmt_summary_max_stmt_count = 3000")
 	tk.MustExec("set global tidb_stmt_summary_history_size=24")
 	tk.MustExec("set global tidb_stmt_summary_max_sql_length=4096")
@@ -695,6 +696,32 @@ func TestStmtSummaryResultRows(t *testing.T) {
 		Check(testkit.Rows("10 30 20"))
 	tk.MustQuery("select MIN_RESULT_ROWS,MAX_RESULT_ROWS,AVG_RESULT_ROWS from information_schema.cluster_statements_summary where query_sample_text like 'select%test.t limit%' and MAX_RESULT_ROWS > 10").
 		Check(testkit.Rows("10 30 20"))
+
+	// Use a distinct digest per mode so each query creates a new sample.
+	oldMode := tk.MustQuery("select @@global.tidb_redact_log").Rows()[0][0].(string)
+	defer tk.MustExec("set global tidb_redact_log = " + oldMode)
+	tk.MustExec("set tidb_enable_non_prepared_plan_cache = 0")
+	for _, mode := range []string{"OFF", "ON", "MARKER"} {
+		tk.MustExec("set global tidb_redact_log = " + mode)
+		table := "sample_" + strings.ToLower(mode)
+		tk.MustExec("create table " + table + " (a int)")
+		sql := "select * from " + table + " where a = 42"
+		tk.MustQuery(sql)
+		tk.MustQuery("select query_sample_text from information_schema.cluster_statements_summary " +
+			"where digest_text = 'select * from `" + table + "` where `a` = ?'").
+			Check(testkit.RowsWithSep("|", sql))
+	}
+
+	// Advance one V1 window. Both the previous and current samples live in memory.
+	const fp = "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary"
+	require.NoError(t, failpoint.Enable(fp, fmt.Sprintf(`return("%d")`, time.Now().Unix()+interval)))
+	defer stmtsummary.StmtSummaryByDigestMap.Clear()
+	defer func() { require.NoError(t, failpoint.Disable(fp)) }()
+	tk.MustExec("set global tidb_redact_log = ON")
+	tk.MustQuery("select * from sample_on where a = 43")
+	tk.MustQuery("select query_sample_text from information_schema.cluster_statements_summary_history " +
+		"where digest_text = 'select * from `sample_on` where `a` = ?' order by summary_begin_time").
+		Check(testkit.RowsWithSep("|", "select * from sample_on where a = 42", "select * from sample_on where a = 43"))
 }
 
 func TestSlowQueryOOM(t *testing.T) {

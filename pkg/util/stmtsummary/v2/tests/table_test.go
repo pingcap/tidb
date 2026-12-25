@@ -529,6 +529,40 @@ func TestStmtSummarySensitiveQuery(t *testing.T) {
 			"create user {user_sensitive@% password = ***}",
 			"set password for user user_sensitive@%",
 		))
+
+	oldMode := tk.MustQuery("select @@global.tidb_redact_log").Rows()[0][0].(string)
+	defer tk.MustExec("set global tidb_redact_log = " + oldMode)
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.Instance.StmtSummaryEnablePersistent = version == "v2"
+			})
+			tk := newTestKitWithRoot(t, store)
+			tk.MustExec("set global tidb_redact_log = ON")
+			// Clear direct executions so each sample comes from EXECUTE.
+			tk.MustExec("set global tidb_enable_stmt_summary = 0")
+			tk.MustExec("set global tidb_enable_stmt_summary = 1")
+			tk.MustExec(`prepare stmt from "create user 'prepared_user'@'%' identified by 'create_secret'"`)
+			tk.MustExec("execute stmt")
+			defer tk.MustExec("drop user 'prepared_user'@'%'")
+			tk.MustExec(`prepare stmt from "alter user 'prepared_user'@'%' identified by 'alter_secret'"`)
+			tk.MustExec("execute stmt")
+			tk.MustExec(`prepare stmt from "set password for 'prepared_user'@'%' = 'password_secret'"`)
+			tk.MustExec("execute stmt")
+			tk.MustExec("deallocate prepare stmt")
+
+			for _, table := range []string{"statements_summary", "statements_summary_history"} {
+				tk.MustQuery("select query_sample_text from information_schema." + table +
+					" where prepared = 1 order by query_sample_text").
+					Check(testkit.Rows(
+						"alter user {prepared_user@% password = ***}",
+						"create user {prepared_user@% password = ***}",
+						"set password for user prepared_user@%",
+					))
+			}
+		})
+	}
 }
 
 func TestStmtSummarySampleRedaction(t *testing.T) {
@@ -559,8 +593,12 @@ func TestStmtSummarySampleRedaction(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, sql, rows[0][1])
 	digest := rows[0][0].(string)
+	historySQL := "select query_sample_text from information_schema.statements_summary_history where digest = '" + digest + "'"
+	tk.MustQuery(historySQL).Check(testkit.RowsWithSep("|", sql))
 
 	summary.Close()
+	// After the window is flushed, history reads the redacted sample from disk.
+	tk.MustQuery(historySQL).Check(testkit.RowsWithSep("|", normalizedSQL))
 	data, err := os.ReadFile(filename)
 	require.NoError(t, err)
 	found := false
