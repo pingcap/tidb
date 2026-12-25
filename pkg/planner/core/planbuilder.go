@@ -6423,6 +6423,18 @@ func (b *PlanBuilder) buildExplainFor(explainFor *ast.ExplainForStmt) (base.Plan
 func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (stmt ast.StmtNode, err error) {
 	err = domain.GetDomain(ctx).AdvancedSysSessionPool().WithSession(func(se *syssession.Session) error {
 		return se.WithSessionContext(func(sctx sessionctx.Context) error {
+			// Without the PROCESS privilege, a user can see only the statements that this user ran.
+			// The statement summary applies this rule if it is read as this user.
+			pm, vars := privilege.GetPrivilegeManager(ctx), ctx.GetSessionVars()
+			if pm != nil && !pm.RequestVerification(vars.ActiveRoles, "", "", "", mysql.ProcessPriv) {
+				defer func(pm privilege.Manager, user *auth.UserIdentity) {
+					privilege.BindPrivilegeManager(sctx, pm)
+					sctx.GetSessionVars().User = user
+				}(privilege.GetPrivilegeManager(sctx), sctx.GetSessionVars().User)
+				privilege.BindPrivilegeManager(sctx, pm)
+				sctx.GetSessionVars().User = vars.User
+			}
+
 			defer func(warnings []stmtctx.SQLWarn) {
 				sctx.GetSessionVars().StmtCtx.SetWarnings(warnings)
 			}(sctx.GetSessionVars().StmtCtx.GetWarnings())
