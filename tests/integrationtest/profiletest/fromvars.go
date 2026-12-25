@@ -1,0 +1,187 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+)
+
+// environmentVars are global variables that describe one deployment rather
+// than how SQL behaves, so copying them into a test profile is not useful.
+var environmentVars = map[string]bool{
+	"tidb_gc_life_time": true, "tidb_gc_run_interval": true, "tidb_gc_concurrency": true,
+	"tidb_gc_max_wait_time": true, "tidb_gc_scan_lock_mode": true,
+	"tidb_server_memory_limit": true, "tidb_server_memory_limit_gc_trigger": true,
+	"tidb_server_memory_limit_sess_min_size": true,
+	"tidb_redact_log":                        true, "tidb_cloud_storage_uri": true, "tidb_service_scope": true,
+	"tidb_restricted_read_only": true, "tidb_super_read_only": true,
+	"tidb_enable_telemetry": true, "tidb_schema_cache_size": true,
+	"max_connections": true, "max_user_connections": true, "default_authentication_plugin": true,
+	"tidb_auth_signing_cert": true, "tidb_auth_signing_key": true,
+	"require_secure_transport": true, "init_connect": true,
+}
+
+var environmentPrefixes = []string{
+	"validate_password", "password_", "tls_", "ssl_", "tidb_ttl_", "tidb_auto_analyze_",
+	"tidb_stmt_summary", "tidb_slow_", "tidb_log_", "tidb_top_sql", "tidb_ddl_", "tidb_backoff_",
+	"tidb_runaway_", "tidb_resource_control", "tidb_external_ts", "tidb_tso_", "authentication_",
+	"tidb_workload_repo", "tidb_ldap_", "tidb_sm3_",
+}
+
+func isEnvironmentVar(name string) bool {
+	if environmentVars[name] {
+		return true
+	}
+	for _, p := range environmentPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// batchUnescaper undoes the escaping that mysql applies to values in batch
+// (tab-separated) output.
+var batchUnescaper = strings.NewReplacer(`\\`, `\`, `\t`, "\t", `\n`, "\n", `\0`, "\x00")
+
+// parseShowVariables reads the output of SHOW GLOBAL VARIABLES. It accepts
+// tab-separated output (mysql -B) and the boxed table that the mysql client
+// prints interactively.
+func parseShowVariables(text string) map[string]string {
+	vars := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimRight(line, "\r")
+		var name, value string
+		switch {
+		case strings.HasPrefix(line, "+--") || strings.TrimSpace(line) == "":
+			continue
+		case strings.HasPrefix(line, "|"):
+			cells := strings.Split(strings.Trim(line, "|"), "|")
+			if len(cells) < 2 {
+				continue
+			}
+			name = strings.TrimSpace(cells[0])
+			// A value may itself contain '|', for example sql_mode never does but init_connect could.
+			value = strings.TrimSpace(strings.Join(cells[1:], "|"))
+		default:
+			var ok bool
+			name, value, ok = strings.Cut(line, "\t")
+			if !ok {
+				continue
+			}
+			value = batchUnescaper.Replace(value)
+		}
+		name = strings.ToLower(name)
+		if name == "variable_name" {
+			continue
+		}
+		vars[name] = value
+	}
+	return vars
+}
+
+// profileFromVariables writes a profile holding every global variable in vars
+// whose value differs from this build's default. Settings that the
+// differential comparison cannot use are written as comments with the reason.
+func profileFromVariables(vars map[string]string) (toml string, kept int) {
+	type entry struct{ name, value, note string }
+	var use, skip []entry
+	names := make([]string, 0, len(vars))
+	for n := range vars {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		value := vars[name]
+		sv := variable.GetSysVar(name)
+		// A new cluster does not start with the registered value of every
+		// variable: bootstrap picks some of them, and the test server is a
+		// new cluster.
+		def := ""
+		if sv != nil {
+			def = variable.GlobalSystemVariableInitialValue(sv.Name, sv.Value)
+		}
+		switch {
+		case sv == nil:
+			skip = append(skip, entry{name, value, "unknown to this TiDB build"})
+		case !sv.HasGlobalScope() || sv.ReadOnly:
+			// Not settable with SET GLOBAL; nothing to copy.
+		case sameValue(def, value):
+		case isEnvironmentVar(name):
+			skip = append(skip, entry{name, value, "describes the deployment, not SQL behavior"})
+		case resultChanging[name] != "":
+			skip = append(skip, entry{name, value, resultChanging[name]})
+		case isTesterOverride(name):
+			skip = append(skip, entry{name, value, "set on every session by mysql-tester"})
+		default:
+			use = append(use, entry{name, value, "default " + quoteTOML(def)})
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString("# Generated by `profiletest from-vars` from SHOW GLOBAL VARIABLES output.\n")
+	sb.WriteString("# Only values that differ from this TiDB build's defaults are listed.\n\n[sysvars]\n")
+	for _, e := range use {
+		fmt.Fprintf(&sb, "%s = %s # %s\n", e.name, quoteTOML(e.value), e.note)
+	}
+	if len(skip) > 0 {
+		sb.WriteString("\n# Not applied. Remove the leading '#' to apply one anyway.\n")
+		for _, e := range skip {
+			fmt.Fprintf(&sb, "# %s = %s # %s\n", e.name, quoteTOML(e.value), e.note)
+		}
+	}
+	return sb.String(), len(use)
+}
+
+func isTesterOverride(name string) bool {
+	for _, n := range testerOverrides {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// quoteTOML writes integers bare and everything else as a TOML string.
+func quoteTOML(v string) string {
+	// Only a canonical integer is a valid bare TOML value: "02" is not.
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil && strconv.FormatInt(n, 10) == v {
+		return v
+	}
+	// A TOML basic string, which does not accept every Go escape (\a, \x..).
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for _, r := range v {
+		switch {
+		case r == '"' || r == '\\':
+			sb.WriteByte('\\')
+			sb.WriteRune(r)
+		case r == '\n':
+			sb.WriteString(`\n`)
+		case r == '\t':
+			sb.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&sb, `\u%04X`, r)
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
+}
