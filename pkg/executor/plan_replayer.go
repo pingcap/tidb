@@ -428,7 +428,7 @@ func openServerReplayer(base, path string) (*os.File, int64, error) {
 	if err != nil {
 		return nil, 0, errInvalidServerArchive
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	d, err := root.Lstat(dir)
 	if err != nil || !d.IsDir() {
 		return nil, 0, errInvalidServerArchive
@@ -437,7 +437,7 @@ func openServerReplayer(base, path string) (*os.File, int64, error) {
 	if err != nil {
 		return nil, 0, errInvalidServerArchive
 	}
-	defer dumps.Close()
+	defer func() { _ = dumps.Close() }()
 	openedDir, err := dumps.Stat(".")
 	if err != nil || !os.SameFile(d, openedDir) {
 		return nil, 0, errInvalidServerArchive
