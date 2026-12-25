@@ -87,6 +87,7 @@ func TestIsInvisibleSysVar(t *testing.T) {
 	assert.True(IsInvisibleSysVar(variable.TiDBConfig))
 	assert.True(IsInvisibleSysVar(variable.TiDBEnableSlowLog))
 	assert.True(IsInvisibleSysVar(variable.TiDBExpensiveQueryTimeThreshold))
+	assert.True(IsInvisibleSysVar(variable.TiDBCloudStorageAllowedEndpoints))
 	assert.True(IsInvisibleSysVar(variable.TiDBForcePriority))
 	assert.True(IsInvisibleSysVar(variable.TiDBGeneralLog))
 	assert.True(IsInvisibleSysVar(variable.TiDBMetricSchemaRangeDuration))

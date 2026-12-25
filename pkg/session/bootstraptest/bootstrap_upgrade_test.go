@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 	atomicutil "go.uber.org/atomic"
@@ -1370,6 +1371,51 @@ func TestAutoAnalyzeConcurrencyDefaultOnlyAffectsFreshBootstrap(t *testing.T) {
 	defer domUpgraded.Close()
 
 	testkit.NewTestKit(t, store).MustQuery("select variable_value from mysql.global_variables where variable_name='tidb_auto_analyze_concurrency'").Check(testkit.Rows("8"))
+}
+
+func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
+	const removeSetting = "delete from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'"
+	const readSetting = "select variable_value from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'"
+	for _, tc := range []struct {
+		name, setup, want string
+		enableSEM         bool
+	}{
+		{"missing", removeSetting, "*", false},
+		{"missing with SEM", removeSetting, "", true},
+		{"empty", "set global tidb_cloud_storage_allowed_endpoints = ''", "", false},
+		{"configured", "set global tidb_cloud_storage_allowed_endpoints = '*.example.com'", "*.example.com", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := session.CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			tk := testkit.NewTestKit(t, store)
+			tk.MustQuery(readSetting).Check(testkit.Rows(""))
+			tk.MustExec(tc.setup)
+			revertVersionAndVariables(t, tk.Session(), 234)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			require.NoError(t, meta.NewMutator(txn).FinishBootstrap(234))
+			require.NoError(t, txn.Commit(context.Background()))
+			session.UnsetStoreBootstrapped(store.UUID())
+			tk.Session().Close()
+			dom.Close()
+
+			if tc.enableSEM {
+				sem.Enable()
+				defer sem.Disable()
+			}
+			upgraded, err := session.BootstrapSession(store)
+			require.NoError(t, err)
+			defer upgraded.Close()
+			tk = testkit.NewTestKit(t, store)
+			tk.MustQuery("select @@global.tidb_cloud_storage_allowed_endpoints").Check(testkit.Rows(tc.want))
+			if tc.enableSEM {
+				tk.MustQuery(readSetting).Check(testkit.Rows())
+			} else {
+				tk.MustQuery(readSetting).Check(testkit.Rows(tc.want))
+			}
+		})
+	}
 }
 
 // TestMaskingPolicyUpgrade checks both a recent release and an older release
