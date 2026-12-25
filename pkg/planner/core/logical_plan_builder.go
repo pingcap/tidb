@@ -1558,6 +1558,10 @@ func (b *PlanBuilder) buildSelection(ctx context.Context, p base.LogicalPlan, wh
 				}
 				// If there is condition which is always false, return dual plan directly.
 				dual := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
+				if _, ok := p.(*logicalop.DataSource); ok && b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed {
+					// Use all conjuncts, including those after the false constant.
+					dual.FoldedFTSMatch = logicalop.SoleFTSMatch(expressions)
+				}
 				if join, ok := p.(*logicalop.LogicalJoin); ok && join.FullSchema != nil {
 					dual.SetOutputNames(join.FullNames)
 					dual.SetSchema(join.FullSchema)
@@ -1998,6 +2002,12 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 		// the column inside aggregate (only sum(b) here) should be resolved to original source column,
 		// while for others, just use expanded columns if exists: a'+ 1, b', group(gid)
 		newExpr = b.replaceGroupingFunc(newExpr)
+		if dual, ok := np.(*logicalop.LogicalTableDual); ok && dual.FoldedFTSMatch != nil &&
+			dual.FoldedFTSMatch.Equal(b.ctx.GetExprCtx().GetEvalCtx(), newExpr) {
+			// No row can observe this value. Keep the normal score type and
+			// leave unmatched expressions for the FTS validation rule.
+			newExpr = &expression.Constant{Value: types.NewFloat32Datum(0), RetType: logicalop.NewFTSScoreFieldType()}
+		}
 
 		// For window functions in the order by clause, we will append an field for it.
 		// We need rewrite the window mapper here so order by clause could find the added field.

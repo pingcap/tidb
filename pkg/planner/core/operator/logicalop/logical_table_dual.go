@@ -35,6 +35,10 @@ type LogicalTableDual struct {
 
 	// RowCount could only be 0 or 1.
 	RowCount int `hash64-equals:"true"`
+
+	// FoldedFTSMatch preserves the sole direct WHERE match until the SELECT
+	// fields are built. A zero-row dual has no scan to bind its score to.
+	FoldedFTSMatch expression.Expression
 }
 
 // Init initializes LogicalTableDual.
