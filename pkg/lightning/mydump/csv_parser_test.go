@@ -1578,6 +1578,10 @@ func TestCharsetConversion(t *testing.T) {
 			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31"), types.NewStringDatum("x")},
 		},
 		{
+			name: "gb18030_escaped_second_and_fourth", charset: "gb18030", escapedBy: `\`, input: "\\\x81\\1\x81\\1,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x31\x81\x31"), types.NewStringDatum("x")},
+		},
+		{
 			name: "gb18030_escaped_trails", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\\\x81\\1\\n,x\n",
 			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31\n"), types.NewStringDatum("x")},
 		},

@@ -154,9 +154,10 @@ func (cc *CharsetConvertor) unescapeBinary(input string, escChar byte) string {
 				input = input[1:]
 				continue
 			}
-			// A digit after a GB18030 lead signals a four-byte character.
-			// Any of the trailing bytes may be escaped independently.
-			if cc.sourceCharacterSet == config.GB18030 && len(input) > 4 && '0' <= input[1] && input[1] <= '9' {
+			// The digit after a GB18030 lead may itself be escaped. Check for a
+			// four-byte character before consuming an escaped two-byte trail.
+			if cc.sourceCharacterSet == config.GB18030 && len(input) > 4 &&
+				(input[1] == escChar || '0' <= input[1] && input[1] <= '9') {
 				if ch, n := unescapeGB18030FourBytes(input, escChar); n > 0 {
 					result.Write(ch[:])
 					input = input[n:]
