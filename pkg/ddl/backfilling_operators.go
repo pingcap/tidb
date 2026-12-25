@@ -53,6 +53,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/tikv/client-go/v2/tikv"
 	kvutil "github.com/tikv/client-go/v2/util"
@@ -341,9 +342,9 @@ func (src *TableScanTaskSource) adjustStartKey(start, end kv.Key) (adjusted kv.K
 	}
 	if cpKey.Cmp(start) < 0 || cpKey.Cmp(end) > 0 {
 		logutil.Logger(src.ctx).Error("invalid checkpoint key",
-			zap.String("last_process_key", hex.EncodeToString(cpKey)),
-			zap.String("start", hex.EncodeToString(start)),
-			zap.String("end", hex.EncodeToString(end)),
+			zap.String("last_process_key", redact.Key(cpKey)),
+			zap.String("start", redact.Key(start)),
+			zap.String("end", redact.Key(end)),
 		)
 		if intest.EnableInternalCheck {
 			panic("invalid checkpoint key")

@@ -60,6 +60,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/ranger"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/pingcap/tipb/go-tipb"
@@ -938,8 +939,8 @@ func getTableRange(ctx *ReorgContext, store kv.Storage, tbl table.PhysicalTable,
 		logutil.DDLLogger().Info("get noop table range",
 			zap.String("table", fmt.Sprintf("%v", tbl.Meta())),
 			zap.Int64("table/partition ID", tbl.GetPhysicalID()),
-			zap.String("start key", hex.EncodeToString(startHandleKey)),
-			zap.String("end key", hex.EncodeToString(endHandleKey)),
+			zap.String("start key", redact.Key(startHandleKey)),
+			zap.String("end key", redact.Key(endHandleKey)),
 			zap.Bool("is empty table", isEmptyTable))
 		if startHandleKey == nil {
 			endHandleKey = nil
@@ -1019,8 +1020,8 @@ func getReorgInfo(ctx *ReorgContext, jobCtx *jobContext, rh *reorgHandler, job *
 		}
 		logutil.DDLLogger().Info("job get table range",
 			zap.Int64("jobID", job.ID), zap.Int64("physicalTableID", pid),
-			zap.String("startKey", hex.EncodeToString(start)),
-			zap.String("endKey", hex.EncodeToString(end)))
+			zap.String("startKey", redact.Key(start)),
+			zap.String("endKey", redact.Key(end)))
 
 		failpoint.Inject("errorUpdateReorgHandle", func() {
 			failpoint.Return(&info, errors.New("occur an error when update reorg handle"))
@@ -1118,8 +1119,8 @@ func getReorgInfoFromPartitions(ctx *ReorgContext, jobCtx *jobContext, rh *reorg
 		}
 		logutil.DDLLogger().Info("job get table range",
 			zap.Int64("job ID", job.ID), zap.Int64("physical table ID", pid),
-			zap.String("start key", hex.EncodeToString(start)),
-			zap.String("end key", hex.EncodeToString(end)))
+			zap.String("start key", redact.Key(start)),
+			zap.String("end key", redact.Key(end)))
 
 		err = rh.InitDDLReorgHandle(job, start, end, pid, elements[0])
 		if err != nil {
@@ -1249,7 +1250,7 @@ func adjustEndKeyAcrossVersion(job *model.Job, endKey kv.Key) kv.Key {
 		logutil.DDLLogger().Info("adjust range end key for old version ReorgMetas",
 			zap.Int64("jobID", job.ID),
 			zap.Int64("reorgMetaVersion", job.ReorgMeta.Version),
-			zap.String("endKey", hex.EncodeToString(endKey)))
+			zap.String("endKey", redact.Key(endKey)))
 		return endKey.Next()
 	}
 	return endKey

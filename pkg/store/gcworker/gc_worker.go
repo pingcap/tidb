@@ -940,10 +940,11 @@ func (w *GCWorker) deleteRanges(
 		})
 
 		if err != nil {
+			// DelRangeTask only carries table/index prefix boundaries, not user row data.
 			logutil.Logger(ctx).Warn("delete range failed on range", zap.String("category", "gc worker"),
 				zap.String("uuid", w.uuid),
-				zap.Stringer("startKey", startKey),
-				zap.Stringer("endKey", endKey),
+				zap.Stringer("startKey", startKey), //nolint:redactkey
+				zap.Stringer("endKey", endKey),     //nolint:redactkey
 				zap.Error(err))
 			return
 		}
@@ -977,10 +978,11 @@ func (w *GCWorker) deleteRanges(
 
 		err = util.CompleteDeleteRange(se, r, !v2)
 		if err != nil {
+			// DelRangeTask only carries table/index prefix boundaries, not user row data.
 			logutil.Logger(ctx).Error("failed to mark delete range task done", zap.String("category", "gc worker"),
 				zap.String("uuid", w.uuid),
-				zap.Stringer("startKey", startKey),
-				zap.Stringer("endKey", endKey),
+				zap.Stringer("startKey", startKey), //nolint:redactkey
+				zap.Stringer("endKey", endKey),     //nolint:redactkey
 				zap.Error(err))
 			metrics.GCUnsafeDestroyRangeFailuresCounterVec.WithLabelValues("save").Inc()
 		}
@@ -1060,10 +1062,11 @@ func (w *GCWorker) redoDeleteRanges(ctx context.Context, safePoint uint64,
 
 		err = w.doUnsafeDestroyRangeRequest(ctx, startKey, endKey)
 		if err != nil {
+			// DelRangeTask only carries table/index prefix boundaries, not user row data.
 			logutil.Logger(ctx).Warn("redo-delete range failed on range", zap.String("category", "gc worker"),
 				zap.String("uuid", w.uuid),
-				zap.Stringer("startKey", startKey),
-				zap.Stringer("endKey", endKey),
+				zap.Stringer("startKey", startKey), //nolint:redactkey
+				zap.Stringer("endKey", endKey),     //nolint:redactkey
 				zap.Error(err))
 			return
 		}
@@ -1071,10 +1074,11 @@ func (w *GCWorker) redoDeleteRanges(ctx context.Context, safePoint uint64,
 		err = util.DeleteDoneRecord(se, r)
 		se.Close()
 		if err != nil {
+			// DelRangeTask only carries table/index prefix boundaries, not user row data.
 			logutil.Logger(ctx).Error("failed to remove delete_range_done record", zap.String("category", "gc worker"),
 				zap.String("uuid", w.uuid),
-				zap.Stringer("startKey", startKey),
-				zap.Stringer("endKey", endKey),
+				zap.Stringer("startKey", startKey), //nolint:redactkey
+				zap.Stringer("endKey", endKey),     //nolint:redactkey
 				zap.Error(err))
 			metrics.GCUnsafeDestroyRangeFailuresCounterVec.WithLabelValues("save_redo").Inc()
 		}
