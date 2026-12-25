@@ -187,29 +187,6 @@ func urlOfObjectByEndpoint(endpoint, container, object string) (string, error) {
 	return u.String(), nil
 }
 
-type defaultClientBuilder struct {
-	defaultCred *azidentity.DefaultAzureCredential
-
-	accountName string
-	serviceURL  string
-	clientOpts  *azblob.ClientOptions
-}
-
-// GetAccountName implements ClientBuilder.
-func (d *defaultClientBuilder) GetAccountName() string {
-	return d.accountName
-}
-
-// GetServiceClient implements ClientBuilder.
-func (d *defaultClientBuilder) GetServiceClient() (*azblob.Client, error) {
-	return azblob.NewClient(d.serviceURL, d.defaultCred, d.clientOpts)
-}
-
-// GetServiceURL implements ClientBuilder.
-func (d *defaultClientBuilder) GetServiceURL() string {
-	return d.serviceURL
-}
-
 // use shared key to access azure blob storage
 type sharedKeyClientBuilder struct {
 	cred        *azblob.SharedKeyCredential
@@ -256,7 +233,7 @@ func (b *sasClientBuilder) GetAccountName() string {
 
 // use token to access azure blob storage
 type tokenClientBuilder struct {
-	cred        *azidentity.ClientSecretCredential
+	cred        azcore.TokenCredential
 	accountName string
 	serviceURL  string
 
@@ -282,16 +259,75 @@ func getAuthorizerFromEnvironment() (clientID, tenantID, clientSecret string) {
 		os.Getenv("AZURE_CLIENT_SECRET")
 }
 
-// get azure service client from options and environment
-func getAzureServiceClientBuilder(options *backuppb.AzureBlobStorage, opts *storeapi.Options) (ClientBuilder, error) {
+func newAzureWorkloadCredential(opts azcore.ClientOptions, selector string, selected bool) (azcore.TokenCredential, error) {
+	if _, err := url.Parse(os.Getenv("AZURE_AUTHORITY_HOST")); err != nil {
+		switch {
+		case selector == "prod":
+			// Keep the authority invalid without exposing the URL in SDK diagnostics.
+			// Managed Identity can still succeed. An empty value would reread the env.
+			opts.Cloud.ActiveDirectoryAuthorityHost = "invalid AZURE_AUTHORITY_HOST"
+		case !selected, strings.EqualFold(selector, "EnvironmentCredential"),
+			strings.EqualFold(selector, "WorkloadIdentityCredential"):
+			return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "invalid AZURE_AUTHORITY_HOST")
+		}
+	}
+	if selected {
+		cred, err := azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{ClientOptions: opts})
+		if err != nil {
+			// The SDK error includes the raw selector value.
+			return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "invalid AZURE_TOKEN_CREDENTIALS")
+		}
+		return cred, nil
+	}
+
+	// Match the first two entries of the SDK's default chain. A configured
+	// workload identity must not fall through to a different identity.
+	if cred, err := azidentity.NewEnvironmentCredential(&azidentity.EnvironmentCredentialOptions{ClientOptions: opts}); err == nil {
+		return cred, nil
+	}
+	cred, err := azidentity.NewWorkloadIdentityCredential(&azidentity.WorkloadIdentityCredentialOptions{ClientOptions: opts})
+	if err != nil {
+		return nil, errors.Annotate(err, "Failed to get azure workload identity credential")
+	}
+	return cred, nil
+}
+
+// Only recognized SDK selections can exclude workload identity. Leave invalid
+// selectors to the SDK so a typo cannot silently enable shared key auth.
+func excludesAzureWorkloadIdentity(selector string) bool {
+	return selector == "dev" ||
+		strings.EqualFold(selector, "EnvironmentCredential") ||
+		strings.EqualFold(selector, "ManagedIdentityCredential") ||
+		strings.EqualFold(selector, "AzureCLICredential") ||
+		strings.EqualFold(selector, "AzureDeveloperCLICredential") ||
+		strings.EqualFold(selector, "AzurePowerShellCredential")
+}
+
+type azureClientOptions struct {
+	blob            *azblob.ClientOptions
+	identity        azcore.ClientOptions
+	sendCredentials bool
+}
+
+func newAzureClientOptions(opts *storeapi.Options) azureClientOptions {
+	// Keep the SDK defaults for identity requests. ValidateCloudStorageURI
+	// connects directly to Blob, but Entra ID may require HTTPS_PROXY.
+	clients := azureClientOptions{blob: getDefaultClientOptions()}
+	if opts == nil {
+		return clients
+	}
+	clients.sendCredentials = opts.SendCredentials
+	if opts.HTTPClient != nil {
+		clients.blob.Transport = opts.HTTPClient
+	}
+	return clients
+}
+
+func (opts azureClientOptions) serviceClientBuilder(options *backuppb.AzureBlobStorage) (ClientBuilder, error) {
 	if len(options.Bucket) == 0 {
 		return nil, errors.New("bucket(container) cannot be empty to access azure blob storage")
 	}
-
-	clientOptions := getDefaultClientOptions()
-	if opts != nil && opts.HTTPClient != nil {
-		clientOptions.Transport = opts.HTTPClient
-	}
+	clientOptions := opts.blob
 
 	if len(options.AccountName) > 0 && len(options.AccessSig) > 0 {
 		serviceURL := options.Endpoint
@@ -342,29 +378,43 @@ func getAzureServiceClientBuilder(options *backuppb.AzureBlobStorage, opts *stor
 		serviceURL = fmt.Sprintf("https://%s.blob.core.windows.net", accountName)
 	}
 
+	buildTokenClient := func(cred azcore.TokenCredential, sendAccount bool) ClientBuilder {
+		if sendAccount {
+			// Filling in the account would activate an otherwise unused key or SAS
+			// when TiKV or another client reuses this backend.
+			options.AccountName = accountName
+			options.SharedKey = ""
+			options.AccessSig = ""
+		}
+		return &tokenClientBuilder{
+			cred:          cred,
+			accountName:   accountName,
+			serviceURL:    serviceURL,
+			clientOptions: clientOptions,
+		}
+	}
+
 	if clientID, tenantID, clientSecret := getAuthorizerFromEnvironment(); len(clientID) > 0 && len(tenantID) > 0 && len(clientSecret) > 0 {
 		cred, err := azidentity.NewClientSecretCredential(tenantID, clientID, clientSecret, nil)
 		if err == nil {
-			// send account-name to TiKV
-			if opts != nil && opts.SendCredentials {
-				options.AccountName = accountName
-			}
-			return &tokenClientBuilder{
-				cred,
-				accountName,
-				serviceURL,
-
-				clientOptions,
-			}, nil
+			return buildTokenClient(cred, opts.sendCredentials), nil
 		}
-		log.Warn("Failed to get azure token credential but environment variables exist, try to use shared key.", zap.String("tenantId", tenantID), zap.String("clientId", clientID), zap.String("clientSecret", "?"))
+		log.Warn("Failed to initialize Azure ClientSecretCredential")
 	}
 
-	var sharedKey string
-	val := os.Getenv("AZURE_STORAGE_KEY")
-	if len(val) > 0 {
+	selector, selected := os.LookupEnv("AZURE_TOKEN_CREDENTIALS")
+	sharedKey := os.Getenv("AZURE_STORAGE_KEY")
+	// Mounting an unused token must not change the existing shared key precedence.
+	if os.Getenv("AZURE_FEDERATED_TOKEN_FILE") != "" && (sharedKey == "" || !excludesAzureWorkloadIdentity(selector)) {
+		cred, err := newAzureWorkloadCredential(opts.identity, selector, selected)
+		if err != nil {
+			return nil, err
+		}
+		return buildTokenClient(cred, opts.sendCredentials), nil
+	}
+
+	if sharedKey != "" {
 		log.Info("Get azure sharedKey from environment variable $AZURE_STORAGE_KEY")
-		sharedKey = val
 
 		cred, err := azblob.NewSharedKeyCredential(accountName, sharedKey)
 		if err != nil {
@@ -372,7 +422,7 @@ func getAzureServiceClientBuilder(options *backuppb.AzureBlobStorage, opts *stor
 		}
 		// if BR can only get credential info from environment variable `sharedKey`,
 		// BR will send it to TiKV so that there is no need to set environment variable for TiKV.
-		if opts != nil && opts.SendCredentials {
+		if opts.sendCredentials {
 			options.AccountName = accountName
 			options.SharedKey = sharedKey
 		}
@@ -389,12 +439,8 @@ func getAzureServiceClientBuilder(options *backuppb.AzureBlobStorage, opts *stor
 	if err != nil {
 		return nil, err
 	}
-	return &defaultClientBuilder{
-		defaultCred: defaultCred,
-		accountName: accountName,
-		serviceURL:  serviceURL,
-		clientOpts:  clientOptions,
-	}, nil
+	// The legacy SDK fallback leaves the backend unchanged.
+	return buildTokenClient(defaultCred, false), nil
 }
 
 // AzureBlobStorage is a storage engine that stores data in Azure Blob Storage.
@@ -493,12 +539,28 @@ func (*AzureBlobStorage) Features() storeapi.Features {
 }
 
 func newAzureBlobStorage(ctx context.Context, options *backuppb.AzureBlobStorage, opts *storeapi.Options) (*AzureBlobStorage, error) {
-	clientBuilder, err := getAzureServiceClientBuilder(options, opts)
+	return newAzureClientOptions(opts).newStorage(ctx, options)
+}
+
+func (opts azureClientOptions) newStorage(ctx context.Context, options *backuppb.AzureBlobStorage) (*AzureBlobStorage, error) {
+	// Stage the builder's credential changes until the container and all
+	// storage options have been validated. Callers may retry with this backend.
+	pending := *options
+	clientBuilder, err := opts.serviceClientBuilder(&pending)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
-	return newAzureBlobStorageWithClientBuilder(ctx, options, clientBuilder)
+	storage, err := newAzureBlobStorageWithClientBuilder(ctx, options, clientBuilder)
+	if err != nil {
+		return nil, err
+	}
+	if opts.sendCredentials {
+		options.AccountName = pending.AccountName
+		options.SharedKey = pending.SharedKey
+		options.AccessSig = pending.AccessSig
+	}
+	return storage, nil
 }
 
 func newAzureBlobStorageWithClientBuilder(ctx context.Context, options *backuppb.AzureBlobStorage, clientBuilder ClientBuilder) (*AzureBlobStorage, error) {
