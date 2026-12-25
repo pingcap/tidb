@@ -225,6 +225,7 @@ go_test(
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/execdetails",
         "//pkg/util/intest",
+        "//pkg/util/logutil",
         "//pkg/util/plancodec",
         "//pkg/util/replayer",
         "//pkg/util/sqlexec",
@@ -251,5 +252,7 @@ go_test(
         "@org_golang_google_grpc//status",
         "@org_uber_go_atomic//:atomic",
         "@org_uber_go_goleak//:goleak",
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zaptest/observer",
     ],
 )
