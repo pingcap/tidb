@@ -1613,6 +1613,12 @@ func (b *builtinJSONKeys2ArgsSig) CloneWithArgs(args []Expression) builtinFunc {
 	return newSig
 }
 
+func (b *builtinTiDBJSONFlattenSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinTiDBJSONFlattenSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
 func (b *builtinJSONLengthSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinJSONLengthSig{}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
