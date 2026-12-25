@@ -5487,6 +5487,9 @@ var engineList = []string{"tikv", "tiflash"}
 func (b *PlanBuilder) buildDistributeTable(node *ast.DistributeTableStmt) (base.Plan, error) {
 	tnW := b.resolveCtx.GetTableName(node.Table)
 	tblInfo := tnW.TableInfo
+	if tblInfo.TempTableType != model.TempTableNone {
+		return nil, plannererrors.ErrOptOnTemporaryTable.GenWithStackByArgs("distribute table")
+	}
 	if !slices.Contains(ruleList, node.Rule) {
 		return nil, plannererrors.ErrWrongArguments.GenWithStackByArgs("rule must be leader-scatter, peer-scatter or learner-scatter")
 	}
