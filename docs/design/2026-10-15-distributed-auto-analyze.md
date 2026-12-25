@@ -80,19 +80,18 @@ This design changes only the node that runs the statement. **Each auto-analyze s
 
 #### Workflow
 
-The [workflow](https://editor.plantuml.com/uml/VPFBRjim44Nt-eg1LmtW2EWRqAA82oT0uJGfQiDD2creQbopfaYLGyPnlxv3wc4B0RgIH7BkdNiukY8ld0-rpXf-AgaQOJnCbbvu0dimw2OW2ExZs_Z8lT-XWvMQVmPZAwJIs2tm6kpnI8sGc0hZ_hXk_d0397TO1Ts9B_klbmVn6MNmrfNcbTI2ICa2nCbqMXg3p_xo5vguJkYUbCIqTP6ahxlwh19UR0GXJ5PgiUvQMwopB2M3oqzjn09Uv_3DDYpsssvWwsoTCZLEMQVy4Vu439ZPniDTPynvdK4DrkXZ1Z3enIOBU9F3ZGwqIogKg5QeFTjtjBWjZLoNCgMonRg07so6BseoDDMfuG5R0MzpM8PDhJm80pCEF3D27_z6TTepkoY2DHe_1NRvCf-sjlnsaGqoKRFdLS0xvX0yg3W6d0meRA8OVwIs8kBI79HlastnWEGX45P0sdhw7wBUP6puFeUlOeynWJ9RcsQa5X5JyXzObRpf1ZGf5LyyZuOrF0x2L50dcOxSZbSuQL_J3sT2UTv8o_r33jy38xoRtJx-l2x0eQZEhQCyYQVsQWmUaeaY7bewKnjVpYgssj6Z82LYHUVKJxFtCK-7noVF1YfsU6kxZiRkpCpRj2u5IsTNd2_-rVy0) is as follows:
+The [workflow](https://editor.plantuml.com/uml/PLDDRzim3BthLn0zhK1gO9y77uPcI0SCwRgXAR9sy4MswKMBB7acrJJxzQCKnutNaoMHVE-HZxuarZs7rgfElgOodNOCPolMJE1t3lipq0JVuccQScSMdy3v6gbmlW7U86nnJvskC9N4-BHYSVyPgDfW7Um0kphUNYRY4rQ1VL-uLvNLHARAGSD8EYkSmoU--8KklXFsZwR253fFq5T3lQerwr8JHiNBzI1jkLOgzGGN7m_DvV0wW---4x3VleIczstggUkDxmtluK_0WCz5e_GStcIm2cLh6BI3kP3EdRRxlmYiQIlwPSICBJgUWQZ_ifX9eBGeftCrmaJCe-OStegMm62Y2SxkWK8PmUIIHCKs2xSpl4dN1dT8386m1hAUIVcEuMQOZzZIExG9IC58CYLyby5NlSNOWN6DJpwr6iJOn1zPakX2WdswZbt9yCKUxyGIxMfe4qmA4spaHJezrXmNHA6hrQcGw6iExpEu3JB2c_drmy-h71eRQ3EI4THePGemR5lIez9698JbEeSVOXM-gFYFAYRUegvFkuhAIJyUQXtkKhqXsSdJwgdlTv5cC8P2LI7MT6heysfzo5BoD7DSfOEYQpyechAB7UpJUwK5MbtAwEBl-Wy0) is as follows:
 
-![](https://img.plantuml.biz/plantuml/png/VPFBRjim44Nt-eg1LmtW2EWRqAA82oT0uJGfQiDD2creQbopfaYLGyPnlxv3wc4B0RgIH7BkdNiukY8ld0-rpXf-AgaQOJnCbbvu0dimw2OW2ExZs_Z8lT-XWvMQVmPZAwJIs2tm6kpnI8sGc0hZ_hXk_d0397TO1Ts9B_klbmVn6MNmrfNcbTI2ICa2nCbqMXg3p_xo5vguJkYUbCIqTP6ahxlwh19UR0GXJ5PgiUvQMwopB2M3oqzjn09Uv_3DDYpsssvWwsoTCZLEMQVy4Vu439ZPniDTPynvdK4DrkXZ1Z3enIOBU9F3ZGwqIogKg5QeFTjtjBWjZLoNCgMonRg07so6BseoDDMfuG5R0MzpM8PDhJm80pCEF3D27_z6TTepkoY2DHe_1NRvCf-sjlnsaGqoKRFdLS0xvX0yg3W6d0meRA8OVwIs8kBI79HlastnWEGX45P0sdhw7wBUP6puFeUlOeynWJ9RcsQa5X5JyXzObRpf1ZGf5LyyZuOrF0x2L50dcOxSZbSuQL_J3sT2UTv8o_r33jy38xoRtJx-l2x0eQZEhQCyYQVsQWmUaeaY7bewKnjVpYgssj6Z82LYHUVKJxFtCK-7noVF1YfsU6kxZiRkpCpRj2u5IsTNd2_-rVy0)
+![](https://img.plantuml.biz/plantuml/png/PLDDRzim3BthLn0zhK1gO9y77uPcI0SCwRgXAR9sy4MswKMBB7acrJJxzQCKnutNaoMHVE-HZxuarZs7rgfElgOodNOCPolMJE1t3lipq0JVuccQScSMdy3v6gbmlW7U86nnJvskC9N4-BHYSVyPgDfW7Um0kphUNYRY4rQ1VL-uLvNLHARAGSD8EYkSmoU--8KklXFsZwR253fFq5T3lQerwr8JHiNBzI1jkLOgzGGN7m_DvV0wW---4x3VleIczstggUkDxmtluK_0WCz5e_GStcIm2cLh6BI3kP3EdRRxlmYiQIlwPSICBJgUWQZ_ifX9eBGeftCrmaJCe-OStegMm62Y2SxkWK8PmUIIHCKs2xSpl4dN1dT8386m1hAUIVcEuMQOZzZIExG9IC58CYLyby5NlSNOWN6DJpwr6iJOn1zPakX2WdswZbt9yCKUxyGIxMfe4qmA4spaHJezrXmNHA6hrQcGw6iExpEu3JB2c_drmy-h71eRQ3EI4THePGemR5lIez9698JbEeSVOXM-gFYFAYRUegvFkuhAIJyUQXtkKhqXsSdJwgdlTv5cC8P2LI7MT6heysfzo5BoD7DSfOEYQpyechAB7UpJUwK5MbtAwEBl-Wy0)
 
 1. The worker on the stats owner takes a job from the priority queue and makes its `ANALYZE` statement.
-2. On the next-gen kernel, the stats owner flushes the stats deltas of the table on the TiDB nodes of its keyspace.
-3. The stats owner submits an `AutoAnalyze` task for its keyspace. The task contains the statement and the IDs of the table and its database.
-4. The DXF scheduler makes one subtask, and the framework puts it on the node with the fewest used slots.
-5. On the next-gen kernel, the task executor first makes an info schema that contains only the table, for the statement session. Then it makes a stats handle for that keyspace.
-6. The task executor runs the statement. The statement analyzes the table and saves the new statistics.
-7. The task succeeds, and the stats owner loads the new statistics into its cache. The other TiDB nodes load the new statistics at their next stats update, as after a local `ANALYZE`.
+2. The stats owner submits an `AutoAnalyze` task for its keyspace. The task contains the statement and the IDs of the table and its database.
+3. The DXF scheduler makes one subtask, and the framework puts it on the node with the fewest used slots.
+4. On the next-gen kernel, the task executor first makes an info schema that contains only the table, for the statement session. Then it makes a stats handle for that keyspace.
+5. The task executor runs the statement. The statement flushes the stats deltas of the table on the TiDB nodes of the keyspace, analyzes the table, and saves the new statistics.
+6. The task succeeds, and the stats owner loads the new statistics into its cache. The other TiDB nodes load the new statistics at their next stats update, as after a local `ANALYZE`.
 
-**On the classic kernel, steps 2 and 5 do not occur, and the statement runs on a TiDB node of the same cluster.**
+**On the classic kernel, step 4 does not occur, and the statement runs on a TiDB node of the same cluster.**
 
 #### Dispatch on the Stats Owner
 
@@ -107,20 +106,19 @@ runAutoAnalyze(statement, table):
         return
 
     track this session as an auto-analyze process     // 1
-    flush the stats deltas of the table               // 2, next-gen kernel only
 
     // an earlier stats owner can leave a task for this statement. Wait for it, so
     // that the statement does not run two times. Find it by task key and statement.
-    task = the AutoAnalyze task with the same statement that waits or runs    // 3
+    task = the AutoAnalyze task with the same statement that waits or runs    // 2
     if there is such a task:
         wait(task)
         if the task succeeded:
-            load the new statistics of the table      // 5
+            load the new statistics of the table      // 4
             return
 
-    task = submit(statement)                          // 4
+    task = submit(statement)                          // 3
     wait(task)
-    load the new statistics of the table              // 5
+    load the new statistics of the table              // 4
 
 wait(task):
     wait until the task is complete or a control kills this session
@@ -133,12 +131,11 @@ wait(task):
 The numbers refer to these notes:
 
 1. The dispatcher tracks itself as an auto-analyze process of the stats owner, and it shows the statement as its current query. Thus the controls in [Timeout and Cancellation](#timeout-and-cancellation) can kill it.
-2. On the next-gen kernel, the dispatcher runs `FLUSH STATS_DELTA db.tbl CLUSTER`. `ANALYZE` must flush the deltas of the table on all TiDB nodes before it reads the row count. If not, TiDB can apply an old delta later and count the same rows two times. **A service node cannot connect to the TiDB nodes of a user keyspace, so the stats owner does the flush.**
-3. A task with the same statement that waits or runs comes from an earlier stats owner. Refer to [Change of the Stats Owner](#change-of-the-stats-owner).
-4. The dispatcher submits the task as non-preemptible. Refer to [Concurrency and Slots](#concurrency-and-slots). The key of the task is `<keyspace>/AutoAnalyze/<table ID>/<UUID>`. The table ID lets a dispatcher find the tasks of a table. The UUID is necessary because DXF does not accept the key of an earlier task.
-5. After the task succeeds, the dispatcher loads the new statistics of the table into the cache of the stats owner. **The priority queue must have this step.** The queue removes a finished job because it expects the new statistics in the cache. If they are not in the cache, the queue can use the old modify count and analyze the table again.
+2. A task with the same statement that waits or runs comes from an earlier stats owner. Refer to [Change of the Stats Owner](#change-of-the-stats-owner).
+3. The dispatcher submits the task as non-preemptible. Refer to [Concurrency and Slots](#concurrency-and-slots). The key of the task is `<keyspace>/AutoAnalyze/<table ID>/<UUID>`. The table ID lets a dispatcher find the tasks of a table. The UUID is necessary because DXF does not accept the key of an earlier task.
+4. After the task succeeds, the dispatcher loads the new statistics of the table into the cache of the stats owner. **The priority queue must have this step.** The queue removes a finished job because it expects the new statistics in the cache. If they are not in the cache, the queue can use the old modify count and analyze the table again.
 
-If the flush fails or DXF is not ready, the dispatch fails, and the queue analyzes the table again later.
+If DXF is not ready, the dispatch fails, and the queue analyzes the table again later.
 
 #### Task, Scheduler, and Executor
 
@@ -214,6 +211,7 @@ On the next-gen kernel, the subtask runs on a service node of the `SYSTEM` keysp
 | --- | --- | --- | --- |
 | The table in the info schema | All tables | [Only the system tables](https://github.com/pingcap/tidb/blob/ab37692e9ebef44a736cd7243deef6020067b743/pkg/infoschema/issyncer/loader.go#L422-L431) | [Makes an info schema of only this table for the statement](#info-schema-of-the-analyzed-table) |
 | A stats handle | The handle of the domain | None, because the sessions have no domain | [Makes a stats handle without a domain](#stats-handle-without-a-domain) |
+| The TiDB nodes to flush the stats deltas on | The nodes of its keyspace | The nodes of the `SYSTEM` keyspace, which do not have these deltas | [Flushes the deltas on the nodes of the user keyspace](#flush-of-the-stats-deltas) |
 
 The [diagram](https://editor.plantuml.com/uml/VLHBRzf04BxxLup8DKZ5RIySghWonP5Q3XX5JUiU5dl0AzkpQ7S9Sglyz-w3XuqJk7c-dVaUC-91QIRrlga3LN7QCSaQo4Mp4uIaKztM219ppMXRO-S9YG8Lxk3ZXqvHCgfiyTFd8B0FOBGGic4rh7ZyrRMCW2bOmBy0BYGmYXRHz-TVCmT64uET6M4KYuPn0h41NI9KsAeTo_sSUE86zKOzqaQ0oajis3GZLjUWsRf6vHeUqydr-rGphQ1aLDHe6d9cMi5yPRHcURMLOay578IiKFePQJAOCQ_5sfXyOP8xhepUKZj_ieslmUifc_ZdDr0eNtYEbspIczc4mNjcJm6PRMfi36hC2AfRLsGcYFOl5ZwB-umaiW8sKZGERb2pOpvN195lJ4xna02NqBqHV4p52qlwIrlkIVC6JwBsncO_ZELgkBeKbUA2b8qVUCUQepJigbN6st6XODtvMQdBzUPAfbUUCnfgcZ-5Dqule_GvNSr-d7jS7DfwA_mrXd0tSp-xucW2uq8SQFp5NXrClUfksHoIATjzSQLvhhgOkHMBeTQSjYgm4yQ_IruKI7yatvRQzmTsnW2mXnP4OOS_lF1Vob5oHP-SeMLg89kNtyL1ScslkfT_TvH9hYyt7Aeo9s8PXcB3mBOFWDZMtt1dR_G1gR3_MFy1) shows where `ANALYZE` gets these parts on a normal TiDB node and on a service node:
 
@@ -247,6 +245,12 @@ On a service node, the task executor makes an `AnalyzeHandle`, a new type, for t
 - It reads the statistics of a table from the store. Thus the sample rate comes from the row count of the user keyspace.
 - It does not load the new statistics into a cache. The stats owner does this after the task.
 
+#### Flush of the Stats Deltas
+
+`ANALYZE` must flush the stats deltas of the table on all TiDB nodes before it reads the row count. If not, TiDB can apply an old delta later and count the same rows two times. On a normal TiDB node, `ANALYZE` broadcasts `FLUSH STATS_DELTA db.tbl CLUSTER` to the nodes of its keyspace.
+
+On a service node, this broadcast would go to the nodes of the `SYSTEM` keyspace. **Thus the sessions of the runtime get the TiDB nodes of the user keyspace from the etcd of that keyspace, and `ANALYZE` sends the broadcast to them.** The flush is a part of the statement, so the time that the task waits for a node does not matter. If a TiDB node returns an error, the task fails, and the priority queue analyzes the table again later. If a TiDB node does not answer, `ANALYZE` continues without its deltas, as on a normal TiDB node.
+
 ### Compatibility and Rollout
 
 `tidb_enable_dist_task_auto_analyze` is `ON` in new clusters and `OFF` in upgraded clusters. Thus an upgrade does not start the feature. An old stats owner does not know the variable and runs all statements locally.
@@ -260,13 +264,13 @@ On the next-gen kernel, a new user keyspace also starts with `ON`. A new user ke
 ### Functional Tests
 
 - **All statements:** the statements of a small table, of some partitions of a partitioned table, and of a table without statistics run as tasks.
-- **Dispatch:** a statement runs as a task, and TiDB records it as an auto-analyze job. When the dispatcher returns, the cache of the stats owner contains the new statistics. On the next-gen kernel, the stats owner flushes the deltas of the table before the task. The row count is the same as with a local `ANALYZE`.
+- **Dispatch:** a statement runs as a task, and TiDB records it as an auto-analyze job. When the dispatcher returns, the cache of the stats owner contains the new statistics.
 - **Cancellation:** a kill of the dispatcher cancels the task and stops the statement, also during the merge of global statistics. The end of the auto-analyze time window also cancels a task that waits or runs. A shutdown of the stats owner does not cancel the task. The process that waits holds no transaction start timestamp.
 - **Slots:** each task asks for 1 slot, and the statement uses `tidb_auto_build_stats_concurrency` as on the stats owner.
 - **Placement:** tasks that start at the same time go to different nodes. With a service scope on the stats owner, the target scope of the task is empty.
 - **Change of the stats owner:** a dispatcher waits for a task with the same statement that waits or runs, and submits no second task. It does not wait for a task with a different statement.
 - **Info schema of the table:** the statement finds the analyzed table and no other user table. The task fails when the table does not exist.
-- **Service node:** with a `SYSTEM` domain and a runtime of a user keyspace, `ANALYZE` writes statistics only into the user keyspace. The result is the same as in the user keyspace for plain, partitioned, and cached tables, for a partitioned table with a global index, for generated columns and expression indexes, for statements that analyze one index, and after a schema change. The test also uses the sample rate and the analyze settings of the user keyspace. On one service node, tables with the same ID in two user keyspaces get their own sample rates.
+- **Service node:** with a `SYSTEM` domain and a runtime of a user keyspace, `ANALYZE` writes statistics only into the user keyspace. The result is the same as in the user keyspace for plain, partitioned, and cached tables, for a partitioned table with a global index, for generated columns and expression indexes, for statements that analyze one index, and after a schema change. The test also uses the sample rate and the analyze settings of the user keyspace. `ANALYZE` flushes the deltas on a TiDB node of the user keyspace, and TiDB counts no row two times. On one service node, tables with the same ID in two user keyspaces get their own sample rates.
 
 ### Scenario Tests
 
@@ -301,7 +305,6 @@ Compare the duration of auto-analyze for a cluster with many tables, with the va
 - By default, a maximum of 16 DXF tasks run at the same time. Other task types, such as `ADD INDEX` and `IMPORT INTO`, use the same limit. On the next-gen kernel, all user keyspaces also share it. While a task waits, its job holds a place in `tidb_auto_analyze_concurrency`, and smaller tables can wait behind it.
 - Each task adds a row to the DXF task history, and a cluster with many small tables makes many tasks. TiDB removes the subtask history after 14 days, but it keeps the task history.
 - The tasks of small tables use slots and places in the DXF task limit. When many small tables need analysis at the same time, fewer slots are free for the tasks of large tables.
-- On the next-gen kernel, the stats owner flushes the stats deltas before it submits the task, and the task can then wait for a node. TiDB can count the changes of this wait time two times, until the next `ANALYZE` of the table.
 - On a service node, `tidb_mem_quota_analyze` and `tidb_max_auto_analyze_time` of the `SYSTEM` keyspace apply to the statements of all keyspaces.
 ## Investigation & Alternatives
 

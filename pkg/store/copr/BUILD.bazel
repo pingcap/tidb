@@ -21,6 +21,7 @@ go_library(
         "//pkg/config",
         "//pkg/ddl/placement",
         "//pkg/domain/infosync",
+        "//pkg/domain/serverinfo",
         "//pkg/errno",
         "//pkg/kv",
         "//pkg/metrics",
