@@ -1025,9 +1025,9 @@ Still shared, and every multi-keyspace use is refused (1235) or off:
 ### 6.3 `SET GLOBAL` and process atomics
 
 This is the largest semantic issue. `GlobalSysvars` is already per instance,
-but its SetGlobal hooks write **85 process statics** in `tidb-vardef/src/lib.rs`
-(the appendix below classifies all 92 statics it declares)
-(for example `ENABLE_FOREIGN_KEY` at :190 and `INSTANCE_PLAN_CACHE_*`). So one
+but its SetGlobal hooks write process statics in `tidb-vardef/src/lib.rs`,
+including `ENABLE_FOREIGN_KEY` and `INSTANCE_PLAN_CACHE_*`. The appendix
+below classifies each static. Without isolation, one
 tenant's `SET GLOBAL` would change behavior for every tenant.
 
 The plan:
@@ -1110,7 +1110,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 
 <!-- BEGIN generated: vardef classification -->
 
-98 statics: 57 global (56 kept per keyspace so far), 32 instance, 9 internal.
+98 statics: 57 global (56 kept per keyspace so far), 33 instance, 8 internal.
 
 | Static | System variable | Registry scope | Class | Per keyspace | Governs |
 | --- | --- | --- | --- | --- | --- |
@@ -1135,7 +1135,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `MEMORY_USAGE_ALARM_RATIO` | `tidb_memory_usage_alarm_ratio` | GLOBAL | instance | -- | process memory |
 | `FORCE_PRIORITY` | `tidb_force_priority` | INSTANCE | instance | -- | Go `ScopeInstance` |
 | `MEMORY_USAGE_ALARM_KEEP_RECORD_NUM` | `tidb_memory_usage_alarm_keep_record_num` | GLOBAL | instance | -- | process memory |
-| `PLAN_REPLAYER_FILE_RETENTION_TIME` | -- | -- | internal | -- | no SetGlobal writer |
+| `PLAN_REPLAYER_FILE_RETENTION_TIME` | `tidb_plan_replayer_file_retention_time` | GLOBAL | instance | -- | the node's shared plan replayer files |
 | `CONNECT_ATTRS_SIZE` | `performance_schema_session_connect_attrs_size` | GLOBAL | global | yes | the keyspace's connections |
 | `CONNECT_ATTRS_LONGEST_SEEN` | -- | -- | internal | -- | status counter |
 | `CONNECT_ATTRS_LOST` | -- | -- | internal | -- | status counter |
@@ -1240,7 +1240,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 
 <!-- BEGIN generated: set-global hook destinations -->
 
-149 variables with a `SetGlobal` hook: 57 keyspace, 92 process.
+150 variables with a `SetGlobal` hook: 57 keyspace, 93 process.
 
 | System variable | Registry scope | Hook writes | Class |
 | --- | --- | --- | --- |
@@ -1344,6 +1344,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_paging_size_bytes` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_partition_prune_mode` | GLOBAL \| SESSION | none: a statement warning | keyspace |
 | `tidb_persist_analyze_options` | GLOBAL | the keyspace vardef snapshot | keyspace |
+| `tidb_plan_replayer_file_retention_time` | GLOBAL | the process vardef static `PLAN_REPLAYER_FILE_RETENTION_TIME` | process |
 | `tidb_pprof_sql_cpu` | INSTANCE | the process vardef static `ENABLE_P_PROF_SQLCPU` | process |
 | `tidb_prepared_plan_cache_memory_guard_ratio` | GLOBAL | the process vardef static `PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO` | process |
 | `tidb_query_log_max_len` | GLOBAL | the process vardef static `QUERY_LOG_MAX_LEN` | process |

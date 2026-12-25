@@ -681,8 +681,6 @@ fn a_tenant_cannot_set_process_variables() {
     let mut session = store.new_session().unwrap();
     let process_variables = [
         "set global tidb_plan_replayer_file_retention_time = '24h'",
-        "set instance tidb_enable_ddl = off",
-        "set instance tidb_enable_stats_owner = off",
         "set global tidb_enable_instance_plan_cache = on",
         "set global tidb_schema_cache_size = 1073741824",
         "set global tidb_memory_usage_alarm_ratio = 0.5",
@@ -698,7 +696,12 @@ fn a_tenant_cannot_set_process_variables() {
 
     tidb_keyspace::set_multi_keyspace_mode(true);
     let resource_control_client = tikv_client::resource_control_enabled();
-    for sql in process_variables {
+    // A single node cannot disable its only DDL owner (8246). Check the
+    // tenant refusal here and keep both owners enabled in the control.
+    for sql in process_variables.into_iter().chain([
+        "set instance tidb_enable_ddl = off",
+        "set instance tidb_enable_stats_owner = off",
+    ]) {
         let (code, message) = refusal(&mut session, sql).unwrap_or_else(|| panic!("{sql} ran"));
         assert_eq!(code, 1227, "{sql}: {message}");
         assert!(message.contains("RESTRICTED_VARIABLES_ADMIN"), "{sql}: {message}");
