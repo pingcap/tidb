@@ -4270,19 +4270,22 @@ func (e *memtableRetriever) setDataFromPlanCache(_ context.Context, sctx session
 	rows := make([][]types.Datum, 0, len(values))
 	loginUser := sctx.GetSessionVars().User
 	hasProcessPriv := hasPriv(sctx, mysql.ProcessPriv)
+	userName, userHost := "", ""
+	if loginUser != nil {
+		userName = loginUser.AuthUsername
+		if userName == "" {
+			userName = loginUser.Username
+		}
+		userHost = loginUser.AuthHostname
+		if userHost == "" {
+			userHost = loginUser.Hostname
+		}
+	}
 	for _, v := range values {
 		pcv := v.(*plannercore.PlanCacheValue)
 		// A plan cache entry may contain the SQL text and parameter values of
 		// another user. Users without PROCESS should only see their own entries.
 		if !hasProcessPriv && loginUser != nil {
-			userName := loginUser.AuthUsername
-			if userName == "" {
-				userName = loginUser.Username
-			}
-			userHost := loginUser.AuthHostname
-			if userHost == "" {
-				userHost = loginUser.Hostname
-			}
 			if pcv.ParseUser != userName || pcv.ParseHost != userHost {
 				continue
 			}
