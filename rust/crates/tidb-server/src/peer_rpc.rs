@@ -1629,7 +1629,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             visible,
-            vec![vec!["INFORMATION_SCHEMA", "CLUSTER_SLOW_QUERY", "primary"]]
+            vec![vec!["INFORMATION_SCHEMA", "CLUSTER_SLOW_QUERY", "PRIMARY"]]
         );
         producer
             .run("GRANT PROCESS, SELECT ON *.* TO diagnostic_alice")

@@ -334,6 +334,8 @@ fn a_short_common_handle_entry_matches_gos_padded_key_and_v1_value() {
         column(2, "v", FieldType::new(FieldTypeCode::LongLong)),
     ]);
     t.set_common_handle_offsets(vec![0]);
+    // Go's DDL stamps every clustered table it creates with version 1.
+    t.set_common_handle_version(1);
     t.add_index(index(2, false, vec![1]), false);
     t.insert_row(&mut store, &[
             Datum::Decimal(tidb_datatype::Decimal::from_int(5)),
@@ -357,6 +359,8 @@ fn a_clustered_varchar_handle_restores_itself_into_every_secondary_entry() {
         column(2, "s", varchar(Collation::Utf8Mb4GeneralCi)),
     ]);
     t.set_common_handle_offsets(vec![0]);
+    // Go's DDL stamps every clustered table it creates with version 1.
+    t.set_common_handle_version(1);
     t.add_index(index(2, false, vec![1]), false);
     t.insert_row(&mut store, &[
             Datum::new_collation_string_datum(b"Key".to_vec(), Collation::Utf8Mb4GeneralCi),
