@@ -397,6 +397,90 @@ pub fn go_unix_milli_string(millis: i64) -> String {
     go_time_string(time)
 }
 
+/// Go `time.Time.String()` of a time parsed from RFC 3339: `time.Parse` puts
+/// it in UTC for `Z`, in `time.Local` when the offset is the local one, and in
+/// an unnamed zone, printed as its offset again, otherwise.
+#[must_use]
+pub fn go_parsed_time_string(time: &chrono::DateTime<chrono::FixedOffset>) -> String {
+    let offset = *time.offset();
+    let mut out = format_time(time.naive_utc(), offset);
+    out.push(' ');
+    if offset.local_minus_utc() == 0 {
+        out.push_str("UTC");
+    } else {
+        let local = time.with_timezone(&chrono::Local);
+        if *local.offset() == offset {
+            return go_time_string(local);
+        }
+        push_offset(&mut out, offset);
+    }
+    out
+}
+
+/// Go `Time.Format(time.RFC3339Nano)`: the fraction without its trailing
+/// zeros, `Z` at offset zero, and an offset's seconds dropped.
+#[must_use]
+pub fn format_rfc3339_nano<Tz: chrono::TimeZone>(time: &chrono::DateTime<Tz>) -> String {
+    let offset = time.offset().fix();
+    let local = time.naive_utc() + offset;
+    let mut out = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        local.year(),
+        local.month(),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second()
+    );
+    let nanos = local.nanosecond() % 1_000_000_000;
+    if nanos != 0 {
+        out.push('.');
+        out.push_str(format!("{nanos:09}").trim_end_matches('0'));
+    }
+    let seconds = offset.local_minus_utc();
+    if seconds == 0 {
+        out.push('Z');
+    } else {
+        let minutes = seconds / 60;
+        let (sign, minutes) = if minutes < 0 { ('-', -minutes) } else { ('+', minutes) };
+        out.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
+    }
+    out
+}
+
+/// `encoding/json` of a Go `time.Time` field (`#[serde(with = ...)]`).
+pub mod go_time_json {
+    use chrono::{DateTime, Datelike as _, FixedOffset, TimeZone};
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    /// Go `Time.MarshalJSON`.
+    ///
+    /// # Errors
+    /// A year JSON cannot carry.
+    pub fn marshal<Tz: TimeZone>(time: &DateTime<Tz>) -> Result<String, &'static str> {
+        if !(0..=9999).contains(&time.year()) {
+            return Err("Time.MarshalJSON: year outside of range [0,9999]");
+        }
+        Ok(super::format_rfc3339_nano(time))
+    }
+
+    /// # Errors
+    /// [`marshal`]'s and the serializer's.
+    pub fn serialize<Tz: TimeZone, S: Serializer>(time: &DateTime<Tz>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&marshal(time).map_err(serde::ser::Error::custom)?)
+    }
+
+    /// Go `Time.UnmarshalJSON`; `null` leaves the zero time.
+    ///
+    /// # Errors
+    /// A text that is no RFC 3339 time.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<FixedOffset>, D::Error> {
+        let text = Option::<String>::deserialize(deserializer)?;
+        DateTime::parse_from_rfc3339(text.as_deref().unwrap_or("0001-01-01T00:00:00Z"))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 fn format_time(utc: chrono::NaiveDateTime, offset: chrono::FixedOffset) -> String {
     let mut out = String::with_capacity(40);
     if let Some(local) = utc.checked_add_offset(offset) {
@@ -458,6 +542,42 @@ fn push_two_digits(out: &mut String, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `Time.Format(time.RFC3339Nano)` and `Time.MarshalJSON`.
+    #[test]
+    fn rfc3339_nano_as_go() {
+        let at = |seconds: i32, nanos: u32| {
+            chrono::FixedOffset::east_opt(seconds)
+                .unwrap()
+                .with_ymd_and_hms(2026, 8, 8, 12, 0, 0)
+                .unwrap()
+                + chrono::Duration::nanoseconds(i64::from(nanos))
+        };
+        for (time, text) in [
+            (at(0, 0), "2026-08-08T12:00:00Z"),
+            (at(0, 500_000_000), "2026-08-08T12:00:00.5Z"),
+            (at(19_800, 123_456_789), "2026-08-08T12:00:00.123456789+05:30"),
+            (at(-12_600, 10), "2026-08-08T12:00:00.00000001-03:30"),
+            // Shanghai's mean time: Go drops the 43 seconds, it does not round.
+            (at(29_143, 0), "2026-08-08T12:00:00+08:05"),
+        ] {
+            assert_eq!(super::format_rfc3339_nano(&time), text);
+            assert_eq!(super::go_time_json::marshal(&time).as_deref(), Ok(text));
+        }
+        let late = chrono::Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            super::go_time_json::marshal(&late),
+            Err("Time.MarshalJSON: year outside of range [0,9999]")
+        );
+    }
+
+    /// Go prints a time parsed at a foreign offset with that offset twice.
+    #[test]
+    fn a_parsed_time_prints_its_zone_as_go() {
+        let text = |value: &str| super::go_parsed_time_string(&chrono::DateTime::parse_from_rfc3339(value).unwrap());
+        assert_eq!(text("2026-08-08T12:00:00.5Z"), "2026-08-08 12:00:00.5 +0000 UTC");
+        assert_eq!(text("2026-08-08T12:00:00+05:43"), "2026-08-08 12:00:00 +0543 +0543");
+    }
 
     /// Go `time.Time.String()`: the same instants Go's 9006 error printed on
     /// a `America/Los_Angeles` host, in standard and in daylight time.

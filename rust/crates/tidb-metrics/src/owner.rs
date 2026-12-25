@@ -26,19 +26,9 @@
 use prometheus::{CounterVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `WatchOwnerCounter` (`pkg/metrics`).
 pub static WATCH_OWNER_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_owner_watch_owner_total", "Counter of watch owner."),
         &["result", "type"],
     ))

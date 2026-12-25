@@ -28,19 +28,9 @@
 use prometheus::{CounterVec, Gauge, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `InfoCacheCounters` (`pkg/metrics`).
 pub static INFOCACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_domain_infocache_counters",
             "Counters of infoCache: get/hit.",
@@ -77,7 +67,7 @@ pub static INFOCACHE_HIT_TS: LazyLock<IntCounter> =
 ///
 /// Counted at every catalog lookup from every worker: sharded per thread.
 pub static INFOSCHEMA_V2_CACHE_COUNTER: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedCounterVec::new(
+    crate::register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new(
             "tidb_domain_infoschema_v2_cache",
             "infoschema cache v2 hit, evict and miss number",
@@ -88,7 +78,7 @@ pub static INFOSCHEMA_V2_CACHE_COUNTER: LazyLock<tikv_client::metrics::ShardedCo
 
 /// Go `InfoSchemaV2CacheCount` (`pkg/metrics`).
 pub static INFOSCHEMA_V2_CACHE_COUNT: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(Opts::new(
+    crate::register(Gauge::with_opts(Opts::new(
         "tidb_domain_infoschema_v2_cache_count",
         "infoschema cache v2 table count",
     )))
@@ -96,7 +86,7 @@ pub static INFOSCHEMA_V2_CACHE_COUNT: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go `InfoSchemaV2CacheLimit` (`pkg/metrics`).
 pub static INFOSCHEMA_V2_CACHE_LIMIT: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(Opts::new(
+    crate::register(Gauge::with_opts(Opts::new(
         "tidb_domain_infoschema_v2_cache_limit",
         "infoschema cache v2 limit",
     )))
@@ -104,7 +94,7 @@ pub static INFOSCHEMA_V2_CACHE_LIMIT: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go `InfoSchemaV2CacheSize` (`pkg/metrics`).
 pub static INFOSCHEMA_V2_CACHE_SIZE: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(Opts::new(
+    crate::register(Gauge::with_opts(Opts::new(
         "tidb_domain_infoschema_v2_cache_size",
         "infoschema cache v2 size",
     )))
@@ -112,7 +102,7 @@ pub static INFOSCHEMA_V2_CACHE_SIZE: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go `LeaseExpireTime` (`pkg/metrics`).
 pub static LEASE_EXPIRE_TIME: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(Opts::new(
+    crate::register(Gauge::with_opts(Opts::new(
         "tidb_domain_lease_expire_time",
         "When the last time the lease is expired, it is in seconds",
     )))
@@ -120,7 +110,7 @@ pub static LEASE_EXPIRE_TIME: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go `LoadSchemaCounter` (`pkg/metrics`).
 pub static LOAD_SCHEMA_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_domain_load_schema_total", "Counter of load schema"),
         &["type"],
     ))
@@ -145,7 +135,7 @@ pub fn init_dashboard_series() {
 
 /// Go `LoadSchemaDuration` (`pkg/metrics`).
 pub static DOMAIN_LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_domain_load_schema_duration_seconds",
             "Bucketed histogram of processing time (s) in load schema.",
@@ -157,7 +147,7 @@ pub static DOMAIN_LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|
 
 /// Go `TableByNameDuration` (`pkg/metrics`).
 pub static INFOSCHEMA_TABLE_BY_NAME_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_infoschema_table_by_name_duration_nanoseconds",
             "infoschema v2 TableByName API duration",

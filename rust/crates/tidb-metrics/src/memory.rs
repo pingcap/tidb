@@ -26,19 +26,9 @@
 use prometheus::{CounterVec, Gauge, GaugeVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `ArbitratorEventCount` (`pkg/metrics`).
 pub static ARBITRATOR_EVENT: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_memory_arbitrator_event",
             "Event count of the global memory arbitrator",
@@ -49,7 +39,7 @@ pub static ARBITRATOR_EVENT: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `ArbitratorMagnifiRatio` (`pkg/metrics`).
 pub static ARBITRATOR_MAGNIFI_RATIO: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(Opts::new(
+    crate::register(Gauge::with_opts(Opts::new(
         "tidb_memory_arbitrator_magnifi_ratio",
         "Runtime profile (heapinuse vs. quota) of the global memory arbitrator",
     )))
@@ -57,7 +47,7 @@ pub static ARBITRATOR_MAGNIFI_RATIO: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go `ArbitratorQuotaBytes` (`pkg/metrics`).
 pub static ARBITRATOR_QUOTA_BYTES: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_memory_arbitrator_quota_bytes",
             "Quota info of the global memory arbitrator",
@@ -68,7 +58,7 @@ pub static ARBITRATOR_QUOTA_BYTES: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `ArbitratorRootPool` (`pkg/metrics`).
 pub static ARBITRATOR_ROOT_POOL: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_memory_arbitrator_root_pool",
             "Root pool info of the global memory arbitrator",
@@ -79,7 +69,7 @@ pub static ARBITRATOR_ROOT_POOL: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `ArbitratorTaskExecCount` (`pkg/metrics`).
 pub static ARBITRATOR_TASK_EXEC: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_memory_arbitrator_task_exec",
             "Task execution count of the global memory arbitrator",
@@ -90,7 +80,7 @@ pub static ARBITRATOR_TASK_EXEC: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `ArbitratorWaitingTaskNum` (`pkg/metrics`).
 pub static ARBITRATOR_WAITING_TASK: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_memory_arbitrator_waiting_task",
             "Waiting task num of the global memory arbitrator",
@@ -101,7 +91,7 @@ pub static ARBITRATOR_WAITING_TASK: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `ArbitratorWorkMode` (`pkg/metrics`).
 pub static ARBITRATOR_WORK_MODE: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_memory_arbitrator_work_mode",
             "Work mode of the global memory arbitrator",
@@ -124,7 +114,7 @@ pub fn init_dashboard_series() {
 
 /// Go `GlobalMemArbitrationDuration` (`pkg/metrics`).
 pub static MEMORY_ARBITRATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_memory_arbitration_duration_seconds",
             "Bucketed histogram of mem quota arbitration time (s) in SQL execution",

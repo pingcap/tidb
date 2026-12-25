@@ -13,6 +13,7 @@ name = "all"
 path = "tests/all.rs"
 
 [dependencies]
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 foldhash.workspace = true

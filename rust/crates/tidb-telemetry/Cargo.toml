@@ -11,6 +11,7 @@ description = "TiDB telemetry: Go pkg/telemetry (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
 serde = { workspace = true }

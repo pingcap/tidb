@@ -7073,10 +7073,18 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "tidb-cgroup",
  "tidb-config-configtypes",
  "tidb-dev-unify",
+ "tidb-failpoint",
+ "tidb-go-time-layout",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
+ "tidb-memory",
+ "tidb-sqlkiller",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -7085,11 +7093,18 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "prometheus",
+ "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-dxf",
+ "tidb-failpoint",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
+ "tidb-memory",
  "tidb-metrics",
+ "tidb-sqlkiller",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -7181,14 +7196,21 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-dxf",
  "tidb-dxf-metering",
  "tidb-failpoint",
+ "tidb-go-time-layout",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
+ "tidb-memory",
  "tidb-objstore-recording",
+ "tidb-sqlkiller",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -7543,14 +7565,20 @@ dependencies = [
 name = "tidb-dxf-importinto-taskkey"
 version = "0.0.0"
 dependencies = [
+ "tidb-cgroup",
  "tidb-config",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-dxf",
+ "tidb-failpoint",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-keyspace",
+ "tidb-logutil",
+ "tidb-memory",
+ "tidb-sqlkiller",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -7561,6 +7589,7 @@ dependencies = [
  "getrandom 0.4.3",
  "serde_json",
  "tempfile",
+ "tidb-cgroup",
  "tidb-config-configtypes",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
@@ -7569,9 +7598,14 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
+ "tidb-memory",
  "tidb-metering-sdk",
  "tidb-objstore-recording",
+ "tidb-sqlkiller",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -7776,6 +7810,7 @@ dependencies = [
  "tidb-dxf-storage",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-time-layout",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
@@ -9600,6 +9635,7 @@ name = "tidb-go-time-layout"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "serde",
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
@@ -10919,6 +10955,7 @@ dependencies = [
  "tidb-errno",
  "tidb-failpoint",
  "tidb-go-strconv",
+ "tidb-go-time-layout",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
@@ -11099,6 +11136,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-go-time-layout",
  "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-hack",
@@ -14174,6 +14212,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-go-time-layout",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -16219,6 +16258,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-time-layout",
  "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",

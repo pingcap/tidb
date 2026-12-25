@@ -272,7 +272,6 @@ twice	parsequery	2
 twice	persiststatsbysnapshot	2
 twice	presplitandscatter	2
 twice	pushdownflags	2
-twice	quote	2
 twice	readlastlines	2
 twice	rebaseautoid	2
 twice	resolvetype4extremum	2

@@ -17,6 +17,7 @@ nextgen = ["tidb-config/nextgen"]
 workspace = true
 
 [dependencies]
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-config = { path = "../tidb-config" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 memchr = "2"

@@ -15,6 +15,7 @@ workspace = true
 failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 
 [dependencies]
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-gocontext = { path = "../tidb-gocontext" }

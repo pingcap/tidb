@@ -14,14 +14,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, TryLockError, Weak};
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use flate2::write::GzEncoder;
-use flate2::Compression;
 
 use crate::config::SamplingConfig;
 use crate::zap_text_core::{AtomicLevel, Core, TextIoCore, WriteSyncer};
@@ -413,7 +411,7 @@ pub fn init_logger(config: &Config) -> Result<(Logger, ZapProperties), String> {
     let output: Arc<dyn WriteSyncer> = if config.file.filename.is_empty() {
         Arc::new(StdoutSink)
     } else {
-        let file = Arc::new(FileSink::new(&config.file)?);
+        let file = file_write_syncer(&config.file).map_err(|error| error.to_string())?;
         if config.file.is_buffered {
             BufferedSyncer::wrap(
                 file,
@@ -688,221 +686,26 @@ pub fn buffered_write_syncer(
     BufferedSyncer::wrap(sink, buffer_size, buffer_flush_interval_ns)
 }
 
-#[derive(Debug)]
-struct FileSinkState {
-    sequence: u64,
-}
+/// zap `AddSync` over the rotating file, which has no `Sync` of its own.
+struct FileSink(Mutex<crate::RotatingFile>);
 
-#[derive(Debug)]
-struct FileSink {
-    filename: PathBuf,
-    max_size: u64,
-    max_days: i64,
-    max_backups: i64,
-    compress: bool,
-    state: Mutex<FileSinkState>,
-}
-
-impl FileSink {
-    fn new(config: &crate::FileLogConfig) -> Result<Self, String> {
-        let filename = PathBuf::from(&config.filename);
-        let parent = filename.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create log directory: {error}"))?;
-        ensure_writable_directory(parent)?;
-
-        match fs::metadata(&filename) {
-            Ok(metadata) if metadata.is_dir() => {
-                return Err("can't use directory as log file name".to_owned());
-            }
-            Ok(metadata) => {
-                ensure_writable_file(&filename, &metadata)?;
-                OpenOptions::new()
-                    .append(true)
-                    .open(&filename)
-                    .map_err(|error| format!("can't write to log file: {error}"))?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                File::create(&filename)
-                    .map_err(|error| format!("can't create log file: {error}"))?;
-                fs::remove_file(&filename).map_err(|error| error.to_string())?;
-            }
-            Err(error) => return Err(format!("error checking log file: {error}")),
-        }
-
-        let compress = match config.compression.as_str() {
-            "" => false,
-            "gzip" => true,
-            other => return Err(format!("can't set compression to `{other}`")),
-        };
-        let max_size_mb = if config.max_size == 0 {
-            crate::DEFAULT_LOG_MAX_SIZE
-        } else {
-            config.max_size
-        };
-        Ok(Self {
-            filename,
-            max_size: max_size_mb.max(1) as u64 * 1024 * 1024,
-            max_days: config.max_days,
-            max_backups: config.max_backups,
-            compress,
-            state: Mutex::new(FileSinkState { sequence: 0 }),
-        })
+impl WriteSyncer for FileSink {
+    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).write(bytes)?;
+        Ok(bytes.len())
     }
 
-    fn rotate(&self, state: &mut FileSinkState) -> io::Result<()> {
-        state.sequence += 1;
-        // lumberjack names backups `<base>-<local timestamp><ext>` in the
-        // `2006-01-02T15-04-05.000` format, and retention keys on that
-        // parsed timestamp rather than file mtime.
-        let timestamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S%.3f");
-        let (stem, ext) = split_ext(&self.filename);
-        let rotated = self
-            .filename
-            .with_file_name(format!("{stem}-{timestamp}{ext}"));
-        fs::rename(&self.filename, &rotated)?;
-        if self.compress {
-            let gzip_path = PathBuf::from(format!("{}.gz", rotated.display()));
-            let mut input = File::open(&rotated)?;
-            let output = File::create(&gzip_path)?;
-            let mut encoder = GzEncoder::new(output, Compression::default());
-            io::copy(&mut input, &mut encoder)?;
-            encoder.finish()?;
-            fs::remove_file(rotated)?;
-        }
-        self.cleanup_backups()
-    }
-
-    fn cleanup_backups(&self) -> io::Result<()> {
-        // lumberjack only ever counts `<base>-<timestamp><ext>[.gz]` files
-        // as backups, ordered by the PARSED timestamp (unparsable names are
-        // the oldest), never sibling files that merely share the prefix.
-        let parent = self.filename.parent().unwrap_or_else(|| Path::new("."));
-        let base = self
-            .filename
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        let (stem, ext) = split_ext(&self.filename);
-        let prefix = format!("{stem}-");
-        let mut backups: Vec<(String, chrono::DateTime<chrono::Utc>)> = Vec::new();
-        for entry in fs::read_dir(parent)?.filter_map(Result::ok) {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            let Some(stamped) = name
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(ext.as_str()))
-                .map(|rest| rest.strip_suffix(".gz").unwrap_or(rest))
-            else {
-                continue;
-            };
-            let stamp = chrono::NaiveDateTime::parse_from_str(stamped, "%Y-%m-%dT%H-%M-%S%.f")
-                .map_or(chrono::DateTime::<chrono::Utc>::MIN_UTC, |naive| {
-                    use chrono::TimeZone as _;
-                    chrono::Local
-                        .from_local_datetime(&naive)
-                        .single()
-                        .unwrap_or_default()
-                        .with_timezone(&chrono::Utc)
-                });
-            backups.push((name.to_owned(), stamp));
-        }
-        backups.sort_by_key(|(_, stamp)| *stamp);
-        let cutoff = (self.max_days > 0)
-            .then(|| {
-                chrono::Local::now()
-                    .with_timezone(&chrono::Utc)
-                    .checked_sub_signed(chrono::Duration::days(self.max_days))
-            })
-            .flatten();
-        let keep = if self.max_backups > 0 {
-            self.max_backups as usize
-        } else {
-            usize::MAX
-        };
-        for (index, (name, stamp)) in backups.iter().enumerate() {
-            let too_many = index + keep < backups.len();
-            let too_old = cutoff.is_some_and(|cutoff| *stamp < cutoff);
-            if too_many || too_old {
-                fs::remove_file(parent.join(name))?;
-            }
-        }
-        let _ = base;
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 }
 
-/// Go `filepath.Ext` split: `(stem, ".ext")` for a log path.
-fn split_ext(path: &Path) -> (String, String) {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    match name.rfind('.') {
-        Some(index) => (name[..index].to_owned(), name[index..].to_owned()),
-        None => (name.to_owned(), String::new()),
-    }
-}
-
-impl WriteSyncer for FileSink {
-    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let current_size = fs::metadata(&self.filename)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-        if current_size > 0 && current_size.saturating_add(bytes.len() as u64) > self.max_size {
-            self.rotate(&mut state)?;
-        }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.filename)?
-            .write(bytes)
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        match OpenOptions::new().append(true).open(&self.filename) {
-            Ok(file) => file.sync_all(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn ensure_writable_directory(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mode = fs::metadata(path)
-        .map_err(|error| error.to_string())?
-        .permissions()
-        .mode();
-    if mode & 0o222 == 0 {
-        return Err(format!("permission denied: {}", path.display()));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn ensure_writable_directory(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn ensure_writable_file(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    if metadata.permissions().mode() & 0o222 == 0 {
-        return Err(format!("permission denied: {}", path.display()));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn ensure_writable_file(_path: &Path, _metadata: &fs::Metadata) -> Result<(), String> {
-    Ok(())
+/// `pingcap/log.initFileLog` as a write syncer.
+///
+/// # Errors
+/// [`crate::init_file_log`]'s.
+pub fn file_write_syncer(config: &crate::FileLogConfig) -> io::Result<Arc<dyn WriteSyncer>> {
+    Ok(Arc::new(FileSink(Mutex::new(crate::init_file_log(config)?))))
 }
 
 struct BufferedSyncer {

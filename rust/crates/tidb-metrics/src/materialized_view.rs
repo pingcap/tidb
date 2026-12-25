@@ -21,17 +21,11 @@
 use prometheus::{CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(collector: prometheus::Result<C>) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry().register(Box::new(collector.clone())).expect("metric registered once");
-    collector
-}
-
 const MV_METRIC_COMPONENT_SERVICE: &str = "service";
 
 /// Go `MVServiceTaskStatusGaugeVec`.
 pub static MV_SERVICE_TASK_STATUS_GAUGE_VEC: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new("service_task_status", "Number of MV service and task executor tasks by component and status type.")
             .namespace("tidb")
             .subsystem("mv"),
@@ -41,7 +35,7 @@ pub static MV_SERVICE_TASK_STATUS_GAUGE_VEC: LazyLock<GaugeVec> = LazyLock::new(
 
 /// Go `MVServiceOperationDurationHistogramVec`.
 pub static MV_SERVICE_OPERATION_DURATION_HISTOGRAM_VEC: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new("service_operation_duration_seconds", "Bucketed histogram of MV service operation duration.")
             .namespace("tidb")
             .subsystem("mv")
@@ -52,7 +46,7 @@ pub static MV_SERVICE_OPERATION_DURATION_HISTOGRAM_VEC: LazyLock<HistogramVec> =
 
 /// Go `MVServiceRefreshScheduleDurationHistogram`.
 pub static MV_SERVICE_REFRESH_SCHEDULE_DURATION_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
-    register(Histogram::with_opts(
+    crate::register(Histogram::with_opts(
         HistogramOpts::new(
             "service_refresh_schedule_duration_seconds",
             "Bucketed histogram of the interval between two successful MV service refreshes, excluding the current refresh duration.",
@@ -65,7 +59,7 @@ pub static MV_SERVICE_REFRESH_SCHEDULE_DURATION_HISTOGRAM: LazyLock<Histogram> =
 
 /// Go `MVServiceRunEventCounterVec`.
 pub static MV_SERVICE_RUN_EVENT_COUNTER_VEC: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("service_run_event_total", "Counter of MV service scheduler and task executor events by component and event type.")
             .namespace("tidb")
             .subsystem("mv"),

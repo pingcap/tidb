@@ -50,6 +50,23 @@ pub mod telemetry;
 pub mod topsql;
 pub mod ru_v2;
 
+/// Go `prometheus.MustRegister` of a new collector on the default registry.
+///
+/// Go registers at start-up and panics when a name is taken. These collectors
+/// register on first use, in a serving node, so a taken name is reported and
+/// the collector stays usable; the family that came first keeps being exported.
+///
+/// # Panics
+/// The definition is invalid.
+pub fn register<C: prometheus::core::Collector + Clone + 'static>(collector: prometheus::Result<C>) -> C {
+    let collector = collector.expect("valid metric definition");
+    if let Err(error) = prometheus::default_registry().register(Box::new(collector.clone())) {
+        let names: Vec<_> = collector.desc().iter().map(|desc| desc.fq_name.clone()).collect();
+        eprintln!("[[metric skipped as already registered: {error:?} for {names:?}]]");
+    }
+    collector
+}
+
 /// client_golang's `MetricVec.DeletePartialMatch(labels)`: removes every
 /// series of the vector whose labels include all of `labels`, and returns
 /// how many it removed.
@@ -100,5 +117,32 @@ mod delete_partial_match_tests {
             .collect();
         // Collected labels are listed by name: event, then task_id.
         assert_eq!(remaining, ["retry/2"]);
+    }
+}
+
+#[cfg(test)]
+mod register_tests {
+    use prometheus::{CounterVec, Opts};
+
+    #[test]
+    fn duplicate_family_registration_warns_instead_of_panicking() {
+        // Two collectors declaring the SAME family name: the first register
+        // wins the registry slot, the second must be skipped with a warning
+        // (never panic) while remaining usable for child-materialization.
+        let first = crate::register(CounterVec::new(
+            Opts::new("tidb_register_probe", "register probe."),
+            &["kind"],
+        ));
+        let second = crate::register(CounterVec::new(
+            Opts::new("tidb_register_probe", "register probe."),
+            &["kind"],
+        ));
+        first.with_label_values(&["a"]).inc();
+        // The skipped collector still materializes children for its own
+        // gather snapshot, without corrupting the registered family.
+        second.with_label_values(&["a"]).inc();
+        first.with_label_values(&["a"]).inc();
+        assert_eq!(first.with_label_values(&["a"]).get(), 2.0);
+        assert_eq!(second.with_label_values(&["a"]).get(), 1.0);
     }
 }

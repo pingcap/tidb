@@ -47,7 +47,7 @@ use crate::v2::record::{nanos_to_duration, StmtRecord};
 use crate::v2::stmtsummary::{time_now, LockedStmtRecord, StmtSummary, StmtWindow};
 
 /// Go `logFileTimeFormat`: depends on lumberjack's `backupTimeFormat`.
-pub(crate) const LOG_FILE_TIME_FORMAT: &str = "%Y-%m-%dT%H-%M-%S%.3f";
+const LOG_FILE_TIME_FORMAT: &str = "%Y-%m-%dT%H-%M-%S%.3f";
 /// Go `maxLineSize`: 1 GiB.
 const MAX_LINE_SIZE: usize = 1_073_741_824;
 /// Go `batchScanSize`.
@@ -672,8 +672,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         return Ok(0);
     };
     // 2022-12-27T16-21-20.245
-    // chrono's `%.3f` formats three digits but only `%.f` parses them back.
-    let naive = NaiveDateTime::parse_from_str(time_str, "%Y-%m-%dT%H-%M-%S%.f")
+    let naive = NaiveDateTime::parse_from_str(time_str, LOG_FILE_TIME_FORMAT)
         .map_err(|error| error.to_string())?;
     // Rotation names contain local wall time without an offset. A repeated
     // time can denote a later instant, so it is not a safe pruning bound;
@@ -682,7 +681,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
     // (8d826c0273a: `timeutil.IsUniqueLocalTime`).
     match local.from_local_datetime(&naive) {
         chrono::LocalResult::Single(end) => {
-            if end.naive_local().format("%Y-%m-%dT%H-%M-%S%.3f").to_string() != time_str {
+            if end.naive_local().format(LOG_FILE_TIME_FORMAT).to_string() != time_str {
                 return Ok(0);
             }
             Ok(end.timestamp())

@@ -11,6 +11,7 @@ description = "TiDB util/timeutil: Go pkg/util/timeutil (Rust rewrite)."
 workspace = true
 
 [dependencies]
+serde.workspace = true
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }

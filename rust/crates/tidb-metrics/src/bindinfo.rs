@@ -19,19 +19,9 @@ use std::sync::LazyLock;
 
 use prometheus::Gauge;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go BindingCacheMemUsage, published after each binding refresh.
 pub static BINDING_CACHE_MEM_USAGE: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::new(
+    crate::register(Gauge::new(
         "tidb_server_binding_cache_mem_usage",
         "Memory usage of binding cache.",
     ))
@@ -39,7 +29,7 @@ pub static BINDING_CACHE_MEM_USAGE: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go BindingCacheMemLimit.
 pub static BINDING_CACHE_MEM_LIMIT: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::new(
+    crate::register(Gauge::new(
         "tidb_server_binding_cache_mem_limit",
         "Memory limit of binding cache.",
     ))
@@ -47,7 +37,7 @@ pub static BINDING_CACHE_MEM_LIMIT: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go BindingCacheNumBindings; evicted side-index entries do not count.
 pub static BINDING_CACHE_NUM_BINDINGS: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::new(
+    crate::register(Gauge::new(
         "tidb_server_binding_cache_num_bindings",
         "Number of bindings in binding cache.",
     ))

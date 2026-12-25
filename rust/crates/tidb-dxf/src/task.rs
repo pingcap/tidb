@@ -316,7 +316,7 @@ pub struct TaskBase {
     /// and fall back to the `""` scope.
     pub target_scope: String,
     /// Creation time.
-    #[serde(serialize_with = "crate::schstatus::serialize_go_time")]
+    #[serde(serialize_with = "tidb_go_time_layout::go_time_json::serialize")]
     pub create_time: DateTime<FixedOffset>,
     /// The max node count of the task.
     pub max_node_count: isize,
@@ -400,28 +400,9 @@ impl fmt::Display for TaskBase {
             self.priority,
             self.required_slots,
             self.target_scope,
-            format_rfc3339_nano(&self.create_time),
+            tidb_go_time_layout::format_rfc3339_nano(&self.create_time),
         )
     }
-}
-
-/// Formats a timestamp the way Go's `time.RFC3339Nano` layout does: trailing
-/// zeros are trimmed from the fraction, and the dot disappears entirely when
-/// the fraction is zero.
-pub(crate) fn format_rfc3339_nano(t: &DateTime<FixedOffset>) -> String {
-    let nanos = t.timestamp_subsec_nanos();
-    let head = t.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let suffix = if t.offset().local_minus_utc() == 0 {
-        "Z".to_owned()
-    } else {
-        t.format("%:z").to_string()
-    };
-    if nanos == 0 {
-        return format!("{head}{suffix}");
-    }
-    let frac = format!("{nanos:09}");
-    let frac = frac.trim_end_matches('0');
-    format!("{head}.{frac}{suffix}")
 }
 
 /// Go's zero `time.Time` (0001-01-01 UTC), which the proto values default

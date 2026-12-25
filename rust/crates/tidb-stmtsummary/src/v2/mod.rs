@@ -24,8 +24,8 @@
 //!
 //! The v2 package as a whole is therefore still not a full package claim:
 //! Go `v2/logger.go`'s zap-core plumbing (the no-op `stmtLogEncoder` and the
-//! `WrapCore` rewiring) is ecosystem machinery, and its lumberjack sink is
-//! mirrored by [`stmtsummary::RotatingFileLogWriter`]; the `marshal*` and
+//! `WrapCore` rewiring) is ecosystem machinery, and its file sink is
+//! `tidb-log`'s; the `marshal*` and
 //! `stmtLogStorage` surfaces land as the [`stmtsummary::StmtLogStorage`] and
 //! [`record`] carve-outs. Four of its five production files port whole, with
 //! the fifth reduced to those boundaries.

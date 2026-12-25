@@ -27,7 +27,7 @@ use openssl::pkey::{Id, PKey, Private};
 use openssl::rsa::Padding;
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
 use openssl::x509::X509;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
 
@@ -85,10 +85,10 @@ pub struct SessionToken {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hostname: String,
     /// When the token was signed.
-    #[serde(rename = "sign-time", default = "go_zero_time", with = "go_time")]
+    #[serde(rename = "sign-time", default = "go_zero_time", with = "tidb_go_time_layout::go_time_json")]
     pub sign_time: DateTime<FixedOffset>,
     /// When the token stops being accepted.
-    #[serde(rename = "expire-time", default = "go_zero_time", with = "go_time")]
+    #[serde(rename = "expire-time", default = "go_zero_time", with = "tidb_go_time_layout::go_time_json")]
     pub expire_time: DateTime<FixedOffset>,
     /// The signature over the token's JSON without it.
     #[serde(
@@ -144,7 +144,7 @@ pub fn validate_session_token(token_bytes: &[u8], username: &str, hostname: &str
         .map_err(|error| cannot_migrate(&[error.as_str()]).to_string())?;
     let now = get_now();
     if now > token.expire_time {
-        return Err(cannot_migrate(&["token expired", &go_time_string(&token.expire_time)])
+        return Err(cannot_migrate(&["token expired", &tidb_go_time_layout::go_parsed_time_string(&token.expire_time)])
             .to_string());
     }
     // An attacker may forge a very long lifetime to brute force, so the sign
@@ -153,7 +153,7 @@ pub fn validate_session_token(token_bytes: &[u8], username: &str, hostname: &str
     if add(token.sign_time, current_token_lifetime()) < now {
         return Err(cannot_migrate(&[
             "token lifetime is too long",
-            &go_time_string(&token.sign_time),
+            &tidb_go_time_layout::go_parsed_time_string(&token.sign_time),
         ])
         .to_string());
     }
@@ -672,49 +672,6 @@ fn add(time: DateTime<FixedOffset>, duration: Duration) -> DateTime<FixedOffset>
 
 fn go_zero_time() -> DateTime<FixedOffset> {
     DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z").expect("Go's zero time is valid RFC3339")
-}
-
-/// Go `Time.String` without the zone abbreviation, which a fixed offset
-/// does not carry; it only reaches logs.
-fn go_time_string(time: &DateTime<FixedOffset>) -> String {
-    let fraction = format!("{:09}", time.timestamp_subsec_nanos());
-    let fraction = fraction.trim_end_matches('0');
-    let dot = if fraction.is_empty() { "" } else { "." };
-    format!("{}{dot}{fraction} {}", time.format("%Y-%m-%d %H:%M:%S"), time.format("%z"))
-}
-
-/// Go `time.Time`'s JSON: `time.RFC3339Nano`, trailing fraction zeros
-/// trimmed, `Z` for UTC.
-mod go_time {
-    use super::*;
-
-    pub(super) fn serialize<S: Serializer>(
-        time: &DateTime<FixedOffset>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let fraction = format!("{:09}", time.timestamp_subsec_nanos());
-        let fraction = fraction.trim_end_matches('0');
-        let dot = if fraction.is_empty() { "" } else { "." };
-        let zone = if time.offset().local_minus_utc() == 0 {
-            "Z".to_owned()
-        } else {
-            time.format("%:z").to_string()
-        };
-        serializer.serialize_str(&format!(
-            "{}{dot}{fraction}{zone}",
-            time.format("%Y-%m-%dT%H:%M:%S")
-        ))
-    }
-
-    /// `null` leaves Go's zero time.
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<DateTime<FixedOffset>, D::Error> {
-        match Option::<String>::deserialize(deserializer)? {
-            None => Ok(go_zero_time()),
-            Some(text) => DateTime::parse_from_rfc3339(&text).map_err(serde::de::Error::custom),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -26,19 +26,9 @@
 use prometheus::{CounterVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `DistSQLCoprCacheCounter` (`pkg/metrics`).
 pub static COPR_CACHE: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_distsql_copr_cache",
             "coprocessor cache hit, evict and miss number",
@@ -49,7 +39,7 @@ pub static COPR_CACHE: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `DistSQLCoprClosestReadCounter` (`pkg/metrics`).
 pub static COPR_CLOSEST_READ: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_distsql_copr_closest_read",
             "counter of total copr read local read hit.",
@@ -70,7 +60,7 @@ pub fn init_dashboard_series() {
 
 /// Go `DistSQLQueryHistogram` (`pkg/metrics`).
 pub static DISTSQL_QUERY: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_distsql_handle_query_duration_seconds",
             "Bucketed histogram of processing time (s) of handled queries.",
@@ -99,7 +89,7 @@ pub fn distsql_query(label: &'static str, sql_type: &'static str, paging: bool) 
 
 /// Go `DistSQLScanKeysHistogram` (`pkg/metrics`).
 pub static DISTSQL_SCAN_KEYS_NUM: LazyLock<prometheus::Histogram> = LazyLock::new(|| {
-    register(prometheus::Histogram::with_opts(
+    crate::register(prometheus::Histogram::with_opts(
         HistogramOpts::new(
             "tidb_distsql_scan_keys_num",
             "number of scanned keys for each query.",
@@ -109,7 +99,7 @@ pub static DISTSQL_SCAN_KEYS_NUM: LazyLock<prometheus::Histogram> = LazyLock::ne
 
 /// Go `DistSQLPartialCountHistogram` (`pkg/metrics`).
 pub static DISTSQL_PARTIAL_NUM: LazyLock<prometheus::Histogram> = LazyLock::new(|| {
-    register(prometheus::Histogram::with_opts(
+    crate::register(prometheus::Histogram::with_opts(
         HistogramOpts::new(
             "tidb_distsql_partial_num",
             "number of partial results for each query.",
@@ -119,7 +109,7 @@ pub static DISTSQL_PARTIAL_NUM: LazyLock<prometheus::Histogram> = LazyLock::new(
 
 /// Go `DistSQLScanKeysPartialHistogram` (`pkg/metrics`).
 pub static DISTSQL_SCAN_KEYS_PARTIAL_NUM: LazyLock<prometheus::Histogram> = LazyLock::new(|| {
-    register(prometheus::Histogram::with_opts(
+    crate::register(prometheus::Histogram::with_opts(
         HistogramOpts::new(
             "tidb_distsql_scan_keys_partial_num",
             "number of scanned keys for each partial result.",
@@ -129,7 +119,7 @@ pub static DISTSQL_SCAN_KEYS_PARTIAL_NUM: LazyLock<prometheus::Histogram> = Lazy
 
 /// Go `DistSQLCoprRespBodySize` (`pkg/metrics`).
 pub static DISTSQL_COPR_RESP_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_distsql_copr_resp_size",
             "copr task response data size in bytes.",

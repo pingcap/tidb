@@ -26,21 +26,11 @@
 use prometheus::{CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `DDLRunningJobCount` (`pkg/metrics`).
 /// Go `RetryableErrorCount`: retryable errors met by DDL's and DXF's retry
 /// loops, by error text.
 pub static RETRYABLE_ERROR_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_ddl_retryable_error_total", "Retryable error count during ddl."),
         &["type"],
     ))
@@ -48,7 +38,7 @@ pub static RETRYABLE_ERROR_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `DDLRunningJobCount` (`pkg/metrics`).
 pub static DDL_RUNNING_JOB_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new("tidb_ddl_running_job_count", "Running DDL jobs count"),
         &["type"],
     ))
@@ -56,7 +46,7 @@ pub static DDL_RUNNING_JOB_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `JobsGauge` (`pkg/metrics`).
 pub static JOBS_GAUGE: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new("tidb_ddl_waiting_jobs", "Gauge of jobs."),
         &["type"],
     ))
@@ -64,7 +54,7 @@ pub static JOBS_GAUGE: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `DDLCounter` (`pkg/metrics`).
 pub static DDL_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_ddl_worker_operation_total",
             "Counter of creating ddl/worker and isowner.",
@@ -83,7 +73,7 @@ pub fn init_dashboard_series() {
 
 /// Go `HandleJobHistogram` (`pkg/metrics`).
 pub static DDL_HANDLE_JOB_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_ddl_handle_job_duration_seconds",
             "Bucketed histogram of processing time (s) of handle jobs",
@@ -95,7 +85,7 @@ pub static DDL_HANDLE_JOB_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `DDLJobTableDuration` (`pkg/metrics`).
 pub static DDL_JOB_TABLE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_ddl_job_table_duration_seconds",
             "Bucketed histogram of processing time (s) of the 3 DDL job tables",
@@ -107,7 +97,7 @@ pub static DDL_JOB_TABLE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `DDLWorkerHistogram` (`pkg/metrics`).
 pub static DDL_WORKER_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_ddl_worker_operation_duration_seconds",
             "Bucketed histogram of processing time (s) of ddl worker operations",
@@ -119,7 +109,7 @@ pub static DDL_WORKER_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new
 
 /// Go `DeploySyncerHistogram` (`pkg/metrics/ddl.go`): 1ms ~ 524s buckets.
 pub static DDL_DEPLOY_SYNCER_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_ddl_deploy_syncer_duration_seconds",
             "Bucketed histogram of processing time (s) of deploy syncer",
@@ -131,7 +121,7 @@ pub static DDL_DEPLOY_SYNCER_DURATION: LazyLock<HistogramVec> = LazyLock::new(||
 
 /// Go `UpdateSelfVersionHistogram` (`pkg/metrics/ddl.go`).
 pub static DDL_UPDATE_SELF_VER_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_ddl_update_self_ver_duration_seconds",
             "Bucketed histogram of processing time (s) of update self version",
@@ -143,7 +133,7 @@ pub static DDL_UPDATE_SELF_VER_DURATION: LazyLock<HistogramVec> = LazyLock::new(
 
 /// Go `OwnerHandleSyncerHistogram` (`pkg/metrics/ddl.go`).
 pub static DDL_OWNER_HANDLE_SYNCER_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_ddl_owner_handle_syncer_duration_seconds",
             "Bucketed histogram of processing time (s) of handle syncer",
