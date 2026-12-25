@@ -25212,7 +25212,7 @@ mod tests {
             let seen = Arc::clone(&requests);
             let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
                 move |request: &dyn Any| {
-                    if let Some(request) = request.downcast_ref::<kvrpcpb::CommitRequest>() {
+                    if request.is::<kvrpcpb::CommitRequest>() {
                         seen.lock().unwrap().push("commit");
                         let nth = seen.lock().unwrap().len() as u64;
                         return answer(nth).map(|response| Box::new(response) as Box<dyn Any>);

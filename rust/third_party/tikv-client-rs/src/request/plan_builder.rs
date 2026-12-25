@@ -311,6 +311,14 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self
     }
 
+    /// client-go `SendReqCtx`'s `et`: the kind of store this request goes to.
+    pub(crate) fn endpoint_type(mut self, endpoint_type: crate::store::EndpointType) -> Self {
+        if endpoint_type != crate::store::EndpointType::TiKv {
+            self.plan.env_mut().endpoint_type = endpoint_type;
+        }
+        self
+    }
+
     /// Set TiKV's server-side maximum execution duration before this request
     /// is cloned for shards and retries.
     pub(crate) fn max_execution_duration(mut self, duration: Duration) -> Self {

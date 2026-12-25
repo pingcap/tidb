@@ -755,11 +755,12 @@ impl LocalMppCoordinator {
         let dispatch_all = {
             let client = Arc::clone(client);
             let reports = Arc::clone(&self.reports);
-            let kv_context = statement
+            let mut kv_context = statement
                 .kv_context
                 .as_ref()
                 .map(tidb_kv::StatementKvContextCell::get)
                 .unwrap_or_default();
+            tidb_distsql::set_tiflash_conf_vars_in_context(&mut kv_context, &statement.request.tiflash_conf_vars);
             let rpc_interceptor = statement.rpc_interceptor.clone();
             // Go: `_, allowTiFlashFallback := AllowFallbackToTiKV[kv.TiFlash]`.
             let need_trigger_fallback = statement.allow_tiflash_fallback;

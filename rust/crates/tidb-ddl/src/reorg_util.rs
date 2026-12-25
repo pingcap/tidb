@@ -79,22 +79,6 @@ pub fn get_table_size_by_id<S: tikv_client::PdClient>(
     total_size
 }
 
-/// The store's codec encoding of a region key range.
-fn encode_region_range<S: tikv_client::PdClient>(
-    store: &tidb_kv::driver::tikv_store::TikvStore<S>,
-    start: &[u8],
-    end: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    Ok(match store.store().keyspace() {
-        tikv_client::request::Keyspace::Enable { keyspace_id } => {
-            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                .map_err(|error| error.to_string())?
-                .encode_region_range(start, end)
-        }
-        _ => tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn).encode_region_range(start, end),
-    })
-}
-
 /// Go `estimateTableSizeByID`: the sum of the approximate sizes of the
 /// physical table's record regions, 128 regions a page.
 fn estimate_table_size_by_id<S: tikv_client::PdClient>(
@@ -103,7 +87,7 @@ fn estimate_table_size_by_id<S: tikv_client::PdClient>(
     pid: i64,
 ) -> Result<i64, String> {
     let (sk, ek) = tidb_tablecodec::table_key::get_table_handle_key_range(pid);
-    let (mut start, end) = encode_region_range(store, &sk, &ek)?;
+    let (mut start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     let mut total_size = 0;
     loop {
         let region_infos = tidb_store_driver_txn::cluster_http::block_on_pd_http(
@@ -134,7 +118,7 @@ fn get_pd_region_stats<S: tikv_client::PdClient>(
 ) -> Result<tikv_client::pd_http::RegionStats, String> {
     let start = tidb_tablecodec::table_key::gen_table_prefix(pid);
     let end = tidb_kv::Key::from(start.clone()).prefix_next().into_bytes();
-    let (start, end) = encode_region_range(store, &start, &end)?;
+    let (start, end) = store.store().keyspace().encode_region_range(&start, &end);
     tidb_store_driver_txn::cluster_http::block_on_pd_http(
         pd_cli.get_region_status_by_key_range(&tikv_client::pd_http::KeyRange::new(start, end), false),
     )

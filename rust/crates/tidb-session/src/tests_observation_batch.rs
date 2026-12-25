@@ -242,6 +242,8 @@ fn stmt_summary_sample_redaction() {
     tk.set_user("root@%".into(), "root@localhost".into());
     let (_, old_mode) = tests_support::query_text(&mut tk, "select @@global.tidb_redact_log");
     tk.run("set global tidb_redact_log = ON").unwrap();
+    // client-go's logs follow the same switch.
+    assert!(tikv_client::redact::need_redact());
     tk.run("set tidb_enable_non_prepared_plan_cache = 0").unwrap();
     tk.run("create table sample_redaction (a varchar(64))").unwrap();
     const SQL: &str = "select * from sample_redaction where a = 'unique_secret_42'";
@@ -257,6 +259,8 @@ fn stmt_summary_sample_redaction() {
 
     persistent::global_stmt_summary().unwrap().close();
     let data = std::fs::read_to_string(&filename).unwrap();
+    tk.run("set global tidb_redact_log = OFF").unwrap();
+    assert!(!tikv_client::redact::need_redact());
     tk.run(&format!("set global tidb_redact_log = {}", old_mode[0][0])).unwrap();
     tidb_config::config_tree::config::store_global_config((*previous).clone());
     persistent::set_global_stmt_summary(previous_summary);

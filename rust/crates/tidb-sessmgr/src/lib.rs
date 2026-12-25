@@ -38,6 +38,7 @@ use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::time::Instant;
 
 use chrono::{DateTime, Utc};
+use tidb_execdetails::exec_details::SyncExecDetails;
 use tidb_memory::Tracker;
 pub mod processinfo;
 
@@ -264,6 +265,9 @@ struct ProcessEntry {
     disk_tracker: Option<Arc<Tracker>>,
     /// Go `StmtCtx.MemTracker`: the running statement's tracker.
     stmt_mem_tracker: Option<Arc<Tracker>>,
+    /// Let go when the statement ends, so that the session resets it in
+    /// place for the next one.
+    stmt_exec_details: Option<Arc<SyncExecDetails>>,
     cur_txn_start_ts: u64,
     /// Go `SessionVars.SnapshotTS` as the last statement left it, 0 without
     /// one.
@@ -427,6 +431,7 @@ impl ProcessEntry {
             return;
         }
         self.info_active = false;
+        self.stmt_exec_details = None;
         self.digest = None;
         let now = Instant::now();
         self.since = now;
@@ -705,6 +710,7 @@ impl ProcessRegistry {
             mem_tracker: None,
             disk_tracker: None,
             stmt_mem_tracker: None,
+            stmt_exec_details: None,
             cur_txn_start_ts: 0,
             snapshot_ts: 0,
             resource_group_name: "default".to_owned(),
@@ -1204,6 +1210,7 @@ impl ProcessRegistry {
                 mem_tracker: entry.mem_tracker.as_ref().map(Arc::clone),
                 disk_tracker: entry.disk_tracker.as_ref().map(Arc::clone),
                 stmt_mem_tracker: entry.stmt_mem_tracker.as_ref().map(Arc::clone),
+                stmt_exec_details: entry.stmt_exec_details.as_ref().map(Arc::clone),
                 cur_txn_start_ts: entry.published_start_ts(),
                 resource_group_name: entry.resource_group_name.clone(),
                 session_alias: entry.session_alias.clone(),
@@ -1465,13 +1472,15 @@ impl ProcessGuard {
         self.registry.set_trackers(self.id, mem, disk);
     }
 
-    /// Go `ProcessInfo.StmtCtx.MemTracker`: the running statement's tracker.
-    pub fn set_statement_tracker(&self, tracker: Arc<Tracker>) {
+    /// Go `ProcessInfo.StmtCtx`, as far as its readers go: the running
+    /// statement's memory tracker and execution details.
+    pub fn set_statement_context(&self, tracker: Arc<Tracker>, exec_details: Option<Arc<SyncExecDetails>>) {
         let mut entry = self
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry.stmt_mem_tracker = Some(tracker);
+        entry.stmt_exec_details = exec_details;
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::statement_started_with_digest`] + [`ProcessRegistry::statement_metadata`]

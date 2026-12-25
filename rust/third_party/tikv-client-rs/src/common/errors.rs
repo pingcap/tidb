@@ -149,7 +149,7 @@ pub enum Error {
     Grpc(#[from] tonic::transport::Error),
     /// Wraps a `reqwest::Error`.
     /// Wraps a `grpcio::Error`.
-    #[error("gRPC api error: {0}")]
+    #[error("{}", crate::pd::grpc_error_text(.0))]
     GrpcAPI(#[from] tonic::Status),
     /// A transport failure annotated with the TiKV connection-pool identity
     /// that produced it. This is the native counterpart of client-go's
@@ -296,16 +296,18 @@ impl From<ProtoRegionError> for Error {
 impl From<ProtoKeyError> for Error {
     #[cold]
     fn from(mut error: ProtoKeyError) -> Error {
-        crate::redact::redact_key_error_if_necessary(&mut error);
-        if let Some(shared_lock_lost) = error.shared_lock_lost.take() {
-            return crate::error::SharedLockLostError { shared_lock_lost }.into();
-        }
+        // client-go's callers take `GetAlreadyExist` before `ExtractKeyErr`
+        // redacts: `extractKeyExistsErr` looks the key up in the transaction.
         if let Some(already_exist) = error.already_exist.take() {
             return crate::error::KeyExistsError {
                 already_exist,
                 value: Vec::new(),
             }
             .into();
+        }
+        crate::redact::redact_key_error_if_necessary(&mut error);
+        if let Some(shared_lock_lost) = error.shared_lock_lost.take() {
+            return crate::error::SharedLockLostError { shared_lock_lost }.into();
         }
         if let Some(conflict) = error.conflict.take() {
             return crate::error::new_write_conflict(conflict).into();
@@ -346,7 +348,7 @@ pub type Result<T> = result::Result<T, Error>;
 macro_rules! internal_err {
     ($e:expr) => ({
         $crate::Error::InternalError {
-            message: format!("[{}:{}]: {}", file!(), line!(),  $e)
+            message: ::std::string::ToString::to_string(&$e)
         }
     });
     ($f:tt, $($arg:expr),+) => ({

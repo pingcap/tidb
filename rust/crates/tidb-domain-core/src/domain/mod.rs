@@ -806,7 +806,7 @@ pub struct Domain {
     pub region_store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>,
     /// Go `executor.TakeSnapshot`, which the workload repository installs
     /// when the server's main sets it up (`SetupRepository`).
-    pub take_snapshot: std::sync::OnceLock<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    pub take_snapshot: std::sync::OnceLock<std::sync::Arc<dyn Fn() -> Result<(), tidb_terror::MysqlError> + Send + Sync>>,
     /// Go `Domain.etcdClient`: the node's one etcd client, when it has PD.
     etcd_client: std::sync::OnceLock<Arc<tidb_pd_client::EtcdClient>>,
     /// Go Domain/StatsHandle's one node-global usage implementation.
@@ -2001,8 +2001,8 @@ impl Domain {
     /// Installs Go `executor.TakeSnapshot`, once.
     pub fn set_take_snapshot(
         &self,
-        take_snapshot: std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    ) -> Result<(), std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>> {
+        take_snapshot: std::sync::Arc<dyn Fn() -> Result<(), tidb_terror::MysqlError> + Send + Sync>,
+    ) -> Result<(), std::sync::Arc<dyn Fn() -> Result<(), tidb_terror::MysqlError> + Send + Sync>> {
         self.take_snapshot.set(take_snapshot)
     }
 
@@ -3409,7 +3409,7 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
     };
     let setter = |key: &'static str, comment: &'static str| {
         let tidb_table = Arc::clone(&tidb_table);
-        Arc::new(move |value: &str| tidb_table.set_tidb_table_value(key, value, comment))
+        Arc::new(move |value: &str| Ok(tidb_table.set_tidb_table_value(key, value, comment)?))
             as tidb_domain::global_sysvars::SetGlobalHook
     };
     globals.register_get_global_hook(TIDB_GC_ENABLE, getter("tikv_gc_enable", "ON"));
@@ -3447,11 +3447,11 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
                 auto_concurrency,
                 "Let TiDB pick the concurrency automatically. If set false, tikv_gc_concurrency will be used",
             )?;
-            tidb_table.set_tidb_table_value(
+            Ok(tidb_table.set_tidb_table_value(
                 "tikv_gc_concurrency",
                 value,
                 "How many goroutines used to do GC parallel, [1, 256], default 2",
-            )
+            )?)
         })
     });
     globals.register_get_global_hook(TIDB_GC_SCAN_LOCK_MODE, getter("tikv_gc_scan_lock_mode", "LEGACY"));

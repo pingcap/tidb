@@ -39,6 +39,7 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         },
         replica_read: ctx.replica_read(),
         tiflash_replica_read: ctx.tiflash_replica_read(),
+        tiflash_conf_vars: *ctx.tiflash_conf_vars(),
         weak_consistency: ctx.weak_consistency(),
         rc_check_ts: ctx.rc_check_ts(),
         not_fill_cache: ctx.not_fill_cache(),

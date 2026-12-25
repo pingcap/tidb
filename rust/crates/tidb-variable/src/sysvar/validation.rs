@@ -679,7 +679,7 @@ pub(super) fn tidb_workload_repository_dest(
             value,
             truncated: validated.truncated,
         })
-        .map_err(ValidationError::Refused)
+        .map_err(ValidationError::SqlError)
 }
 
 /// Go's `tidb_isolation_read_engines` validation: comma-split engines

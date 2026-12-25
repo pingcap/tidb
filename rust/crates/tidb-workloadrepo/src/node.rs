@@ -24,6 +24,7 @@ use tidb_domain_core::domain::Domain;
 use tidb_session::domain::session_api::SessionContext;
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_session::Session;
+use tidb_terror::MysqlError;
 
 use crate::{OwnerFactory, RepositoryStore, Worker};
 
@@ -63,7 +64,7 @@ pub fn setup_repository(factory: &Arc<Domain>) -> Arc<Worker> {
     for (name, apply) in [
         (
             crate::REPOSITORY_SAMPLING_INTERVAL,
-            Worker::change_sampling_interval as fn(&Worker, &str) -> Result<(), String>,
+            Worker::change_sampling_interval as fn(&Worker, &str) -> Result<(), MysqlError>,
         ),
         (crate::REPOSITORY_SNAPSHOT_INTERVAL, Worker::change_snapshot_interval),
         (crate::REPOSITORY_RETENTION_DAYS, Worker::set_retention_days),
@@ -82,9 +83,14 @@ pub fn setup_repository(factory: &Arc<Domain>) -> Arc<Worker> {
     if globals
         .get(crate::REPOSITORY_DEST)
         .is_ok_and(|value| value == "table")
-        && worker.start().is_err()
     {
-        worker.stop();
+        if let Err(error) = worker.start() {
+            tidb_logutil::bg_logger().info(
+                "workload repository could not be started",
+                &[crate::err_field(error.error_string())],
+            );
+            worker.stop();
+        }
     }
     worker
 }
@@ -92,7 +98,7 @@ pub fn setup_repository(factory: &Arc<Domain>) -> Arc<Worker> {
 /// `worker.go`'s `init`: the four sysvars whose `SetGlobal` reconfigures the
 /// worker.
 pub fn register_sysvar_hooks(globals: &GlobalSysvars, worker: &Arc<Worker>) {
-    let hook = |apply: fn(&Arc<Worker>, &str) -> Result<(), String>| {
+    let hook = |apply: fn(&Arc<Worker>, &str) -> Result<(), MysqlError>| {
         let worker = Arc::clone(worker);
         Arc::new(move |value: &str| apply(&worker, value)) as tidb_domain::global_sysvars::SetGlobalHook
     };
@@ -221,7 +227,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
         self.session
             .node_conn()
             .execute_internal(&sql)
-            .map_err(|error| error.message)?
+            .map_err(|error| error.error_string())?
             .into_iter()
             .map(|row| {
                 row.into_iter()
@@ -248,7 +254,13 @@ impl crate::RepositorySession for WorkloadRepositorySession {
         let catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
         let entry = catalog
             .table_in(schema, table)
-            .ok_or_else(|| format!("table `{schema}`.`{table}` does not exist"))?;
+            .ok_or_else(|| {
+                MysqlError::from_terror(
+                    &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .gen_with_stack_by_args(&[schema.into(), table.into()]),
+                )
+                .error_string()
+            })?;
         let columns = match entry {
             tidb_infoschema::TableEntry::Kv(table) => table
                 .visible_columns()
@@ -279,7 +291,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
                 .map(|pi| {
                     pi.read()
                         .definitions
-                        .map_visible(|definition| definition.name.original().to_owned())
+                        .map_visible(|definition| definition.name.lowercase().to_owned())
                 })
                 .unwrap_or_default(),
             _ => Vec::new(),

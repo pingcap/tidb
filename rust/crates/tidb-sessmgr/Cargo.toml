@@ -18,6 +18,7 @@ foldhash.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
+tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-txninfo = { path = "../tidb-txninfo" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
@@ -32,12 +33,16 @@ tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-allocator-stats = { path = "../tidb-allocator-stats", features = ["jemalloc"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
+tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest", "jemalloc"] }
+tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-sessmgr = { path = ".", features = ["test-util"] }
+tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest", "jemalloc"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }
 # end dev-unify

@@ -347,7 +347,7 @@ pub fn tikv_region_peers_rows(
     let mut store_map = HashSet::new();
     if extractor.store_ids.is_empty() && extractor.region_ids.is_empty() {
         let regions_info =
-            store_helper::get_regions(&client).map_err(|error| plain_error(&error))?;
+            store_helper::get_regions(&client, store.keyspace()).map_err(|error| plain_error(&error))?;
         return Ok(pack_tikv_region_peers_rows(
             &regions_info.regions,
             extractor,
@@ -454,7 +454,7 @@ fn regions_info_for_table(
     let single_table = |table_id: i64| {
         let client = store_helper::try_get_pdhttp_client(store)
             .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-        store_helper::get_regions_by_table_prefix(&client, table_id)
+        store_helper::get_regions_by_table_prefix(&client, store.keyspace(), table_id)
     };
     let mut all_regions_info = single_table(table.id)?;
     for partition in &table.partitions {
@@ -480,7 +480,7 @@ pub fn set_data_for_tikv_region_status(
     let all_regions_info = if extractor_table_ids.is_empty() {
         let client = store_helper::try_get_pdhttp_client(store)
             .ok_or_else(|| plain_error(PD_HTTP_CLIENT_UNAVAILABLE))?;
-        Some(store_helper::get_regions(&client).map_err(|error| plain_error(&error))?)
+        Some(store_helper::get_regions(&client, store.keyspace()).map_err(|error| plain_error(&error))?)
     } else {
         let mut all_regions_info: Option<pd_http::RegionsInfo> = None;
         for table_id in extractor_table_ids {
@@ -505,7 +505,7 @@ pub fn set_data_for_tikv_region_status(
     let Some(all_regions_info) = all_regions_info else {
         return Ok(Vec::new());
     };
-    let table_infos = store_helper::get_regions_table_info(&all_regions_info, &schemas, false);
+    let table_infos = store_helper::get_regions_table_info(store.keyspace(), &all_regions_info, &schemas, false);
     let mut rows = Vec::new();
     for region in &all_regions_info.regions {
         let region_table_list = table_infos.get(&region.id).map_or(&[][..], Vec::as_slice);
@@ -709,7 +709,7 @@ pub fn tidb_hot_regions_history_rows(
         }
     }
     let schemas = all_schemas(catalog);
-    let tables = store_helper::get_tables_info_with_key_range(&schemas, true);
+    let tables = store_helper::get_tables_info_with_key_range(store.keyspace(), &schemas, true);
     let mut final_rows = Vec::new();
     loop {
         let Some(min_index) = (0..results.len()).min_by(|left, right| {
@@ -857,7 +857,7 @@ pub fn table_storage_stats_rows(
         let tbl_ids =
             std::iter::once(tbl.id).chain(tbl.partitions.iter().map(|partition| partition.id));
         for table_id in tbl_ids {
-            let stats = store_helper::get_pd_region_stats(&client, table_id)
+            let stats = store_helper::get_pd_region_stats(&client, store.keyspace(), table_id)
                 .map_err(|error| plain_error(&error))?;
             let peer_count = stats.store_peer_count.values().sum::<i64>();
             rows.push(vec![
@@ -1203,7 +1203,7 @@ mod tests {
                 is_common_handle: false,
             }],
         }];
-        let tables = store_helper::get_tables_info_with_key_range(&schemas, true);
+        let tables = store_helper::get_tables_info_with_key_range(tikv_client::request::Keyspace::Disable, &schemas, true);
         let hot = pd_http::HistoryHotRegion {
             update_time: 1_700_000_000_000,
             region_id: 3,

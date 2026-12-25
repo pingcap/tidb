@@ -274,15 +274,7 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
         .pd_http_client()
         .ok_or_else(|| "pd http client is not available".to_owned())?;
     let (sk, ek) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
-    let (start, end) = match store.store().keyspace() {
-        tikv_client::request::Keyspace::Enable { keyspace_id } => {
-            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                .map_err(|error| error.to_string())?
-                .encode_region_range(&sk, &ek)
-        }
-        _ => tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn)
-            .encode_region_range(&sk, &ek),
-    };
+    let (start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     // We use the second region to prevent the influence of the front and back tables.
     let region_limit = 3;
     let region_infos = tidb_store_driver_txn::cluster_http::block_on_pd_http(

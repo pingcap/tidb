@@ -441,17 +441,15 @@ impl StoreFactory {
     /// Go `getOrCreateStore`.
     fn get_or_create_store(
         &self,
+        ctx: &tidb_gocontext::Context,
         target: &str,
     ) -> Result<tidb_kv::driver::tikv_store::TikvStore, String> {
         let open = || {
-            let mut config =
-                tidb_kv::driver::tikv_store::cluster_security(&self.config.cluster_security);
-            if !target.is_empty() {
-                config = config.with_keyspace(target);
-            }
-            tidb_kv::driver::tikv_store::TikvStore::connect(
-                self.config.pd_endpoints.clone(),
-                config,
+            tidb_util::store::init_storage_with_context(
+                ctx,
+                &self.config.pd_endpoints,
+                &self.config.cluster_security,
+                target,
             )
         };
         if target != "SYSTEM" {
@@ -474,11 +472,7 @@ impl StoreFactory {
         Arc<dyn tidb_domain_crossks::SessionManager<dyn tidb_dxf_storage::SessionContext>>,
         String,
     > {
-        // Go `RunWithRetryContext` checks cancellation before an open attempt.
-        if let Some(error) = ctx.err() {
-            return Err(error.to_string());
-        }
-        let store = self.get_or_create_store(target)?;
+        let store = self.get_or_create_store(ctx, target)?;
         let prepared = (|| {
             // A driver open runs to completion even if the acquisition is canceled.
             if let Some(error) = ctx.err() {

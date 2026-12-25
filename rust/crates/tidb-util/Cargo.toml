@@ -26,6 +26,9 @@ tidb-hack = { path = "../tidb-hack" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-pd-client = { path = "../tidb-pd-client" }
 nix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]

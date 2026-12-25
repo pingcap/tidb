@@ -259,7 +259,7 @@ fn install_pd_client_dynamic_option(policy: Arc<RwLock<Option<Arc<dyn PdRegionPo
 
 /// Go `SysVar.SetGlobal` registered by a package outside the variable
 /// registry (`variable.RegisterSysVar`): run with the stored GLOBAL value.
-pub type SetGlobalHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+pub type SetGlobalHook = Arc<dyn Fn(&str) -> Result<(), VarError> + Send + Sync>;
 
 #[derive(Clone, Default)]
 struct SetGlobalHooks(Arc<RwLock<HashMap<String, SetGlobalHook>>>);
@@ -319,7 +319,7 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
             .get(&name.to_ascii_lowercase())
             .cloned();
         match hook {
-            Some(hook) => hook(value).map_err(tidb_terror::MysqlError::unknown),
+            Some(hook) => hook(value),
             None => Ok(()),
         }
     }

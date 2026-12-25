@@ -15,6 +15,8 @@
 //! The repository's sysvars on a node: `SET GLOBAL` runs the `SetGlobal`
 //! hooks `worker.go`'s `init` registers.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
@@ -25,6 +27,7 @@ use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_domain_core::node_config::{NodeConfig, NodeOptions};
 use tidb_session::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
 use tidb_session::{Session, StmtResult};
+
 
 fn unistore_stack() -> UnistoreClusterStack {
     let config = NodeConfig::with_defaults(
@@ -121,9 +124,64 @@ fn test_setting_sql_variables() {
         .run("SET GLOBAL tidb_workload_repository_dest = ''")
         .unwrap();
     assert!(!worker.enabled());
-    assert!(session
+    let error = session
         .run("SET GLOBAL tidb_workload_repository_dest = 'invalid'")
-        .is_err());
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            1231,
+            "Variable 'tidb_workload_repository_dest' can't be set to the value of 'invalid': valid values are '' and 'table'",
+        )
+    );
+}
+
+/// The statements Go's `buildCreateQuery` and `buildInsertQuery` write for the
+/// ten source tables, dumped from Go master: one line each, in table order.
+#[test]
+fn repository_statements_are_gos() {
+    let stack = unistore_stack();
+    let pool = tidb_workloadrepo::node::WorkloadRepositorySessionPool::new(&stack.factory);
+    let mut session = tidb_workloadrepo::SessionPool::get(&pool).expect("system session");
+    let mut written = String::new();
+    for table in tidb_workloadrepo::workload_tables() {
+        if table.table.is_empty() {
+            continue;
+        }
+        let source = session.table_info(&table.schema, &table.table).expect(&table.table);
+        written += &tidb_workloadrepo::build_create_query(&table, &source).unwrap();
+        written.push('\n');
+        written += &tidb_workloadrepo::build_insert_query(&table, &source).unwrap();
+        written.push('\n');
+    }
+    for (rust, go) in written.lines().zip(include_str!("../testdata/repository_statements_go.txt").lines()) {
+        assert_eq!(rust, go);
+    }
+    assert_eq!(written, include_str!("../testdata/repository_statements_go.txt"));
+}
+
+/// A server without etcd (the embedded store): Go's repository refuses to
+/// start, and `ADMIN CREATE WORKLOAD SNAPSHOT` says it is off.
+#[test]
+fn a_repository_without_etcd_answers_as_gos() {
+    let stack = unistore_stack();
+    let _worker = tidb_workloadrepo::node::setup_repository(&stack.factory);
+    let mut session = stack.factory.create_session_4_test(1).expect("session");
+    for (sql, message) in [
+        ("ADMIN CREATE WORKLOAD SNAPSHOT", "Workload repository is not enabled"),
+        (
+            "SET GLOBAL tidb_workload_repository_dest = 'table'",
+            "etcd client required for workload repository",
+        ),
+    ] {
+        let error = session.run(sql).unwrap_err().to_mysql_error();
+        assert_eq!((error.code, error.message.as_str()), (1235, message), "{sql}");
+    }
+    assert_eq!(
+        scalar_text(&mut session, "SELECT @@global.tidb_workload_repository_dest"),
+        Some(String::new())
+    );
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

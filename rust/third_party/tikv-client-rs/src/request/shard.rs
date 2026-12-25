@@ -77,6 +77,10 @@ macro_rules! impl_inner_shardable_state {
             self.inner.request_attempt_limiter()
         }
 
+        fn endpoint_type(&self) -> $crate::store::EndpointType {
+            self.inner.endpoint_type()
+        }
+
         fn set_region_request_runtime_stats(
             &mut self,
             stats: Option<Arc<$crate::RegionRequestRuntimeStats>>,
@@ -454,7 +458,13 @@ pub trait Shardable {
         crate::locate::RouteRequest {
             is_read: self.is_read_request(),
             resource_group: self.resource_group_name(),
+            endpoint_type: self.endpoint_type(),
         }
+    }
+
+    /// client-go `SendReqCtx`'s `et` of this request.
+    fn endpoint_type(&self) -> crate::store::EndpointType {
+        crate::store::EndpointType::TiKv
     }
 
     fn force_leader_after_region_not_found(&mut self, _leader_peer_id: u64) -> bool {
@@ -729,6 +739,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         };
         dispatch.refresh_snapshot_replica_read_adjustment();
         dispatch
+    }
+
+    fn endpoint_type(&self) -> crate::store::EndpointType {
+        self.env.endpoint_type
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {

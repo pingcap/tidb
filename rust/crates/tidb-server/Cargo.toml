@@ -144,7 +144,6 @@ tikv-jemallocator = { version = "0.7", optional = true }
 tikv-jemalloc-sys = { version = "0.7", optional = true }
 signal-hook.workspace = true
 openssl = "0.10.81"
-rcgen.workspace = true
 rustix = { workspace = true, features = ["event", "net"] }
 nix = { workspace = true, features = ["socket", "user"] }
 rustls.workspace = true

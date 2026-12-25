@@ -277,14 +277,7 @@ impl LabelCodec for tikv_client::request::Keyspace {
     }
 
     fn encode_region_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        match self {
-            Self::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, *keyspace_id)
-                    .expect("enabled keyspaces are validated when opening the store")
-                    .encode_region_range(start, end)
-            }
-            _ => CodecV1.encode_region_range(start, end),
-        }
+        self.encode_region_range(start, end)
     }
 }
 

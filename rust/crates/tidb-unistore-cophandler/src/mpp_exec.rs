@@ -95,6 +95,17 @@ pub(crate) enum MppExecError {
     Other(String),
 }
 
+/// Go `err.Error()`.
+impl std::fmt::Display for MppExecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MppExecError::Exec(error) => error.fmt(formatter),
+            MppExecError::Locked(lock) => formatter.write_str(&crate::locked_error_message(lock)),
+            MppExecError::Conflict(message) | MppExecError::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
 impl From<CopExecError> for MppExecError {
     fn from(error: CopExecError) -> Self {
         MppExecError::Exec(error)
@@ -1538,7 +1549,7 @@ impl<'a> MppExec<'a> for TopNExec<'a> {
             };
             self.base.exec_summary.update_only_rows(chk.len());
             for row in chk {
-                let keys = self.spec.evaluate(&row).map_err(MppExecError::Other)?;
+                let keys = self.spec.evaluate(&row)?;
                 candidates.push((row, keys));
             }
         }
@@ -1604,9 +1615,9 @@ impl<'a> AggExec<'a> {
                     );
                     let converted = row[i]
                         .convert_to_in_context(field_type, &context, &zone)
-                        .map_err(|err| MppExecError::Other(format!("{err:?}")))?;
+                        .map_err(|err| MppExecError::Other(err.to_string()))?;
                     if let Some(err) = converted.error {
-                        return Err(MppExecError::Other(format!("{err:?}")));
+                        return Err(CopExecError::from(err).into());
                     }
                     row[i] = converted.value;
                 }
@@ -1782,7 +1793,7 @@ impl ExchSenderExec<'_> {
         loop {
             let chk = match self.base.children[0].next() {
                 Err(err) => {
-                    self.send_err(format!("{err:?}"));
+                    self.send_err(err.to_string());
                     return;
                 }
                 Ok(chk) => match chk {
@@ -1799,7 +1810,7 @@ impl ExchSenderExec<'_> {
                     let hashed = match tidb_codec::hash_row(&row, &self.hash_key_types, &self.hash_key_offsets) {
                         Ok(hashed) => hashed,
                         Err(err) => {
-                            self.send_err(format!("{err:?}"));
+                            self.send_err(err.to_string());
                             return;
                         }
                     };
@@ -1935,7 +1946,7 @@ fn pb_chunk_to_chunk(pb_chk: &tipb::Chunk, field_types: &[FieldType]) -> Result<
         for field_type in field_types {
             let (rest, datum) =
                 tidb_codec::decode_one_typed_in_timezone(rows_data, field_type, Some(&SessionTimeZone::Local))
-                    .map_err(|err| format!("{err:?}"))?;
+                    .map_err(|err| err.to_string())?;
             rows_data = rest;
             row.push(datum);
         }
@@ -2003,11 +2014,11 @@ impl JoinExec<'_> {
         );
         let converted = key_col
             .convert_to_in_context(&self.com_key_tp, &context, &zone)
-            .map_err(|err| MppExecError::Other(format!("{err:?}")))?;
+            .map_err(|err| MppExecError::Other(err.to_string()))?;
         if let Some(err) = converted.error {
-            return Err(MppExecError::Other(format!("{err:?}")));
+            return Err(CopExecError::from(err).into());
         }
-        converted.value.sql_bytes().map_err(|err| MppExecError::Other(format!("{err:?}")))
+        converted.value.sql_bytes().map_err(|err| MppExecError::Other(err.to_string()))
     }
 
     /// Go `buildHashTable`.

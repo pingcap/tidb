@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::PdRpcClient;
 use crate::kv::{ReplicaReadConfig, ReplicaReadType};
-use crate::proto::{errorpb, kvrpcpb, metapb};
+use crate::proto::{coprocessor, errorpb, kvrpcpb, metapb};
 use crate::region::RegionWithLeader;
 use crate::region_cache::test::MockRetryClient;
 use crate::region_cache::StoreLiveness;
@@ -92,6 +92,9 @@ impl KvClient for ScriptedClient {
         };
         if request.as_any().is::<kvrpcpb::GetRequest>() {
             return Ok(Box::new(kvrpcpb::GetResponse { region_error, ..Default::default() }));
+        }
+        if request.as_any().is::<coprocessor::Request>() {
+            return Ok(Box::new(coprocessor::Response { region_error, ..Default::default() }));
         }
         Ok(Box::new(kvrpcpb::PrewriteResponse { region_error, ..Default::default() }))
     }
@@ -217,7 +220,10 @@ async fn prepare(case: &Value) -> (Client, Arc<StdMutex<Script>>, RegionWithLead
     pd.stores.lock().await.extend(peers.iter().map(|peer| metapb::Store {
         id: peer.store_id,
         address: format!("store{}", peer.store_id),
-        labels: vec![metapb::StoreLabel { key: "id".to_owned(), value: peer.store_id.to_string() }],
+        labels: match flag(&stores[peers.iter().position(|other| other.id == peer.id).unwrap()], "TiFlash") {
+            true => vec![metapb::StoreLabel { key: "engine".to_owned(), value: "tiflash".to_owned() }],
+            false => vec![metapb::StoreLabel { key: "id".to_owned(), value: peer.store_id.to_string() }],
+        },
         ..Default::default()
     }));
     let config = crate::Config { enable_forwarding: flag(case, "Forward"), ..Default::default() };
@@ -455,4 +461,64 @@ async fn source_go_region_request3_TestPinnedLeaderIsKeptOutOfSlowScore() {
     let (cache, blamed) = (client.region_cache.clone(), feedback(vec![GROUP.to_owned()]));
     script.lock().unwrap().in_flight = Some(Box::new(move || cache.record_health_feedback(&blamed)));
     assert!(!is_measured(&client, GROUP, "external_Select").await, "the blame came in flight");
+}
+
+/// client-go `getRPCContext` for `tikvrpc.TiFlash`: the request goes to the
+/// region's TiFlash peers in turn, a busy one's retry included, and a region
+/// without any answers as if its epoch had changed.
+#[tokio::test]
+async fn a_tiflash_request_goes_to_the_regions_tiflash_stores() {
+    let store = |id: u64, tiflash: bool| {
+        serde_json::json!({"ID": id, "Peer": 10 + id, "Live": "reachable", "Learner": tiflash, "TiFlash": tiflash})
+    };
+    let send = |client: Client, region: RegionWithLeader| async move {
+        let request = coprocessor::Request {
+            context: Some(kvrpcpb::Context {
+                region_id: region.id(),
+                region_epoch: region.region.region_epoch.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let backoffer = RetryBackoffer::new(crate::async_util::Cancellation::default(), 10_000);
+        crate::region_request::send_req_ctx(
+            client,
+            Keyspace::Disable,
+            request,
+            Arc::new(tokio::sync::Mutex::new(backoffer)),
+            Duration::from_secs(1),
+            crate::region_request::SendReqOptions {
+                endpoint_type: crate::store::EndpointType::TiFlash,
+                ..Default::default()
+            },
+        )
+        .await
+        .result
+    };
+    let case = serde_json::json!({
+        "Leader": 1,
+        "Stores": [store(1, false), store(2, true), store(3, true)],
+        "Errs": ["ServerIsBusyErr"],
+    });
+    let (client, script, region) = prepare(&case).await;
+    send(client.clone(), region.clone()).await.unwrap();
+    send(client, region).await.unwrap();
+    let mut path = script.lock().unwrap().path.clone();
+    assert_eq!(path.len(), 3, "{path:?}");
+    assert_eq!(path[0], path[2], "{path:?}");
+    path.truncate(2);
+    path.sort();
+    let hop = |id| format!("{{addr: store{id}, replica-read: false, stale-read: false}}");
+    assert_eq!(path, [hop(2), hop(3)]);
+
+    let case = serde_json::json!({"Leader": 1, "Stores": [store(1, false), store(2, false)]});
+    let (client, script, region) = prepare(&case).await;
+    let answer = send(client, region).await;
+    let missed = match &answer {
+        Ok(response) => response.region_error.as_ref().is_some_and(|error| error.epoch_not_match.is_some()),
+        Err(Error::RegionError(error)) => error.epoch_not_match.is_some(),
+        Err(_) => false,
+    };
+    assert!(missed, "{answer:?}");
+    assert!(script.lock().unwrap().path.is_empty());
 }

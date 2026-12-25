@@ -649,3 +649,36 @@ fn an_index_lookup_over_many_partitions_bounds_its_index_requests() {
         assert!((1..=5).contains(&max_active), "{query}: {max_active} index requests at once");
     }
 }
+
+/// Go `util.GenLogFields` reads the running statement's `StmtCtx`: what its
+/// coprocessor tasks cost so far is on its process row while it runs, and
+/// let go of when it ends, so that the next statement reuses the record.
+#[test]
+fn a_running_statements_execution_details_are_on_its_process_row() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = sql_kit::session(&stack, 2171);
+    sql_kit::exec_all(&mut session, &["create table running (a int)", "insert into running values (1)"]);
+    let processes = stack.factory.processes();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watcher = std::thread::spawn({
+        let (processes, seen) = (processes.clone(), Arc::clone(&seen));
+        move || {
+            use tidb_sessmgr::processinfo::SessionManager as _;
+            for _ in 0..500 {
+                if let Some(details) = processes.get_process_info(2171).and_then(|info| info.stmt_exec_details.clone()) {
+                    let fields = details.exec_details().to_zap_fields();
+                    if fields.iter().any(|field| field.key == "request_count") {
+                        *seen.lock().unwrap() = fields.iter().map(|field| field.key.to_string()).collect();
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    });
+    assert_eq!(sql_kit::q(&mut session, "select sleep(0.5) from running"), [["0"]]);
+    watcher.join().unwrap();
+    assert!(seen.lock().unwrap().iter().any(|key| key == "request_count"), "{:?}", seen.lock().unwrap());
+    use tidb_sessmgr::processinfo::SessionManager as _;
+    assert!(processes.get_process_info(2171).unwrap().stmt_exec_details.is_none());
+}

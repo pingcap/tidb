@@ -33,10 +33,40 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use tidb_owner::Manager;
 use tidb_pd_client::{EtcdClient, EtcdWatcher};
+use tidb_log::{Field, Value};
+use tidb_logutil::bg_logger;
 use tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP;
+use tidb_terror::MysqlError;
+
+/// zap `NamedError("err", err)`.
+fn err_field(error: impl std::fmt::Display) -> Field {
+    str_field("err", error)
+}
+
+fn str_field(key: &'static str, value: impl std::fmt::Display) -> Field {
+    Field::new(key, Value::Str(value.to_string()))
+}
+
+/// Go `errWrongValueForVar.GenWithStackByArgs(name, value)`.
+fn wrong_value_for_var(name: &str, value: &str) -> MysqlError {
+    MysqlError::from_terror(
+        &workloadrepo_errors::ERR_WRONG_VALUE_FOR_VAR.gen_with_stack_by_args(&[name.into(), value.into()]),
+    )
+}
+
+/// Go `w.wg.RunWithRecover(run, recoverFn, label)`: a panic ends this
+/// goroutine alone, with its line.
+fn run_with_recover(what: &str, run: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        bg_logger().info(
+            &format!("workload repository {what} panic"),
+            &[str_field("err", tidb_logutil::panic_text(&*panic)), tidb_logutil::zap_stack()],
+        );
+    }
+}
 
 /// Go `mysql.WorkloadSchema`.
-pub const WORKLOAD_SCHEMA: &str = "WORKLOAD_SCHEMA";
+pub const WORKLOAD_SCHEMA: &str = tidb_mysql::consts::WorkloadSchema;
 /// Go `repositoryDest`.
 pub const REPOSITORY_DEST: &str = "tidb_workload_repository_dest";
 /// Go `repositoryRetentionDays`.
@@ -261,6 +291,31 @@ fn quote_string(value: &str) -> String {
     quoted
 }
 
+/// Go `runQuery`: one internal statement, drained, with its debug line.
+fn run_query(
+    session: &mut dyn RepositorySession,
+    sql: &str,
+    args: &[SqlArg],
+) -> Result<Vec<Vec<SqlArg>>, String> {
+    let result = session.execute(sql, args);
+    if tidb_log::get_level() <= tidb_log::Level::Debug {
+        let mut fields = vec![str_field("sql", sql)];
+        fields.extend(result.as_ref().err().map(err_field));
+        bg_logger().debug("workload repository execute SQL", &fields);
+    }
+    result
+}
+
+/// Go `strconv.ParseUint(value, 10, 64)` of a stored snapshot ID.
+fn parse_snap_id(value: &[u8]) -> Result<u64, String> {
+    let text = String::from_utf8_lossy(value);
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    text.parse::<u64>().ok().filter(|_| digits).ok_or_else(|| {
+        let reason = if digits { "value out of range" } else { "invalid syntax" };
+        format!("strconv.ParseUint: parsing {text:?}: {reason}")
+    })
+}
+
 /// Go `buildCreateQuery`.
 pub fn build_create_query(table: &RepositoryTable, source: &TableInfo) -> Result<String, String> {
     if table.table_type == TableType::Metadata {
@@ -388,8 +443,8 @@ where
 }
 
 /// Go `validateDest`.
-pub fn validate_dest(value: &str) -> Result<String, String> {
-    tidb_variable::sysvar::validate_workload_repository_dest(value)
+pub fn validate_dest(value: &str) -> Result<String, MysqlError> {
+    tidb_variable::sysvar::validate_workload_repository_dest(value).map_err(MysqlError::from_sql_error)
 }
 
 /// Domain's owner-manager constructor.
@@ -451,6 +506,7 @@ impl Worker {
             {
                 return session;
             }
+            bg_logger().warn("workload repository cannot init session", &[]);
             tidb_goruntime::proc::sleep(Duration::from_secs(1));
         }
     }
@@ -462,7 +518,7 @@ impl Worker {
     ) -> Result<Vec<Vec<SqlArg>>, String> {
         let mut errors = Vec::with_capacity(5);
         for _ in 0..5 {
-            match session.execute(sql, args) {
+            match run_query(session, sql, args) {
                 Ok(rows) => return Ok(rows),
                 Err(error) => errors.push(error),
             }
@@ -471,7 +527,7 @@ impl Worker {
     }
 
     /// Go `start`.
-    pub fn start(self: &Arc<Self>) -> Result<(), String> {
+    pub fn start(self: &Arc<Self>) -> Result<(), MysqlError> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.stop.is_some() {
             return Ok(());
@@ -483,12 +539,14 @@ impl Worker {
         let store = Arc::clone(
             self.store
                 .as_ref()
-                .ok_or_else(|| "etcd client required for workload repository".to_owned())?,
+                .ok_or_else(|| MysqlError::from_terror(
+                    &workloadrepo_errors::ERR_UNSUPPORTED_ETCD_REQUIRED.gen_with_stack_by_args(&[]),
+                ))?,
         );
         let factory = self
             .owner_factory
             .as_ref()
-            .ok_or_else(|| "owner manager required for workload repository".to_owned())?;
+            .ok_or_else(|| "owner manager required for workload repository")?;
         let owner = factory("/tidb/workloadrepo/owner", "workloadrepo");
         let stop = Arc::new(AtomicBool::new(false));
         state.owner = Some(Arc::clone(&owner));
@@ -497,7 +555,9 @@ impl Worker {
 
         let worker = Arc::clone(self);
         let thread = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-            .name("workloadrepo-prestart".to_owned()), move || worker.run_repository(owner, store, stop))
+            .name("workloadrepo-prestart".to_owned()), move || {
+                run_with_recover("prestart", || worker.run_repository(owner, store, stop));
+            })
             .map_err(|error| error.to_string())?;
         state.threads.push(thread);
         Ok(())
@@ -524,7 +584,7 @@ impl Worker {
     }
 
     /// Go `setRepositoryDest` after sysvar validation.
-    pub fn set_repository_dest(self: &Arc<Self>, value: &str) -> Result<(), String> {
+    pub fn set_repository_dest(self: &Arc<Self>, value: &str) -> Result<(), MysqlError> {
         match value {
             "table" => self.start(),
             _ => {
@@ -535,14 +595,9 @@ impl Worker {
     }
 
     /// Go `changeSamplingInterval`.
-    pub fn change_sampling_interval(&self, value: &str) -> Result<(), String> {
-        // Go's `errWrongValueForVar.GenWithStackByArgs(name, value)` renders
-        // errno 1231 with both arguments.
-        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error()).ok_or_else(|| {
-            format!(
-                "Variable '{REPOSITORY_SAMPLING_INTERVAL}' can't be set to the value of '{value}'"
-            )
-        })?;
+    pub fn change_sampling_interval(&self, value: &str) -> Result<(), MysqlError> {
+        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error())
+            .ok_or_else(|| wrong_value_for_var(REPOSITORY_SAMPLING_INTERVAL, value))?;
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -551,12 +606,9 @@ impl Worker {
     }
 
     /// Go `changeSnapshotInterval`.
-    pub fn change_snapshot_interval(&self, value: &str) -> Result<(), String> {
-        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error()).ok_or_else(|| {
-            format!(
-                "Variable '{REPOSITORY_SNAPSHOT_INTERVAL}' can't be set to the value of '{value}'"
-            )
-        })?;
+    pub fn change_snapshot_interval(&self, value: &str) -> Result<(), MysqlError> {
+        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error())
+            .ok_or_else(|| wrong_value_for_var(REPOSITORY_SNAPSHOT_INTERVAL, value))?;
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -565,10 +617,9 @@ impl Worker {
     }
 
     /// Go `setRetentionDays`.
-    pub fn set_retention_days(&self, value: &str) -> Result<(), String> {
-        let value = value.parse::<i64>().map_err(|_| {
-            format!("Variable '{REPOSITORY_RETENTION_DAYS}' can't be set to the value of '{value}'")
-        })?;
+    pub fn set_retention_days(&self, value: &str) -> Result<(), MysqlError> {
+        let value = value.parse::<i64>()
+            .map_err(|_| wrong_value_for_var(REPOSITORY_RETENTION_DAYS, value))?;
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -582,10 +633,15 @@ impl Worker {
         store: Arc<dyn RepositoryStore>,
         stop: Arc<AtomicBool>,
     ) {
-        let _ = owner.campaign_owner(&[]);
+        if let Err(error) = owner.campaign_owner(&[]) {
+            bg_logger().error("repository could not campaign for owner", &[err_field(error)]);
+        }
         while !stop.load(Ordering::Acquire) {
             if owner.is_owner() {
-                let _ = self.create_all_tables(Local::now());
+                bg_logger().info("repository has owner!", &[]);
+                if let Err(error) = self.create_all_tables(Local::now()) {
+                    bg_logger().error("workload repository cannot create tables", &[err_field(error)]);
+                }
             }
             if self.check_tables_exist(Local::now()) {
                 self.run_loops(owner, store, stop);
@@ -602,9 +658,13 @@ impl Worker {
         stop: Arc<AtomicBool>,
     ) {
         tidb_goruntime::thread::scope(|scope| {
-            scope.spawn(|| self.run_sampling_loop(&stop));
-            scope.spawn(|| self.run_snapshot_loop(owner.as_ref(), store.as_ref(), &stop));
-            scope.spawn(|| self.run_housekeeping_loop(owner.as_ref(), &stop));
+            scope.spawn(|| run_with_recover("sample", || self.run_sampling_loop(&stop)));
+            scope.spawn(|| run_with_recover("snapshot", || {
+                self.run_snapshot_loop(owner.as_ref(), store.as_ref(), &stop);
+            }));
+            scope.spawn(|| run_with_recover("housekeeper", || {
+                self.run_housekeeping_loop(owner.as_ref(), &stop);
+            }));
         });
     }
 
@@ -666,7 +726,13 @@ impl Worker {
             }
             if now >= next {
                 if owner.is_owner() {
-                    let _ = self.take_snapshot_inner();
+                    match self.take_snapshot_inner() {
+                        Ok(snap_id) => bg_logger().info(
+                            "workload repository ran snapshot",
+                            &[str_field("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
+                        ),
+                        Err(error) => bg_logger().info("workload repository snapshot failed", &[err_field(error)]),
+                    }
                 }
                 next = now + Duration::from_secs(interval);
             }
@@ -675,10 +741,12 @@ impl Worker {
                 last_update = Some(value);
             }
             if let Some(value) = last_update {
-                if let Ok(text) = std::str::from_utf8(&value) {
-                    if let Ok(snap_id) = text.parse::<u64>() {
-                        self.snapshot_all(snap_id);
-                    }
+                match parse_snap_id(&value) {
+                    Ok(snap_id) => self.snapshot_all(snap_id),
+                    Err(error) => bg_logger().info(
+                        "workload repository snapshot failed: could not parse snapID",
+                        &[str_field("snapID", String::from_utf8_lossy(&value)), err_field(error)],
+                    ),
                 }
             }
             tidb_goruntime::proc::sleep(Duration::from_millis(20));
@@ -725,20 +793,36 @@ impl Worker {
     }
 
     /// Go package-level `takeSnapshot`; internal errors are deliberately masked.
-    pub fn take_snapshot(&self) -> Result<(), String> {
+    pub fn take_snapshot(&self) -> Result<(), MysqlError> {
         // Go's package-level wrapper holds the worker mutex across the full
         // manual snapshot initiation, serializing it with start/stop and
         // interval changes.
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if !state.enabled {
-            return Err("Workload repository is not enabled".to_owned());
+            return Err(MysqlError::from_terror(
+                &workloadrepo_errors::ERR_WORKLOAD_NOT_STARTED.gen_with_stack_by_args(&[]),
+            ));
         }
-        let result = self
-            .take_snapshot_inner()
-            .map(|_| ())
-            .map_err(|_| "Snapshot initiation failed".to_owned());
+        let result = self.take_snapshot_inner();
         drop(state);
-        result
+        match result {
+            Ok(snap_id) => {
+                bg_logger().info(
+                    "workload repository ran manual snapshot",
+                    &[str_field("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
+                );
+                Ok(())
+            }
+            Err(error) => {
+                bg_logger().info(
+                    "workload repository manual snapshot failed",
+                    &[str_field("owner", &self.instance_id), err_field(error)],
+                );
+                Err(MysqlError::from_terror(
+                    &workloadrepo_errors::ERR_COULD_NOT_START_SNAPSHOT.gen_with_stack_by_args(&[]),
+                ))
+            }
+        }
     }
 
     fn take_snapshot_inner(&self) -> Result<u64, String> {
@@ -757,12 +841,7 @@ impl Worker {
                 }
             };
             let resolved = match current {
-                Some(value) if !value.is_empty() => (
-                    std::str::from_utf8(&value)
-                        .map_err(|error| error.to_string())
-                        .and_then(|value| value.parse::<u64>().map_err(|error| error.to_string())),
-                    false,
-                ),
+                Some(value) if !value.is_empty() => (parse_snap_id(&value), false),
                 // Go's `etcdGet` returns the empty string both when the key is
                 // absent and when its stored value is empty; `getSnapID`
                 // treats both cases as `errKeyNotFound` and recovers from the
@@ -777,7 +856,8 @@ impl Worker {
                 }
             };
             let next = snap_id.wrapping_add(1);
-            if let Err(error) = session.execute(
+            if let Err(error) = run_query(
+                session.as_mut(),
                 &format!("INSERT INTO `{WORKLOAD_SCHEMA}`.`{HIST_SNAPSHOTS}` (`BEGIN_TIME`, `SNAP_ID`) VALUES (now(), %?) ON DUPLICATE KEY UPDATE `BEGIN_TIME` = now()"),
                 &[SqlArg::UInt(next)],
             ) {
@@ -803,13 +883,22 @@ impl Worker {
             if succeeded {
                 return Ok(snap_id);
             }
-            last_error = format!("cannot update current snapid to {snap_id}");
+            // Go `etcdCreate` / `etcdCAS` whose transaction did not succeed.
+            let key = String::from_utf8_lossy(SNAP_ID_KEY);
+            last_error = if absent {
+                format!("cannot update current snapid to {snap_id}: failed to create etcd [{key}:{next}]")
+            } else {
+                format!(
+                    "cannot update current snapid to {snap_id}: failed to update etcd [{key}:{snap_id}] to [{key}:{next}]"
+                )
+            };
         }
         Err(last_error)
     }
 
     fn query_max_snap_id(session: &mut dyn RepositorySession) -> Result<u64, String> {
-        let rows = session.execute(
+        let rows = run_query(
+            session,
             &format!("SELECT MAX(`SNAP_ID`) FROM `{WORKLOAD_SCHEMA}`.`{HIST_SNAPSHOTS}`"),
             &[],
         )?;
@@ -835,7 +924,7 @@ impl Worker {
                 .filter(|table| table.table_type == TableType::Sampling)
             {
                 scope.spawn(move || {
-                    let _ = self.capture_table(table, &[SqlArg::String(self.instance_id.clone())]);
+                    self.sampling_table(table);
                 });
             }
         });
@@ -856,13 +945,7 @@ impl Worker {
             for (index, table) in snapshot_tables.into_iter().enumerate() {
                 let errors = &errors;
                 scope.spawn(move || {
-                    if let Err(error) = self.capture_table(
-                        table,
-                        &[
-                            SqlArg::UInt(snap_id),
-                            SqlArg::String(self.instance_id.clone()),
-                        ],
-                    ) {
+                    if let Err(error) = self.snapshot_table(snap_id, table) {
                         errors.lock().unwrap_or_else(|error| error.into_inner())[index] =
                             Some(error);
                     }
@@ -882,52 +965,74 @@ impl Worker {
             SqlArg::String(joined)
         };
         let mut session = self.get_session();
-        let _ = session.execute(
+        if let Err(error) = run_query(
+            session.as_mut(),
             &format!("UPDATE `{WORKLOAD_SCHEMA}`.`{HIST_SNAPSHOTS}` SET `END_TIME` = now(), `ERROR` = COALESCE(CONCAT(ERROR, %?), ERROR, %?) WHERE `SNAP_ID` = %?"),
             &[error_arg.clone(), error_arg, SqlArg::UInt(snap_id)],
-        );
+        ) {
+            bg_logger().info(
+                "workload repository snapshot failed: could not update hist_snapshots",
+                &[err_field(error)],
+            );
+        }
     }
 
-    fn capture_table(&self, table: &RepositoryTable, args: &[SqlArg]) -> Result<(), String> {
+    /// Go `samplingTable`.
+    fn sampling_table(&self, table: &RepositoryTable) {
         let mut session = self.get_session();
-        let sql = if table.insert_stmt.is_empty() {
-            let source = session
-                .table_info(&table.schema, &table.table)
-                .map_err(|error| {
-                    format!(
-                        "could not generate insert statement for `{}`: {error}",
-                        table.dest_table
-                    )
-                })?;
-            let built = build_insert_query(table, &source).map_err(|error| {
-                format!(
-                    "could not generate insert statement for `{}`: {error}",
-                    table.dest_table
-                )
-            })?;
-            if let Some(shared) = self
-                .tables
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .iter_mut()
-                .find(|candidate| candidate.dest_table == table.dest_table)
-            {
-                if shared.insert_stmt.is_empty() {
-                    shared.insert_stmt.clone_from(&built);
-                }
-                shared.insert_stmt.clone()
-            } else {
-                built
+        let insert = match self.insert_statement(table, session.as_mut()) {
+            Ok(insert) => insert,
+            Err(error) => {
+                bg_logger().info(
+                    "workload repository sampling failed: could not generate insert statement",
+                    &[str_field("tbl", &table.dest_table), err_field(error)],
+                );
+                return;
             }
-        } else {
-            table.insert_stmt.clone()
         };
-        session.execute(&sql, args).map(|_| ()).map_err(|error| {
-            format!(
-                "could not run insert statement for `{}`: {error}",
-                table.dest_table
-            )
-        })
+        if let Err(error) = run_query(session.as_mut(), &insert, &[SqlArg::String(self.instance_id.clone())]) {
+            bg_logger().info(
+                "workload repository sampling failed: could not run insert statement",
+                &[str_field("tbl", &table.dest_table), err_field(error)],
+            );
+        }
+    }
+
+    /// Go `snapshotTable`.
+    fn snapshot_table(&self, snap_id: u64, table: &RepositoryTable) -> Result<(), String> {
+        let mut session = self.get_session();
+        let insert = self.insert_statement(table, session.as_mut()).map_err(|error| {
+            format!("could not generate insert statement for `{}`: {error}", table.dest_table)
+        })?;
+        run_query(
+            session.as_mut(),
+            &insert,
+            &[SqlArg::UInt(snap_id), SqlArg::String(self.instance_id.clone())],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("could not run insert statement for `{}`: {error}", table.dest_table))
+    }
+
+    /// Go `repositoryTable.insertStmt`, built on its first use.
+    fn insert_statement(
+        &self,
+        table: &RepositoryTable,
+        session: &mut dyn RepositorySession,
+    ) -> Result<String, String> {
+        if !table.insert_stmt.is_empty() {
+            return Ok(table.insert_stmt.clone());
+        }
+        let built = build_insert_query(table, &session.table_info(&table.schema, &table.table)?)?;
+        if let Some(shared) = self
+            .tables
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter_mut()
+            .find(|candidate| candidate.dest_table == table.dest_table)
+        {
+            shared.insert_stmt.clone_from(&built);
+        }
+        Ok(built)
     }
 
     fn create_all_tables(&self, now: DateTime<Local>) -> Result<(), String> {
@@ -996,24 +1101,77 @@ impl Worker {
             .unwrap_or_else(|error| error.into_inner())
             .iter()
         {
-            let info = session.table_info(WORKLOAD_SCHEMA, &table.dest_table)?;
-            let (skip, definitions) = generate_partition_ranges(&info.partitions, now)?;
-            if !skip {
-                Self::execute_retry(
-                    session.as_mut(),
-                    &format!(
-                        "ALTER TABLE `{WORKLOAD_SCHEMA}`.`{}` ADD PARTITION ({definitions})",
-                        table.dest_table
-                    ),
-                    &[],
-                )?;
+            Self::create_partition(session.as_mut(), &table.dest_table, now)?;
+        }
+        Ok(())
+    }
+
+    /// Go `createPartition`.
+    fn create_partition(
+        session: &mut dyn RepositorySession,
+        table: &str,
+        now: DateTime<Local>,
+    ) -> Result<(), String> {
+        let info = session.table_info(WORKLOAD_SCHEMA, table).inspect_err(|error| {
+            bg_logger().info(
+                "workload repository cannot get table",
+                &[str_field("tbl", table), err_field(error)],
+            );
+        })?;
+        let (skip, definitions) = generate_partition_ranges(&info.partitions, now).inspect_err(|error| {
+            bg_logger().info(
+                "workload repository cannot generate partition definitions",
+                &[str_field("table", table), err_field(error)],
+            );
+        })?;
+        if !skip {
+            let sql = format!("ALTER TABLE `{WORKLOAD_SCHEMA}`.`{table}` ADD PARTITION ({definitions})");
+            Self::execute_retry(session, &sql, &[]).inspect_err(|error| {
+                bg_logger().info(
+                    "workload repository cannot add partitions",
+                    &[str_field("parts", &sql), err_field(error)],
+                );
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Go `dropOldPartition`.
+    fn drop_old_partition(
+        session: &mut dyn RepositorySession,
+        table: &str,
+        now: DateTime<Local>,
+        retention: i64,
+    ) -> Result<(), String> {
+        let info = session
+            .table_info(WORKLOAD_SCHEMA, table)
+            .map_err(|error| format!("workload repository could not find table `{table}`: {error}"))?;
+        if info.partitions.is_empty() {
+            return Err(format!("workload repository could not load partition information for '{table}'"));
+        }
+        for partition in info.partitions {
+            let day = parse_partition_name(&partition).map_err(|error| {
+                format!("workload repository could not cannot parse partition name ({partition}) for '{table}': {error}")
+            })?;
+            let partition_midnight = date_at_hour(&Local, day, 0);
+            if now.signed_duration_since(partition_midnight).num_hours() / 24 < retention {
+                continue;
             }
+            Self::execute_retry(
+                session,
+                &format!("ALTER TABLE `{WORKLOAD_SCHEMA}`.`{table}` DROP PARTITION `{partition}`"),
+                &[],
+            )
+            .map_err(|error| {
+                format!("workload repository cannot drop partition ({partition}) on '{table}': {error}")
+            })?;
         }
         Ok(())
     }
 
     fn drop_old_partitions(&self, now: DateTime<Local>, retention: i64) -> Result<(), String> {
         if retention == 0 {
+            // disabled housekeeping
             return Ok(());
         }
         let mut session = self.get_session();
@@ -1024,26 +1182,8 @@ impl Worker {
             .unwrap_or_else(|error| error.into_inner())
             .iter()
         {
-            let result = (|| {
-                let info = session.table_info(WORKLOAD_SCHEMA, &table.dest_table)?;
-                for partition in info.partitions {
-                    let day = parse_partition_name(&partition)?;
-                    let partition_midnight = date_at_hour(&Local, day, 0);
-                    if now.signed_duration_since(partition_midnight).num_hours() / 24 < retention {
-                        continue;
-                    }
-                    Self::execute_retry(
-                        session.as_mut(),
-                        &format!(
-                            "ALTER TABLE `{WORKLOAD_SCHEMA}`.`{}` DROP PARTITION `{partition}`",
-                            table.dest_table
-                        ),
-                        &[],
-                    )?;
-                }
-                Ok::<(), String>(())
-            })();
-            if let Err(error) = result {
+            if let Err(error) = Self::drop_old_partition(session.as_mut(), &table.dest_table, now, retention) {
+                bg_logger().warn("workload repository could not drop partitions", &[err_field(&error)]);
                 errors.push(error);
             }
         }

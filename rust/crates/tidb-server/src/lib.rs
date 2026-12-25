@@ -82,6 +82,7 @@ pub mod main_flags;
 mod mysql_connection;
 pub mod node_flags;
 mod mysql_tls;
+mod tls_conn;
 pub(crate) use tidb_session::domain::native_password;
 pub(crate) use tidb_domain_core::node_config;
 pub mod peer_rpc;

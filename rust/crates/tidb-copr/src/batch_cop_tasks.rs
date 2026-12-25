@@ -545,6 +545,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
         }
 
         let mut regions_in_other_zones = Vec::new();
+        let mut needs_reload_on_send_fail = Vec::new();
         let mut all_region_infos = Vec::with_capacity(tasks.len());
         let mut store_task_map: BTreeMap<String, BatchCopTask> = BTreeMap::new();
         let mut store_ids_union = BTreeSet::new();
@@ -557,7 +558,23 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
                 &mut regions_in_other_zones,
                 max_remote_read_count_allowed,
                 &tidb_zone,
-            )?;
+                &mut needs_reload_on_send_fail,
+            );
+            let region_info = match region_info {
+                Ok(region_info) => region_info,
+                Err(error) => {
+                    // We need to reload the region cache here to avoid the
+                    // failure throughout the region cache refresh TTL.
+                    crate::mpp_client::region_cache_on_send_fail_for_batch_regions(
+                        &*pd,
+                        rpc_stores[index].id,
+                        needs_reload_on_send_fail.into_iter(),
+                        &error,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
             store_ids_union.extend(region_info.all_stores.iter().copied());
             let address = rpc_stores[index].address.clone();
             store_task_map
@@ -855,11 +872,13 @@ fn filter_accessible_stores_and_build_region_info(
     regions_in_other_zones: &mut Vec<u64>,
     max_remote_read_count_allowed: usize,
     tidb_zone: &str,
+    needs_reload_on_send_fail: &mut Vec<(tikv_client::RegionVerId, usize)>,
 ) -> Result<RegionInfo, String> {
     let (all_stores, needs_cross_zone_access) =
         filter_all_stores_according_to_tiflash_replica_read(all_stores, alive_stores, policy);
     if needs_cross_zone_access {
         regions_in_other_zones.push(task.region.region.id);
+        needs_reload_on_send_fail.push((task.region.ver_id(), task.region.region.peers.len()));
         if policy.is_closest_replicas()
             && regions_in_other_zones.len() > max_remote_read_count_allowed
         {

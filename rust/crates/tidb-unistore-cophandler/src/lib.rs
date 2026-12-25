@@ -221,12 +221,7 @@ fn other_error(message: &str) -> coprocessor::Response {
 pub(crate) enum CopExecError {
     /// A TiDB terror, which keeps its MySQL code and message
     /// (`terror.ToSQLError`).
-    Sql {
-        /// The MySQL error number.
-        code: u16,
-        /// The rendered message.
-        message: String,
-    },
+    Sql(Box<tidb_mysql::errors::SqlError>),
     /// Any other error: code 1 and the error's text.
     Other(String),
 }
@@ -235,7 +230,7 @@ impl CopExecError {
     /// Go `toPBError`.
     fn to_pb_error(&self) -> tipb::Error {
         let (code, message) = match self {
-            CopExecError::Sql { code, message } => (i32::from(*code), message.clone()),
+            CopExecError::Sql(error) => (i32::from(error.code), error.message.clone()),
             CopExecError::Other(message) => (1, message.clone()),
         };
         tipb::Error {
@@ -248,10 +243,25 @@ impl CopExecError {
 
 impl From<tidb_exprctx::EvalError> for CopExecError {
     fn from(error: tidb_exprctx::EvalError) -> Self {
-        let error = error.to_sql_error();
-        CopExecError::Sql {
-            code: error.code,
-            message: error.message,
+        CopExecError::Sql(Box::new(error.to_sql_error()))
+    }
+}
+
+impl From<tidb_terror::TerrorError> for CopExecError {
+    fn from(error: tidb_terror::TerrorError) -> Self {
+        CopExecError::Sql(Box::new(error.to_sql_error()))
+    }
+}
+
+/// Go `err.Error()`: a terror is prefixed with its class and code.
+impl std::fmt::Display for CopExecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CopExecError::Sql(error) => match &error.identity {
+                Some(identity) => write!(formatter, "[{}]{}", identity.rfc_code(), error.message),
+                None => formatter.write_str(&error.message),
+            },
+            CopExecError::Other(message) => formatter.write_str(message),
         }
     }
 }
@@ -259,14 +269,6 @@ impl From<tidb_exprctx::EvalError> for CopExecError {
 impl From<String> for CopExecError {
     fn from(message: String) -> Self {
         CopExecError::Other(message)
-    }
-}
-
-impl From<CopExecError> for String {
-    fn from(error: CopExecError) -> Self {
-        match error {
-            CopExecError::Sql { message, .. } | CopExecError::Other(message) => message,
-        }
     }
 }
 
@@ -839,10 +841,7 @@ impl RegionAggregator {
             .map_err(|error| match error {
                 DistAggregateError::Expression(error) => error.into(),
                 DistAggregateError::Arithmetic(tidb_datatype::DatumArithmeticError::Overflow(error)) => {
-                    let error = tidb_datatype::types_errors::ERR_OVERFLOW
-                        .generate(error.to_string())
-                        .to_sql_error();
-                    CopExecError::Sql { code: error.code, message: error.message }
+                    tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()).into()
                 }
                 error => CopExecError::Other(error.to_string()),
             })
@@ -857,13 +856,13 @@ impl RegionAggregator {
 fn eval_datum(
     expr: &SimpleExpr,
     row: &[tidb_datatype::Datum],
-) -> Result<tidb_datatype::Datum, String> {
+) -> Result<tidb_datatype::Datum, CopExecError> {
     use tidb_datatype::Datum;
     match expr {
         SimpleExpr::Column(offset) => row
             .get(*offset)
             .cloned()
-            .ok_or_else(|| "aggregate input is outside the scanned row".to_owned()),
+            .ok_or_else(|| "aggregate input is outside the scanned row".to_owned().into()),
         SimpleExpr::Int(value) => Ok(Datum::Int(*value)),
         SimpleExpr::Bytes(bytes) => Ok(Datum::Bytes(bytes.clone())),
         SimpleExpr::Decimal(value) => Ok(Datum::Decimal(value.clone())),
@@ -871,7 +870,7 @@ fn eval_datum(
         SimpleExpr::Real(value) => Ok(Datum::Real(*value)),
         SimpleExpr::Time(value) => Ok(Datum::Time(*value)),
         SimpleExpr::Null => Ok(Datum::Null),
-        SimpleExpr::Shared(shared) => eval_shared(shared, row).map_err(String::from),
+        SimpleExpr::Shared(shared) => eval_shared(shared, row),
     }
 }
 
@@ -908,7 +907,7 @@ impl TopNSpec {
 
     /// Go `topNExec.open`'s key evaluation (`mpp_exec.go`):
     /// every key datum of one surviving row.
-    fn evaluate(&self, row: &[tidb_datatype::Datum]) -> Result<Vec<tidb_datatype::Datum>, String> {
+    fn evaluate(&self, row: &[tidb_datatype::Datum]) -> Result<Vec<tidb_datatype::Datum>, CopExecError> {
         self.keys.iter().map(|(expr, _, _)| eval_datum(expr, row)).collect()
     }
 
@@ -1345,7 +1344,7 @@ fn collation_of(expr: &tipb::Expr) -> i32 {
 /// A pushed-down expression's value over one row as a filter reads it:
 /// MySQL's three-valued int, with NULL as `None`.
 #[cfg(test)]
-pub fn eval_expr(expr: &SimpleExpr, row: &[tidb_datatype::Datum]) -> Result<Option<i128>, String> {
+pub(crate) fn eval_expr(expr: &SimpleExpr, row: &[tidb_datatype::Datum]) -> Result<Option<i128>, CopExecError> {
     use tidb_datatype::Datum;
     let value = match expr {
         SimpleExpr::Shared(shared) => match eval_shared(shared, row)? {

@@ -1742,15 +1742,20 @@ pub fn zap_stack() -> tidb_log::Field {
     )
 }
 
+/// The text a panic was raised with (Go's recovered value printed).
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+}
+
 /// Go `util.Recover(metrics.LabelDomain, funcInfo, nil, false)`'s line for a
 /// domain worker whose panic surfaced when it was joined. The panicking
 /// thread's stack is gone by then, so the entry carries no `stack` field.
 pub fn log_recovered_panic(func_info: &str, payload: &(dyn std::any::Any + Send)) {
-    let recovered = payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default();
+    let recovered = panic_text(payload);
     crate::bg_logger().error(
         "panic in the recoverable goroutine",
         &[

@@ -31,7 +31,6 @@ pub use misc::{
     session_id, with_recovery, with_session_id, GC_TIME_FORMAT,
 };
 pub(crate) use pd_interceptor::record_pd_wait_time;
-pub use pd_interceptor::InterceptedPdClient;
 pub use rate_limit::RateLimit;
 pub use request_source::*;
 pub use ru::RuDetails;

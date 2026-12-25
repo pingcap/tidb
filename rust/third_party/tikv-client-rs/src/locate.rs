@@ -739,6 +739,8 @@ pub struct RouteRequest<'a> {
     pub is_read: bool,
     /// The resource group the request runs in; empty for none.
     pub resource_group: &'a str,
+    /// client-go `SendReqCtx`'s `et`: the kind of store the request goes to.
+    pub endpoint_type: crate::store::EndpointType,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

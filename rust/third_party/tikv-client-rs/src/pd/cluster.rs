@@ -497,7 +497,7 @@ impl Cluster {
                     first?
                 };
                 if let Some(error) = response.header().and_then(|h| h.error.as_ref()) {
-                    Err(internal_err!(error.message))
+                    Err(Error::StringError(crate::error::protobuf_text(error)))
                 } else {
                     Ok(response)
                 }
@@ -936,13 +936,7 @@ impl Cluster {
         let keyspace = keyspace.to_owned();
         async move {
             let mut client = client.ok_or(Error::ContextCanceled)?;
-            let mut req = pd_request!(cluster_id, keyspacepb::LoadKeyspaceRequest);
-            req.name = keyspace.to_string();
-            let resp = req.send(&mut client, timeout).await?;
-            let keyspace = resp
-                .keyspace
-                .ok_or_else(|| Error::KeyspaceNotFound(keyspace.to_owned()))?;
-            Ok(keyspace)
+            load_keyspace(&mut client, cluster_id, keyspace, timeout).await
         }
     }
 }
@@ -1354,6 +1348,28 @@ pub(crate) fn grpc_error_text(status: &tonic::Status) -> String {
         tonic::Code::Unauthenticated => "Unauthenticated",
     };
     format!("rpc error: code = {code} desc = {}", status.message())
+}
+
+/// Go PD client `LoadKeyspace`: the metadata of the keyspace `name`.
+async fn load_keyspace(
+    client: &mut keyspacepb::keyspace_client::KeyspaceClient<Channel>,
+    cluster_id: u64,
+    name: String,
+    timeout: Duration,
+) -> Result<keyspacepb::KeyspaceMeta> {
+    let mut request = pd_request!(cluster_id, keyspacepb::LoadKeyspaceRequest);
+    request.name.clone_from(&name);
+    let response = request
+        .send(client, timeout)
+        .await
+        .map_err(|error| match error {
+            // PD's answer, not the transport's failure.
+            Error::StringError(answer) => {
+                Error::StringError(format!("Load keyspace {name} failed: {answer}"))
+            }
+            error => error,
+        })?;
+    response.keyspace.ok_or(Error::KeyspaceNotFound(name))
 }
 
 /// The resource manager's keyspace field: Go's client always sets it, the
@@ -1859,12 +1875,7 @@ impl Connection {
         // Go's initialization callback resolves the keyspace before setting
         // the service mode. Never require a usable default group for V2.
         let meta = if let Some(name) = keyspace {
-            let mut request = pd_request!(id, keyspacepb::LoadKeyspaceRequest);
-            request.name = name.to_owned();
-            let response = request.send(&mut keyspace_client, timeout).await?;
-            let meta = response
-                .keyspace
-                .ok_or_else(|| Error::KeyspaceNotFound(name.to_owned()))?;
+            let meta = load_keyspace(&mut keyspace_client, id, name.to_owned(), timeout).await?;
             crate::request::keyspace_from_pd_meta(&meta)?;
             discovery.set_keyspace(&meta)?;
             Some(meta)
@@ -2398,7 +2409,7 @@ trait PdMessage: Sized {
         let response = Self::rpc(req, client).await?;
 
         if let Some(err) = response.header().and_then(|header| header.error.as_ref()) {
-            Err(internal_err!(err.message))
+            Err(Error::StringError(crate::error::protobuf_text(err)))
         } else {
             Ok(response)
         }

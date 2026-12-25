@@ -2705,3 +2705,58 @@ fn tiflash_replica_read_without_a_zone_label_warns_like_go() {
         assert_eq!(displayed(rows(&mut session, "show warnings")), want, "{policy}");
     }
 }
+
+/// Go `filterAccessibleStoresAndBuildRegionInfo`: `closest_replicas` with
+/// every TiFlash store outside TiDB's zone fails the read, and has the
+/// regions switch peers and reload first (`OnSendFailForBatchRegions`), so
+/// the failure does not last until the region cache expires.
+#[test]
+fn a_read_outside_the_zone_reloads_its_regions() {
+    let (stack, mut session) = tiflash_session(2, 2177);
+    rows(&mut session, "create table t(a int primary key, b int)");
+    rows(&mut session, "alter table t set tiflash replica 1");
+    replica_available(&stack, &mut session, "t");
+    rows(&mut session, "set @@session.tidb_isolation_read_engines=\"tiflash\"");
+    rows(&mut session, "set @@tidb_allow_mpp = ON");
+    rows(&mut session, "set @@tiflash_replica_read = 'closest_replicas'");
+    tidb_config::config_tree::config::update_global(|config| {
+        config.labels.insert(tidb_placement::DC_LABEL_KEY.to_owned(), "east".to_owned());
+    });
+    let (observer, recorded) = tidb_logutil::observer::new(tidb_log::Level::Info);
+    let _restore = tidb_log::replace_globals(observer);
+    let (code, message) = query_error(&mut session, "select count(*) from t");
+    assert_eq!(code, 1105, "{message}");
+    assert!(
+        message.starts_with("no less than 1 region(s) can not be accessed by TiFlash in the zone [east]: "),
+        "{message}"
+    );
+    let logged: Vec<String> = recorded.all().iter().map(|entry| entry.message.clone()).collect();
+    assert!(
+        logged.iter().any(|message| message.starts_with("Send fail for 1 regions, will switch region peer")),
+        "{logged:?}"
+    );
+}
+
+/// Go `RecvChunk`'s `err.Error()`: an expression failing in an MPP task
+/// reaches the client with its class, as Go prints it.
+#[test]
+fn an_mpp_tasks_expression_error() {
+    let (stack, mut session) = tiflash_session(2, 2161);
+    rows(&mut session, "create table t(a int not null, b bigint not null)");
+    rows(&mut session, "alter table t set tiflash replica 1");
+    replica_available(&stack, &mut session, "t");
+    rows(&mut session, "insert into t values (1, 9223372036854775807)");
+    rows(&mut session, "set @@session.tidb_isolation_read_engines = 'tiflash'");
+    rows(&mut session, "set @@session.tidb_enforce_mpp = 1");
+    rows(&mut session, "set @@session.tidb_opt_enable_late_materialization = 0");
+    for sql in ["select b+1 from t", "select sum(b+1) from t"] {
+        assert_eq!(
+            query_error(&mut session, sql),
+            (
+                1105,
+                "other error for mpp stream: [types:1690]BIGINT value is out of range in '(Column#0 + 1)'".to_owned()
+            ),
+            "{sql}"
+        );
+    }
+}

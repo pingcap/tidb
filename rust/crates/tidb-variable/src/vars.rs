@@ -3454,6 +3454,8 @@ impl SessionVars {
             "MARKER" => tidb_mysql::errors::RedactionMode::Marker,
             _ => tidb_mysql::errors::RedactionMode::Disabled,
         });
+        // client-go reads the same singleton (`util/redact.NeedRedact`).
+        tikv_client::redact::set_redact_log_mode(value);
         Ok(())
     }
 

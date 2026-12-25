@@ -48,6 +48,7 @@ struct SentCop {
     timeout: Duration,
     predicted_read_bytes: u64,
     first_read_type: &'static str,
+    endpoint_type: tikv_client::EndpointType,
     replica_read: tikv_client::kv::ReplicaReadConfig,
 }
 
@@ -178,6 +179,7 @@ impl NativeCopStore for MockCopStore {
             timeout,
             predicted_read_bytes: options.predicted_read_bytes,
             first_read_type: options.first_read_type,
+            endpoint_type: options.endpoint_type,
             replica_read: options.replica_read,
         };
         let mut all = self.sent.lock().unwrap();
@@ -1066,6 +1068,23 @@ fn a_request_carries_the_statements_context() {
     assert_eq!(context.resource_control_context.unwrap().resource_group_name, "rg1");
     let source_stmt = context.source_stmt.unwrap();
     assert_eq!((source_stmt.connection_id, source_stmt.session_alias.as_str()), (123, "trace-alias"));
+}
+
+/// Go `SendReqCtx(..., getEndPointType(task.storeType), ...)`.
+#[test]
+fn a_task_goes_to_its_kind_of_store() {
+    for (store_type, endpoint_type) in [
+        (tidb_kv::StoreType::TiKv, tikv_client::EndpointType::TiKv),
+        (tidb_kv::StoreType::TiFlash, tikv_client::EndpointType::TiFlash),
+    ] {
+        let store = Arc::new(MockCopStore::new(&[], |_, _| Ok(Default::default())));
+        let mut request = metadata(&[("a", "z")]);
+        request.store_type = store_type;
+        let mut worker = Worker::with_config(&store, request, CopRuntimeConfig::default());
+        let task = worker.only_task();
+        worker.handle(task).unwrap();
+        assert_eq!(store.sent(|sent| sent.endpoint_type), [endpoint_type]);
+    }
 }
 
 /// Go `CopClient.Send`: batch and TiDB coprocessor requests have clients of

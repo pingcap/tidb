@@ -867,6 +867,7 @@ fn with_forwarded_host<T>(
     forwarded_host: &str,
 ) -> Result<tonic::Request<T>> {
     crate::trace::inject_current_grpc_trace_metadata(request.metadata_mut());
+    crate::trace::append_outgoing_metadata(request.metadata_mut());
     if !forwarded_host.is_empty() {
         request.metadata_mut().insert(
             "tikv-forwarded-host",
@@ -2188,7 +2189,7 @@ impl Request for mpp::DispatchTaskRequest {
 
 #[cfg(test)]
 mod resource_control_patch_tests {
-    use super::{Request, ResourceControlPatch};
+    use super::{with_forwarded_host, Request, ResourceControlPatch};
     use crate::proto::{kvrpcpb, resource_manager};
 
     fn patches() -> Vec<ResourceControlPatch> {
@@ -2249,6 +2250,28 @@ mod resource_control_patch_tests {
 
     /// The batch transport's copy carries the patch; the plan's request is
     /// left as it was.
+    /// Go `metadata.AppendToOutgoingContext`: how TiDB hands TiFlash the
+    /// session's limits.
+    #[tokio::test]
+    async fn a_call_carries_its_contexts_outgoing_metadata() {
+        let context = crate::trace::context_with_outgoing_metadata(
+            &crate::trace::TraceContext::new(),
+            vec![("tidb_max_tiflash_threads", "8".to_owned()), ("tiflash_query_spill_ratio", "0.7".to_owned())],
+        );
+        let header = |call: &tonic::Request<()>, key: &str| {
+            call.metadata().get(key).map(|value| value.to_str().unwrap().to_owned())
+        };
+        crate::trace::with_trace_context(context, async {
+            let call = with_forwarded_host(tonic::Request::new(()), "store2").unwrap();
+            assert_eq!(header(&call, "tidb_max_tiflash_threads").as_deref(), Some("8"));
+            assert_eq!(header(&call, "tiflash_query_spill_ratio").as_deref(), Some("0.7"));
+            assert_eq!(header(&call, "tikv-forwarded-host").as_deref(), Some("store2"));
+        })
+        .await;
+        let call = with_forwarded_host(tonic::Request::new(()), "").unwrap();
+        assert_eq!(header(&call, "tidb_max_tiflash_threads"), None);
+    }
+
     #[test]
     fn the_batch_copy_carries_the_patch() {
         let get = kvrpcpb::GetRequest { key: b"key".to_vec(), ..Default::default() };

@@ -195,6 +195,7 @@ impl StatementVarSnapshot {
 struct StatementExtraVars {
     executor_session_vars: (u64, bool, bool, std::sync::Arc<str>),
     tiflash_compute_dispatch_policy: std::sync::Arc<str>,
+    tiflash_conf_vars: tidb_distsql::TiFlashConfVars,
     allow_tiflash_fallback: bool,
     enable_vectorized_expression: bool,
     tiflash_fast_scan: bool,
@@ -264,56 +265,67 @@ fn mpp_exchange_compression_mode_live(
     }
 }
 
+fn tiflash_conf_vars_live(vars: &tidb_variable::SessionVars) -> tidb_distsql::TiFlashConfVars {
+    use tidb_vardef::tidb_vars;
+    use tidb_variable::sysvar::StaticSysVarIndex;
+    static MAX_THREADS: StaticSysVarIndex = StaticSysVarIndex::new(tidb_vars::TIDB_MAX_TIFLASH_THREADS);
+    static BEFORE_JOIN: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_JOIN);
+    static BEFORE_GROUP_BY: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_GROUP_BY);
+    static BEFORE_SORT: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_SORT);
+    static MEM_QUOTA_NODE: StaticSysVarIndex = StaticSysVarIndex::new(tidb_vars::TIFLASH_MEM_QUOTA_QUERY_PER_NODE);
+    static SPILL_RATIO: StaticSysVarIndex = StaticSysVarIndex::new(tidb_vars::TIFLASH_QUERY_SPILL_RATIO);
+    static HASH_JOIN_VER: StaticSysVarIndex = StaticSysVarIndex::new(tidb_vars::TIFLASH_HASH_JOIN_VERSION);
+    let default = tidb_distsql::TiFlashConfVars::default();
+    tidb_distsql::TiFlashConfVars {
+        max_threads: sys_var_int(vars, &MAX_THREADS, default.max_threads),
+        max_bytes_before_external_join: sys_var_int(vars, &BEFORE_JOIN, default.max_bytes_before_external_join),
+        max_bytes_before_external_group_by: sys_var_int(
+            vars,
+            &BEFORE_GROUP_BY,
+            default.max_bytes_before_external_group_by,
+        ),
+        max_bytes_before_external_sort: sys_var_int(vars, &BEFORE_SORT, default.max_bytes_before_external_sort),
+        max_query_memory_per_node: sys_var_int(vars, &MEM_QUOTA_NODE, default.max_query_memory_per_node),
+        query_spill_ratio: vars
+            .system_value_at(SPILL_RATIO.get())
+            .ok()
+            .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
+            .unwrap_or(default.query_spill_ratio),
+        use_hash_join_v2: vars
+            .system_value_at(HASH_JOIN_VER.get())
+            .map_or(default.use_hash_join_v2, |version| {
+                tidb_executor_join_joinversion::is_optimized_version(&version)
+            }),
+    }
+}
+
+fn sys_var_int(vars: &tidb_variable::SessionVars, idx: &tidb_variable::sysvar::StaticSysVarIndex, default: i64) -> i64 {
+    vars.system_value_at(idx.get())
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(default)
+}
+
 fn tiflash_fine_grained_shuffle_session_live(
     vars: &tidb_variable::SessionVars,
 ) -> tidb_sessionctx::TiFlashFineGrainedShuffleSession {
-    use tidb_vardef::tidb_vars;
-    use tidb_variable::sysvar::StaticSysVarIndex;
-    static SPILL_RATIO: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vars::TIFLASH_QUERY_SPILL_RATIO);
-    static HASH_JOIN_VER: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vars::TIFLASH_HASH_JOIN_VERSION);
-    static MAX_BYTES_EXT: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_JOIN);
-    static MEM_QUOTA_NODE: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vars::TIFLASH_MEM_QUOTA_QUERY_PER_NODE);
-    static STREAM_COUNT: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_STREAM_COUNT);
-    static MAX_THREADS: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vars::TIDB_MAX_TIFLASH_THREADS);
-    let int = |idx: &StaticSysVarIndex, default: i64| {
-        vars.system_value_at(idx.get())
-            .ok()
-            .and_then(|value| value.trim().parse::<i64>().ok())
-            .unwrap_or(default)
-    };
-    let spill_ratio = vars
-        .system_value_at(SPILL_RATIO.get())
-        .ok()
-        .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
-        .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_QUERY_SPILL_RATIO);
-    let version = vars
-        .system_value_at(HASH_JOIN_VER.get())
-        .unwrap_or(std::borrow::Cow::Borrowed(
-            tidb_vardef::defaults::DEF_TIFLASH_HASH_JOIN_VERSION,
-        ));
+    static STREAM_COUNT: tidb_variable::sysvar::StaticSysVarIndex =
+        tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_STREAM_COUNT);
+    let conf = tiflash_conf_vars_live(vars);
     // Go: spill is not supported by hash join v2 yet.
-    let spill = int(
-        &MAX_BYTES_EXT,
-        tidb_vardef::defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_JOIN,
-    ) > 0
-        || (int(
-            &MEM_QUOTA_NODE,
-            tidb_vardef::defaults::DEF_TIFLASH_MEM_QUOTA_QUERY_PER_NODE,
-        ) > 0
-            && spill_ratio > 0.0);
+    let spill = conf.max_bytes_before_external_join > 0
+        || (conf.max_query_memory_per_node > 0 && conf.query_spill_ratio > 0.0);
     tidb_sessionctx::TiFlashFineGrainedShuffleSession {
-        stream_count: int(
+        stream_count: sys_var_int(
+            vars,
             &STREAM_COUNT,
             tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_STREAM_COUNT,
         ),
-        max_threads: int(&MAX_THREADS, tidb_vardef::defaults::DEF_TIFLASH_MAX_THREADS),
-        hash_join_v2: tidb_executor_join_joinversion::is_optimized_version(&version) && !spill,
+        max_threads: conf.max_threads,
+        hash_join_v2: conf.use_hash_join_v2 && !spill,
     }
 }
 
@@ -687,7 +699,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             snapshot.arbitrator_reserved,
             &self.current_sql_digest_key_ref(),
         );
-        self.publish_statement_tracker(memory.stmt_tracker());
+        self.publish_statement_context(memory.stmt_tracker());
         ResultMaterializationAuthority::new(
             memory,
             snapshot.init_chunk_size,
@@ -1420,6 +1432,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         std::sync::Arc::from(system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE).unwrap_or_default().as_ref()),
                     )
                 },
+            tiflash_conf_vars: tiflash_conf_vars_live(self.session_vars()),
             tiflash_compute_dispatch_policy: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
                     tidb_variable::sysvar::StaticSysVarIndex::new("tiflash_compute_dispatch_policy");
@@ -1987,6 +2000,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let fresh_scope = |isolation_read_engines: Arc<str>| {
             Arc::new(tidb_sessionctx::StmtSessionScope {
                 tiflash_compute_dispatch_policy: Arc::clone(&snapshot.extra.tiflash_compute_dispatch_policy),
+                tiflash_conf_vars: snapshot.extra.tiflash_conf_vars,
                 resource_group_name: match resource_group {
                     "default" => tidb_sessionctx::default_resource_group_name(),
                     name => name.into(),
@@ -2669,7 +2683,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_result_authority_mut(&mut self) -> &mut std::cell::RefCell<Option<ResultMaterializationAuthority>>;
     /// Go `ProcessInfo.StmtCtx`: publishes a new statement's memory tracker
     /// to the process list.
-    fn publish_statement_tracker(&self, _tracker: &Arc<tidb_memory::Tracker>) {}
+    fn publish_statement_context(&self, _tracker: &Arc<tidb_memory::Tracker>) {}
     /// The session's last statement sequence snapshot
     /// ([`Self::sequence_snapshot`] reuses it over the same catalog image).
     fn sequence_snapshot_cache_ref(&self) -> &std::cell::RefCell<Option<Arc<tidb_infoschema::SequenceSnapshot>>>;

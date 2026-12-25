@@ -1614,6 +1614,8 @@ pub struct StmtContextSessionState {
 pub struct StmtSessionScope {
     /// Captured `@@tiflash_compute_dispatch_policy`.
     pub tiflash_compute_dispatch_policy: Arc<str>,
+    /// The session's TiFlash limits (Go `SessionVars.TiFlash*`).
+    pub tiflash_conf_vars: tidb_distsql::TiFlashConfVars,
     /// Go `StmtCtx.ResourceGroupName`.
     pub resource_group_name: Arc<str>,
     /// Captured `@@tidb_isolation_read_engines`.
@@ -1634,6 +1636,7 @@ impl Default for StmtSessionScope {
     fn default() -> Self {
         Self {
             tiflash_compute_dispatch_policy: "consistent_hash".into(),
+            tiflash_conf_vars: tidb_distsql::TiFlashConfVars::default(),
             resource_group_name: default_resource_group_name(),
             isolation_read_engines: "tikv,tiflash,tidb".into(),
             connection_charset: "utf8mb4".into(),
@@ -5134,6 +5137,12 @@ impl StmtContext {
     #[must_use]
     pub fn tiflash_compute_dispatch_policy(&self) -> &str {
         &self.scope.tiflash_compute_dispatch_policy
+    }
+
+    /// The session's TiFlash limits captured for this statement.
+    #[must_use]
+    pub fn tiflash_conf_vars(&self) -> &tidb_distsql::TiFlashConfVars {
+        &self.scope.tiflash_conf_vars
     }
 
     /// The domain/server-info ID captured by the session for this executor.

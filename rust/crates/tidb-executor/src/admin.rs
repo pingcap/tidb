@@ -119,7 +119,7 @@ pub fn show_imports() -> StmtOutput {
 /// `CancelDDLJobsExec` and its siblings) over the session primitives.
 /// Go `executor.TakeSnapshot`: the workload repository's manual snapshot,
 /// installed by the repository when it is set up (`SetupRepository`).
-pub type TakeSnapshot = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+pub type TakeSnapshot = std::sync::Arc<dyn Fn() -> Result<(), tidb_terror::MysqlError> + Send + Sync>;
 
 /// Go `processJobs`' answer when `mysql.tidb_ddl_job` holds none of the
 /// ids: `ErrDDLJobNotFound` for each.
@@ -1118,24 +1118,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 "statistics statements run on the session's node",
             )),
             tidb_ast::AdminStmt::CreateWorkloadSnapshot => {
+                // Go's repository installs `TakeSnapshot` before a connection
+                // is served; a session outside a server has none.
                 let take_snapshot = self.take_snapshot().ok_or_else(|| {
-                    DriverError::from(
-                        tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-                            .gen_with_stack_by_args(&[
-                                "Workload repository is not enabled".into()
-                            ]),
-                    )
+                    DriverError::unsupported("the workload repository is not set up")
                 })?;
-                take_snapshot().map_err(|error| {
-                    if error == "Workload repository is not enabled" {
-                        DriverError::from(
-                            tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-                                .gen_with_stack_by_args(&[error.into()]),
-                        )
-                    } else {
-                        DriverError::unsupported(error)
-                    }
-                })?;
+                take_snapshot()?;
                 Ok(Some(StmtOutput::Done(true)))
             }
             // `ADMIN RELOAD <blacklist>`: Go's `ReloadExprPushdownBlacklist`

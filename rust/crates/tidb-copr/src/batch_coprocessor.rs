@@ -368,7 +368,6 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         let sent = mpp_setup(
             Some(&self.ctx),
             Some(MPP_RECEIVE_TIMEOUT),
-            "batch coprocessor",
             send_mpp::<_, _, BatchCoprocessorStreamResponse>(
                 &target.store,
                 &target.address,
@@ -389,7 +388,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 // error; an exhausted TiFlash RPC backoff is the server
                 // timeout.
                 if error.canceled() {
-                    return Err(QueryResponseError::Source(error.cause()));
+                    return Err(QueryResponseError::Source(error.cause().to_string()));
                 }
                 Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT))
             }
@@ -412,7 +411,6 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             let received = mpp_setup(
                 Some(&self.ctx),
                 None,
-                "batch coprocessor recv",
                 response.message(),
             )
             .await;
@@ -426,13 +424,21 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                         bo,
                         &self.ctx,
                         tikv_client::retry::BO_TIKV_RPC,
-                        error.to_string(),
+                        format!("recv stream response error: {error}, task store addr: {}", task.address),
                     )
                     .await
                     {
                         return Err(QueryResponseError::Source(error.to_string()));
                     }
                     // No coprocessor.Response for network error, rebuild task based on the last success one.
+                    tidb_logutil::bg_logger().info(
+                        if matches!(error.cause(), tikv_client::Error::ContextCanceled) {
+                            "stream recv timeout"
+                        } else {
+                            "stream unknown error"
+                        },
+                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    );
                     return Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT));
                 }
             }
@@ -447,15 +453,28 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         bo: &Backoffer,
     ) -> Result<(), QueryResponseError> {
         if !response.other_error.is_empty() {
-            return Err(QueryResponseError::Source(format!(
-                "other error: {}",
-                response.other_error
-            )));
+            let error = format!("other error: {}", response.other_error);
+            tidb_logutil::bg_logger().warn(
+                "other error",
+                &[
+                    tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(self.req.start_ts)),
+                    tidb_log::Field::new("storeAddr", tidb_log::Value::Str(task.address.clone())),
+                    tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                ],
+            );
+            return Err(QueryResponseError::Source(error));
         }
         if !response.retry_regions.is_empty() {
             // multiple regions are stale and need to be refreshed
             let stale = response.retry_regions.len().min(MAX_INVALIDATED_RETRY_REGIONS);
-            invalidate_mpp_retry_regions(&self.store, &response.retry_regions[..stale]).await;
+            tidb_logutil::bg_logger().info(
+                "multiple regions are stale and need to be refreshed",
+                &[tidb_log::Field::new("region size", tidb_log::Value::I64(response.retry_regions.len() as i64))],
+            );
+            invalidate_mpp_retry_regions(&self.store, &response.retry_regions[..stale], stale).await;
+            if stale == MAX_INVALIDATED_RETRY_REGIONS {
+                tidb_logutil::bg_logger().info("stale regions are too many, so we omit the rest ones", &[]);
+            }
             return Ok(());
         }
         // Go `handleCollectExecutionInfo`: under execution-info collection,

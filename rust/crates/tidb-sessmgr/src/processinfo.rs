@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, TimeZone, Utc};
+use tidb_execdetails::exec_details::SyncExecDetails;
 use tidb_memory::Tracker;
 
 /// Go zero `time.Time`: midnight UTC on January 1, year 1.
@@ -78,6 +79,9 @@ pub struct ProcessInfo {
     pub disk_tracker: Option<Arc<Tracker>>,
     /// Go `StmtCtx.MemTracker`.
     pub stmt_mem_tracker: Option<Arc<Tracker>>,
+    /// Go `StmtCtx.SyncExecDetails` of the running statement, whose
+    /// `GetExecDetails` and `CopTasksDetails` the statement's log lines read.
+    pub stmt_exec_details: Option<Arc<SyncExecDetails>>,
     /// Go `CurTxnStartTS`.
     pub cur_txn_start_ts: u64,
     /// Go `StmtCtx.IsDDLJobInQueue`.
@@ -138,6 +142,7 @@ impl Default for ProcessInfo {
             mem_tracker: None,
             disk_tracker: None,
             stmt_mem_tracker: None,
+            stmt_exec_details: None,
             cur_txn_start_ts: 0,
             is_ddl_job_in_queue: false,
             resource_group_name: String::new(),

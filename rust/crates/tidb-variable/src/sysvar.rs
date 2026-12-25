@@ -1794,13 +1794,16 @@ pub fn supported_collation(
 
 /// Go workloadrepo's `tidb_workload_repository_dest` validation, which Go's
 /// workload repository registers with this package: `''` or `table`.
-pub fn validate_workload_repository_dest(value: &str) -> Result<String, String> {
+pub fn validate_workload_repository_dest(value: &str) -> Result<String, SqlError> {
     let value = value.to_ascii_lowercase();
     if value.is_empty() || value == "table" {
         Ok(value)
     } else {
-        Err(format!(
-            "Variable 'tidb_workload_repository_dest' can't be set to the value of '{value}': valid values are '' and 'table'"
+        Err(SqlError::new_f(
+            tidb_errno::errcode::ErrWrongValueForVar,
+            "Variable '%-.64s' can't be set to the value of '%-.200s': valid values are '' and 'table'",
+            &[],
+            &[FormatArg::from("tidb_workload_repository_dest"), FormatArg::from(value.as_str())],
         ))
     }
 }

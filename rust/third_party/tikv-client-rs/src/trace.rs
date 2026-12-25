@@ -1441,6 +1441,34 @@ where
     GRPC_OPEN_TRACING_ENABLED.scope(enabled, future)
 }
 
+struct OutgoingMetadataKey;
+
+/// Go `metadata.AppendToOutgoingContext`: every gRPC call made under the
+/// returned context sends `pairs` in its header.
+pub fn context_with_outgoing_metadata(
+    context: &TraceContext,
+    pairs: Vec<(&'static str, String)>,
+) -> TraceContext {
+    context.with_value::<OutgoingMetadataKey, _>(pairs)
+}
+
+pub fn outgoing_metadata_from_context(context: &TraceContext) -> &[(&'static str, String)] {
+    context
+        .value::<OutgoingMetadataKey, Vec<(&'static str, String)>>()
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Adds the running context's outgoing metadata to one gRPC call.
+pub(crate) fn append_outgoing_metadata(call: &mut tonic::metadata::MetadataMap) {
+    with_active_trace_context(|context| {
+        for (key, value) in outgoing_metadata_from_context(context) {
+            if let Ok(value) = value.parse() {
+                call.append(*key, value);
+            }
+        }
+    });
+}
+
 pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata::MetadataMap) {
     if !GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire) {
         return;

@@ -68,7 +68,6 @@ async fn probe_mpp_store<S: tikv_client::PdClient>(
     mpp_setup(
         Some(ctx),
         Some(timeout),
-        "detect compute node",
         send_mpp::<_, _, tidb_proto::mpp::IsAliveResponse>(
             store,
             address,
@@ -328,13 +327,12 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
         replica_read: tidb_tiflash::ReplicaRead,
         append_warning: &mut dyn FnMut(String),
     ) -> Result<Vec<MppStoreTask>, MppError> {
-        let refuse = |reason: String| MppError::Other(format!("tiflash mpp: {reason}"));
         // Go `ConstructMPPTasks`: a partitioned request builds a range set
         // per partition; otherwise its key ranges must be set.
         let (ranges_for_each_physical_table, partition_ids): (Vec<_>, Vec<_>) =
             if request.partition_id_and_ranges.is_empty() {
                 let Some(key_ranges) = request.key_ranges else {
-                    return Err(refuse("KeyRanges in MPPBuildTasksRequest is nil".to_owned()));
+                    return Err(MppError::Other("KeyRanges in MPPBuildTasksRequest is nil".to_owned()));
                 };
                 (vec![crate::batch_cop_tasks::Ranges::Logical(key_ranges)], Vec::new())
             } else {
@@ -366,7 +364,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                 kv_context,
             ))
             .map_err(|error| match error.code {
-                1105 => refuse(error.message),
+                1105 => MppError::Other(error.message),
                 // Go's terror keeps its code.
                 code => MppError::Sql(tidb_terror::MysqlError::sql_error(code, error.message)),
             })?;
@@ -415,7 +413,6 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                     let dispatch_response = mpp_setup(
                         Some(ctx),
                         Some(tikv_client::tikv::READ_TIMEOUT_MEDIUM),
-                        "dispatch",
                         send_mpp::<_, _, tidb_proto::mpp::DispatchTaskResponse>(
                             &target.store,
                             &target.address,
@@ -428,6 +425,12 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                     let dispatch_response = match dispatch_response {
                         Ok(dispatch_response) => dispatch_response,
                         Err(error) => {
+                            if has_regions {
+                                tidb_logutil::bg_logger().warn(
+                                    "mpp dispatch meet io error",
+                                    &mpp_error_fields(&error, meta),
+                                );
+                            }
                             if has_regions || !error.canceled() {
                                 target.invalidate_compute_cache();
                             }
@@ -441,7 +444,16 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                         }
                     };
                     // Go: `if realResp.Error != nil { return realResp, false, nil }`.
-                    if dispatch_response.error.is_none() {
+                    if dispatch_response.error.is_none() && !dispatch_response.retry_regions.is_empty() {
+                        let count = dispatch_response.retry_regions.len();
+                        tidb_logutil::bg_logger().info(
+                            &format!(
+                                "TiFlash found {count} stale regions. Only first {} regions will be logged if the \
+                                 log level is higher than Debug",
+                                count.min(10)
+                            ),
+                            &[],
+                        );
                         // Retry regions only invalidate the region cache; they
                         // are NOT a dispatch failure. The task itself has
                         // already registered and will serve its regions
@@ -449,6 +461,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
                         invalidate_mpp_retry_regions(
                             &target.store,
                             &dispatch_response.retry_regions,
+                            10,
                         )
                         .await;
                     }
@@ -946,7 +959,7 @@ pub(crate) async fn mpp_retry_wait(
     ctx: &tidb_gocontext::Context,
     delay: std::time::Duration,
 ) -> Result<(), String> {
-    mpp_setup(Some(ctx), None, "batch task retry", async move {
+    mpp_setup(Some(ctx), None, async move {
         tokio::time::sleep(delay).await;
         Ok(())
     })
@@ -970,17 +983,36 @@ pub(crate) async fn mpp_backoff(
     bo.finish_backoff(wait, waited.is_ok()).is_ok() && waited.is_ok()
 }
 
-/// Go `MPPClient.DispatchMPPTask`'s retry regions: invalidated in the store's
-/// region cache.
+/// Go's fields for a failed call about the task `meta`.
+fn mpp_error_fields(error: &MppSetupError, meta: &TaskMeta) -> [tidb_log::Field; 4] {
+    [
+        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+        tidb_log::Field::new("timestamp", tidb_log::Value::U64(meta.start_ts)),
+        tidb_log::Field::new("task", tidb_log::Value::I64(meta.task_id)),
+        tidb_log::Field::new("mpp-version", tidb_log::Value::I64(meta.mpp_version)),
+    ]
+}
+
+/// The regions a TiFlash store found stale: invalidated in the store's region
+/// cache. The first `logged` are logged, or all under the debug level.
 pub(crate) async fn invalidate_mpp_retry_regions<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     retries: &[tidb_proto::metapb::Region],
+    logged: usize,
 ) {
     let pd = store.store().pd_client();
-    for region in retries {
+    let all_logged = tidb_log::get_level() <= tidb_log::Level::Debug;
+    for (index, region) in retries.iter().enumerate() {
         if let Some(epoch) = &region.region_epoch {
+            let id = tikv_client::tikv::new_region_ver_id(region.id, epoch.conf_ver, epoch.version);
+            if index < logged || all_logged {
+                tidb_logutil::bg_logger().info(
+                    "invalid region because tiflash detected stale region",
+                    &[tidb_log::Field::new("region id", tidb_log::Value::Str(id.to_string()))],
+                );
+            }
             pd.invalidate_cached_region_with_reason(
-                tikv_client::tikv::new_region_ver_id(region.id, epoch.conf_ver, epoch.version),
+                id,
                 tikv_client::tikv::InvalidReason::EpochNotMatch,
             )
             .await;
@@ -988,26 +1020,31 @@ pub(crate) async fn invalidate_mpp_retry_regions<S: tikv_client::PdClient>(
     }
 }
 
-// Query RPCs retain the canonical killer; cleanup RPCs use Go's background
-// context but still honor the deadline. Keep the transport error until the
-// retry decision is made. Statement cancellation has no remote RPC identity.
+/// Why an MPP call has no answer.
 #[derive(Debug)]
-pub(crate) struct MppSetupError {
-    message: String,
-    transport: Option<tikv_client::Error>,
+pub(crate) enum MppSetupError {
+    /// The statement stopped, for this reason, before the call had an error.
+    Stopped(String),
+    /// Go `SendRequest`'s error.
+    Rpc(tikv_client::Error),
 }
 
 impl std::fmt::Display for MppSetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        match self {
+            Self::Stopped(reason) => f.write_str(reason),
+            Self::Rpc(error) => error.fmt(f),
+        }
     }
 }
 
 impl MppSetupError {
-    fn stopped(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            transport: None,
+    /// Go `errors.Cause(err)`: the error under the connection annotation,
+    /// `context.Canceled` when the statement stopped the call.
+    pub(crate) fn cause(&self) -> &tikv_client::Error {
+        match self {
+            Self::Stopped(_) => &tikv_client::Error::ContextCanceled,
+            Self::Rpc(error) => error.cause(),
         }
     }
 
@@ -1015,29 +1052,42 @@ impl MppSetupError {
     /// status.Code(errors.Cause(err)) == codes.Canceled`: the statement
     /// stopped the RPC, or the store answered that it was canceled. Such a
     /// send is never retried.
-    /// Go `errors.Cause(err)`'s text: the error under the connection
-    /// annotation, which is `context.Canceled` when the statement stopped
-    /// the RPC before it had one.
-    pub(crate) fn cause(&self) -> String {
-        match &self.transport {
-            Some(transport) => transport.cause().to_string(),
-            None => tikv_client::Error::ContextCanceled.to_string(),
-        }
-    }
-
     pub(crate) fn canceled(&self) -> bool {
-        // `errors.Cause`: the connection annotation is not the kind.
-        match self.transport.as_ref().map(tikv_client::Error::cause) {
-            None | Some(tikv_client::Error::ContextCanceled) => true,
-            Some(tikv_client::Error::GrpcAPI(status)) => status.code() == tonic::Code::Cancelled,
-            Some(_) => false,
+        match self.cause() {
+            tikv_client::Error::ContextCanceled => true,
+            tikv_client::Error::GrpcAPI(status) => status.code() == tonic::Code::Cancelled,
+            _ => false,
         }
     }
 }
 
-/// Go `RegionBatchRequestSender.onSendFailForBatchRegions` with
-/// `RegionCache.OnSendFailForBatchRegions`: after a send to the task's store
-/// failed, every region of the task switches to its next TiFlash peer and
+/// Go `RegionCache.OnSendFailForBatchRegions(bo, store, regionInfos, true,
+/// err)` for a TiFlash store: each region, given with its number of peers,
+/// switches to its next TiFlash peer and reloads.
+pub(crate) async fn region_cache_on_send_fail_for_batch_regions(
+    pd: &impl tikv_client::PdClient,
+    store_id: u64,
+    regions: impl ExactSizeIterator<Item = (tikv_client::RegionVerId, usize)>,
+    error: &str,
+) {
+    let count = regions.len();
+    tidb_logutil::bg_logger().info(
+        &format!(
+            "Send fail for {count} regions, will switch region peer for these regions. Only first {} regions will be \
+             logged if the log level is higher than Debug",
+            count.min(10)
+        ),
+        &[],
+    );
+    let all_logged = tidb_log::get_level() <= tidb_log::Level::Debug;
+    for (index, (region, peers)) in regions.enumerate() {
+        pd.on_send_fail_for_tiflash(&region, store_id, peers, true, Some(error), !(index < 10 || all_logged))
+            .await;
+    }
+}
+
+/// Go `RegionBatchRequestSender.onSendFailForBatchRegions`: after a send to
+/// the task's store failed, every region of the task switches to its next TiFlash peer and
 /// reloads, and the answer is whether the send is retried. A canceled send
 /// and a TiDB that is shutting down do neither.
 pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
@@ -1053,18 +1103,12 @@ pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
     if target.store_type == tikv_client::tikv::EndpointType::TiFlash {
         // The reload region param is always true. Because that every time we try, we must
         // re-build the range then re-create the batch sender.
-        let pd = target.store.store().pd_client();
-        for (region, peers) in task.regions.iter().zip(&task.region_peers) {
+        let regions = task.regions.iter().zip(&task.region_peers).map(|(region, peers)| {
             let epoch = region.region_epoch.clone().unwrap_or_default();
-            pd.on_send_fail_for_tiflash(
-                &tikv_client::tikv::new_region_ver_id(region.region_id, epoch.conf_ver, epoch.version),
-                task.store_id,
-                *peers,
-                true,
-                true,
-            )
-            .await;
-        }
+            (tikv_client::tikv::new_region_ver_id(region.region_id, epoch.conf_ver, epoch.version), *peers)
+        });
+        let pd = target.store.store().pd_client();
+        region_cache_on_send_fail_for_batch_regions(&*pd, task.store_id, regions, &error.to_string()).await;
     }
     backoff_tiflash_rpc(ctx, bo, error).await
 }
@@ -1086,12 +1130,11 @@ async fn backoff_tiflash_rpc(
 pub(crate) async fn mpp_setup<T>(
     ctx: Option<&tidb_gocontext::Context>,
     timeout: Option<std::time::Duration>,
-    stage: &str,
     future: impl std::future::Future<Output = Result<T, tikv_client::Error>>,
 ) -> Result<T, MppSetupError> {
     let check = || {
         if let Some(ctx) = ctx {
-            ctx_error(ctx).map_err(|error| MppSetupError::stopped(error.to_string()))?;
+            ctx_error(ctx).map_err(|error| MppSetupError::Stopped(error.to_string()))?;
         }
         Ok(())
     };
@@ -1111,18 +1154,12 @@ pub(crate) async fn mpp_setup<T>(
             check()?;
             unreachable!("a done context has an error")
         }
-        () = deadline => Err(MppSetupError {
-            message: format!("tiflash mpp: {stage}: timed out"),
-            transport: Some(tikv_client::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                format!("{stage} timed out"),
-            ))),
-        }),
+        () = deadline => Err(MppSetupError::Rpc(tikv_client::Error::GrpcAPI(
+            tonic::Status::deadline_exceeded("context deadline exceeded"),
+        ))),
         result = future => {
             check()?;
-            result.map_err(|error| MppSetupError {
-                message: format!("tiflash mpp: {stage}: {error}"),
-                transport: Some(error),
-            })
+            result.map_err(MppSetupError::Rpc)
         }
     }
 }
@@ -1223,7 +1260,6 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
             mpp_setup(
             Some(&ctx),
             Some(MPP_RECEIVE_TIMEOUT),
-            "connect stream",
             send_mpp::<_, _, tikv_client::tikv::MppStreamResponse>(
                 &target.store,
                 &target.address,
@@ -1240,6 +1276,10 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
         match attempt {
             Ok(stream) => Ok(stream),
             Err(error) => {
+                tidb_logutil::bg_logger().warn(
+                    "establish mpp connection meet error",
+                    &mpp_error_fields(&error, meta),
+                );
                 target.invalidate_compute_cache();
                 if backoff_tiflash_rpc(&ctx, bo, &error).await {
                     return Err((true, error.to_string()));
@@ -1312,7 +1352,6 @@ async fn cancel_mpp_task<S: tikv_client::PdClient>(target: &MppTarget<S>, meta: 
     if let Err(error) = mpp_setup(
         None,
         Some(tikv_client::tikv::READ_TIMEOUT_SHORT),
-        "cancel",
         send_mpp::<_, _, tidb_proto::mpp::CancelTaskResponse>(
             &target.store,
             &target.address,
@@ -1389,7 +1428,6 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
                 .block_on(mpp_setup(
                     Some(ctx),
                     Some(timeout),
-                    "stream receive",
                     async { stream.message().await },
                 ))
                 .map_err(|error| match ctx_error(&self.ctx) {
@@ -2517,7 +2555,7 @@ mod mpp_read_batch_tests {
         response.receive_timeout = Duration::from_millis(20);
         let started = std::time::Instant::now();
         assert!(
-            matches!(response.next(), Err(QueryResponseError::Source(message)) if message.contains("stream receive: timed out"))
+            matches!(response.next(), Err(QueryResponseError::Source(message)) if message == "rpc error: code = DeadlineExceeded desc = context deadline exceeded")
         );
         assert!(started.elapsed() < Duration::from_millis(250));
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
@@ -2577,7 +2615,6 @@ mod mpp_read_batch_tests {
                 mpp_setup(
                     Some(&tidb_gocontext::Context::background()),
                     Some(Duration::from_millis(20)),
-                    "dispatch",
                     operation,
                 ),
             )
@@ -2585,7 +2622,7 @@ mod mpp_read_batch_tests {
             let error = result
                 .expect("the RPC setup deadline must run")
                 .unwrap_err();
-            assert!(error.to_string().contains("timed out"), "{error}");
+            assert_eq!(error.to_string(), "rpc error: code = DeadlineExceeded desc = context deadline exceeded");
             assert!(!error.canceled(), "a setup deadline is retried");
             assert!(
                 retired.await.is_err(),
@@ -2804,6 +2841,7 @@ mod mpp_read_batch_tests {
                 }),
                 ..Default::default()
             }],
+            10,
         ));
         assert_eq!(
             split_key_ranges_by_locations(&store, &ranges, &ctx, &kv_context)

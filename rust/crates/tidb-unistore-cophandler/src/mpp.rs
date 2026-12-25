@@ -469,7 +469,7 @@ impl<'a> MppExecBuilder<'a> {
                     return Err("Hash key must be column type".to_owned());
                 }
                 let (_, offset) = tidb_codec::decode_int(partition_key.val.as_deref().unwrap_or_default())
-                    .map_err(|err| format!("{err:?}"))?;
+                    .map_err(|err| err.to_string())?;
                 let offset = usize::try_from(offset).map_err(|_| "Hash key must be column type".to_owned())?;
                 hash_key_offsets.push(offset);
                 hash_key_types.push(field_types[offset].clone());
@@ -532,7 +532,7 @@ impl<'a> MppExecBuilder<'a> {
             if key.tp() != tipb::ExprType::ColumnRef {
                 return Err("a join key must be a column".to_owned());
             }
-            let (_, index) = tidb_codec::decode_int(key.val.as_deref().unwrap_or_default()).map_err(|err| format!("{err:?}"))?;
+            let (_, index) = tidb_codec::decode_int(key.val.as_deref().unwrap_or_default()).map_err(|err| err.to_string())?;
             usize::try_from(index).map_err(|_| "a join key must be a column".to_owned())
         };
         let left_key = column_index(pb.left_join_keys.first())?;

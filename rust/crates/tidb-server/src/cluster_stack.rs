@@ -132,15 +132,12 @@ pub fn cluster_session_stack(
 ) -> Result<(ClusterStack, ProductionReadProcessAuthority), RunConfiguredNodeError> {
     // Go `tikv.NewKVStore` in `driver.TiKVDriver.Open`: the node's one
     // client-rust store, which loads the txn safe point before serving.
-    let mut store_config = tidb_kv::driver::tikv_store::cluster_security(&config.cluster_security);
-    // Go `TiKVDriver.OpenWithOptions`: an empty name selects API V1; a
-    // nonempty name resolves PD metadata and selects the API V2 codec.
-    if !config.global_config.keyspace_name.is_empty() {
-        store_config = store_config.with_keyspace(&config.global_config.keyspace_name);
-    }
-    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::connect(
-        config.pd_endpoints.clone(),
-        store_config,
+    // An empty keyspace name selects API V1; a nonempty name resolves PD
+    // metadata and selects the API V2 codec.
+    let tikv_store = tidb_util::store::init_storage(
+        &config.pd_endpoints,
+        &config.cluster_security,
+        &config.global_config.keyspace_name,
     )
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     check_kernel_type(tikv_store.pd_http_client())?;

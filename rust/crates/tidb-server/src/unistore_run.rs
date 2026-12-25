@@ -105,6 +105,8 @@ pub fn run_unistore_cluster_session(
     let _dist_task_loop = factory
         .init_dist_task_loop()
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    // Go `repository.SetupRepository(dom)` in the server's main.
+    let workload_repository = tidb_workloadrepo::node::setup_repository(&factory);
     let stats_receipt = stats.receipt();
 
     let node = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::clone(&users))
@@ -207,6 +209,8 @@ pub fn run_unistore_cluster_session(
         stats_receipt.pseudo,
     );
     let result = node.run().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)));
+    // Go `StopRepository`, before the domain closes.
+    workload_repository.stop();
     // Go `Domain.Close` stops the TTL job manager first.
     drop(ttl_job_manager);
     drop(mv_service);

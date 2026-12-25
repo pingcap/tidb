@@ -416,7 +416,7 @@ fn table_response(
             // Go `handleDiskUsageRequest`: `GetPDRegionStats(ctx, id, false).StorageSize`.
             let client = tidb_store_helper::try_get_pdhttp_client(store)
                 .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-            let stats = tidb_store_helper::get_pd_region_stats(&client, meta.id)?;
+            let stats = tidb_store_helper::get_pd_region_stats(&client, store.keyspace(), meta.id)?;
             to_json(&stats.storage_size)
         }
     }

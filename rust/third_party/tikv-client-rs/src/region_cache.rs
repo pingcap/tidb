@@ -4650,7 +4650,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         failed_store_id: StoreId,
         previous_peer_count: usize,
         schedule_reload: bool,
-        has_error: bool,
+        error: Option<&str>,
+        skip_switch_peer_log: bool,
     ) -> bool {
         let (cursor, peers) = {
             let regions = self.read_regions();
@@ -4658,6 +4659,16 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 return false;
             };
             if cached.region.region.peers.len() != previous_peer_count {
+                let new_peers = cached.region.region.peers.len();
+                drop(regions);
+                log::info!(
+                    region = ver_id.to_string().as_str(),
+                    needReload = schedule_reload,
+                    oldPeers = previous_peer_count,
+                    newPeers = new_peers,
+                    error = error.unwrap_or_default();
+                    "retry and refresh current region after send request fail and up/down stores length changed"
+                );
                 return false;
             }
             (cached.tiflash_cursor.clone(), cached.region.clone())
@@ -4680,9 +4691,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .iter()
             .position(|store_id| *store_id == failed_store_id)
         else {
+            log::warn!("can not get access index for region {ver_id}");
             return false;
         };
-        if has_error {
+        if error.is_some() {
             self.invalidate_store_epoch_for_region(ver_id, failed_store_id)
                 .await;
         }
@@ -4690,6 +4702,14 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             (failed_index + 1) % tiflash_store_ids.len(),
             Ordering::Relaxed,
         );
+        if !skip_switch_peer_log {
+            log::info!(
+                region = ver_id.to_string().as_str(),
+                needReload = schedule_reload,
+                error = error.unwrap_or_default();
+                "switch region tiflash peer to next due to send request fail"
+            );
+        }
         if schedule_reload {
             self.mark_region_reload_on_access(ver_id).await;
         }
@@ -5770,9 +5790,9 @@ pub(crate) mod test {
         let leader = crate::ReplicaReadConfig::default();
         // The first route resolves the store and dials it; the fast path
         // needs both cached.
-        let slow = client.route_replica(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "" }).await?;
+        let slow = client.route_replica(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "", ..Default::default() }).await?;
         let fast = client
-            .cached_leader_route(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "" })
+            .cached_leader_route(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "", ..Default::default() })
             .unwrap_or_else(|_| panic!("a cached leader route is taken"));
         assert_eq!(fast.target, slow.target);
         assert_eq!(fast.target_peer, slow.target_peer);
@@ -5797,18 +5817,18 @@ pub(crate) mod test {
         // Inputs route_replica sends elsewhere: a stale read, a follower or
         // mixed read, a busy-threshold read.
         let stale = crate::ReplicaReadConfig { stale_read: true, ..Default::default() };
-        assert!(client.cached_leader_route(region.clone(), &stale, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).is_err());
+        assert!(client.cached_leader_route(region.clone(), &stale, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).is_err());
         let follower = crate::ReplicaReadConfig {
             read_type: crate::ReplicaReadType::Follower,
             ..Default::default()
         };
-        assert!(client.cached_leader_route(region.clone(), &follower, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).is_err());
+        assert!(client.cached_leader_route(region.clone(), &follower, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).is_err());
         // A busy-threshold read on a leader that is not busy falls through
         // route_replica's busy branch to the leader: the same route.
         let busy = crate::ReplicaReadConfig { busy_threshold_ms: 50, ..Default::default() };
-        let slow = client.route_replica(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).await?;
+        let slow = client.route_replica(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).await?;
         let fast = client
-            .cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" })
+            .cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() })
             .unwrap_or_else(|_| panic!("a leader that is not busy is routed directly"));
         assert_eq!(fast.target_peer, slow.target_peer);
         assert_eq!(fast.busy_threshold_ms, slow.busy_threshold_ms);
@@ -5817,7 +5837,7 @@ pub(crate) mod test {
         let leader_store = region.leader.as_ref().unwrap().store_id;
         client.record_server_load(leader_store, 1_000);
         assert_eq!(
-            client.cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).is_err(),
+            client.cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).is_err(),
             !cfg!(feature = "nextgen"),
             "a busy leader takes the busy branch (NextGen disables it)"
         );
@@ -8424,7 +8444,7 @@ pub(crate) mod test {
 
         assert!(
             cache
-                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, false, false)
+                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, false, None, true)
                 .await
         );
         assert_eq!(
@@ -8490,7 +8510,7 @@ pub(crate) mod test {
         );
         assert!(
             cache
-                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, true, false)
+                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, true, None, true)
                 .await
         );
         assert_eq!(

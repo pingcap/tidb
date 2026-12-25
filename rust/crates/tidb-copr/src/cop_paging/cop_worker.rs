@@ -421,6 +421,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // even when row-count paging is off.
             predicted_read_bytes: if metadata.paging.size_bytes == 0 { 0 } else { shared.ema.predict() },
             limiter: limiter.clone().map(|limiter| limiter as Arc<dyn tikv_client::RequestAttemptLimiter>),
+            // Go `getEndPointType(task.storeType)`.
+            endpoint_type: match metadata.store_type {
+                tidb_kv::StoreType::TiFlash => tikv_client::EndpointType::TiFlash,
+                _ => tikv_client::EndpointType::TiKv,
+            },
             replica_read: shared.replica_read(&task),
             input_request_source: true,
             first_read_type: task.first_read_type,

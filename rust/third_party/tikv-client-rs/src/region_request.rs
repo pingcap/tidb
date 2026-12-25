@@ -1240,6 +1240,8 @@ pub struct SendReqOptions {
     /// `RegionRequestSender.readTSValidator`: checks a read's timestamp before
     /// each send.
     pub read_timestamp_validator: Option<std::sync::Arc<dyn crate::oracle::ReadTimestampValidator>>,
+    /// `SendReqCtx`'s `et`: the kind of store the request goes to.
+    pub endpoint_type: crate::store::EndpointType,
     /// `Request.TxnScope`, whose timestamps the validator compares with.
     pub txn_scope: std::borrow::Cow<'static, str>,
 }
@@ -1369,6 +1371,7 @@ where
         .region_request_runtime_stats(options.stats)
         .predicted_read_bytes(options.predicted_read_bytes)
         .request_attempt_limiter(options.limiter)
+        .endpoint_type(options.endpoint_type)
         .replica_read(options.replica_read)
         .first_read_type(options.first_read_type);
     if options.input_request_source {

@@ -555,8 +555,8 @@ fn test_global_worker() {
     let (cluster, store, pool) = test_cluster();
     let worker = test_worker("worker", &cluster, store, pool.clone());
     assert_eq!(
-        worker.take_snapshot().unwrap_err(),
-        "Workload repository is not enabled"
+        worker.take_snapshot().unwrap_err().error_string(),
+        "[util:1235]Workload repository is not enabled"
     );
     worker.change_sampling_interval("1").unwrap();
     worker.change_snapshot_interval("3600").unwrap();
@@ -600,8 +600,8 @@ fn test_admin_workload_repo() {
     eventually(Duration::from_secs(1), || pool.database.lock().unwrap().max_snap_id >= 1);
     worker.stop();
     assert_eq!(
-        worker.take_snapshot().unwrap_err(),
-        "Workload repository is not enabled"
+        worker.take_snapshot().unwrap_err().error_string(),
+        "[util:1235]Workload repository is not enabled"
     );
 }
 
@@ -956,12 +956,12 @@ fn fast_runaway_gc_fails_the_interval_changes() {
     let worker = Worker::new(None, None, None, "msg");
     let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/workloadrepo/FastRunawayGC", "return");
     assert_eq!(
-        worker.change_sampling_interval("1").unwrap_err(),
-        "Variable 'tidb_workload_repository_active_sampling_interval' can't be set to the value of '1'"
+        worker.change_sampling_interval("1").unwrap_err().error_string(),
+        "[util:1231]Variable 'tidb_workload_repository_active_sampling_interval' can't be set to the value of '1'"
     );
     assert_eq!(
-        worker.change_snapshot_interval("3600").unwrap_err(),
-        "Variable 'tidb_workload_repository_snapshot_interval' can't be set to the value of '3600'"
+        worker.change_snapshot_interval("3600").unwrap_err().error_string(),
+        "[util:1231]Variable 'tidb_workload_repository_snapshot_interval' can't be set to the value of '3600'"
     );
 }
 
@@ -972,15 +972,72 @@ fn fast_runaway_gc_fails_the_interval_changes() {
 fn test_interval_rejection_messages_match_go() {
     let worker = Worker::new(None, None, None, "msg");
     assert_eq!(
-        worker.change_sampling_interval("abc").unwrap_err(),
-        "Variable 'tidb_workload_repository_active_sampling_interval' can't be set to the value of 'abc'"
+        worker.change_sampling_interval("abc").unwrap_err().error_string(),
+        "[util:1231]Variable 'tidb_workload_repository_active_sampling_interval' can't be set to the value of 'abc'"
     );
     assert_eq!(
-        worker.change_snapshot_interval("abc").unwrap_err(),
-        "Variable 'tidb_workload_repository_snapshot_interval' can't be set to the value of 'abc'"
+        worker.change_snapshot_interval("abc").unwrap_err().error_string(),
+        "[util:1231]Variable 'tidb_workload_repository_snapshot_interval' can't be set to the value of 'abc'"
     );
     assert_eq!(
-        worker.set_retention_days("abc").unwrap_err(),
-        "Variable 'tidb_workload_repository_retention_days' can't be set to the value of 'abc'"
+        worker.set_retention_days("abc").unwrap_err().error_string(),
+        "[util:1231]Variable 'tidb_workload_repository_retention_days' can't be set to the value of 'abc'"
+    );
+}
+
+/// Go's lines of a manual snapshot (`takeSnapshot`) and of a snapshot whose
+/// `hist_snapshots` cannot be written.
+#[test]
+fn snapshots_are_logged_as_in_go() {
+    let _serial = tidb_logutil::global_logger_test_guard();
+    let (observer, recorded) = tidb_logutil::observer::new(tidb_log::Level::Info);
+    let restore = tidb_log::replace_globals(observer);
+    let worker = configured_worker(41);
+    worker.state.lock().unwrap().enabled = true;
+    worker.take_snapshot().unwrap();
+    // The stored ID is not a number any more.
+    let store = worker.store.as_ref().unwrap();
+    assert!(store.compare_value_and_put(SNAP_ID_KEY, b"42", b"4x").unwrap());
+    let error = worker.take_snapshot().unwrap_err();
+    restore.restore();
+    assert_eq!(error.error_string(), "[util:1105]Snapshot initiation failed");
+    let done = &recorded.filter_message("workload repository ran manual snapshot")[0];
+    assert_eq!(done.context_map()["owner"], "worker");
+    assert_eq!(done.context_map()["snapID"], "41");
+    let failed = &recorded.filter_message("workload repository manual snapshot failed")[0];
+    assert_eq!(
+        failed.context_map()["err"],
+        r#"cannot get current snapid: strconv.ParseUint: parsing "4x": invalid syntax"#
+    );
+}
+
+/// Go `dropOldPartition` and `createPartition`: a table that is not there, or
+/// has no partitions, is an error with a line of its own.
+#[test]
+fn partition_failures_are_logged_as_in_go() {
+    let _serial = tidb_logutil::global_logger_test_guard();
+    let (observer, recorded) = tidb_logutil::observer::new(tidb_log::Level::Info);
+    let restore = tidb_log::replace_globals(observer);
+    let (cluster, store, pool) = test_cluster();
+    let worker = test_worker("worker", &cluster, store, pool.clone());
+    *worker.tables.lock().unwrap() = vec![RepositoryTable::source("PROCESSLIST", TableType::Sampling)];
+    let created = worker.create_all_partitions(Local::now());
+    let missing = worker.drop_old_partitions(Local::now(), 1).unwrap_err();
+    pool.database.lock().unwrap().tables.insert(
+        "HIST_PROCESSLIST".to_owned(),
+        TableInfo { columns: Vec::new(), partitions: Vec::new() },
+    );
+    let unpartitioned = worker.drop_old_partitions(Local::now(), 1).unwrap_err();
+    restore.restore();
+    assert!(created.is_err());
+    assert_eq!(recorded.filter_message("workload repository cannot get table").len(), 1);
+    assert_eq!(recorded.filter_message("workload repository could not drop partitions").len(), 2);
+    assert_eq!(
+        missing,
+        "workload repository could not find table `HIST_PROCESSLIST`: unknown table workload_schema.HIST_PROCESSLIST"
+    );
+    assert_eq!(
+        unpartitioned,
+        "workload repository could not load partition information for 'HIST_PROCESSLIST'"
     );
 }

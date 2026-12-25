@@ -100,20 +100,6 @@ pub trait PdClient: Send + Sync + 'static {
         self.map_region_to_store(region)
     }
 
-    /// Resolves a TiFlash-only route for operations such as BatchCop. Custom
-    /// clients retain an explicit unsupported error until they provide their
-    /// own cache/transport mapping.
-    async fn map_region_to_tiflash_store(
-        &self,
-        _region: RegionWithLeader,
-        _load_balance: bool,
-        _labels: &[metapb::StoreLabel],
-    ) -> Result<RegionStore> {
-        Err(crate::Error::StringError(
-            "TiFlash region routing is not supported by this PD client".to_owned(),
-        ))
-    }
-
     /// In transactional API, the key and returned region are both decoded (keys in raw format).
     fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send;
 
@@ -436,7 +422,8 @@ pub trait PdClient: Send + Sync + 'static {
         _store_id: StoreId,
         _previous_peer_count: usize,
         _schedule_reload: bool,
-        _has_error: bool,
+        _error: Option<&str>,
+        _skip_switch_peer_log: bool,
     ) {
     }
 
@@ -1621,6 +1608,20 @@ where
         route
     }
 
+    /// client-go `getRPCContext` for `tikvrpc.TiFlash`: the region's next
+    /// TiFlash peer, or the region's miss where it has none. Write nodes are
+    /// skipped: with disaggregated TiFlash the caller finds its own stores.
+    async fn route_tiflash(&self, region: RegionWithLeader) -> Result<RegionStore> {
+        let filter = crate::region_cache::TiFlashLabelFilter::NoWriteNode;
+        match self.region_cache.get_tiflash_rpc_context(&region, true, filter).await? {
+            Ok((peer, store)) => {
+                self.map_region_to_route_with_target_store(region, peer, Arc::new(store), None)
+                    .await
+            }
+            Err(_unavailable) => Err(crate::Error::EntryNotFoundInRegionCache),
+        }
+    }
+
     /// client-go `RegionCache.GetTiKVRPCContext` for the route almost every
     /// request takes: the cached region's leader, its store resolved and
     /// reachable, its connection open, all read without waiting. It is
@@ -1938,6 +1939,7 @@ where
                     store_id,
                     route.region_with_leader.region.peers.len(),
                     false,
+                    Some("send request fail"),
                     true,
                 )
                 .await;
@@ -1981,28 +1983,6 @@ where
         false
     }
 
-    async fn map_region_to_tiflash_store(
-        &self,
-        region: RegionWithLeader,
-        load_balance: bool,
-        labels: &[metapb::StoreLabel],
-    ) -> Result<RegionStore> {
-        let (peer, selected_store) = self
-            .region_cache
-            .select_tiflash_peer_with_store(&region, load_balance, labels)
-            .await
-            .map_err(|failure| {
-                failure.source.unwrap_or_else(|| {
-                    crate::Error::StringError(format!(
-                        "TiFlash route unavailable: {}",
-                        failure.detail
-                    ))
-                })
-            })?;
-        self.map_region_to_route_with_target_store(region, peer, Arc::new(selected_store), None)
-            .await
-    }
-
     fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
@@ -2010,6 +1990,11 @@ where
         selector_state: &ReplicaSelectorState,
         request: RouteRequest<'_>,
     ) -> impl Future<Output = Result<RegionStore>> + Send {
+        if request.endpoint_type == crate::store::EndpointType::TiFlash {
+            return futures::future::Either::Right(futures::future::Either::Right(Box::pin(
+                self.route_tiflash(region),
+            )));
+        }
         // The leader route every write and most reads take is a plain
         // function (client-go `GetTiKVRPCContext`); any other route is
         // `route_replica`'s, boxed: its state (the replica selection, the
@@ -2017,12 +2002,14 @@ where
         // of stack, where client-go's selector lives on the heap.
         match self.cached_leader_route(region, config, selector_state, request) {
             Ok(route) => futures::future::Either::Left(std::future::ready(Ok(route))),
-            Err(region) => futures::future::Either::Right(Box::pin(self.route_replica(
-                region,
-                config,
-                selector_state,
-                request,
-            ))),
+            Err(region) => {
+                futures::future::Either::Right(futures::future::Either::Left(Box::pin(self.route_replica(
+                    region,
+                    config,
+                    selector_state,
+                    request,
+                ))))
+            }
         }
     }
 
@@ -2413,15 +2400,19 @@ where
         store_id: StoreId,
         previous_peer_count: usize,
         schedule_reload: bool,
-        has_error: bool,
+        error: Option<&str>,
+        skip_switch_peer_log: bool,
     ) {
+        // The coprocessor's `OnSendFailForBatchRegions` counts each region.
+        crate::stats::count_region_cache_operation("send_fail", true);
         self.region_cache
             .on_send_fail_for_tiflash(
                 ver_id,
                 store_id,
                 previous_peer_count,
                 schedule_reload,
-                has_error,
+                error,
+                skip_switch_peer_log,
             )
             .await;
     }

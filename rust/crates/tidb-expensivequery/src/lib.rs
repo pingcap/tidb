@@ -287,7 +287,7 @@ fn check_processes(
 /// Go `logExpensiveQuery`.
 fn log_expensive_query(cost_time: Duration, info: &ProcessInfo, msg: &str) {
     let cost_time = chrono::Duration::from_std(cost_time).unwrap_or(chrono::Duration::MAX);
-    tidb_logutil::bg_logger().warn(msg, &gen_log_fields(cost_time, info));
+    tidb_logutil::bg_logger().warn(msg, &gen_log_fields(cost_time, info, true));
 }
 
 /// Go `zap.Duration`.

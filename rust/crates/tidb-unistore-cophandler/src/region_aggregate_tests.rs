@@ -72,7 +72,7 @@ fn region_aggregate_matches_go_wire_fixture() {
                         .unwrap();
                     agg.update(&[value]).map_err(|e| {
                         let text = match e {
-                            crate::CopExecError::Sql { code, message } => format!("[{code}]{message}"),
+                            crate::CopExecError::Sql(error) => format!("[{}]{}", error.code, error.message),
                             crate::CopExecError::Other(message) => message,
                         };
                         ("error".to_owned(), text)

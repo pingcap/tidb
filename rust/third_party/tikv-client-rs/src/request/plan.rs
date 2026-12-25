@@ -334,6 +334,8 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     pub(crate) region_request_runtime_stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     /// client-go `tikvrpc.Request.RequestAttemptLimiter`.
     pub(crate) request_attempt_limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
+    /// client-go `SendReqCtx`'s `et`.
+    pub(crate) endpoint_type: crate::store::EndpointType,
     /// Optional transaction-level decorator for this physical RPC.
     pub(crate) interceptor: Option<RpcInterceptorChain>,
     /// Task-scoped execution-detail trace sink captured before this dispatch
@@ -368,6 +370,7 @@ impl<Req: KvRequest> Clone for DispatchEnv<Req> {
             ru_details: self.ru_details.clone(),
             region_request_runtime_stats: self.region_request_runtime_stats.clone(),
             request_attempt_limiter: self.request_attempt_limiter.clone(),
+            endpoint_type: self.endpoint_type,
             interceptor: self.interceptor.clone(),
             execution_details_trace_handler: self.execution_details_trace_handler.clone(),
             client_span_context: self.client_span_context.clone(),
@@ -392,6 +395,7 @@ impl<Req: KvRequest> Default for DispatchEnv<Req> {
             ru_details: Default::default(),
             region_request_runtime_stats: Default::default(),
             request_attempt_limiter: Default::default(),
+            endpoint_type: Default::default(),
             interceptor: Default::default(),
             execution_details_trace_handler: Default::default(),
             client_span_context: Default::default(),
