@@ -1241,7 +1241,32 @@ func TestVisitInfo(t *testing.T) {
 	t.Run("test non-column privilege visit info", testNormalVisitInfo)
 	t.Run("test column privilege visit info", testColumnPrivilegeVisitInfo)
 	t.Run("test raw select visit info retains fallback", testRawSelectVisitInfoRetainsFallback)
+	t.Run("SELECT INTO without execution", testSelectIntoNoExecution)
 	t.Run("test column privilege visit info with PointGet", testColumnPrivilegePointGetVisitInfo)
+}
+
+func testSelectIntoNoExecution(t *testing.T) {
+	s := createPlannerSuite()
+	defer s.Close()
+	ctx := context.Background()
+	const sql = "SELECT (SELECT a FROM t) INTO OUTFILE 'result'"
+	stmt, err := s.p.ParseOneStmt(sql, "", "")
+	require.NoError(t, err)
+	nodeW := resolve.NewNodeW(stmt)
+	require.NoError(t, Preprocess(ctx, s.sctx, nodeW, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: s.is})))
+	processor := hint.NewQBHintHandler(nil)
+	stmt.Accept(processor)
+	builder, _ := NewPlanBuilder(PlanBuilderOptNoExecution{}).Init(s.ctx, s.is, processor)
+	plan, err := builder.Build(ctx, nodeW)
+	require.NoError(t, err)
+
+	// The scalar subquery must remain in the plan until execution.
+	require.IsType(t, &SelectInto{}, plan)
+	require.Contains(t, ToString(plan.(*SelectInto).TargetPlan), "Apply{")
+	checkVisitInfo(t, builder.visitInfo, []visitInfo{
+		{mysql.SelectPriv, "test", "t", "a", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "a", "t"), false, nil, false},
+		{mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"), false, nil, false},
+	}, sql)
 }
 
 func testRawSelectVisitInfoRetainsFallback(t *testing.T) {
@@ -3871,6 +3896,17 @@ func TestConflictedJoinTypeHints(t *testing.T) {
 	require.True(t, ok)
 	require.Nil(t, join.HintInfo)
 	require.Equal(t, uint(0), join.PreferJoinType)
+
+	t.Run("mixed view query blocks without a warning handler", func(t *testing.T) {
+		stmt, err := s.p.ParseOneStmt("select /*+ qb_name(vqb, v), leading(t@vqb, t2@other) */ * from v", "", "")
+		require.NoError(t, err)
+		sel := stmt.(*ast.SelectStmt)
+		require.Len(t, sel.TableHints, 2)
+		processor := hint.NewQBHintHandler(nil)
+		sel.Accept(processor)
+		require.Empty(t, sel.TableHints)
+		require.Empty(t, processor.ViewQBNameToHints)
+	})
 }
 
 func TestSimplyOuterJoinWithOnlyOuterExpr(t *testing.T) {

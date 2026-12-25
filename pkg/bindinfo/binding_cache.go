@@ -202,7 +202,6 @@ func (fbc *fuzzyBindingCache) SetBinding(sqlDigest string, bindings Bindings) (e
 		_, fuzzyDigest := norm.NormalizeStmtForBinding(stmt, norm.WithFuzz(true))
 		fuzzyDigests = append(fuzzyDigests, fuzzyDigest)
 	}
-<<<<<<< HEAD
 
 	for i, binding := range bindings {
 		exist := false
@@ -245,10 +244,6 @@ func (fbc *fuzzyBindingCache) Copy() (c FuzzyBindingCache, err error) {
 	fbc.mu.RLock()
 	defer fbc.mu.RUnlock()
 	bc, err := fbc.BindingCache.CopyBindingCache()
-=======
-	condition := fmt.Sprintf(`%s ORDER BY update_time, create_time`, timeCondition)
-	bindings, err := readBindingsFromStorage(u.sPool, nil, condition)
->>>>>>> ebfaa0c2fdc (planner, bindinfo: check caller privileges before EXPLAIN EXPLORE (#75371))
 	if err != nil {
 		return nil, err
 	}
