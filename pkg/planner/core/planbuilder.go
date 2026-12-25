@@ -6483,13 +6483,7 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("EXPLAIN EXPLORE REPLAYER")
 		}
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
-		// Restoring the archive disables global auto-analyze, so require the same privileges as SET GLOBAL.
-		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
-		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
-		if semv2.IsInvisibleSysVar(vardef.TiDBEnableAutoAnalyze) || semv2.IsReadOnlyVariable(vardef.TiDBEnableAutoAnalyze) {
-			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
-			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
-		}
+		b.requirePlanReplayerLoadPriv()
 	}
 
 	if explain.PlanDigest != "" { // explain [analyze] <SQLDigest>
@@ -6901,6 +6895,16 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 		schema.Append(col)
 	}
 	return
+}
+
+func (b *PlanBuilder) requirePlanReplayerLoadPriv() {
+	// Restoring the archive disables global auto-analyze, so require the same privileges as SET GLOBAL.
+	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+	b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
+	if semv2.IsInvisibleSysVar(vardef.TiDBEnableAutoAnalyze) || semv2.IsReadOnlyVariable(vardef.TiDBEnableAutoAnalyze) {
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
+	}
 }
 
 func (*PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
