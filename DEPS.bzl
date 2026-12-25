@@ -4300,20 +4300,6 @@ def go_deps():
         version = "v4.4.0",
     )
     go_repository(
-        name = "com_github_qri_io_jsonpointer",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/qri-io/jsonpointer",
-        sum = "h1:prVZBZLL6TW5vsSB9fFHFAMBLI4b0ri5vribQlTJiBA=",
-        version = "v0.1.1",
-    )
-    go_repository(
-        name = "com_github_qri_io_jsonschema",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/qri-io/jsonschema",
-        sum = "h1:NNFoKms+kut6ABPf6xiKNM5214jzxAhDBrPHCJ97Wg0=",
-        version = "v0.2.1",
-    )
-    go_repository(
         name = "com_github_quasilyte_go_ruleguard",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/quasilyte/go-ruleguard",
