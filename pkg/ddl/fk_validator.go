@@ -146,6 +146,11 @@ type fkOpIsolate struct {
 	tbl    *model.TableInfo
 }
 
+type fkOpRecoverSchema struct {
+	oldSchema, schema string
+	tables            []*model.RecoverTableInfo
+}
+
 type fkOpRecover struct {
 	schema string
 	info   *model.RecoverTableInfo
@@ -179,26 +184,29 @@ type fkOpTransition struct {
 	newTbl *model.TableInfo
 }
 
-func (fkOpTransition) isFKOp() {}
-func (fkOpAdd) isFKOp()        {}
-func (fkOpDrop) isFKOp()       {}
-func (fkOpIsolate) isFKOp()    {}
-func (fkOpRecover) isFKOp()    {}
-func (fkOpModifyCol) isFKOp()  {}
-func (fkOpDropCol) isFKOp()    {}
-func (fkOpDropIdx) isFKOp()    {}
+func (fkOpTransition) isFKOp()    {}
+func (fkOpAdd) isFKOp()           {}
+func (fkOpDrop) isFKOp()          {}
+func (fkOpIsolate) isFKOp()       {}
+func (fkOpRecoverSchema) isFKOp() {}
+func (fkOpRecover) isFKOp()       {}
+func (fkOpModifyCol) isFKOp()     {}
+func (fkOpDropCol) isFKOp()       {}
+func (fkOpDropIdx) isFKOp()       {}
 
 func (v fkValidator) validate(op fkOp) error {
 	var err error
 	switch op := op.(type) {
 	case fkOpTransition:
-		err = v.validateTableTransition(op.schema, op.oldTbl, op.newTbl)
+		err = v.validateTableTransition(op)
 	case fkOpAdd:
 		err = v.validateAdd(op)
 	case fkOpDrop:
 		err = v.validateDrop(op)
 	case fkOpIsolate:
 		err = v.validateLifecycle(op.schema, op.tbl, op.action)
+	case fkOpRecoverSchema:
+		return v.validateSchemaRecovery(op)
 	case fkOpRecover:
 		// The recovery handler distinguishes permanent failures from retryable snapshot errors.
 		return v.validateRecovery(op.schema, op.info, op.snap)
@@ -222,6 +230,14 @@ func (v fkValidator) validate(op fkOp) error {
 
 func (v fkValidator) validateAdd(op fkOpAdd) error {
 	if !vardef.EnableForeignKey.Load() {
+		if op.edge == nil {
+			if op.tbl.GetPartitionInfo() != nil {
+				return v.validateLifecycle(op.schema, op.tbl, model.ActionAlterTablePartitioning)
+			}
+			if op.tbl.TTLInfo != nil {
+				return v.validateLifecycle(op.schema, op.tbl, model.ActionAlterTTLInfo)
+			}
+		}
 		return nil
 	}
 	if op.edge == nil {
@@ -259,6 +275,35 @@ func (v fkValidator) validateTableEdges(schema string, t *model.TableInfo, fkChe
 		}
 		if err := checkTableForeignKey(t, child, fk); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (v fkValidator) validateSchemaRecovery(op fkOpRecoverSchema) error {
+	// Only endpoints restored together share the same snapshot.
+	names := make(map[string]struct{}, len(op.tables))
+	for _, info := range op.tables {
+		names[info.TableInfo.Name.L] = struct{}{}
+	}
+	for _, info := range op.tables {
+		tbl := info.TableInfo
+		for _, fk := range tbl.ForeignKeys {
+			if fk.Version < model.FKVersion1 {
+				continue
+			}
+			if _, ok := names[fk.RefTable.L]; !ok || fk.RefSchema.L != op.oldSchema {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("flashback database with foreign keys outside the recovered tables")
+			}
+		}
+		for _, ref := range v.incomingRefs(op.schema, tbl.Name.L) {
+			exists, err := v.childExists(ref)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("flashback database referenced by foreign keys")
+			}
 		}
 	}
 	return nil
@@ -413,7 +458,8 @@ func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *mode
 
 // validateTableTransition checks only newly broken invariants. Later DDL steps can
 // legitimately see columns and indexes that have already left StatePublic.
-func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *model.TableInfo) error {
+func (v fkValidator) validateTableTransition(op fkOpTransition) error {
+	schema, oldTbl, newTbl := op.schema, op.oldTbl, op.newTbl
 	// The snapshot still indexes incoming references by the original table name.
 	edges := v.tableEdges(schema, oldTbl.Name.L, newTbl.ForeignKeys)
 	live := edges[:0]
@@ -485,7 +531,7 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 				checked = make(map[int64]bool)
 			}
 			checked[oldCol.ID] = true
-			if err := v.validateColumnEdges(edges, oldCol, newCol, newCol.Name); err != nil {
+			if err := v.validateColumnEdges(edges, oldCol, newCol, newCol.Name, op); err != nil {
 				return err
 			}
 		}
@@ -541,12 +587,17 @@ func (v fkValidator) validateColumnChange(
 		return nil
 	}
 	edges := v.tableEdges(dbName, tbInfo.Name.L, tbInfo.ForeignKeys)
-	return v.validateColumnEdges(edges, originalCol, newCol, originalCol.Name)
+	return v.validateColumnEdges(edges, originalCol, newCol, originalCol.Name, fkOpTransition{
+		schema: dbName,
+		oldTbl: tbInfo,
+		newTbl: tbInfo,
+	})
 }
 
 // The handler sees the original outgoing names, while publication sees any renames.
 func (v fkValidator) validateColumnEdges(
 	edges []fkEdge, originalCol, newCol *model.ColumnInfo, outgoingName ast.CIStr,
+	op fkOpTransition,
 ) error {
 	unchanged := sameFKColumnType(newCol, originalCol)
 	for _, edge := range edges {
@@ -566,7 +617,7 @@ func (v fkValidator) validateColumnEdges(
 			if unchanged {
 				continue
 			}
-			other, err := v.oppositeColumn(edge, i)
+			other, err := v.transitionOppositeColumn(edge, i, op)
 			if err != nil {
 				return err
 			}
@@ -593,6 +644,22 @@ func (v fkValidator) validateColumnEdges(
 		}
 	}
 	return nil
+}
+
+// Both endpoints of a self-reference may change in one charset conversion.
+func (v fkValidator) transitionOppositeColumn(edge fkEdge, i int, op fkOpTransition) (*model.ColumnInfo, error) {
+	schema, oldTbl, newTbl := op.schema, op.oldTbl, op.newTbl
+	if fk := edge.outgoing; fk != nil && fk.RefSchema.L == schema && fk.RefTable.L == newTbl.Name.L {
+		return model.FindColumnInfo(newTbl.Columns, fk.RefCols[i].L), nil
+	}
+	if ref := edge.child; ref != nil && ref.ChildSchema.L == schema && ref.ChildTable.L == oldTbl.Name.L {
+		fk := model.FindFKInfoByName(newTbl.ForeignKeys, ref.ChildFKName.L)
+		if fk == nil {
+			return nil, nil
+		}
+		return model.FindColumnInfo(newTbl.Columns, fk.Cols[i].L), nil
+	}
+	return v.oppositeColumn(edge, i)
 }
 
 func compatibleFKTypes(a, b *model.ColumnInfo) bool {

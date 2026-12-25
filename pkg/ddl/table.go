@@ -1118,9 +1118,6 @@ func (w *worker) onShardRowID(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	}
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
-		if !kv.ErrTxnRetryable.Equal(err) {
-			job.State = model.JobStateCancelled
-		}
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
@@ -1844,7 +1841,7 @@ func updateVersionAndTableInfo(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		}
 	}
 	if jobCtx.multiSchemaDiff != nil {
-		SetSchemaDiffForMultiInfos(jobCtx.multiSchemaDiff, multiInfos...)
+		jobCtx.addRelatedTables(jobCtx.multiSchemaDiff, multiInfos...)
 	}
 	return ver, nil
 }

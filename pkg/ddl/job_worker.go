@@ -112,7 +112,8 @@ type jobContext struct {
 	// the non-revertible boundary in the same transaction.
 	multiSchemaDiff *model.SchemaDiff
 	// FK parents participate in schema synchronization without being written.
-	fkParents []schemaIDAndTableInfo
+	fkParents   []schemaIDAndTableInfo
+	extraMDLIDs []int64
 	// DXF propagates add-index reorganization RU v2 through recordDistTaskRU ->
 	// reorgCtx.ru -> reorgFnResult.ru -> stageReorgResultRU -> pendingReorgRU ->
 	// accountPendingReorgRU -> Job.RU, reading the workload from the task meta.
@@ -382,7 +383,7 @@ func (w *worker) updateDDLJob(jobCtx *jobContext, job *model.Job, updateRawArgs 
 }
 
 // registerMDLInfo registers metadata lock info.
-func (w *worker) registerMDLInfo(job *model.Job, ver int64, parents []schemaIDAndTableInfo) error {
+func (w *worker) registerMDLInfo(job *model.Job, ver int64, extraIDs []int64) error {
 	if !vardef.IsMDLEnabled() {
 		return nil
 	}
@@ -398,8 +399,18 @@ func (w *worker) registerMDLInfo(job *model.Job, ver int64, parents []schemaIDAn
 	}
 	ownerID := w.ownerManager.ID()
 	ids := rows[0].GetString(0)
-	for _, p := range parents {
-		ids += fmt.Sprintf(",%d", p.tblInfo.ID)
+	if len(extraIDs) > 0 {
+		seen := make(map[string]struct{})
+		for _, id := range strings.Split(ids, ",") {
+			seen[id] = struct{}{}
+		}
+		for _, tableID := range extraIDs {
+			id := fmt.Sprint(tableID)
+			if _, ok := seen[id]; !ok {
+				ids += "," + id
+				seen[id] = struct{}{}
+			}
+		}
 	}
 	var sql string
 	if metadef.IsSystemRelatedDB(strings.ToLower(job.SchemaName)) {
@@ -721,6 +732,7 @@ func (w *worker) transitOneJobStep(
 		return 0, w.handleJobDone(jobCtx, job, true)
 	}
 	jobCtx.fkParents = nil
+	jobCtx.extraMDLIDs = nil
 	failpoint.InjectCall("beforeRunOneJobStep", job)
 
 	start := time.Now()
@@ -769,7 +781,7 @@ func (w *worker) commitActiveJobStep(
 	panicked bool,
 ) (int64, error) {
 	job := jobW.Job
-	err := w.registerMDLInfo(job, schemaVer, jobCtx.fkParents)
+	err := w.registerMDLInfo(job, schemaVer, jobCtx.extraMDLIDs)
 	if err != nil {
 		w.sess.Rollback()
 		return 0, err

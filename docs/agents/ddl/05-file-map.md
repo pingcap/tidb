@@ -21,9 +21,9 @@ This is a pragmatic map from common DDL areas to `pkg/ddl/` files. It’s intent
 | Add/Drop index | `pkg/ddl/index.go`, reorg helpers in `pkg/ddl/reorg*.go` |
 | Modify column | `pkg/ddl/modify_column.go` |
 | Foreign key relations, index coverage and DROP order | `pkg/ddl/fk_graph.go` |
-| Foreign key definitions, edge and lifecycle checks | `pkg/ddl/fk_validator.go` |
+| Foreign key definitions, edge and lifecycle checks | `pkg/ddl/fk_validator.go` checks table transitions and recovery. `pkg/ddl/schema.go` rewrites internal FK schema names when a database is restored under another name. |
 | Transactional foreign key rewrites and child schema read-only checks | `pkg/ddl/fk_mutator.go` |
-| Foreign key action policies and worker transitions | `pkg/ddl/foreign_key.go`. ADD FOREIGN KEY resolves the parent at execution for MDL registration in `pkg/ddl/job_worker.go` and affected tables in `pkg/ddl/schema_version.go`. |
+| Foreign key action policies and worker transitions | `pkg/ddl/foreign_key.go` and `pkg/ddl/create_table.go` resolve parents for ADD, DROP, rollback and table creation. `pkg/ddl/schema_version.go` includes these parents and rewritten children in schema diffs and tracks their IDs for MDL registration in `pkg/ddl/job_worker.go`. |
 | Partition DDL | `pkg/ddl/partition.go` |
 | Multi-schema change (`ALTER TABLE ...` multi spec) | `pkg/ddl/multi_schema_change.go` |
 | Placement policies | `pkg/ddl/placement_policy.go`, `pkg/ddl/placement/*` |

@@ -288,7 +288,7 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionCreateTables:                    fkAuditNonSingleTableLifecycle,
 	model.ActionMultiSchemaChange:               fkAuditSubJobs,
 	model.ActionFlashbackCluster:                fkAuditNone,
-	model.ActionRecoverSchema:                   fkAuditNone,
+	model.ActionRecoverSchema:                   fkAuditNonSingleTableLifecycle,
 	model.ActionReorganizePartition:             fkAuditNone,
 	model.ActionAlterTTLInfo:                    fkAuditSingleTableTransition,
 	model.ActionAlterTTLRemove:                  fkAuditNone,
@@ -612,6 +612,8 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		}
 	})
 	t.Run("missing child table", func(t *testing.T) {
+		stale := &recoverTableForeignKeyInfoSchema{InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{parent}), referred: []*model.ReferredFKInfo{ref}}
+		require.NoError(t, (fkValidator{fkGraph: fkGraph{stale}}).validateTableEdges("test", parent, true))
 		graph := fkGraph{is: infoschema.MockInfoSchema([]*model.TableInfo{parent})}
 		other, err := graph.oppositeColumn(fkEdge{child: ref}, 0)
 		require.NoError(t, err)

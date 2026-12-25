@@ -556,8 +556,9 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	multiInfos := append(childTableInfos, mvRelatedInfos...)
 	ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true, multiInfos...)
 	if err != nil {
-		// Modified the type definition of 'null' to 'not null' before this, so rollBack the job when an error occurs.
-		job.State = model.JobStateRollingback
+		if (isFKError(err) || job.IsCancelled()) && hasModifyFlag(oldCol) {
+			job.State = model.JobStateRollingback
+		}
 		return ver, errors.Trace(err)
 	}
 
@@ -2276,15 +2277,6 @@ func GetModifiableColumnJob(
 		return nil, err
 	}
 
-	if err = validateFK(is, nil, fkOpModifyCol{
-		schema: schema.Name.L,
-		tbl:    t.Meta(),
-		oldCol: col.ColumnInfo,
-		newCol: newCol.ColumnInfo,
-	}); err != nil {
-		return nil, errors.Trace(err)
-	}
-
 	// Copy index related options to the new spec.
 	indexFlags := col.FieldType.GetFlag() & (mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag)
 	newCol.FieldType.AddFlag(indexFlags)
@@ -2296,6 +2288,15 @@ func GetModifiableColumnJob(
 	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
+	if err = validateFK(is, nil, fkOpModifyCol{
+		schema: schema.Name.L,
+		tbl:    t.Meta(),
+		oldCol: col.ColumnInfo,
+		newCol: newCol.ColumnInfo,
+	}); err != nil {
+		return nil, errors.Trace(err)
+	}
+
 	if err = checkGeometryColumn(newCol.ColumnInfo); err != nil {
 		return nil, errors.Trace(err)
 	}

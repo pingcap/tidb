@@ -336,9 +336,6 @@ func (g fkGraph) oppositeColumn(edge fkEdge, i int) (*model.ColumnInfo, error) {
 		return col, nil
 	}
 	child, fk, err := g.childConstraint(edge.child)
-	if isFKTableMissing(err) {
-		return nil, nil
-	}
 	if err != nil || fk == nil {
 		return nil, err
 	}
@@ -347,6 +344,9 @@ func (g fkGraph) oppositeColumn(edge fkEdge, i int) (*model.ColumnInfo, error) {
 
 func (g fkGraph) childConstraint(ref *model.ReferredFKInfo) (*model.TableInfo, *model.FKInfo, error) {
 	child, err := g.relatedTable(ref.ChildSchema, ref.ChildTable)
+	if isFKTableMissing(err) {
+		return nil, nil, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}

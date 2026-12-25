@@ -22,11 +22,33 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
+
+func recordFKParents(jobCtx *jobContext, is infoschemactx.MetaOnlyInfoSchema, job *model.Job, childID int64, fks ...*model.FKInfo) error {
+	for _, fk := range fks {
+		if fk.Version < model.FKVersion1 {
+			continue
+		}
+		parent, err := (fkGraph{is}).parentForAddFK(childID, fk)
+		if err != nil {
+			return err
+		}
+		if parent.tblInfo != nil && !slices.ContainsFunc(jobCtx.fkParents, func(p schemaIDAndTableInfo) bool {
+			return p.tblInfo.ID == parent.tblInfo.ID
+		}) {
+			jobCtx.fkParents = append(jobCtx.fkParents, parent)
+			if job.MultiSchemaInfo != nil && jobCtx.multiSchemaDiff != nil {
+				jobCtx.addRelatedTables(jobCtx.multiSchemaDiff, parent)
+			}
+		}
+	}
+	return nil
+}
 
 func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	schemaID := job.SchemaID
@@ -50,17 +72,8 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	if err != nil {
 		return ver, err
 	}
-	parent, err := (fkGraph{is}).parentForAddFK(tblInfo.ID, fkInfo)
-	if err != nil {
+	if err := recordFKParents(jobCtx, is, job, tblInfo.ID, fkInfo); err != nil {
 		return ver, err
-	}
-	if parent.tblInfo != nil && !slices.ContainsFunc(jobCtx.fkParents, func(p schemaIDAndTableInfo) bool {
-		return p.tblInfo.ID == parent.tblInfo.ID
-	}) {
-		jobCtx.fkParents = append(jobCtx.fkParents, parent)
-		if jobCtx.multiSchemaDiff != nil {
-			SetSchemaDiffForMultiInfos(jobCtx.multiSchemaDiff, parent)
-		}
 	}
 	switch job.SchemaState {
 	case model.StateNone:
@@ -149,6 +162,13 @@ func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo
 	if job.MultiSchemaInfo != nil && !job.IsRollingback() && job.MultiSchemaInfo.Revertible {
 		job.MarkNonRevertible()
 		return ver, nil
+	}
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return ver, err
+	}
+	if err := recordFKParents(jobCtx, is, job, tblInfo.ID, fkInfo); err != nil {
+		return ver, err
 	}
 	nfks := tblInfo.ForeignKeys[:0]
 	for _, fk := range tblInfo.ForeignKeys {

@@ -946,6 +946,26 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 }
 
 func (e *executor) RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *model.RecoverSchemaInfo) error {
+	recoverTbls := recoverSchemaInfo.RecoverTableInfos
+	if recoverSchemaInfo.LoadTablesOnExecute {
+		snap := meta.NewReader(e.store.GetSnapshot(kv.NewVersion(recoverSchemaInfo.SnapshotTS)))
+		tables, err := snap.ListTables(context.Background(), recoverSchemaInfo.DBInfo.ID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		recoverTbls = make([]*model.RecoverTableInfo, 0, len(tables))
+		for _, tbl := range tables {
+			recoverTbls = append(recoverTbls, &model.RecoverTableInfo{TableInfo: tbl})
+		}
+	}
+	if err := validateFK(e.infoCache.GetLatest(), nil, fkOpRecoverSchema{
+		oldSchema: recoverSchemaInfo.OldSchemaName.L,
+		schema:    recoverSchemaInfo.DBInfo.Name.L,
+		tables:    recoverTbls,
+	}); err != nil {
+		return err
+	}
+
 	involvedSchemas := []model.InvolvingSchemaInfo{{
 		Database: recoverSchemaInfo.DBInfo.Name.L,
 		Table:    model.InvolvingAll,

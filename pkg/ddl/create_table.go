@@ -85,11 +85,18 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 		return tbInfo, errors.Trace(err)
 	}
 
-	if err := validateOwnerFK(jobCtx, job, fkOpAdd{
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return tbInfo, err
+	}
+	if err := validateFK(is, job, fkOpAdd{
 		schema:  job.SchemaName,
 		tbl:     tbInfo,
 		fkCheck: fkCheck,
 	}); err != nil {
+		return tbInfo, err
+	}
+	if err := recordFKParents(jobCtx, is, job, tbInfo.ID, tbInfo.ForeignKeys...); err != nil {
 		return tbInfo, err
 	}
 	// Allocate foreign key ID.
@@ -348,6 +355,13 @@ func (w *worker) createTableWithForeignKeys(jobCtx *jobContext, job *model.Job, 
 	// there may be a DDL job in the `StateWriteOnly` state. Now, we handle it in the same way as the `StateDeleteOnly` state. When we believe it's
 	// impossible to upgrade from a too old version to the current version, we can remove the `StateWriteOnly` branch.
 	case model.StateDeleteOnly, model.StateWriteOnly:
+		is, err := ownerFKInfoSchema(jobCtx)
+		if err != nil {
+			return ver, err
+		}
+		if err := recordFKParents(jobCtx, is, job, tbInfo.ID, tbInfo.ForeignKeys...); err != nil {
+			return ver, err
+		}
 		tbInfo.State = model.StatePublic
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tbInfo, true)
 		if err != nil {
@@ -403,7 +417,7 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 				autoidCli: w.autoidCli,
 			}, tblArgs)
 			if err != nil {
-				if !kv.ErrTxnRetryable.Equal(err) {
+				if stubJob.IsCancelled() || isFKError(err) {
 					job.State = model.JobStateCancelled
 				}
 				return ver, errors.Trace(err)

@@ -703,10 +703,26 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 			}
 		}
 
+		if err = validateOwnerFK(jobCtx, nil, fkOpRecoverSchema{
+			oldSchema: recoverSchemaInfo.OldSchemaName.L,
+			schema:    schemaInfo.Name.L,
+			tables:    recoverTbls,
+		}); err != nil {
+			if isPermanentRecoverTableForeignKeyError(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
+		}
 		if schemaInfo.Name.L != recoverSchemaInfo.OldSchemaName.L {
 			for _, recoverInfo := range recoverTbls {
 				if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
 					return ver, err
+				}
+				// Keep legacy syntax-only references consistent in SHOW CREATE TABLE as well.
+				for _, fk := range recoverInfo.TableInfo.ForeignKeys {
+					if fk.RefSchema.L == recoverSchemaInfo.OldSchemaName.L {
+						fk.RefSchema = schemaInfo.Name
+					}
 				}
 				if err = rewriteRecoveredViewSchema(recoverInfo.TableInfo, recoverSchemaInfo.OldSchemaName, schemaInfo.Name); err != nil {
 					job.State = model.JobStateCancelled
