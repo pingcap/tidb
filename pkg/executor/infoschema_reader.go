@@ -83,6 +83,7 @@ import (
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/servermemorylimit"
 	"github.com/pingcap/tidb/pkg/util/set"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/tikv/client-go/v2/tikv"
@@ -415,10 +416,14 @@ func (e *memtableRetriever) setDataForUserAttributes(ctx context.Context, sctx s
 	var filter privileges.UserAttrFilter
 	viewer := sctx.GetSessionVars().User
 	if viewer != nil {
+		user, host := viewer.Username, viewer.Hostname
+		if viewer.AuthUsername != "" || viewer.AuthHostname != "" {
+			user, host = viewer.AuthUsername, viewer.AuthHostname
+		}
 		filter = privileges.NewUserAttrFilter(
 			sctx.GetSessionVars().ActiveRoles,
-			viewer.Username,
-			viewer.Hostname,
+			user,
+			host,
 			privilege.GetPrivilegeManager(sctx),
 		)
 	}
@@ -1320,6 +1325,10 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		if colType == mysql.TypeVarString {
 			colType = mysql.TypeVarchar
 		}
+		var srsID any
+		if col.HasSRID {
+			srsID = uint64(col.SRID)
+		}
 		record := types.MakeDatums(
 			infoschema.CatalogVal, // TABLE_CATALOG
 			schema.O,              // TABLE_SCHEMA
@@ -1328,7 +1337,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			ordinalPos[i],         // ORDINAL_POSITION
 			columnDefault,         // COLUMN_DEFAULT
 			columnDesc.Null,       // IS_NULLABLE
-			types.TypeToStr(colType, ft.GetCharset()), // DATA_TYPE
+			types.TypeToStrWithSubtype(colType, ft.GetCharset(), ft.GetGeometryType()), // DATA_TYPE
 			charMaxLen,           // CHARACTER_MAXIMUM_LENGTH
 			charOctLen,           // CHARACTER_OCTET_LENGTH
 			numericPrecision,     // NUMERIC_PRECISION
@@ -1342,7 +1351,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			strings.ToLower(privileges.PrivToString(priv, mysql.AllColumnPrivs, mysql.Priv2Str)), // PRIVILEGES
 			columnDesc.Comment,      // COLUMN_COMMENT
 			col.GeneratedExprString, // GENERATION_EXPRESSION
-			nil,                     // SRS_ID
+			srsID,                   // SRS_ID
 		)
 		e.rows = append(e.rows, record)
 	}
@@ -2015,7 +2024,14 @@ func (e *memtableRetriever) setDataForProcessList(ctx sessionctx.Context) {
 func (e *memtableRetriever) setDataFromUserPrivileges(ctx sessionctx.Context) {
 	pm := privilege.GetPrivilegeManager(ctx)
 	// The results depend on the user querying the information.
-	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, ctx.GetSessionVars().User.Username, ctx.GetSessionVars().User.Hostname)
+	var user, host string
+	if u := ctx.GetSessionVars().User; u != nil {
+		user, host = u.Username, u.Hostname
+		if u.AuthUsername != "" || u.AuthHostname != "" {
+			user, host = u.AuthUsername, u.AuthHostname
+		}
+	}
+	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, user, host)
 }
 
 func (e *memtableRetriever) setDataForMetricTables() {
@@ -2627,6 +2643,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		return nil, err
 	}
 	checker := privilege.GetPrivilegeManager(sctx)
+	// Hide the address as TIDB_SERVERS_INFO does. On next-gen it can also be the address of a
+	// service node that all keyspaces share.
+	hideInstance := sem.IsEnabled() &&
+		(checker == nil || !checker.RequestDynamicVerification(sctx.GetSessionVars().ActiveRoles, "RESTRICTED_TABLES_ADMIN", false))
 
 	for _, chunkRow := range chunkRows {
 		dbName := chunkRow.GetString(0)
@@ -2662,7 +2682,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		if !chunkRow.IsNull(8) {
 			failReason = chunkRow.GetString(8)
 		}
-		instance := chunkRow.GetString(9)
+		var instance any
+		if !hideInstance {
+			instance = chunkRow.GetString(9)
+		}
 		var procID any
 		if !chunkRow.IsNull(10) {
 			procID = chunkRow.GetUint64(10)
@@ -3702,7 +3725,41 @@ var tiflashTargetTableName = map[string]string{
 	"tiflash_indexes":  "dt_local_indexes",
 }
 
-func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases string, tidbTables string) ([][]types.Datum, error) {
+// escapeTiFlashStringLiteral escapes value as a SQL string literal for queries sent to TiFlash.
+// TiFlash's parser does not recognize MySQL's \Z escape for ASCII SUB (0x1a) and decodes it
+// as a literal 'Z', so rewrite that escape to \x1a.
+func escapeTiFlashStringLiteral(value string) string {
+	escaped := sqlescape.MustEscapeSQL("%?", value)
+	if !strings.ContainsRune(value, '\x1a') {
+		return escaped
+	}
+	var b strings.Builder
+	b.Grow(len(escaped) + 2)
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] == '\\' && i+1 < len(escaped) {
+			if escaped[i+1] == 'Z' {
+				b.WriteString(`\x1a`)
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(escaped[i+1])
+			}
+			i++
+			continue
+		}
+		b.WriteByte(escaped[i])
+	}
+	return b.String()
+}
+
+func escapeTiFlashStringList(values []string) string {
+	escaped := make([]string, len(values))
+	for i, value := range values {
+		escaped[i] = escapeTiFlashStringLiteral(value)
+	}
+	return strings.Join(escaped, ",")
+}
+
+func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases set.StringSet, tidbTables set.StringSet) ([][]types.Datum, error) {
 	maxCount := 1024
 	targetTable := tiflashTargetTableName[e.table.Name.L]
 
@@ -3710,13 +3767,23 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 	// Add filter for keyspace_id if tidb is running in the keyspace mode.
 	if keyspace.GetKeyspaceNameBySettings() != "" {
 		keyspaceID := uint32(sctx.GetStore().GetCodec().GetKeyspaceID())
-		filters = append(filters, fmt.Sprintf("keyspace_id=%d", keyspaceID))
+		filters = append(filters, sqlescape.MustEscapeSQL("keyspace_id=%?", keyspaceID))
 	}
 	if len(tidbDatabases) > 0 {
-		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", strings.ReplaceAll(tidbDatabases, "\"", "'")))
+		dbNames := make([]string, 0, len(tidbDatabases))
+		for db := range tidbDatabases {
+			dbNames = append(dbNames, db)
+		}
+		slices.Sort(dbNames)
+		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", escapeTiFlashStringList(dbNames)))
 	}
 	if len(tidbTables) > 0 {
-		filters = append(filters, fmt.Sprintf("tidb_table IN (%s)", strings.ReplaceAll(tidbTables, "\"", "'")))
+		tableNames := make([]string, 0, len(tidbTables))
+		for table := range tidbTables {
+			tableNames = append(tableNames, table)
+		}
+		slices.Sort(tableNames)
+		filters = append(filters, fmt.Sprintf("tidb_table IN (%s)", escapeTiFlashStringList(tableNames)))
 	}
 	sql := fmt.Sprintf("SELECT * FROM system.%s", targetTable)
 	if len(filters) > 0 {

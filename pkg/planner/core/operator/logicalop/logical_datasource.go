@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/domainmisc"
 	"github.com/pingcap/tidb/pkg/planner/util/tablesampler"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/table"
@@ -217,6 +218,40 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 // predicate after ordinary predicate pushdown.
 func (ds *DataSource) FTSResolveError() error {
 	return ds.ftsResolveErr
+}
+
+// exposeIntegerHandle restores any handle columns removed by column pruning
+// before semi-join decorrelation. Validate the entire key before changing the scan.
+func (ds *DataSource) exposeIntegerHandle() []*expression.Column {
+	// Partition-local handles also need a partition ID.
+	if ds.TableInfo.GetPartitionInfo() != nil || ds.UnMutableHandleCols == nil {
+		return nil
+	}
+	keys := make([]*expression.Column, 0, ds.UnMutableHandleCols.NumCols())
+	for col := range ds.UnMutableHandleCols.IterColumns() {
+		if !mysql.IsIntegerType(col.RetType.GetType()) {
+			return nil
+		}
+		keys = append(keys, col)
+	}
+	for _, col := range keys {
+		if !ds.Schema().Contains(col) {
+			var info *model.ColumnInfo
+			if col.ID == model.ExtraHandleID {
+				info = model.NewExtraHandleColInfo()
+			} else {
+				info = ds.TableInfo.FindColumnByID(col.ID)
+			}
+			ds.Columns = append(ds.Columns, info)
+			ds.Schema().Append(col)
+		}
+		if ds.ColsRequiringFullLen != nil && !expression.NewSchema(ds.ColsRequiringFullLen...).Contains(col) {
+			ds.ColsRequiringFullLen = append(ds.ColsRequiringFullLen, col)
+		}
+	}
+	ds.HandleCols = ds.UnMutableHandleCols
+	ds.refreshSingleScanOfIndexPaths()
+	return keys
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
@@ -826,6 +861,10 @@ func preferKeyColumnFromTable(dataSource *DataSource, originColumns []*expressio
 
 // IsSingleScan checks whether all the needed columns and conditions can be covered by the index.
 func (ds *DataSource) IsSingleScan(indexColumns []*expression.Column, idxColLens []int) bool {
+	if slices.ContainsFunc(idxColLens, func(l int) bool { return l != types.UnspecifiedLength }) {
+		// The variable only matters when the index has a prefix column.
+		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPrefixIndexSingleScan)
+	}
 	if !ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan || ds.ColsRequiringFullLen == nil {
 		// ds.ColsRequiringFullLen is set at (*DataSource).PruneColumns. In some cases we don't reach (*DataSource).PruneColumns
 		// and ds.ColsRequiringFullLen is nil, so we fall back to ds.isIndexCoveringColumns(ds.schema.Columns, indexColumns, idxColLens).

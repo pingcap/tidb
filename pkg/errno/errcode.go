@@ -866,6 +866,7 @@ const (
 	ErrPKIndexCantBeInvisible                                = 3522
 	ErrGrantRole                                             = 3523
 	ErrRoleNotGranted                                        = 3530
+	ErrSRSNotFound                                           = 3548
 	ErrAccessSysDBRejected                                   = 3552
 	ErrLockAcquireFailAndNoWaitSet                           = 3572
 	ErrCTERecursiveRequiresUnion                             = 3573
@@ -1188,6 +1189,14 @@ const (
 	ErrModifyColumnReferencedByPartialCondition = 8272
 	ErrCheckPartialIndexWithoutFastCheck        = 8273
 	ErrMaxKeysReadExceeded                      = 8274
+
+	// Affinity table group errors.
+	ErrAffinityTableGroupExists       = 8279
+	ErrAffinityTableGroupNotExists    = 8280
+	ErrAffinityTableGroupUnavailable  = 8281
+	ErrInvalidAffinityTableGroup      = 8282
+	ErrAffinityTableGroupIDBudget     = 8283
+	ErrAffinityTableGroupInconsistent = 8284
 
 	// [8800, 8900) are reserved for a downstream fork
 

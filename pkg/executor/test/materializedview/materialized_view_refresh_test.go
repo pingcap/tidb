@@ -1747,6 +1747,25 @@ func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
 	t.Run("string_collation", testMaterializedViewRefreshStringMinMax)
 	t.Run("bit", testMaterializedViewRefreshFastMinMaxBit)
 
+	for _, mode := range []string{"fast", "complete delta apply"} {
+		t.Run("text/"+mode, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_text (k int not null, v text, index(k)) charset=utf8mb4 collate=utf8mb4_bin")
+			tk.MustExec("create materialized view log on t_text (k, v)")
+			tk.MustExec("create materialized view mv_text (k, lo, hi, cnt) as select k, min(v), max(v), count(1) from t_text group by k")
+			tk.MustExec("create materialized view log on mv_text (k, lo, hi, cnt)")
+			tk.MustExec("insert into t_text values (1, 'a'), (1, 'b'), (1, '雪'), (2, null)")
+			tk.MustExec("refresh materialized view mv_text " + mode)
+			tk.MustQuery("select * from mv_text order by k").Check(testkit.Rows("1 a 雪 3", "2 <nil> <nil> 1"))
+			tk.MustQuery("select lo, hi from `$mlog$mv_text` where k = 1").Check(testkit.Rows("a 雪"))
+			tk.MustExec("delete from t_text where v in ('a', '雪')")
+			tk.MustExec("refresh materialized view mv_text " + mode)
+			tk.MustQuery("select * from mv_text order by k").Check(testkit.Rows("1 b b 1", "2 <nil> <nil> 1"))
+		})
+	}
+
 	t.Run("basic", func(t *testing.T) {
 		store, _ := testkit.CreateMockStoreAndDomain(t)
 		tk := newMViewTestKit(t, store)

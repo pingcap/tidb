@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -140,6 +139,8 @@ const (
 	ActionAlterTableAffinityPolicy ActionType = 95
 	// ActionRecalculateStorageClassInterval is reserved for storage class interval recalculation.
 	ActionRecalculateStorageClassInterval ActionType = 96
+	ActionCreateAffinityTableGroup        ActionType = 97
+	ActionDropAffinityTableGroup          ActionType = 98
 
 	// range [200, 256) is reserved for a downstream fork
 )
@@ -211,6 +212,8 @@ var ActionMap = map[ActionType]string{
 	ActionCreateResourceGroup:                   "create resource group",
 	ActionAlterResourceGroup:                    "alter resource group",
 	ActionDropResourceGroup:                     "drop resource group",
+	ActionCreateAffinityTableGroup:              "create affinity table group",
+	ActionDropAffinityTableGroup:                "drop affinity table group",
 	ActionAlterTablePartitioning:                "alter table partition by",
 	ActionRemovePartitioning:                    "alter table remove partitioning",
 	ActionAddColumnarIndex:                      "add columnar index",
@@ -950,6 +953,7 @@ func (job *Job) NormalizeInvolvingSchemaInfo() {
 		item.Table = normalizeInvolvingName(item.Table)
 		item.Policy = normalizeInvolvingName(item.Policy)
 		item.ResourceGroup = normalizeInvolvingName(item.ResourceGroup)
+		item.AffinityTableGroup = normalizeInvolvingName(item.AffinityTableGroup)
 	}
 }
 
@@ -974,13 +978,16 @@ func (job *Job) CheckInvolvingSchemaInfo() error {
 		if info.ResourceGroup != InvolvingNone {
 			involvedObjTypes++
 		}
+		if info.AffinityTableGroup != InvolvingNone {
+			involvedObjTypes++
+		}
 		if info.Database != InvolvingNone || info.Table != InvolvingNone {
 			involvedObjTypes++
 		}
 		if involvedObjTypes != 1 {
-			return errors.New("InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group")
+			return errors.New("InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group, affinity table group")
 		}
-		if info.Policy == InvolvingNone && info.ResourceGroup == InvolvingNone {
+		if info.Policy == InvolvingNone && info.ResourceGroup == InvolvingNone && info.AffinityTableGroup == InvolvingNone {
 			if info.Database == InvolvingNone || info.Table == InvolvingNone {
 				return errors.New("DDL job operating on schema or table, must have non-empty name set in InvolvingSchemaInfo")
 			} else if info.Database == InvolvingAll && info.Table != InvolvingAll {
@@ -1129,26 +1136,6 @@ type MultiSchemaInfo struct {
 
 	// SkipVersion is used to control whether generating a new schema version for a sub-job.
 	SkipVersion bool `json:"-"`
-
-	AddColumns    []ast.CIStr `json:"-"`
-	DropColumns   []ast.CIStr `json:"-"`
-	ModifyColumns []ast.CIStr `json:"-"`
-	AddIndexes    []ast.CIStr `json:"-"`
-	DropIndexes   []ast.CIStr `json:"-"`
-	AlterIndexes  []ast.CIStr `json:"-"`
-
-	AddForeignKeys []AddForeignKeyInfo `json:"-"`
-
-	RelativeColumns []ast.CIStr `json:"-"`
-	PositionColumns []ast.CIStr `json:"-"`
-
-	InvolvingSchemaInfo []InvolvingSchemaInfo `json:"-"`
-}
-
-// AddForeignKeyInfo contains foreign key information.
-type AddForeignKeyInfo struct {
-	Name ast.CIStr
-	Cols []ast.CIStr
 }
 
 // NewMultiSchemaInfo new a MultiSchemaInfo.
@@ -1172,15 +1159,17 @@ type JobMeta struct {
 }
 
 // InvolvingSchemaInfo returns the schema info involved in the job. The value
-// should be stored in lower case. Only one type of the three member types
-// (Database&Table, Policy, ResourceGroup) should only be set in a
-// InvolvingSchemaInfo.
+// should be stored in lower case. Only one type of the four member types
+// (Database&Table, Policy, ResourceGroup, AffinityTableGroup) should only be set
+// in a InvolvingSchemaInfo.
 type InvolvingSchemaInfo struct {
-	Database      string                  `json:"database,omitempty"`
-	Table         string                  `json:"table,omitempty"`
-	Policy        string                  `json:"policy,omitempty"`
-	ResourceGroup string                  `json:"resource_group,omitempty"`
-	Mode          InvolvingSchemaInfoMode `json:"mode,omitempty"`
+	Database      string `json:"database,omitempty"`
+	Table         string `json:"table,omitempty"`
+	Policy        string `json:"policy,omitempty"`
+	ResourceGroup string `json:"resource_group,omitempty"`
+	// AffinityTableGroup is the name of the involved affinity table group.
+	AffinityTableGroup string                  `json:"affinity_table_group,omitempty"`
+	Mode               InvolvingSchemaInfoMode `json:"mode,omitempty"`
 }
 
 // InvolvingSchemaInfoMode is used by InvolvingSchemaInfo.Mode.

@@ -139,6 +139,27 @@ drop user mask_none;
 drop user mask_only_creator;
 drop table privilege__privileges.mask_t;
 
+# TestAffinityTableGroupAdminDynamicPriv
+CREATE USER affinity_group_admin;
+connect (affinity_group_admin,localhost,affinity_group_admin,,);
+connection affinity_group_admin;
+--error 1227
+CREATE AFFINITY TABLE GROUP g PARTITIONS 4;
+--error 1227
+DROP AFFINITY TABLE GROUP IF EXISTS g;
+connection default;
+GRANT AFFINITY_TABLE_GROUP_ADMIN ON *.* TO affinity_group_admin;
+SHOW GRANTS FOR affinity_group_admin;
+connection affinity_group_admin;
+--error 8281
+CREATE AFFINITY TABLE GROUP g PARTITIONS 4;
+--error 8280
+DROP AFFINITY TABLE GROUP g;
+DROP AFFINITY TABLE GROUP IF EXISTS g;
+disconnect affinity_group_admin;
+connection default;
+DROP USER affinity_group_admin;
+
 # TestResourceGroupAdminDynamicPriv
 CREATE USER resource_group_admin;
 CREATE USER resource_group_user;

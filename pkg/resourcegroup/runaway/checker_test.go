@@ -15,14 +15,26 @@
 package runaway
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/util"
+	pd "github.com/tikv/pd/client"
+	rmclient "github.com/tikv/pd/client/resource_group/controller"
 )
 
 func TestActiveGroupCounterOrdering(t *testing.T) {
@@ -282,6 +294,26 @@ func TestNilCheckerSafety(t *testing.T) {
 	c.ResetTotalProcessedKeys() // should not panic
 }
 
+type countingGroupProvider struct {
+	rmclient.ResourceGroupProvider
+	lookups atomic.Int32
+}
+
+func (p *countingGroupProvider) GetResourceGroup(ctx context.Context, name string, opts ...pd.GetResourceGroupOption) (*rmpb.ResourceGroup, error) {
+	p.lookups.Add(1)
+	return p.ResourceGroupProvider.GetResourceGroup(ctx, name, opts...)
+}
+
+func newCountingGroupController(t *testing.T) (*rmclient.ResourceGroupsController, *countingGroupProvider) {
+	t.Helper()
+	base, ok := infosync.NewMockResourceManagerClient(0).(rmclient.ResourceGroupProvider)
+	require.True(t, ok)
+	provider := &countingGroupProvider{ResourceGroupProvider: base}
+	controller, err := rmclient.NewResourceGroupController(t.Context(), 1, provider, nil, 0)
+	require.NoError(t, err)
+	return controller, provider
+}
+
 func TestCheckThresholds(t *testing.T) {
 	newCheckerWithAction := func(action rmpb.RunawayAction) (*Checker, *Manager) {
 		m := &Manager{runawayQueriesChan: make(chan *Record, 10)}
@@ -312,12 +344,85 @@ func TestCheckThresholds(t *testing.T) {
 		assert.Equal(t, 1, len(m.runawayQueriesChan))
 	})
 
+	t.Run("WriteProcessedKeysAcrossReaders", func(t *testing.T) {
+		c, _ := newCheckerWithAction(rmpb.RunawayAction_Kill)
+		w := c.NewWriteChecker(t.Context(), util.NewRUDetails(), nil, "")
+		defer w.Finish()
+
+		require.NoError(t, w.CheckThresholds(nil, 60, nil))
+		w.ResetTotalProcessedKeys() // The first Cop iterator finishes before the second starts.
+		err := w.CheckThresholds(nil, 60, nil)
+		require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(err))
+		require.ErrorContains(t, err, "ProcessedKeys = 120(100)")
+	})
+
 	t.Run("CoolDownOnExceed", func(t *testing.T) {
 		c, m := newCheckerWithAction(rmpb.RunawayAction_CoolDown)
 		err := c.CheckThresholds(&util.RUDetails{}, 200, nil)
 		assert.NoError(t, err)
 		assert.True(t, c.markedByIdentifyInRunawaySettings.Load())
 		assert.Equal(t, 1, len(m.runawayQueriesChan))
+	})
+
+	for _, tc := range []struct{ target, want string }{
+		{"missing", "source"},
+		{"default", "default"},
+	} {
+		t.Run("CopSwitchGroup/"+tc.target, func(t *testing.T) {
+			c, m := newCheckerWithAction(rmpb.RunawayAction_SwitchGroup)
+			c.settings.SwitchGroupName = tc.target
+			var provider *countingGroupProvider
+			m.ResourceGroupCtl, provider = newCountingGroupController(t)
+			checkRequest := func(want string) {
+				req := &tikvrpc.Request{}
+				req.ResourceControlContext = &kvrpcpb.ResourceControlContext{ResourceGroupName: "source"}
+				assert.NoError(t, c.BeforeCopRequest(req))
+				assert.Equal(t, want, req.ResourceControlContext.ResourceGroupName)
+			}
+
+			checkRequest("source")
+			require.NoError(t, c.CheckThresholds(nil, 200, nil))
+			require.Zero(t, provider.lookups.Load())
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() { checkRequest(tc.want) })
+			}
+			wg.Wait()
+			require.EqualValues(t, 1, provider.lookups.Load())
+		})
+	}
+
+	t.Run("MissingSwitchTargetPreservesCooldownWatch", func(t *testing.T) {
+		c, m := newCheckerWithAction(rmpb.RunawayAction_SwitchGroup)
+		c.settings.SwitchGroupName = "missing"
+		var provider *countingGroupProvider
+		m.ResourceGroupCtl, provider = newCountingGroupController(t)
+		c.markRunawayByQueryWatchRule(rmpb.RunawayAction_CoolDown, "", "")
+		w := c.NewWriteChecker(t.Context(), util.NewRUDetails(), nil, "")
+
+		requests := tikvrpc.ResourceControlContextProvider(w.snapshot)
+		require.Equal(t, "source", requests.Context("source").ResourceGroupName)
+		require.Zero(t, provider.lookups.Load())
+		require.NoError(t, w.CheckThresholds(nil, 200, nil))
+		require.Zero(t, provider.lookups.Load())
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				rc := requests.Context("source")
+				assert.Equal(t, "source", rc.ResourceGroupName)
+				assert.EqualValues(t, ast.LowPriorityValue, rc.OverridePriority)
+			})
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, provider.lookups.Load())
+		require.Equal(t, "missing", c.settings.SwitchGroupName)
+		require.Len(t, m.runawayQueriesChan, 2) // The watch match and the threshold crossing.
+
+		w.Finish()
+		retry := c.NewWriteChecker(t.Context(), w.RUDetails, nil, "")
+		defer retry.Finish()
+		retry.snapshot()
+		require.EqualValues(t, 1, provider.lookups.Load())
 	})
 }
 
@@ -406,4 +511,172 @@ func TestMarkRunawayBySettingsCAS(t *testing.T) {
 	assert.True(t, c.markedByIdentifyInRunawaySettings.Load())
 	// CAS ensures only one goroutine successfully marks and enqueues a record.
 	assert.Equal(t, 1, len(m.runawayQueriesChan))
+}
+
+func TestWriteRunawayCommitAdmission(t *testing.T) {
+	makeChecker := func(action rmpb.RunawayAction) *WriteChecker {
+		m := &Manager{runawayQueriesChan: make(chan *Record, 2)}
+		c := NewChecker(m, "source", &rmpb.RunawaySettings{Action: action, Rule: &rmpb.RunawayRule{RequestUnit: 100}}, "insert into t values (1)", "digest", "", time.Now())
+		if action == rmpb.RunawayAction_SwitchGroup {
+			m.ResourceGroupCtl, _ = newCountingGroupController(t)
+			c.settings.SwitchGroupName = "default"
+		}
+		return &WriteChecker{Checker: c, RUDetails: util.NewRUDetailsWith(10, 60, 0), cfg: &rmclient.RUConfig{WriteBytesCost: 1}}
+	}
+	for _, size := range []float64{29, 30, 31} {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		err := w.BeforeCommit(transaction.CommitCost{WeightedWriteRequests: 1, WeightedWriteBytes: size})
+		if size < 30 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "estimated commit WRU")
+		}
+		require.Equal(t, 60.0, w.RUDetails.WRU())
+	}
+	t.Run("prior write RU survives transaction replay", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		w.manager.ResourceGroupCtl, _ = newCountingGroupController(t)
+		w.SetPriorWriteRU(util.NewRUDetailsWith(20, 9, time.Second))
+		require.NoError(t, w.CheckThresholds(nil, 0, nil)) // 29 prior + 70 current
+		w.Finish()
+
+		replay := w.NewWriteChecker(t.Context(), w.RUDetails, nil, "")
+		defer replay.Finish()
+		replay.RUDetails.Update(&rmpb.Consumption{RRU: 1}, 0)
+		err := replay.CheckThresholds(nil, 0, nil)
+		require.ErrorContains(t, err, util.NewRUDetailsWith(31, 69, time.Second).String())
+		require.Equal(t, util.NewRUDetailsWith(11, 60, 0).String(), replay.RUDetails.String())
+	})
+	t.Run("cop deadline during write execution", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		w.deadline = time.Now().Add(5 * time.Second)
+		req := &tikvrpc.Request{}
+		require.NoError(t, w.BeforeCopRequest(req))
+		require.Positive(t, req.MaxExecutionDurationMs)
+		require.LessOrEqual(t, req.MaxExecutionDurationMs, uint64(5000))
+		req.MaxExecutionDurationMs = 100
+		require.NoError(t, w.BeforeCopRequest(req))
+		require.EqualValues(t, 100, req.MaxExecutionDurationMs)
+
+		deadlineErr := errors.New("Coprocessor task terminated due to exceeding the deadline")
+		require.ErrorIs(t, w.CheckThresholds(nil, 0, deadlineErr), deadlineErr)
+		w.deadline = time.Now().Add(-time.Second)
+		require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(w.CheckThresholds(nil, 0, deadlineErr)))
+		otherErr := errors.New("storage error")
+		require.ErrorIs(t, w.CheckThresholds(nil, 0, otherErr), otherErr)
+
+		w = makeChecker(rmpb.RunawayAction_Kill)
+		require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		w.deadline = time.Now().Add(5 * time.Second)
+		req = &tikvrpc.Request{}
+		require.NoError(t, w.BeforeCopRequest(req))
+		require.Zero(t, req.MaxExecutionDurationMs)
+	})
+	t.Run("dry run watch with a kill rule", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		w.markRunawayByQueryWatchRule(rmpb.RunawayAction_DryRun, "", "")
+		require.True(t, w.NeedsCommitEstimate())
+		require.ErrorContains(t, w.BeforeCommit(transaction.CommitCost{WeightedWriteRequests: 1, WeightedWriteBytes: 30}), "estimated commit WRU")
+	})
+	t.Run("cancellation stays armed during commit preparation", func(t *testing.T) {
+		for _, protected := range []bool{false, true} {
+			w := makeChecker(rmpb.RunawayAction_Kill)
+			w.execution, w.stop = context.WithCancel(context.Background())
+			w.cancel = func() {}
+			ctx, stop := w.CommitContext(context.Background())
+			if protected {
+				require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+			}
+			w.RUDetails.Update(&rmpb.Consumption{WRU: 31}, 0)
+			w.CheckRuleKillAction()
+			if protected {
+				require.NoError(t, ctx.Err())
+			} else {
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("precommit context did not cancel")
+				}
+			}
+			stop()
+			w.Finish()
+		}
+	})
+	t.Run("normalized write sample with an exact rule", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_DryRun)
+		w.settings.Watch = &rmpb.RunawayWatch{Type: rmpb.RunawayWatchType_Exact}
+		w.sampleSQL = "insert into t values ( ? )"
+		w.markRunawayByQueryWatchRule(rmpb.RunawayAction_DryRun, "", "")
+		require.Equal(t, w.sampleSQL, (<-w.manager.runawayQueriesChan).SampleText)
+		require.Equal(t, "insert into t values (1)", w.getSettingConvictIdentifier())
+	})
+	for _, action := range []rmpb.RunawayAction{rmpb.RunawayAction_SwitchGroup, rmpb.RunawayAction_CoolDown, rmpb.RunawayAction_DryRun} {
+		w := makeChecker(action)
+		provider := tikvrpc.ResourceControlContextProvider(w.snapshot)
+		old := provider.Context("source")
+		require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		w.RUDetails.Update(&rmpb.Consumption{WRU: 30}, 0)
+		current := provider.Context("source")
+		require.Equal(t, "source", old.ResourceGroupName)
+		require.Zero(t, old.OverridePriority)
+		switch action {
+		case rmpb.RunawayAction_SwitchGroup:
+			require.Equal(t, "default", current.ResourceGroupName)
+		case rmpb.RunawayAction_CoolDown:
+			require.EqualValues(t, ast.LowPriorityValue, current.OverridePriority)
+		}
+		w.Finish()
+		require.Len(t, w.manager.runawayQueriesChan, 1)
+	}
+	// Deliver the queued background check on either side of the commit boundary.
+	for _, commitFirst := range []bool{false, true} {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		var signals atomic.Int32
+		w.cancel = func() { signals.Add(1) }
+		if commitFirst {
+			require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		}
+		w.RUDetails.Update(&rmpb.Consumption{WRU: 30}, 0)
+		_, dispatch := w.CheckRuleKillAction()
+		require.False(t, dispatch)
+		if commitFirst {
+			require.Zero(t, signals.Load())
+			require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		} else {
+			require.EqualValues(t, 1, signals.Load())
+			require.Error(t, w.BeforeCommit(transaction.CommitCost{}))
+		}
+	}
+	for range 30 {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		var signals atomic.Int32
+		w.cancel = func() { signals.Add(1) }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.RUDetails.Update(&rmpb.Consumption{WRU: 30}, 0)
+			w.CheckRuleKillAction()
+		}()
+		err := w.BeforeCommit(transaction.CommitCost{})
+		<-done
+		if err == nil {
+			require.Zero(t, signals.Load())
+		} else {
+			require.EqualValues(t, 1, signals.Load())
+		}
+	}
+	t.Run("oversized exact watch", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_DryRun)
+		w.settings.Watch = &rmpb.RunawayWatch{Type: rmpb.RunawayWatchType_Exact}
+		prefix := strings.Repeat("a", maxRunawayTextBytes-1)
+		w.originalSQL = prefix + "界"
+		w.sampleSQL = w.originalSQL
+		w.RUDetails.Update(&rmpb.Consumption{WRU: 31}, 0)
+		w.Finish()
+		record := <-w.manager.runawayQueriesChan
+		require.Equal(t, prefix, record.SampleText)
+		require.Equal(t, prefix+"界", w.originalSQL)
+		_, err := w.manager.AddRunawayWatch(&QuarantineRecord{WatchText: w.originalSQL})
+		require.ErrorContains(t, err, "65535-byte limit")
+	})
 }
