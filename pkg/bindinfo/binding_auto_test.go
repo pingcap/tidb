@@ -143,6 +143,21 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	// An invalid view hint must be ignored even when the privilege check collects no warnings.
 	denied("'select /*+ QB_NAME(vqb, v), LEADING(t@vqb, t2@other) */ * from test.t, test.t2'")
 
+	t.Run("replayer", func(t *testing.T) {
+		root.MustExec("create user replayer")
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "replayer", Hostname: "%"}, nil, nil, nil))
+		const stmt = "explain explore replayer 'replayer.zip'"
+		// Both checks must run during planning, before the first row is requested.
+		user.MustGetErrMsg(stmt, plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE").Error())
+		root.MustExec("grant file on *.* to replayer")
+		user.MustGetErrMsg(stmt, plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN").Error())
+		root.MustExec("grant system_variables_admin on *.* to replayer")
+		user.MustExec(stmt) // Close the result without opening an archive.
+		root.MustExec("revoke file on *.* from replayer")
+		user.MustGetErrMsg(stmt, plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE").Error())
+	})
+
 	root.MustExec("create role reader")
 	root.MustExec("grant select on test.t to reader")
 	root.MustExec("grant reader to explorer")
