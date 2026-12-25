@@ -249,7 +249,7 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 				}
 			}
 		}
-	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt:
+	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt, *ast.PlanReplayerStmt:
 		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
 		privVisitInfo = vs
 	default:

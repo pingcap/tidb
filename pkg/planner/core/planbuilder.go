@@ -6916,6 +6916,12 @@ func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, er
 		b.requirePlanReplayerLoadPriv()
 	}
 	if pc.Capture || pc.Remove {
+		// CAPTURE reads this table to find a duplicate task, so REMOVE requires the same privilege.
+		var err error
+		if user := b.ctx.GetSessionVars().User; user != nil {
+			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, "plan_replayer_task")
+		}
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, mysql.SystemDB, "plan_replayer_task", "", err)
 		if !validPlanReplayerDigest(pc.SQLDigest) {
 			return nil, errors.New("invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters")
 		}

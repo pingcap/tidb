@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/replayer"
 	"github.com/stretchr/testify/require"
 )
@@ -239,7 +240,16 @@ func TestPlanReplayerCapture(t *testing.T) {
 	tk.MustExec("plan replayer capture '123' '123';")
 	tk.MustQuery("select sql_digest, plan_digest from mysql.plan_replayer_task;").Check(testkit.Rows("123 123"))
 	tk.MustGetErrMsg("plan replayer capture '123' '123';", "plan replayer capture task already exists")
-	tk.MustExec("plan replayer capture remove '123' '123'")
+	tk.MustExec("create user capture_user")
+	tkUser := testkit.NewTestKit(t, store)
+	require.NoError(t, tkUser.Session().Auth(&auth.UserIdentity{Username: "capture_user", Hostname: "%"}, nil, nil, nil))
+	// A local temporary table with the same name must not skip the check.
+	tk.MustExec("grant create temporary tables on mysql.* to capture_user")
+	tkUser.MustExec("create temporary table mysql.plan_replayer_task(sql_digest varchar(128), plan_digest varchar(128))")
+	require.ErrorIs(t, tkUser.ExecToErr("plan replayer capture '124' '124'"), plannererrors.ErrTableaccessDenied)
+	require.ErrorIs(t, tkUser.ExecToErr("plan replayer capture remove '123' '123'"), plannererrors.ErrTableaccessDenied)
+	tk.MustExec("grant select on mysql.plan_replayer_task to capture_user")
+	tkUser.MustExec("plan replayer capture remove '123' '123'")
 	tk.MustQuery("select count(*) from mysql.plan_replayer_task;").Check(testkit.Rows("0"))
 	tk.MustExec("create table t(id int)")
 	tk.MustExec("prepare stmt from 'update t set id = ?  where id = ? + 1';")
