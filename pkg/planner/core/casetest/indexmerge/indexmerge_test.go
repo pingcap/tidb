@@ -126,3 +126,182 @@ func TestIndexMergePathGeneration(t *testing.T) {
 		domain.GetDomain(sctx).StatsHandle().Close()
 	}
 }
+<<<<<<< HEAD
+=======
+
+func TestOrderedIndexMergeLimitCost(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("create table t (id int primary key, a int, b int, k int, r int, key ia(a, k), key ib(b, k), key ik(k))")
+		values := make([]string, 0, 256)
+		for i := range 256 {
+			values = append(values, fmt.Sprintf("(%d,%d,%d,%d,%d)", i, i%10, i%11, i, i%2))
+		}
+		tk.MustExec("insert into t values " + strings.Join(values, ","))
+		tk.MustExec("analyze table t")
+		// The old estimate favors an ordered union even though its k < 255 branch
+		// must be exhausted before the first lookup. Let both paths compete.
+		tk.MustExec("set tidb_opt_fix_control='52869:ON'")
+		tk.MustHavePlan("select * from t where (k<255 or (b=2 and k>=255)) and r=1 order by k desc, id desc limit 1", "IndexLookUp")
+
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/planner/core/forceIndexMergeKeepOrder", "return(true)")
+
+		parseFloat := func(value any) float64 {
+			n, err := strconv.ParseFloat(value.(string), 64)
+			require.NoError(t, err)
+			return n
+		}
+		for _, version := range []int{1, 2} {
+			tk.MustExec(fmt.Sprintf("set tidb_cost_model_version=%d", version))
+			for _, direction := range []string{"asc", "desc"} {
+				t.Run(fmt.Sprintf("v%d/%s", version, direction), func(t *testing.T) {
+					query := "select /*+ use_index_merge(t, ia, ib) */ * from t where (a=1 or b=1) and r=1 order by k " + direction
+					full := tk.MustQuery("explain format=verbose " + query).Rows()
+					limited := tk.MustQuery("explain format=verbose " + query + " limit 1").Rows()
+					t.Logf("without LIMIT: %v\nwith LIMIT: %v", full, limited)
+					require.Contains(t, limited[0][0], "Limit")
+					require.Contains(t, limited[1][0], "IndexMerge")
+					require.Contains(t, limited[1][5], "type: union")
+					require.NotContains(t, limited[1][5], "limit embedded")
+					for i := 1; i <= 2; i++ {
+						require.Contains(t, full[i][0], "IndexRangeScan")
+						require.Contains(t, limited[i+1][0], "IndexRangeScan")
+						require.Contains(t, limited[i+1][5], "keep order:true")
+						// Residual r=1 prevents an embedded limit. The blocking ordered union
+						// must read every index candidate even though only one row is returned.
+						require.Equal(t, full[i][1], limited[i+1][1], "LIMIT must not discount blocking index candidates")
+						require.Equal(t, full[i][2], limited[i+1][2], "LIMIT must not discount blocking index scan cost")
+					}
+					require.Less(t, parseFloat(limited[len(limited)-1][1]), parseFloat(full[len(full)-1][1]),
+						"table lookups can still stop after residual filters pass")
+
+					// An ordered single-index lookup streams its candidates and can stop early.
+					lookupQuery := "select * from t use index(ik) where (a=1 or b=1) and r=1 order by k " + direction
+					lookupFull := tk.MustQuery("explain format=verbose " + lookupQuery).Rows()
+					lookupLimited := tk.MustQuery("explain format=verbose " + lookupQuery + " limit 1").Rows()
+					require.Contains(t, lookupLimited[1][0], "IndexLookUp")
+					require.Contains(t, lookupLimited[2][0], "IndexFullScan")
+					require.Contains(t, lookupLimited[2][5], "keep order:true")
+					require.Less(t, parseFloat(lookupLimited[2][1]), parseFloat(lookupFull[1][1]))
+					require.Less(t, parseFloat(lookupLimited[0][2]), parseFloat(lookupFull[0][2]))
+					tk.MustQuery(query + " limit 1").Check(tk.MustQuery(lookupQuery + " limit 1").Rows())
+
+					// Without the residual filter, an embedded limit can bound index candidates.
+					embeddedQuery := strings.Replace(query, " and r=1", "", 1)
+					embedded := tk.MustQuery("explain format=verbose " + embeddedQuery + " limit 1").Rows()
+					require.Contains(t, embedded[0][0], "IndexMerge")
+					require.Contains(t, embedded[0][5], "limit embedded(offset:0, count:1)")
+					require.Less(t, parseFloat(embedded[0][2]), parseFloat(limited[0][2]))
+				})
+			}
+		}
+
+		// Unordered union can stream candidates even with residual table filters.
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/planner/core/forceIndexMergeKeepOrder")
+		scanRows := func(query string) float64 {
+			var rows float64
+			var scans int
+			for _, row := range tk.MustQuery("explain format=verbose " + query).Rows() {
+				if strings.Contains(row[0].(string), "IndexRangeScan") {
+					require.Contains(t, row[5], "keep order:false")
+					rows += parseFloat(row[1])
+					scans++
+				}
+			}
+			require.Equal(t, 2, scans)
+			return rows
+		}
+		unordered := "select /*+ use_index_merge(t, ia, ib) */ * from t where (a=1 or b=1) and r=1"
+		require.Less(t, scanRows(unordered+" limit 1"), scanRows(unordered))
+	})
+}
+
+// TestIndexMergeRowCountBoundedByPartialPaths checks that the row estimate of a union IndexMerge is
+// never larger than the sum of its partial paths.
+//
+// For `a = 0 AND (b = 1 OR c = 2)` with indexes (a, b) and (a, c), both partial paths are point
+// lookups, but their access conditions form the DNF `(a = 0 AND b = 1) OR (a = 0 AND c = 2)`.
+// Selectivity() estimates such a DNF from the point of view of a single index: on index (a, b), the
+// second item can only use the prefix `a = 0`, so the union of the DNF ranges is almost the whole
+// prefix, and the rest of the item is discounted by a default factor. The estimate is then far more
+// than the two rows the IndexMerge really reads, and IndexMerge loses to a table full scan.
+func TestIndexMergeRowCountBoundedByPartialPaths(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("create table t (id int primary key, a int, b int, c int, pad varchar(255), key ab(a, b), key ac(a, c))")
+		values := make([]string, 0, 2000)
+		for i := range 2000 {
+			a := 0
+			if i%10 == 0 {
+				a = 1
+			}
+			values = append(values, fmt.Sprintf("(%d,%d,%d,%d,'%s')", i, a, i, i, strings.Repeat("x", 200)))
+		}
+		tk.MustExec("insert into t values " + strings.Join(values, ","))
+		tk.MustExec("analyze table t")
+
+		// Each branch matches a single row out of the 1800 rows with a = 0, so the rows to look up
+		// can't be more than what the two partial paths read in total. The hint keeps IndexMerge in
+		// the plan even when its row count is overestimated.
+		where := " from t where a = 0 and (b = 1 or c = 2)"
+		hinted := "explain format = 'brief' select /*+ use_index_merge(t, ab, ac) */ *" + where
+		var partialRows, tableRows float64
+		for _, row := range tk.MustQuery(hinted).Rows() {
+			n, err := strconv.ParseFloat(row[1].(string), 64)
+			require.NoError(t, err)
+			switch {
+			case strings.Contains(row[0].(string), "IndexRangeScan"):
+				partialRows += n
+			case strings.Contains(row[0].(string), "TableRowIDScan"):
+				tableRows = n
+			}
+		}
+		require.Positive(t, tableRows)
+		require.LessOrEqual(t, tableRows, partialRows+0.01)
+
+		// With the right row count, IndexMerge is chosen without the hint.
+		tk.MustHavePlan("select *"+where, "IndexMerge")
+	})
+}
+
+// TestIndexMergeRowCountWithLargeTableStats is the case of #75052 at its original scale: 200000
+// rows, 90% of them with is_deleted = 0, and each partial path of the query is a point lookup.
+//
+// The table is empty. Its statistics, kept in testdata/stats.zip (issue75052.json), are the ones
+// ANALYZE collected on a table filled with the data of the issue, so the optimizer estimates as it
+// did for the issue: before the fix, the union IndexMerge was estimated to read 144000 rows, 0.8 of
+// the 180000 rows with is_deleted = 0, and lost to a table full scan of the 200000 rows.
+func TestIndexMergeRowCountWithLargeTableStats(t *testing.T) {
+	testkit.RunTestUnderCascadesWithDomain(t, func(t *testing.T, tk *testkit.TestKit, dom *domain.Domain, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("create table orders (" +
+			"id bigint primary key, is_deleted tinyint not null, buyer_id bigint not null, seller_id bigint not null," +
+			"pad varchar(256) not null, index idx_del_buyer(is_deleted, buyer_id)," +
+			"index idx_del_seller(is_deleted, seller_id))")
+		require.NoError(t, testkit.LoadTableStats("issue75052.json", dom))
+
+		// Chosen without the hint: a table full scan of the 200000 rows before the fix.
+		query := "explain format = 'brief' select * from orders" +
+			" where is_deleted = 0 and (buyer_id = 1001 or seller_id = 1001002)"
+		rows := tk.MustQuery(query).Rows()
+		require.Contains(t, rows[0][0], "IndexMerge")
+		require.Contains(t, rows[0][4], "type: union")
+
+		var partialRows, tableRows float64
+		for _, row := range rows {
+			n, err := strconv.ParseFloat(row[1].(string), 64)
+			require.NoError(t, err)
+			switch {
+			case strings.Contains(row[0].(string), "IndexRangeScan"):
+				partialRows += n
+			case strings.Contains(row[0].(string), "TableRowIDScan"):
+				tableRows = n
+			}
+		}
+		// Each partial path reads a single row.
+		require.InDelta(t, 2.02, partialRows, 0.01)
+		// 144000 before the fix.
+		require.InDelta(t, partialRows, tableRows, 0.01)
+	})
+}
+>>>>>>> 07bf72745e4 (planner: cap the row estimate of union IndexMerge at the sum of its partial paths (#75156))

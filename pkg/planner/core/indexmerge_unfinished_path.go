@@ -562,6 +562,25 @@ func estimateCountAfterAccessForIndexMergeOR(ds *logicalop.DataSource, decidedPa
 			logutil.BgLogger().Debug("something wrong happened, use the default selectivity", zap.Error(err))
 			sel = cost.SelectionFactor
 		}
+		// The row count of a union IndexMerge is never larger than the sum of its partial paths.
+		// Selectivity() may violate this, see TestIndexMergeRowCountBoundedByPartialPaths.
+		if upperBound := sumRowCount4IndexMergeOR(decidedPartialPaths); upperBound < sel*ds.TableStats.RowCount {
+			sel = upperBound / ds.TableStats.RowCount
+		}
 	}
 	return sel * ds.TableStats.RowCount
+}
+
+// sumRowCount4IndexMergeOR returns the sum of the row estimates of the partial paths. For a partial
+// path with index filters, the rows left after the filters are counted, the same as cmpAlternatives().
+func sumRowCount4IndexMergeOR(partialPaths []*util.AccessPath) float64 {
+	total := 0.0
+	for _, p := range partialPaths {
+		rowCount := p.CountAfterAccess
+		if len(p.IndexFilters) > 0 {
+			rowCount = p.CountAfterIndex
+		}
+		total += rowCount
+	}
+	return total
 }

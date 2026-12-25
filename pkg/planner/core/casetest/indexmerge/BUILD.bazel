@@ -11,7 +11,11 @@ go_test(
     ],
     data = glob(["testdata/**"]),
     flaky = True,
+<<<<<<< HEAD
     shard_count = 10,
+=======
+    shard_count = 13,
+>>>>>>> 07bf72745e4 (planner: cap the row estimate of union IndexMerge at the sum of its partial paths (#75156))
     deps = [
         "//pkg/domain",
         "//pkg/domain/infosync",
