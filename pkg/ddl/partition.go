@@ -3849,8 +3849,9 @@ func (w *worker) finishReorganizePartition(jobCtx *jobContext, job *model.Job, t
 	// could still read the old partitions while client B writes only to the new
 	// partitions. A would miss B's updates. StateDeleteReorganization makes B
 	// write to both sets, so A can still see those updates.
-	// StatePublic then stops inserts into the old set for one schema version
-	// before this final step removes the old metadata.
+	// StatePublic then stops inserts into replaced/old indexes for one schema
+	// version while still double-writing row KVs to dropping partitions for CDC
+	// consumers until this final step commits JobStateDone and removes old metadata.
 
 	// Capture IDs and definitions before clearing intermediate metadata. They are
 	// needed for delete-range cleanup, schema diffs, and statistics notifications.

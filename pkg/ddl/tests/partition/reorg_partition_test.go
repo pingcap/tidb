@@ -20,7 +20,9 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
@@ -29,8 +31,10 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/store/gcworker"
@@ -39,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -1337,4 +1342,324 @@ func TestReorgPartitionGlobalIndexNonTouchedAfterDropped(t *testing.T) {
 	tk.MustQuery(`select group_concat(concat(a,":",b) order by b) from t ignore index(idx_b) where b >= 0`).Check(expected)
 	// A missing global index entry would also stop the unique constraint from being enforced.
 	tk.MustContainErrMsg(`insert into t values (31,300)`, "Duplicate entry")
+}
+
+func scanPartitionKVs(t *testing.T, store kv.Storage, pid int64, isIndex bool) map[string][]byte {
+	t.Helper()
+	ver, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	snap := store.GetSnapshot(ver)
+	var startKey, endKey kv.Key
+	if isIndex {
+		startKey = tablecodec.GenTableIndexPrefix(pid)
+		endKey = startKey.PrefixNext()
+	} else {
+		startKey = tablecodec.GenTableRecordPrefix(pid)
+		endKey = startKey.PrefixNext()
+	}
+	it, err := snap.Iter(startKey, endKey)
+	require.NoError(t, err)
+	defer it.Close()
+	res := make(map[string][]byte)
+	for it.Valid() {
+		val := make([]byte, len(it.Value()))
+		copy(val, it.Value())
+		res[string(it.Key())] = val
+		require.NoError(t, it.Next())
+	}
+	return res
+}
+
+func TestReorgPartitionStatePublicDoubleWriteForCDC(t *testing.T) {
+	t.Run("clustered_insert_update_delete_writes_row_kv_only", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec(`create table t (
+			a int primary key,
+			b varchar(32),
+			u int,
+			unique key uk_u (u, a),
+			key idx_b (b)
+		) partition by range (a) (
+			partition p0 values less than (10),
+			partition p1 values less than (20),
+			partition pMax values less than (maxvalue)
+		)`)
+		tk.MustExec(`insert into t values (10, 'old10', 100), (12, 'old12', 120), (14, 'old14', 140)`)
+
+		inStatePublic := make(chan struct{})
+		releaseStatePublic := make(chan struct{})
+		var oncePublic sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			if jobW.Job.Type == model.ActionReorganizePartition && jobW.Job.SchemaState == model.StatePublic {
+				oncePublic.Do(func() {
+					close(inStatePublic)
+					<-releaseStatePublic
+				})
+			}
+		})
+
+		alterErrCh := make(chan error, 1)
+		go func() {
+			tkDDL := testkit.NewTestKit(t, store)
+			tkDDL.MustExec("use test")
+			alterErrCh <- tkDDL.ExecToErr(`alter table t reorganize partition p1 into (
+				partition p1a values less than (15),
+				partition p1b values less than (20)
+			)`)
+		}()
+
+		<-inStatePublic
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		require.Equal(t, model.StatePublic, tbl.Meta().Partition.DDLState)
+		require.Len(t, tbl.Meta().Partition.DroppingDefinitions, 1)
+		oldPID := tbl.Meta().Partition.DroppingDefinitions[0].ID
+
+		oldIdxBefore := scanPartitionKVs(t, store, oldPID, true)
+
+		// INSERT during StatePublic must double-write the row KV to the dropping partition
+		// without inserting into dropping partition secondary indexes.
+		tk.MustExec(`insert into t values (16, 'ins16', 160)`)
+		// UPDATE during StatePublic must keep and update the row KV in the dropping partition
+		// (not turn an UPDATE into a DELETE for CDC).
+		tk.MustExec(`update t set b = 'upd10' where a = 10`)
+		// DELETE during StatePublic must remove the row KV from the dropping partition.
+		tk.MustExec(`delete from t where a = 12`)
+
+		oldRows := scanPartitionKVs(t, store, oldPID, false)
+		oldIdxAfter := scanPartitionKVs(t, store, oldPID, true)
+
+		// Dropping partition indexes must not gain any new entries during StatePublic.
+		for k := range oldIdxAfter {
+			_, existed := oldIdxBefore[k]
+			require.True(t, existed, "unexpected new index key written to dropping partition during StatePublic")
+		}
+
+		// Verify inserted row 16 exists in dropping partition row KVs.
+		key16 := string(tablecodec.EncodeRowKeyWithHandle(oldPID, kv.IntHandle(16)))
+		val16, ok := oldRows[key16]
+		require.True(t, ok, "row inserted during StatePublic must be written to dropping partition")
+		colMap := make(map[int64]*types.FieldType, len(tbl.Meta().Columns))
+		for _, col := range tbl.Meta().Columns {
+			colMap[col.ID] = &col.FieldType
+		}
+		decoded16, err := tablecodec.DecodeRowToDatumMap(val16, colMap, time.UTC)
+		require.NoError(t, err)
+		b16 := decoded16[tbl.Meta().Columns[1].ID]
+		require.Equal(t, "ins16", b16.GetString())
+
+		// Verify updated row 10 still exists in dropping partition row KVs with updated value.
+		key10 := string(tablecodec.EncodeRowKeyWithHandle(oldPID, kv.IntHandle(10)))
+		val10, ok := oldRows[key10]
+		require.True(t, ok, "row updated during StatePublic must remain in dropping partition")
+		decoded10, err := tablecodec.DecodeRowToDatumMap(val10, colMap, time.UTC)
+		require.NoError(t, err)
+		b10 := decoded10[tbl.Meta().Columns[1].ID]
+		require.Equal(t, "upd10", b10.GetString())
+
+		// Verify deleted row 12 was removed from dropping partition row KVs.
+		key12 := string(tablecodec.EncodeRowKeyWithHandle(oldPID, kv.IntHandle(12)))
+		_, ok = oldRows[key12]
+		require.False(t, ok, "row deleted during StatePublic must be removed from dropping partition")
+
+		close(releaseStatePublic)
+		require.NoError(t, <-alterErrCh)
+		tk.MustExec("admin check table t")
+		tk.MustQuery("select a, b, u from t order by a").Check(testkit.Rows(
+			"10 upd10 100",
+			"14 old14 140",
+			"16 ins16 160",
+		))
+	})
+
+	t.Run("non_clustered_insert_update_delete_in_state_public", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec(`create table t (
+			a int,
+			b varchar(32),
+			primary key (a) nonclustered
+		) partition by range (a) (
+			partition p0 values less than (10),
+			partition p1 values less than (20),
+			partition pMax values less than (maxvalue)
+		)`)
+		tk.MustExec(`insert into t values (10, 'old10'), (12, 'old12')`)
+
+		inStatePublic := make(chan struct{})
+		releaseStatePublic := make(chan struct{})
+		var oncePublic sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			if jobW.Job.Type == model.ActionReorganizePartition && jobW.Job.SchemaState == model.StatePublic {
+				oncePublic.Do(func() {
+					close(inStatePublic)
+					<-releaseStatePublic
+				})
+			}
+		})
+
+		alterErrCh := make(chan error, 1)
+		go func() {
+			tkDDL := testkit.NewTestKit(t, store)
+			tkDDL.MustExec("use test")
+			alterErrCh <- tkDDL.ExecToErr(`alter table t reorganize partition p1 into (
+				partition p1a values less than (15),
+				partition p1b values less than (20)
+			)`)
+		}()
+
+		<-inStatePublic
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		require.Equal(t, model.StatePublic, tbl.Meta().Partition.DDLState)
+		oldPID := tbl.Meta().Partition.DroppingDefinitions[0].ID
+
+		tk.MustExec(`insert into t values (16, 'ins16')`)
+		tk.MustExec(`update t set b = 'upd10' where a = 10`)
+		tk.MustExec(`delete from t where a = 12`)
+
+		oldRows := scanPartitionKVs(t, store, oldPID, false)
+		colMap := make(map[int64]*types.FieldType, len(tbl.Meta().Columns))
+		for _, col := range tbl.Meta().Columns {
+			colMap[col.ID] = &col.FieldType
+		}
+		found := make(map[int64]string)
+		for _, rawVal := range oldRows {
+			decoded, err := tablecodec.DecodeRowToDatumMap(rawVal, colMap, time.UTC)
+			require.NoError(t, err)
+			aDatum := decoded[tbl.Meta().Columns[0].ID]
+			bDatum := decoded[tbl.Meta().Columns[1].ID]
+			found[aDatum.GetInt64()] = bDatum.GetString()
+		}
+		require.Equal(t, map[int64]string{
+			10: "upd10",
+			16: "ins16",
+		}, found)
+
+		close(releaseStatePublic)
+		require.NoError(t, <-alterErrCh)
+		tk.MustExec("admin check table t")
+		tk.MustQuery("select a, b from t order by a").Check(testkit.Rows(
+			"10 upd10",
+			"16 ins16",
+		))
+	})
+
+	t.Run("state_none_delete_then_state_public_insert_no_dup_key", func(t *testing.T) {
+		distCtx := testkit.NewDistExecutionContextWithLease(t, 2, 15*time.Second)
+		store := distCtx.Store
+		domOwner := distCtx.GetDomain(0)
+		domNonOwner := distCtx.GetDomain(1)
+		if !domOwner.DDL().OwnerManager().IsOwner() {
+			domOwner, domNonOwner = domNonOwner, domOwner
+		}
+		defer func() {
+			domOwner.Close()
+			domNonOwner.Close()
+			store.Close()
+		}()
+
+		seO, err := session.CreateSessionWithDomain(store, domOwner)
+		require.NoError(t, err)
+		tkO := testkit.NewTestKitWithSession(t, store, seO)
+		tkO.MustExec("use test")
+		tkO.MustExec("set @@global.tidb_txn_assertion_level = STRICT")
+		tkO.MustExec("set @@session.tidb_txn_assertion_level = STRICT")
+
+		seNO, err := session.CreateSessionWithDomain(store, domNonOwner)
+		require.NoError(t, err)
+		tkNO := testkit.NewTestKitWithSession(t, store, seNO)
+		tkNO.MustExec("use test")
+		tkNO.MustExec("set @@session.tidb_txn_assertion_level = STRICT")
+
+		tkO.MustExec(`create table t (
+			a int primary key,
+			b varchar(32),
+			u int,
+			unique key uk_u (u, a),
+			unique key uk_global (b) global
+		) partition by range (a) (
+			partition p0 values less than (10),
+			partition p1 values less than (20),
+			partition pMax values less than (maxvalue)
+		)`)
+		tkO.MustExec(`insert into t values (10, 'v10', 100), (15, 'v15', 150)`)
+		require.NoError(t, domOwner.Reload())
+		require.NoError(t, domNonOwner.Reload())
+
+		reachedPublic := make(chan struct{})
+		releasePublic := make(chan struct{})
+		reachedDone := make(chan struct{})
+		releaseDone := make(chan struct{})
+		var oncePublic, onceDone sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			if jobW.Job.Type != model.ActionReorganizePartition {
+				return
+			}
+			if jobW.Job.SchemaState == model.StatePublic {
+				oncePublic.Do(func() {
+					close(reachedPublic)
+					<-releasePublic
+				})
+			} else if jobW.Job.IsDone() {
+				onceDone.Do(func() {
+					close(reachedDone)
+					<-releaseDone
+				})
+			}
+		})
+
+		alterErrCh := make(chan error, 1)
+		go func() {
+			seDDL, err := session.CreateSessionWithDomain(store, domOwner)
+			if err != nil {
+				alterErrCh <- err
+				return
+			}
+			tkDDL := testkit.NewTestKitWithSession(t, store, seDDL)
+			tkDDL.MustExec("use test")
+			alterErrCh <- tkDDL.ExecToErr(`alter table t reorganize partition p1 into (
+				partition p1a values less than (15),
+				partition p1b values less than (20)
+			)`)
+		}()
+
+		// Load StatePublic on domNonOwner, then advance DDL to StateNone (JobStateDone).
+		<-reachedPublic
+		require.NoError(t, domNonOwner.Reload())
+		tblNO, err := domNonOwner.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		require.Equal(t, model.StatePublic, tblNO.Meta().Partition.DDLState)
+		close(releasePublic)
+
+		<-reachedDone
+		require.NoError(t, domOwner.Reload())
+		tblO, err := domOwner.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		require.Equal(t, model.StateNone, tblO.Meta().Partition.DDLState)
+
+		// domOwner (StateNone) deletes row 10 from the new partition only (leaving row 10
+		// and its local/global index entries in the dropping partition).
+		// domNonOwner (still on StatePublic) then re-inserts the same PK and unique keys.
+		// This must succeed without duplicate-key errors or STRICT assertion failures.
+		tkO.MustExec(`delete from t where a = 10`)
+		tkNO.MustExec(`insert into t values (10, 'v10', 100)`)
+
+		require.NoError(t, domNonOwner.Reload())
+		close(releaseDone)
+		require.NoError(t, <-alterErrCh)
+
+		gcWorker, err := gcworker.NewMockGCWorker(store)
+		require.NoError(t, err)
+		require.NoError(t, gcWorker.DeleteRanges(context.Background(), uint64(math.MaxInt64)))
+
+		tkO.MustExec("admin check table t")
+		tkO.MustQuery("select a, b, u from t order by a").Check(testkit.Rows(
+			"10 v10 100",
+			"15 v15 150",
+		))
+	})
 }

@@ -974,6 +974,20 @@ func runMultiSchemaTestWithBackfillDML(t *testing.T, createSQL, alterSQL, backfi
 		<-hookChan
 		logutil.BgLogger().Info("XXXXXXXXXXX Hook released", zap.String("job.State", job.State.String()), zap.String("job.SchemaState", job.SchemaState.String()))
 	})
+	// On mockstore, handleJobDone triggers the delete-range emulator immediately
+	// once the job enters JobStateDone. Pause before handleJobDone so domNonOwner
+	// can finish the final StatePublic vs StateNone iteration and reload to StateNone
+	// before delete-range cleanup runs, matching real MDL schema synchronization.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+		if jobW.Job.IsDone() && (jobW.Job.Type == model.ActionReorganizePartition ||
+			jobW.Job.Type == model.ActionAlterTablePartitioning ||
+			jobW.Job.Type == model.ActionRemovePartitioning) {
+			hookChan <- jobW.Job
+			logutil.BgLogger().Info("XXXXXXXXXXX Done hook now waiting", zap.String("job.State", jobW.Job.State.String()), zap.String("job.SchemaState", jobW.Job.SchemaState.String()))
+			<-hookChan
+			logutil.BgLogger().Info("XXXXXXXXXXX Done hook released", zap.String("job.State", jobW.Job.State.String()), zap.String("job.SchemaState", jobW.Job.SchemaState.String()))
+		}
+	})
 	alterChan := make(chan error)
 	go func() {
 		if backfillDML != "" {
@@ -1059,6 +1073,7 @@ func runMultiSchemaTestWithBackfillDML(t *testing.T, createSQL, alterSQL, backfi
 		hookChan <- nil
 	}
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep")
 	logutil.BgLogger().Info("XXXXXXXXXXX states loop done")
 	tkO.MustExec(`admin check table t`)
 	if !tbl.Meta().HasClusteredIndex() {
