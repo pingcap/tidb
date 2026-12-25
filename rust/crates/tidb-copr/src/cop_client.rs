@@ -37,7 +37,7 @@ pub fn new_backoffer_with_vars(
 ) -> tikv_client::tikv::Backoffer {
     match vars {
         Some(vars) => tikv_client::tikv::Backoffer::with_variables(cancellation, max_sleep, vars),
-        None => tikv_client::tikv::Backoffer::new(cancellation, max_sleep),
+        None => tikv_client::tikv::Backoffer::with_variables(cancellation, max_sleep, tikv_client::kv::default_variables()),
     }
 }
 

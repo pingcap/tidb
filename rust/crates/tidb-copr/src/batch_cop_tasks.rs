@@ -329,7 +329,8 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
 ) -> Result<Vec<BatchCopTask>, TopologyError> {
     failpoint_check_which_policy(dispatch_policy);
     // Go `backoff.NewBackofferWithVars(ctx, fetchTopoMaxBackoff, nil)`.
-    let mut fetch_topo_bo = Backoffer::new(Default::default(), FETCH_TOPO_MAX_BACKOFF);
+    let mut fetch_topo_bo =
+        Backoffer::with_variables(Default::default(), FETCH_TOPO_MAX_BACKOFF, tikv_client::kv::default_variables());
     let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, ctx, kv_context)?;
     let mut retry_num = 0;
     let stores_str = loop {
