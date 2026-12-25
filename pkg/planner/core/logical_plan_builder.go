@@ -6557,6 +6557,45 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	}
 
 	oldSchemaLen := p.Schema().Len()
+
+	utlr := &updatableTableListResolver{
+		resolveCtx: b.resolveCtx,
+	}
+	update.Accept(utlr)
+
+	// Collect the target-column UPDATE privileges before building WHERE/ORDER
+	// expressions so a subquery pre-evaluated while building them can see the
+	// statement's target privileges through checkSubQueryPrivilege. Errors are
+	// ignored here and left to buildUpdateLists, which records the authoritative
+	// privilege entries.
+	targetStart := len(b.visitInfo)
+	userName, hostName := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+	for _, assign := range update.List {
+		idx, err := expression.FindFieldName(p.OutputNames(), assign.Column)
+		if err != nil || idx < 0 {
+			continue
+		}
+		name := p.OutputNames()[idx]
+		foundListItem := false
+		nonUpdatable := false
+		for _, tl := range utlr.updatableTableList {
+			tlW := b.resolveCtx.GetTableName(tl)
+			if (tl.Schema.L == "" || tl.Schema.L == name.DBName.L) && (tl.Name.L == name.TblName.L) {
+				if isCTE(tlW) || tlW.TableInfo.IsView() || tlW.TableInfo.IsSequence() {
+					nonUpdatable = true
+					break
+				}
+				foundListItem = true
+			}
+		}
+		if nonUpdatable || !foundListItem {
+			continue
+		}
+		authErr := plannererrors.ErrColumnaccessDenied.FastGenByArgs("UPDATE", userName, hostName, name.OrigColName.L, name.OrigTblName.L)
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.UpdatePriv, name.DBName.L, name.OrigTblName.L, name.OrigColName.L, authErr)
+	}
+	targetEnd := len(b.visitInfo)
+
 	if update.Where != nil {
 		p, err = b.buildSelection(ctx, p, update.Where, nil)
 		if err != nil {
@@ -6590,6 +6629,13 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 		}
 	}
 
+	// Drop the temporary target privileges collected for WHERE/ORDER
+	// pre-evaluation; buildUpdateLists records the authoritative entries below
+	// so the original WHERE-before-SET error precedence is preserved.
+	if targetEnd > targetStart {
+		b.visitInfo = append(b.visitInfo[:targetStart], b.visitInfo[targetEnd:]...)
+	}
+
 	// Add project to freeze the order of output columns.
 	proj := logicalop.LogicalProjection{Exprs: expression.Column2Exprs(p.Schema().Columns[:oldSchemaLen])}.Init(b.ctx, b.getSelectOffset())
 	proj.SetSchema(expression.NewSchema(make([]*expression.Column, oldSchemaLen)...))
@@ -6599,10 +6645,6 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	proj.SetChildren(p)
 	p = proj
 
-	utlr := &updatableTableListResolver{
-		resolveCtx: b.resolveCtx,
-	}
-	update.Accept(utlr)
 	orderedList, np, allAssignmentsAreConstant, err := b.buildUpdateLists(ctx, utlr.updatableTableList, update.List, p)
 	if err != nil {
 		return nil, err

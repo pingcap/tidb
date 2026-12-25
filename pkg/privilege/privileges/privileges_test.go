@@ -3046,6 +3046,30 @@ func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
 	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before UPDATE target privilege check")
 
+	// UPDATE target privileges must also be visible to subqueries pre-evaluated
+	// while building WHERE and ORDER BY.
+	start = time.Now()
+	err = tk.ExecToErr(`UPDATE pre_eval_secret.victim SET secret = 'x' WHERE 1 = (SELECT SLEEP(3))`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), "UPDATE command denied")
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before UPDATE target privilege check in WHERE")
+
+	start = time.Now()
+	err = tk.ExecToErr(`UPDATE pre_eval_secret.victim SET secret = 'x' ORDER BY (SELECT SLEEP(3)) LIMIT 1`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), "UPDATE command denied")
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before UPDATE target privilege check in ORDER BY")
+
+	for _, sql := range []string{
+		`UPDATE pre_eval_secret.victim SET secret = 'x' WHERE id = (SELECT UUID_TO_BIN('bad'))`,
+		`UPDATE pre_eval_secret.victim AS v SET v.secret = 'x' WHERE v.id = (SELECT UUID_TO_BIN('bad'))`,
+	} {
+		err = tk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "sql: %s, unexpected error: %v", sql, err)
+		require.Contains(t, err.Error(), "UPDATE command denied")
+		require.NotContains(t, err.Error(), "topsecret")
+	}
+
 	// Without a subquery the statement still checks the WHERE column first.
 	tk.MustGetErrCode(`DELETE FROM pre_eval_secret.victim WHERE id = 1`, mysql.ErrColumnaccessDenied)
 	for _, sql := range []string{
@@ -3056,6 +3080,9 @@ func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
 		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql: %s, unexpected error: %v", sql, err)
 		require.Contains(t, err.Error(), "DELETE command denied")
 	}
+	err = tk.ExecToErr(`UPDATE pre_eval_secret.victim SET secret = 'x' WHERE id = 1`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), "SELECT command denied")
 
 	// Local temporary tables are exempt from privilege checks; the early
 	// subquery check must keep that exemption.
