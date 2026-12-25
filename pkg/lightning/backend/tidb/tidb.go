@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/verification"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
@@ -448,41 +449,8 @@ func (rows tidbRows) Clear() encode.Rows {
 }
 
 func (enc *tidbEncoder) appendSQLBytes(sb *strings.Builder, value []byte) {
-	sb.Grow(2 + len(value))
-	sb.WriteByte('\'')
-	if enc.mode.HasNoBackslashEscapesMode() {
-		for _, b := range value {
-			if b == '\'' {
-				sb.WriteString(`''`)
-			} else {
-				sb.WriteByte(b)
-			}
-		}
-	} else {
-		for _, b := range value {
-			switch b {
-			case 0:
-				sb.WriteString(`\0`)
-			case '\b':
-				sb.WriteString(`\b`)
-			case '\n':
-				sb.WriteString(`\n`)
-			case '\r':
-				sb.WriteString(`\r`)
-			case '\t':
-				sb.WriteString(`\t`)
-			case 26:
-				sb.WriteString(`\Z`)
-			case '\'':
-				sb.WriteString(`''`)
-			case '\\':
-				sb.WriteString(`\\`)
-			default:
-				sb.WriteByte(b)
-			}
-		}
-	}
-	sb.WriteByte('\'')
+	buf := format.AppendQuotedString(make([]byte, 0, len(value)+2), value, !enc.mode.HasNoBackslashEscapesMode())
+	sb.Write(buf)
 }
 
 // appendSQL appends the SQL representation of the Datum into the string builder.
@@ -832,7 +800,7 @@ func (be *tidbBackend) buildStmt(tableName string, columnNames []string) *string
 			if i != 0 {
 				insertStmt.WriteByte(',')
 			}
-			common.WriteMySQLIdentifier(&insertStmt, colName)
+			insertStmt.WriteString(format.QuoteIdent(colName))
 		}
 		insertStmt.WriteByte(')')
 	}

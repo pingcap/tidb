@@ -544,10 +544,9 @@ func (ft *FieldType) CompactStr() string {
 		// Format is ENUM ('e1', 'e2') or SET ('e1', 'e2')
 		es := make([]string, 0, len(ft.elems))
 		for _, e := range ft.elems {
-			e = format.OutputFormat(e)
-			es = append(es, e)
+			es = append(es, format.QuoteString(e))
 		}
-		suffix = fmt.Sprintf("('%s')", strings.Join(es, "','"))
+		suffix = fmt.Sprintf("(%s)", strings.Join(es, ","))
 	case mysql.TypeTimestamp, mysql.TypeDatetime, mysql.TypeDuration:
 		if isDecimalNotDefault {
 			suffix = fmt.Sprintf("(%d)", displayDecimal)

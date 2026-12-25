@@ -1950,7 +1950,6 @@ AlterTableStmt:
 					yylex.AppendError(yylex.Errorf("AFFINITY_POLICY must be the only ALTER TABLE action"))
 					return 1
 				}
-				spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
 			}
 			specs = append(specs, spec)
 		}
@@ -8041,7 +8040,6 @@ FullTextParserSpec:
 			yylex.AppendError(yylex.Errorf("%s", errMsg))
 			return 1
 		}
-		spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
 		$$ = spec
 	}
 

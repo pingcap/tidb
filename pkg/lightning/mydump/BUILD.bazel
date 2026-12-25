@@ -96,6 +96,7 @@ go_test(
         "//pkg/objstore/objectio",
         "//pkg/objstore/storeapi",
         "//pkg/parser",
+        "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testsetup",

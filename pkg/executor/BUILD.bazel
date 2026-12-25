@@ -275,7 +275,6 @@ go_library(
         "//pkg/util/disk",
         "//pkg/util/disttask",
         "//pkg/util/execdetails",
-        "//pkg/util/format",
         "//pkg/util/gcutil",
         "//pkg/util/globalconn",
         "//pkg/util/hack",

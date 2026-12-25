@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
@@ -45,7 +46,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
-	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"go.uber.org/zap"
@@ -193,20 +193,16 @@ func (g *GlobalPrivValue) RequireStr() string {
 	case SslTypeSpecified:
 		var s []string
 		if len(g.SSLCipher) > 0 {
-			s = append(s, "CIPHER")
-			s = append(s, "'"+g.SSLCipher+"'")
+			s = append(s, "CIPHER", format.QuoteString(g.SSLCipher))
 		}
 		if len(g.X509Issuer) > 0 {
-			s = append(s, "ISSUER")
-			s = append(s, "'"+g.X509Issuer+"'")
+			s = append(s, "ISSUER", format.QuoteString(g.X509Issuer))
 		}
 		if len(g.X509Subject) > 0 {
-			s = append(s, "SUBJECT")
-			s = append(s, "'"+g.X509Subject+"'")
+			s = append(s, "SUBJECT", format.QuoteString(g.X509Subject))
 		}
 		if len(g.SAN) > 0 {
-			s = append(s, "SAN")
-			s = append(s, "'"+g.SAN+"'")
+			s = append(s, "SAN", format.QuoteString(g.SAN))
 		}
 		if len(s) > 0 {
 			require = strings.Join(s, " ")
@@ -929,7 +925,7 @@ func addUserFilterCondition(sql string, userList map[string]struct{}) string {
 		} else {
 			first = false
 		}
-		fmt.Fprintf(&b, "USER = '%s'", sqlescape.EscapeString(user))
+		fmt.Fprintf(&b, "USER = %s", format.QuoteString(user))
 	}
 	return b.String()
 }
@@ -1882,7 +1878,7 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	})
 
 	for dbName, priv := range dbPrivTable {
-		dbName = stringutil.Escape(dbName, sqlMode)
+		dbName = format.QuoteIdentWithANSIQuotes(dbName, sqlMode.HasANSIQuotesMode())
 		g := dbPrivToString(priv)
 		if len(g) > 0 {
 			var s string
@@ -1906,7 +1902,7 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	tablePrivTable := make(map[string]mysql.PrivilegeType)
 	p.tablesPriv.Ascend(func(itm itemTablesPriv) bool {
 		for _, record := range itm.data {
-			recordKey := stringutil.Escape(record.DB, sqlMode) + "." + stringutil.Escape(record.TableName, sqlMode)
+			recordKey := format.QuoteIdentWithANSIQuotes(record.DB, sqlMode.HasANSIQuotesMode()) + "." + format.QuoteIdentWithANSIQuotes(record.TableName, sqlMode.HasANSIQuotesMode())
 			if user == record.User && host == record.Host {
 				tablePrivTable[recordKey] |= record.TablePriv
 			} else {
@@ -2035,7 +2031,8 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 }
 
 func formatAccountName(user, host string, sqlMode mysql.SQLMode) string {
-	return stringutil.Escape(user, sqlMode) + "@" + stringutil.Escape(host, sqlMode)
+	ansiQuotes := sqlMode.HasANSIQuotesMode()
+	return format.QuoteIdentWithANSIQuotes(user, ansiQuotes) + "@" + format.QuoteIdentWithANSIQuotes(host, ansiQuotes)
 }
 
 type columnStr = string
@@ -2070,7 +2067,7 @@ func privOnColumnsToString(p privOnColumns) string {
 
 func collectColumnGrant(record *columnsPrivRecord, user, host string, columnPrivTable map[string]privOnColumns, sqlMode mysql.SQLMode) bool {
 	if record.baseRecord.match(user, host) {
-		recordKey := stringutil.Escape(record.DB, sqlMode) + "." + stringutil.Escape(record.TableName, sqlMode)
+		recordKey := format.QuoteIdentWithANSIQuotes(record.DB, sqlMode.HasANSIQuotesMode()) + "." + format.QuoteIdentWithANSIQuotes(record.TableName, sqlMode.HasANSIQuotesMode())
 
 		privColumns, ok := columnPrivTable[recordKey]
 		if !ok {

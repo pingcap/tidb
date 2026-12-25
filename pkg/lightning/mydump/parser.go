@@ -570,9 +570,17 @@ func (parser *ChunkParser) ReadRow() error {
 			switch tok {
 			case tokRowEnd:
 				st = stateValues
-			case tokUnquoted, tokDoubleQuoted, tokBackQuoted:
+			case tokUnquoted, tokBackQuoted:
 				columnName := strings.ToLower(parser.unescapeString(string(content)))
 				parser.columns = append(parser.columns, columnName)
+			case tokDoubleQuoted:
+				// In column lists, double-quoted tokens are identifiers (ANSI_QUOTES):
+				// unescape doubled quotes without backslash unescaping.
+				s := string(content)
+				if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+					s = unescape(s[1:len(s)-1], `"`, escapeFlavorNone, '\\')
+				}
+				parser.columns = append(parser.columns, strings.ToLower(s))
 			default:
 				return errors.Errorf(
 					"syntax error: unexpected %s (%s) at offset %d, expecting %s",

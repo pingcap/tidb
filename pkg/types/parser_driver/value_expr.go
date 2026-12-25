@@ -116,8 +116,7 @@ func (n *ValueExpr) restoreSQL(ctx *format.RestoreCtx) error {
 			ctx.WritePlain("_")
 			ctx.WriteKeyWord(n.Type.GetCharset())
 		}
-		// Replace '\' to '\\' regardless of sql_mode "NO_BACKSLASH_ESCAPES", which is the same as MySQL.
-		ctx.WriteString(strings.ReplaceAll(n.GetString(), "\\", "\\\\"))
+		ctx.WriteString(n.GetString())
 	case types.KindBytes:
 		ctx.WriteString(n.GetString())
 	case types.KindMysqlDecimal:
@@ -155,7 +154,7 @@ func (n *ValueExpr) restoreForExpressionKey(ctx *format.RestoreCtx) error {
 			ctx.WritePlain("_")
 			ctx.WriteKeyWord(n.Type.GetCharset())
 		}
-		ctx.WriteString(strings.ReplaceAll(n.GetString(), "\\", "\\\\"))
+		ctx.WriteString(n.GetString())
 	case types.KindMysqlDecimal:
 		value := n.GetMysqlDecimal().String()
 		ctx.WritePlain(value)
@@ -209,7 +208,7 @@ func (n *ValueExpr) Format(w io.Writer) {
 	case types.KindString, types.KindBytes:
 		// If sql_mode='ANSI_QUOTES', strings with double-quotes will be taken as an identifier.
 		// See #35281.
-		s = WrapInSingleQuotes(n.GetString())
+		s = format.QuoteString(n.GetString())
 	case types.KindMysqlDecimal:
 		s = n.GetMysqlDecimal().String()
 	case types.KindBinaryLiteral:
@@ -224,22 +223,45 @@ func (n *ValueExpr) Format(w io.Writer) {
 	fmt.Fprint(w, s)
 }
 
-// WrapInSingleQuotes escapes single quotes and backslashs
-// and adds single quotes around the string
-func WrapInSingleQuotes(inStr string) string {
-	s := strings.ReplaceAll(inStr, "\\", "\\\\")
-	s = strings.ReplaceAll(s, `'`, `''`)
-	return fmt.Sprintf("'%s'", s)
-}
-
-// UnwrapFromSingleQuotes the reverse of WrapInSingleQuotes
-// but also allows non-single quoted strings
+// UnwrapFromSingleQuotes decodes a single-quoted SQL string literal produced by
+// format.QuoteString (or legacy WrapInSingleQuotes), while returning inputs
+// without surrounding single quotes unchanged.
 func UnwrapFromSingleQuotes(inStr string) string {
-	if len(inStr) < 2 || inStr[:1] != "'" || inStr[len(inStr)-1:] != "'" {
+	if len(inStr) < 2 || inStr[0] != '\'' || inStr[len(inStr)-1] != '\'' {
 		return inStr
 	}
-	s := strings.ReplaceAll(inStr[1:len(inStr)-1], "\\\\", "\\")
-	return strings.ReplaceAll(s, `''`, `'`)
+	inner := inStr[1 : len(inStr)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\'' && i+1 < len(inner) && inner[i+1] == '\'' {
+			b.WriteByte('\'')
+			i++
+			continue
+		}
+		if c == '\\' && i+1 < len(inner) {
+			i++
+			switch inner[i] {
+			case '\\':
+				b.WriteByte('\\')
+			case '0':
+				b.WriteByte(0)
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 'Z':
+				b.WriteByte('\x1a')
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(inner[i])
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // newValueExpr creates a ValueExpr with value, and sets default field type.

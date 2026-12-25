@@ -62,7 +62,7 @@ func TestStarterBootstrapFileValidationAndRendering(t *testing.T) {
 	require.Equal(t, int64(3), bootstrapFile.Upgrades[1].Version)
 	require.Len(t, bootstrapFile.BootstrapSQLBlocks, 1)
 	require.Len(t, bootstrapFile.Upgrades[1].SQLBlocks, 1)
-	require.Equal(t, `SELECT 'ks\'name.root'`, renderStarterBootstrapSQL(`SELECT '<keyspace>.root'`))
+	require.Equal(t, `SELECT 'ks''name.root'`, renderStarterBootstrapSQL(`SELECT '<keyspace>.root'`))
 }
 
 func TestStarterBootstrapFileValidationErrors(t *testing.T) {

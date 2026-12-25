@@ -29,6 +29,7 @@ go_library(
         "//pkg/parser/auth",
         "//pkg/parser/charset",
         "//pkg/parser/duration",
+        "//pkg/parser/format",
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "//pkg/parser/types",

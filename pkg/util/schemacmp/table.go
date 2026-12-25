@@ -47,7 +47,7 @@ func encodeColumnInfoToLattice(ci *model.ColumnInfo) Tuple {
 func restoreColumnInfoFromUnwrapped(ctx *format.RestoreCtx, col []any, colName string) {
 	typ := col[columnInfoTupleIndexFieldTypes].(*types.FieldType)
 
-	ctx.WriteName(colName)
+	ctx.WritePlain(format.QuoteIdent(colName))
 	ctx.WritePlain(" ")
 	_ = typ.Restore(ctx)
 	if genExpr := col[columnInfoTupleIndexGeneratedExprString].(string); len(genExpr) != 0 {
@@ -127,10 +127,10 @@ func restoreIndexInfoFromUnwrapped(ctx *format.RestoreCtx, index []any, keyName 
 		ctx.WriteKeyWord("PRIMARY KEY")
 	case !index[indexInfoTupleIndexNotUnique].(bool):
 		ctx.WriteKeyWord("UNIQUE KEY ")
-		ctx.WriteName(keyName)
+		ctx.WritePlain(format.QuoteIdent(keyName))
 	default:
 		ctx.WriteKeyWord("KEY ")
-		ctx.WriteName(keyName)
+		ctx.WritePlain(format.QuoteIdent(keyName))
 	}
 
 	if tp := index[indexInfoTupleIndexType].(ast.IndexType); tp != ast.IndexTypeBtree {
@@ -143,7 +143,7 @@ func restoreIndexInfoFromUnwrapped(ctx *format.RestoreCtx, index []any, keyName 
 		if i != 0 {
 			ctx.WritePlain(", ")
 		}
-		ctx.WriteName(column.colName)
+		ctx.WritePlain(format.QuoteIdent(column.colName))
 		if column.length != types.UnspecifiedLength {
 			ctx.WritePlainf("(%d)", column.length)
 		}
@@ -302,7 +302,7 @@ func sortedMap(input map[string]any) []kvPair {
 
 func restoreTableInfoFromUnwrapped(ctx *format.RestoreCtx, table []any, tableName string) {
 	ctx.WriteKeyWord("CREATE TABLE ")
-	ctx.WriteName(tableName)
+	ctx.WritePlain(format.QuoteIdent(tableName))
 	ctx.WritePlain("(")
 
 	for i, pair := range sortedMap(table[tableInfoTupleIndexColumns].(map[string]any)) {
@@ -338,7 +338,7 @@ func restoreTableInfoFromUnwrapped(ctx *format.RestoreCtx, table []any, tableNam
 	}
 	if compression, ok := table[tableInfoTupleIndexCompression].(string); ok && len(compression) != 0 {
 		ctx.WriteKeyWord(" COMPRESSION ")
-		ctx.WriteString(compression)
+		ctx.WritePlain(format.QuoteString(compression))
 	}
 }
 

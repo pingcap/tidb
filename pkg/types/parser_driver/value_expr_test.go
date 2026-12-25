@@ -130,7 +130,7 @@ func TestValueExprFormat(t *testing.T) {
 		{types.NewDecimalDatum(types.NewDecFromInt(321)), "321"},
 		{types.NewStringDatum("\\"), "'\\\\'"},
 		{types.NewStringDatum("''"), "''''''"},
-		{types.NewStringDatum("\\''\t\n"), "'\\\\''''\t\n'"},
+		{types.NewStringDatum("\\''\t\n"), "'\\\\''''\t\\n'"},
 	}
 
 	for _, test := range tests {
@@ -141,4 +141,23 @@ func TestValueExprFormat(t *testing.T) {
 			require.Equalf(t, test.expect, sb.String(), "datum: %#v", test.datum)
 		})
 	}
+}
+
+func TestUnwrapFromSingleQuotes(t *testing.T) {
+	for _, s := range []string{
+		"",
+		"plain",
+		"a'b",
+		"a\\b",
+		"a\x00b\nc\rd\x1ae",
+		`a\'b\nc\r`,
+		"a''b\\\\c",
+	} {
+		quoted := format.QuoteString(s)
+		require.Equal(t, s, UnwrapFromSingleQuotes(quoted), "quoted=%q", quoted)
+	}
+	// Legacy values without surrounding quotes stay unchanged; raw newlines remain intact.
+	require.Equal(t, "MAXVALUE", UnwrapFromSingleQuotes("MAXVALUE"))
+	require.Equal(t, "a\nb'c\\d", UnwrapFromSingleQuotes("'a\nb''c\\\\d'"))
+	require.Equal(t, "a\\q", UnwrapFromSingleQuotes(`'a\q'`))
 }

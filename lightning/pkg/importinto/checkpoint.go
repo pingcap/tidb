@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/parser/format"
 )
 
 // CheckpointStatus represents the status of a table import job.
@@ -394,7 +395,7 @@ func NewMySQLCheckpointManager(param *common.MySQLConnectParam, schemaName strin
 // Initialize ensures the schema and checkpoint table exist.
 func (m *MySQLCheckpointManager) Initialize(ctx context.Context) error {
 	// Create schema if not exists
-	if _, err := m.db.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", common.EscapeIdentifier(m.schemaName))); err != nil {
+	if _, err := m.db.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", format.QuoteIdent(m.schemaName))); err != nil {
 		return errors.Trace(err)
 	}
 
@@ -407,7 +408,7 @@ func (m *MySQLCheckpointManager) Initialize(ctx context.Context) error {
 		group_key VARCHAR(128),
 		update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 		PRIMARY KEY (table_name)
-	)`, common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+	)`, format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 
 	if _, err := m.db.ExecContext(ctx, createTableSQL); err != nil {
 		return errors.Trace(err)
@@ -418,7 +419,7 @@ func (m *MySQLCheckpointManager) Initialize(ctx context.Context) error {
 // Get fetches a checkpoint from the MySQL checkpoint table.
 func (m *MySQLCheckpointManager) Get(ctx context.Context, tableName string) (*TableCheckpoint, error) {
 	query := fmt.Sprintf("SELECT job_id, status, message, group_key FROM %s.%s WHERE table_name = ?",
-		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 
 	var cp TableCheckpoint
 	cp.TableName = tableName
@@ -446,7 +447,7 @@ func (m *MySQLCheckpointManager) Update(ctx context.Context, cp *TableCheckpoint
 		status = VALUES(status),
 		message = VALUES(message),
 		group_key = VALUES(group_key)`,
-		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 
 	_, err := m.db.ExecContext(ctx, query, cp.TableName, cp.JobID, cp.Status, cp.Message, cp.GroupKey)
 	return errors.Trace(err)
@@ -455,12 +456,12 @@ func (m *MySQLCheckpointManager) Update(ctx context.Context, cp *TableCheckpoint
 // Remove deletes checkpoints for one table or all tables.
 func (m *MySQLCheckpointManager) Remove(ctx context.Context, tableName string) error {
 	if tableName == common.AllTables {
-		query := fmt.Sprintf("DELETE FROM %s.%s", common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		query := fmt.Sprintf("DELETE FROM %s.%s", format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 		_, err := m.db.ExecContext(ctx, query)
 		return errors.Trace(err)
 	}
 	query := fmt.Sprintf("DELETE FROM %s.%s WHERE table_name = ?",
-		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 	_, err := m.db.ExecContext(ctx, query, tableName)
 	return errors.Trace(err)
 }
@@ -469,12 +470,12 @@ func (m *MySQLCheckpointManager) Remove(ctx context.Context, tableName string) e
 func (m *MySQLCheckpointManager) IgnoreError(ctx context.Context, tableName string) error {
 	if tableName == common.AllTables {
 		query := fmt.Sprintf("UPDATE %s.%s SET status = ?, message = '', job_id = 0 WHERE status = ?",
-			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+			format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 		_, err := m.db.ExecContext(ctx, query, CheckpointStatusPending, CheckpointStatusFailed)
 		return errors.Trace(err)
 	}
 	query := fmt.Sprintf("UPDATE %s.%s SET status = ?, message = '', job_id = 0 WHERE table_name = ? AND status = ?",
-		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 	result, err := m.db.ExecContext(ctx, query, CheckpointStatusPending, tableName, CheckpointStatusFailed)
 	if err != nil {
 		return errors.Trace(err)
@@ -511,15 +512,15 @@ func (m *MySQLCheckpointManager) DestroyError(ctx context.Context, tableName str
 	)
 	if tableName == common.AllTables {
 		selectQuery = fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s WHERE status = ?",
-			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+			format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 		deleteQuery = fmt.Sprintf("DELETE FROM %s.%s WHERE status = ?",
-			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+			format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 		args = []any{CheckpointStatusFailed}
 	} else {
 		selectQuery = fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s WHERE table_name = ? AND status = ?",
-			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+			format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 		deleteQuery = fmt.Sprintf("DELETE FROM %s.%s WHERE table_name = ? AND status = ?",
-			common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+			format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 		args = []any{tableName, CheckpointStatusFailed}
 	}
 
@@ -568,7 +569,7 @@ func (m *MySQLCheckpointManager) DestroyError(ctx context.Context, tableName str
 // DumpTables exports all checkpoint rows in CSV format.
 func (m *MySQLCheckpointManager) DumpTables(ctx context.Context, writer io.Writer) error {
 	query := fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s",
-		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 	rows, err := m.db.QueryContext(ctx, query)
 	if err != nil {
 		return errors.Trace(err)
@@ -593,7 +594,7 @@ func (*MySQLCheckpointManager) DumpChunks(context.Context, io.Writer) error {
 // GetCheckpoints loads all checkpoints from MySQL.
 func (m *MySQLCheckpointManager) GetCheckpoints(ctx context.Context) ([]*TableCheckpoint, error) {
 	query := fmt.Sprintf("SELECT table_name, job_id, status, message, group_key FROM %s.%s",
-		common.EscapeIdentifier(m.schemaName), common.EscapeIdentifier(m.tableName))
+		format.QuoteIdent(m.schemaName), format.QuoteIdent(m.tableName))
 	rows, err := m.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, errors.Trace(err)

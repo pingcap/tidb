@@ -654,7 +654,7 @@ func TestShowCreateUser(t *testing.T) {
 	tk.MustExec(`CREATE USER 'token_user'@'%' IDENTIFIED WITH 'tidb_auth_token' ATTRIBUTE '{"email": "user@pingcap.com"}'`)
 	tk.MustQuery("SHOW CREATE USER token_user").Check(testkit.Rows("CREATE USER `token_user`@`%` IDENTIFIED WITH 'tidb_auth_token' AS '' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT ATTRIBUTE '{\"email\": \"user@pingcap.com\"}'"))
 	tk.MustExec(`ALTER USER 'token_user'@'%' REQUIRE token_issuer 'issuer-ABC'`)
-	tk.MustQuery("SHOW CREATE USER token_user").Check(testkit.Rows("CREATE USER `token_user`@`%` IDENTIFIED WITH 'tidb_auth_token' AS '' REQUIRE NONE token_issuer issuer-ABC PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT ATTRIBUTE '{\"email\": \"user@pingcap.com\"}'"))
+	tk.MustQuery("SHOW CREATE USER token_user").Check(testkit.Rows("CREATE USER `token_user`@`%` IDENTIFIED WITH 'tidb_auth_token' AS '' REQUIRE TOKEN_ISSUER 'issuer-ABC' PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT ATTRIBUTE '{\"email\": \"user@pingcap.com\"}'"))
 
 	// create users with password reuse.
 	tk.MustExec(`CREATE USER 'reuse_user'@'%' IDENTIFIED WITH 'tidb_auth_token' PASSWORD HISTORY 5 PASSWORD REUSE INTERVAL 3 DAY`)
@@ -876,6 +876,57 @@ func TestShowEscape(t *testing.T) {
 
 	tk.MustExec("rename table \"t`abl\"\"e\" to t")
 	tk.MustExec("set sql_mode=@old_sql_mode")
+
+	// Backslashes in ENUM/SET members and partition comments must be escaped in
+	// SHOW CREATE TABLE and information_schema.columns so replaying the DDL
+	// reproduces identical metadata and values.
+	tk.MustExec("drop table if exists t_escape_enum, t_escape_enum_replay")
+	tk.MustExec(
+		"create table t_escape_enum (" +
+			"id int not null, " +
+			"e enum('plain','h\\\\i','\\\\N','a''b','a\\\\''b','a\\\\'), " +
+			"s set('a','i\\\\j','k\\\\')" +
+			") partition by range (id) (" +
+			"partition p0 values less than (10) comment 'p\\\\0''c\\\\'" +
+			")",
+	)
+	showRes := tk.MustQuery("show create table t_escape_enum").Rows()
+	require.Len(t, showRes, 1)
+	createSQL, ok := showRes[0][1].(string)
+	require.True(t, ok)
+	require.Contains(t, createSQL, "`e` enum('plain','h\\\\i','\\\\N','a''b','a\\\\''b','a\\\\') DEFAULT NULL")
+	require.Contains(t, createSQL, "`s` set('a','i\\\\j','k\\\\') DEFAULT NULL")
+	require.Contains(t, createSQL, "PARTITION `p0` VALUES LESS THAN (10) COMMENT 'p\\\\0''c\\\\'")
+
+	tk.MustQuery(
+		"select column_name, column_type from information_schema.columns where table_schema='test' and table_name='t_escape_enum' and column_name in ('e','s') order by column_name",
+	).Check(testkit.RowsWithSep("|",
+		"e|enum('plain','h\\\\i','\\\\N','a''b','a\\\\''b','a\\\\')",
+		"s|set('a','i\\\\j','k\\\\')",
+	))
+
+	// Replay the SHOW CREATE TABLE output into a new table and verify identical behavior.
+	replaySQL := strings.Replace(createSQL, "CREATE TABLE `t_escape_enum`", "CREATE TABLE `t_escape_enum_replay`", 1)
+	tk.MustExec(replaySQL)
+	replayShowRes := tk.MustQuery("show create table t_escape_enum_replay").Rows()
+	gotReplaySQL, ok := replayShowRes[0][1].(string)
+	require.True(t, ok)
+	require.Equal(t, replaySQL, gotReplaySQL)
+
+	for _, tbl := range []string{"t_escape_enum", "t_escape_enum_replay"} {
+		tk.MustExec(fmt.Sprintf(
+			"insert into %s values (1, 'h\\\\i', 'i\\\\j'), (2, '\\\\N', 'a,k\\\\'), (3, 'a\\\\''b', 'k\\\\'), (4, 'a\\\\', 'a')",
+			tbl,
+		))
+	}
+	expectedRows := testkit.Rows(
+		"1 685C69 695C6A",
+		"2 5C4E 612C6B5C",
+		"3 615C2762 6B5C",
+		"4 615C 61",
+	)
+	tk.MustQuery("select id, hex(e), hex(s) from t_escape_enum order by id").Check(expectedRows)
+	tk.MustQuery("select id, hex(e), hex(s) from t_escape_enum_replay order by id").Check(expectedRows)
 }
 
 func TestShowClusterConfig(t *testing.T) {
@@ -1148,4 +1199,64 @@ func TestShowLimitReturnRow(t *testing.T) {
 	result = tk.MustQuery("show index from t1 where key_name='idx_b'")
 	rows = result.Rows()
 	require.Equal(t, rows[0][2], "idx_b")
+}
+
+func TestShowCreateEscapingRoundTrip(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	// SHOW CREATE USER with special chars in TOKEN_ISSUER, SUBJECT, AS, ATTRIBUTE.
+	for _, tc := range []struct {
+		name      string
+		createSQL string
+		dropSQL   string
+		showSQL   string
+	}{
+		{
+			name:      "token_issuer",
+			createSQL: `CREATE USER 'u_tok'@'%' IDENTIFIED WITH 'tidb_auth_token' REQUIRE TOKEN_ISSUER 'issuer''\\abc'`,
+			dropSQL:   `DROP USER 'u_tok'@'%'`,
+			showSQL:   `SHOW CREATE USER 'u_tok'@'%'`,
+		},
+		{
+			name:      "ssl_subject",
+			createSQL: `CREATE USER 'u_ssl'@'%' REQUIRE SUBJECT '/O=O''Reilly\\Co'`,
+			dropSQL:   `DROP USER 'u_ssl'@'%'`,
+			showSQL:   `SHOW CREATE USER 'u_ssl'@'%'`,
+		},
+		{
+			name:      "attribute",
+			createSQL: `CREATE USER 'u_attr'@'%' ATTRIBUTE '{"k":"a''b\\\\c"}'`,
+			dropSQL:   `DROP USER 'u_attr'@'%'`,
+			showSQL:   `SHOW CREATE USER 'u_attr'@'%'`,
+		},
+		{
+			name:      "auth_string",
+			createSQL: `CREATE USER 'u_ldap'@'%' IDENTIFIED WITH 'authentication_ldap_simple' AS 'cn=O''Reilly\\x,dc=example'`,
+			dropSQL:   `DROP USER 'u_ldap'@'%'`,
+			showSQL:   `SHOW CREATE USER 'u_ldap'@'%'`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk.MustExec(tc.createSQL)
+			showCreate, ok := tk.MustQuery(tc.showSQL).Rows()[0][0].(string)
+			require.True(t, ok)
+			tk.MustExec(tc.dropSQL)
+			tk.MustExec(showCreate)
+			replayedShow, ok := tk.MustQuery(tc.showSQL).Rows()[0][0].(string)
+			require.True(t, ok)
+			require.Equal(t, showCreate, replayedShow)
+		})
+	}
+
+	// SHOW CREATE RESOURCE GROUP and I_S.RESOURCE_GROUPS with backtick in SWITCH_GROUP target.
+	tk.MustExec("CREATE RESOURCE GROUP `rg``2` RU_PER_SEC=100")
+	tk.MustExec("CREATE RESOURCE GROUP `rg``1` RU_PER_SEC=100 QUERY_LIMIT=(EXEC_ELAPSED='1s' ACTION=SWITCH_GROUP(`rg``2`))")
+	showRG, ok := tk.MustQuery("SHOW CREATE RESOURCE GROUP `rg``1`").Rows()[0][1].(string)
+	require.True(t, ok)
+	tk.MustExec("DROP RESOURCE GROUP `rg``1`")
+	tk.MustExec(showRG)
+	ql, ok := tk.MustQuery("SELECT QUERY_LIMIT FROM INFORMATION_SCHEMA.RESOURCE_GROUPS WHERE NAME='rg`1'").Rows()[0][0].(string)
+	require.True(t, ok)
+	require.Contains(t, ql, "ACTION=SWITCH_GROUP(`rg``2`)")
 }
