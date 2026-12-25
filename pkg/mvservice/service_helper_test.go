@@ -175,7 +175,7 @@ func TestRegisterMVServiceBootstrapAndDDLHandler(t *testing.T) {
 			BaseTableIDs: []int64{1},
 		},
 	})
-	require.NoError(t, gotHandler(context.Background(), nil, dropMVTableEvent))
+	require.NoError(t, gotHandler(context.Background(), newRecordingSessionContext(), dropMVTableEvent))
 	require.Equal(t, int32(6), called.Load())
 }
 
@@ -200,7 +200,7 @@ func TestServerHelperLoadAllTiDBMLogPurge(t *testing.T) {
 			types.NewIntDatum(nextPurgeSec2),
 			types.NewIntDatum(0),
 		}).ToRow(),
-		// NULL schedules are skipped unless the owner can repair them.
+		// Invalid row with NULL NEXT_PURGE_UNIX_SECONDS should be ignored.
 		chunk.MutRowFromDatums([]types.Datum{
 			types.NewDatum(nil),
 			types.NewIntDatum(203),
@@ -208,9 +208,7 @@ func TestServerHelperLoadAllTiDBMLogPurge(t *testing.T) {
 	}
 	pool := recordingSessionPool{se: se}
 
-	_, logTable := buildMockMVBaseAndMVLogTables(101, 203)
-	withMockInfoSchema(t, logTable)
-	got, err := (&serviceHelper{}).LoadAllTiDBMVLogPurge(context.Background(), pool, func(int64) bool { return false })
+	got, err := (&serviceHelper{}).LoadAllTiDBMVLogPurge(context.Background(), pool)
 	require.NoError(t, err)
 	require.Equal(t, []string{testSQLFetchMVLogPurge}, se.executedRestrictedSQL)
 	require.Len(t, got, 2)
@@ -226,15 +224,6 @@ func TestServerHelperLoadAllTiDBMLogPurge(t *testing.T) {
 	expect202 := time.Unix(nextPurgeSec2, 0)
 	require.Equal(t, expect202, l202.nextPurge)
 	require.Equal(t, expect202.UnixMilli(), l202.orderTs)
-
-	// Another session populated NEXT between the scan and the locking read.
-	se.executedRestrictedSQL = nil
-	se.restrictedRows[testSQLLockPurgeNextTime] = []chunk.Row{chunk.MutRowFromValues(int64(900)).ToRow()}
-	got, err = (&serviceHelper{}).LoadAllTiDBMVLogPurge(context.Background(), pool, func(id int64) bool { return id == 203 })
-	require.NoError(t, err)
-	require.Equal(t, []string{testSQLFetchMVLogPurge, testSQLLockPurgeNextTime}, se.executedRestrictedSQL)
-	require.NotNil(t, got[203])
-	require.Equal(t, time.Unix(900, 0), got[203].nextPurge)
 }
 
 func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
@@ -274,7 +263,7 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	}
 	pool := recordingSessionPool{se: se}
 
-	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, nil)
+	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, true)
 	require.NoError(t, err)
 	require.Equal(t, []string{testSQLFetchMVRefresh}, se.executedRestrictedSQL)
 	require.Len(t, got, 2)
@@ -298,6 +287,21 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	require.Equal(t, mvsUnixMilli(oracle.ExtractPhysical(223456789)), m102.lastSuccessTime)
 	require.Empty(t, m102.persistedAlertLevel)
 	require.False(t, m102.persistedAlertSnapshotMatches)
+
+	// The scheduler only needs active schedules and no persisted alert columns.
+	const scheduleSQL = `SELECT NEXT_REFRESH_UNIX_SECONDS, MVIEW_ID, LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+	se.executedRestrictedSQL = nil
+	se.restrictedRows[scheduleSQL] = []chunk.Row{
+		chunk.MutRowFromValues(nextRefreshSec1, int64(101), uint64(123456789)).ToRow(),
+		chunk.MutRowFromValues(nil, int64(103), nil).ToRow(),
+	}
+	got, err = (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{scheduleSQL}, se.executedRestrictedSQL)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[101])
+	require.Equal(t, expect101, got[101].nextRefresh)
+	require.Equal(t, m101.lastSuccessReadTSO, got[101].lastSuccessReadTSO)
 }
 
 func TestServerHelperRefreshMVDeletedWhenMetaNotFound(t *testing.T) {

@@ -556,6 +556,9 @@ const (
 
 	// version323 sets tidb_enable_dist_task_auto_analyze to OFF for upgraded clusters.
 	version323 = 323
+
+	// version324 creates mysql.tidb_mvservice_schedule_sync_state.
+	version324 = 324
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -569,7 +572,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version323
+var currentBootstrapVersion int64 = version324
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -767,6 +770,7 @@ var (
 		{version: version321, fn: upgradeToVer321},
 		{version: version322, fn: upgradeToVer322},
 		{version: version323, fn: upgradeToVer323},
+		{version: version324, fn: upgradeToVer324},
 	}
 )
 
@@ -2427,4 +2431,8 @@ func upgradeToVer323(s sessionapi.Session, _ int64) {
 	// Keep auto-analyze on the stats owner in upgraded clusters: a node of an
 	// old version cannot run the tasks, so only new clusters get the ON default.
 	initGlobalVariableIfNotExists(s, vardef.TiDBEnableDistTaskAutoAnalyze, vardef.Off)
+}
+
+func upgradeToVer324(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, metadef.CreateTiDBMVServiceScheduleSyncStateTable)
 }

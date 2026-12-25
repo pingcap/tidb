@@ -1075,6 +1075,9 @@ func (w *worker) deleteMaterializedViewLogPurgeInfos(jobCtx *jobContext, mlogIDs
 		if err != nil {
 			return errors.Trace(err)
 		}
+		if err := deletePendingMVSchedules(ctx, w.sess, pendingMLog, args); err != nil {
+			return errors.Trace(err)
+		}
 	}
 	return nil
 }
@@ -1158,6 +1161,9 @@ func (w *worker) deleteCreateMaterializedViewRefreshInfos(jobCtx *jobContext, mv
 			return nil
 		}
 		if err != nil {
+			return errors.Trace(err)
+		}
+		if err := deletePendingMVSchedules(ctx, w.sess, pendingMV, args); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -1391,7 +1397,9 @@ func onAlterMaterializedViewRefresh(jobCtx *jobContext, job *model.Job, se *sess
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
-	if err = asyncNotifyEvent(jobCtx, notifier.NewAlterMaterializedViewRefreshEvent(tblInfo, oldTblInfo), job, noSubJob, se); err != nil {
+	event := notifier.NewAlterMaterializedViewRefreshEvent(tblInfo, oldTblInfo)
+	event.SetMViewScheduleVersion(job.ID, ver)
+	if err = asyncNotifyEvent(jobCtx, event, job, noSubJob, se); err != nil {
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
@@ -1460,7 +1468,9 @@ func onAlterMaterializedViewLogPurge(jobCtx *jobContext, job *model.Job, se *ses
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
-	if err = asyncNotifyEvent(jobCtx, notifier.NewAlterMaterializedViewLogPurgeEvent(tblInfo, oldTblInfo), job, noSubJob, se); err != nil {
+	event := notifier.NewAlterMaterializedViewLogPurgeEvent(tblInfo, oldTblInfo)
+	event.SetMViewScheduleVersion(job.ID, ver)
+	if err = asyncNotifyEvent(jobCtx, event, job, noSubJob, se); err != nil {
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)

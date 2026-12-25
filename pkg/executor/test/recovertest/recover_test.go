@@ -1380,7 +1380,7 @@ func TestFlashbackSchemaMaterializedViewAtomicity(t *testing.T) {
 }
 
 func TestFlashbackSchemaMaterializedViewLogBaseline(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set tidb_mview_enable=on")
 	timeBeforeDrop, _, safePointSQL, resetGC := mockGC(tk)
@@ -1400,8 +1400,21 @@ func TestFlashbackSchemaMaterializedViewLogBaseline(t *testing.T) {
 	const sourcesSQL = "select * from mysql.tidb_mview_fast_refresh_source_info order by mview_id, mlog_id"
 	before := tk.MustQuery(sourcesSQL).Rows()
 	require.True(t, exeerrors.ErrMVRefreshLogBaselineChanged.Equal(tk.ExecToErr("refresh materialized view mv2 fast")))
+	// Only one of the two MVs has an unapplied ALTER.
+	dom.DDLNotifier().Stop()
+	tk.MustExec("alter materialized view log on t purge")
+	tk.MustExec("insert into mysql.tidb_mvservice_schedule_sync_state select 'MV', min(MVIEW_ID), 1, 1, 'PENDING' from mysql.tidb_mview_refresh_info")
+	const syncState = "select * from mysql.tidb_mvservice_schedule_sync_state order by OBJECT_TYPE, OBJECT_ID"
+	wantState := tk.MustQuery(syncState).Rows()
+	require.Len(t, wantState, 2)
+	log := wantState[0]
+	require.Equal(t, "APPLIED", log[4])
 	tk.MustExec("drop database mv_recover_baseline")
+	tk.MustQuery(syncState).Check(testkit.Rows())
+	// Simulate delivery of the log ALTER after DROP but before its DROP event.
+	tk.MustExec("insert into mysql.tidb_mvservice_schedule_sync_state values ('MLOG', ?, ?, ?, 'PENDING')", log[1], log[2], log[3])
 	tk.MustExec("flashback database mv_recover_baseline")
+	tk.MustQuery(syncState).Check(wantState)
 	require.Equal(t, before, tk.MustQuery(sourcesSQL).Rows())
 	tk.MustExec("use mv_recover_baseline")
 	require.True(t, exeerrors.ErrMVRefreshLogBaselineChanged.Equal(tk.ExecToErr("refresh materialized view mv2 fast")))

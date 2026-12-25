@@ -202,11 +202,9 @@ func (r *listResult) unmarshalSchemaChanges(rows []chunk.Row, changes []*SchemaC
 		if changes[i].event == nil {
 			changes[i].event = new(SchemaChangeEvent)
 		}
-		if changes[i].event.inner == nil {
-			changes[i].event.inner = new(jsonSchemaChangeEvent)
-		}
-
-		err := json.Unmarshal(row.GetBytes(2), changes[i].event.inner)
+		// A slot is reused across pages. Decode into a fresh value so omitted
+		// fields (e.g. schedule versions) cannot leak from an earlier event.
+		err := changes[i].event.UnmarshalJSON(row.GetBytes(2))
 		if err != nil {
 			return errors.Trace(err)
 		}

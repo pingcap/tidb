@@ -199,6 +199,8 @@ const (
 	MaterializedViewNextGenBootTableVersion NextGenBootTableVersion = 4
 	// MaterializedViewRefreshSourceNextGenBootTableVersion adds mysql.tidb_mview_fast_refresh_source_info.
 	MaterializedViewRefreshSourceNextGenBootTableVersion NextGenBootTableVersion = 5
+	// MVServiceScheduleSyncStateNextGenBootTableVersion adds mysql.tidb_mvservice_schedule_sync_state.
+	MVServiceScheduleSyncStateNextGenBootTableVersion NextGenBootTableVersion = 6
 )
 
 // DDLTableVersion is to display ddl related table versions

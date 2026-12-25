@@ -81,7 +81,7 @@ func TestAlterMaterializedViewRefreshBestEffortInfoUpdateWarning(t *testing.T) {
 	tkLock.MustExec(fmt.Sprintf("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS = NEXT_REFRESH_UNIX_SECONDS where MVIEW_ID = %d", tbl.Meta().ID))
 
 	tk.MustExec("alter materialized view mv_info_lock refresh next date_add(now(), interval 25 minute)")
-	tk.MustQuery("show warnings").CheckContain("alter materialized view refresh: metadata updated but failed to update mysql.tidb_mview_refresh_info.NEXT_REFRESH_UNIX_SECONDS within 10s due to row lock contention")
+	tk.MustQuery("show warnings").CheckContain("alter materialized view refresh: metadata updated but failed to update mysql.tidb_mview_refresh_info.NEXT_REFRESH_UNIX_SECONDS due to row lock contention")
 	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_info_lock"))
 	require.NoError(t, err)
 	require.Equal(t, "DATE_ADD(NOW(), INTERVAL 25 MINUTE)", tbl.Meta().MaterializedView.RefreshNext)
@@ -1072,4 +1072,133 @@ func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAlterMaterializedViewSchedulePendingRollback(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int not null)")
+	tk.MustExec("create materialized view log on t (a)")
+	tk.MustExec("create materialized view mv (a, cnt) refresh fast as select a, count(*) from t group by a")
+	mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+	require.NoError(t, err)
+	id, dbID := mv.Meta().ID, mv.Meta().DBID
+
+	// Delay the events of both ALTERs until after the second successfully
+	// commits. Neither notification may turn the applied version back to pending.
+	dom.DDLNotifier().Stop()
+	locker := newMViewTestKit(t, store)
+	locker.MustExec("begin pessimistic")
+	defer locker.MustExec("rollback")
+	const next = "select NEXT_REFRESH_UNIX_SECONDS from mysql.tidb_mview_refresh_info"
+	locker.MustQuery(next + " for update").Check(testkit.Rows("<nil>"))
+	tk.MustExec("alter materialized view mv refresh")
+	tk.MustQuery("show warnings").CheckContain("due to row lock contention")
+	firstJobID := tk.MustQuery("select max(ddl_job_id) from mysql.tidb_ddl_notifier").Rows()[0][0]
+	locker.MustExec("rollback")
+	const state = "select DDL_JOB_ID, SCHEMA_VERSION, STATE from mysql.tidb_mvservice_schedule_sync_state where OBJECT_TYPE='MV' and OBJECT_ID=?"
+	tk.MustQuery(state, id).Check(testkit.Rows())
+	second := newMViewTestKit(t, store)
+	second.MustExec("use test")
+
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/asyncNotifyEventError", "1*return()")
+	retrying := make(chan struct{}, 1)
+	retry := make(chan struct{})
+	allowRetry := sync.OnceFunc(func() { close(retry) })
+	defer allowRetry()
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionAlterMaterializedViewRefresh && job.TableID == id && job.ErrorCount == 1 {
+			select {
+			case retrying <- struct{}{}:
+			default:
+			}
+			<-retry
+		}
+	})
+	doneSecond := make(chan error, 1)
+	go func() {
+		doneSecond <- second.ExecToErr("alter materialized view mv refresh next cast('2100-01-01' as datetime)")
+	}()
+	select {
+	case <-retrying:
+	case <-time.After(10 * time.Second):
+		t.Fatal("second ALTER did not retry after notification failure")
+	}
+	// Inspect persisted metadata, independent of the local InfoSchema cache.
+	tk.MustQuery(state, id).Check(testkit.Rows())
+	require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+		tbl, err := meta.NewReader(txn).GetTable(dbID, id)
+		require.NoError(t, err)
+		require.NotNil(t, tbl)
+		require.Empty(t, tbl.MaterializedView.RefreshNext)
+		return nil
+	}))
+	allowRetry()
+	require.NoError(t, <-doneSecond)
+	tk.MustQuery(next).Check(testkit.Rows("4102444800"))
+	applied := tk.MustQuery(state, id).Rows()
+	require.Len(t, applied, 1)
+	require.Equal(t, "APPLIED", applied[0][2])
+	require.NotEqual(t, firstJobID, applied[0][0])
+
+	// Simulate a terminal run and release the delayed notifications.
+	tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=NULL")
+	dom.DDLNotifier().OnBecomeOwner()
+	defer dom.DDLNotifier().Stop()
+	require.Eventually(t, func() bool {
+		return len(tk.MustQuery("select 1 from mysql.tidb_ddl_notifier where ddl_job_id in (?, ?)", firstJobID, applied[0][0]).Rows()) == 0
+	}, 10*time.Second, 50*time.Millisecond)
+	tk.MustQuery(state, id).Check(applied)
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnMViewMaintenance)
+	jobID, err := strconv.ParseInt(fmt.Sprint(applied[0][0]), 10, 64)
+	require.NoError(t, err)
+	ver, err := strconv.ParseInt(fmt.Sprint(applied[0][1]), 10, 64)
+	require.NoError(t, err)
+	require.NoError(t, ddl.RepairMaterializedViewSchedule(ctx, tk.Session(), "MV", id, jobID, ver))
+	tk.MustQuery(next).Check(testkit.Rows("<nil>"))
+}
+
+func TestAlterMaterializedViewScheduleBeforeHistory(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int not null)")
+	tk.MustExec("create materialized view log on t (a)")
+	tk.MustExec("create materialized view mv (a, cnt) refresh fast as select a, count(*) from t group by a")
+
+	// Inspect the committed schedule before the history transaction commits.
+	var attempts atomic.Int32
+	reached := make(chan struct{}, 1)
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", func(job *model.Job) {
+		if job.Type == model.ActionAlterMaterializedViewRefresh && job.IsSynced() && attempts.Add(1) == 1 {
+			reached <- struct{}{}
+			<-resume
+		}
+	})
+	alter := newMViewTestKit(t, store)
+	alter.MustExec("use test")
+	done := make(chan error, 1)
+	go func() {
+		done <- alter.ExecToErr("alter materialized view mv refresh next cast('2100-01-01' as datetime)")
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ALTER did not reach history commit")
+	}
+	const next = "select NEXT_REFRESH_UNIX_SECONDS from mysql.tidb_mview_refresh_info"
+	got := tk.MustQuery(next).Rows()
+	// A refresh can finish between the independent commit and a retry
+	// of the history transaction. The retry must not arm it again.
+	tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=NULL")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/mockCommitError8942", "1*return(true)")
+	release()
+	require.NoError(t, <-done)
+	require.Equal(t, testkit.Rows("4102444800"), got)
+	require.GreaterOrEqual(t, attempts.Load(), int32(2))
+	tk.MustQuery(next).Check(testkit.Rows("<nil>"))
 }

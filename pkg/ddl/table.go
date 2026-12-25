@@ -2581,6 +2581,9 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
+	if err := migratePendingMVSchedule(jobCtx.stepCtx, w.sess, pendingMV, args.OldMViewID, args.ShadowTableID); err != nil {
+		return ver, errors.Trace(err)
+	}
 	if err := w.migrateMViewRefreshSourceInfo(jobCtx, args.OldMViewID, args.ShadowTableID, args.BuildSources); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
@@ -2589,6 +2592,9 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 		// Retire the runtime row atomically with the metadata switch, so delayed
 		// tasks resolved to the old log fail before issuing any DELETE.
 		failpoint.InjectCall("mViewOutOfPlaceBeforeRetireMLog", args.OldMLogID)
+		if err := migratePendingMVSchedule(jobCtx.stepCtx, w.sess, pendingMLog, args.OldMLogID, args.NewMLogID); err != nil {
+			return ver, errors.Trace(err)
+		}
 		if err := w.deleteMaterializedViewLogPurgeInfo(jobCtx, args.OldMLogID); err != nil {
 			return ver, err
 		}

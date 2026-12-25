@@ -349,6 +349,9 @@ var (
 	systemTablesOfMaterializedViewRefreshSourceNextGenVersion = []TableBasicInfo{
 		{ID: metadef.TiDBMViewFastRefreshSourceInfoTableID, Name: metadef.TiDBMViewFastRefreshSourceInfoTableName, SQL: metadef.CreateTiDBMViewFastRefreshSourceInfoTable},
 	}
+	systemTablesOfMVServiceScheduleSyncStateNextGenVersion = []TableBasicInfo{
+		{ID: metadef.TiDBMVServiceScheduleSyncStateTableID, Name: metadef.TiDBMVServiceScheduleSyncStateTableName, SQL: metadef.CreateTiDBMVServiceScheduleSyncStateTable},
+	}
 	// systemTablesOfStorageClassTransitionNextGenVersion contains the durable
 	// operation table used by the NextGen storage-class transition poller.
 	systemTablesOfStorageClassTransitionNextGenVersion = []TableBasicInfo{
@@ -381,6 +384,9 @@ var versionedBootstrapSchemas = []versionedBootstrapSchema{
 	}},
 	{ver: meta.MaterializedViewRefreshSourceNextGenBootTableVersion, databases: []DatabaseBasicInfo{
 		{ID: metadef.SystemDatabaseID, Name: mysql.SystemDB, Tables: systemTablesOfMaterializedViewRefreshSourceNextGenVersion},
+	}},
+	{ver: meta.MVServiceScheduleSyncStateNextGenBootTableVersion, databases: []DatabaseBasicInfo{
+		{ID: metadef.SystemDatabaseID, Name: mysql.SystemDB, Tables: systemTablesOfMVServiceScheduleSyncStateNextGenVersion},
 	}},
 }
 
