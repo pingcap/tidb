@@ -463,10 +463,20 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
     drop(reader);
     drop(first);
 
-    for command in [
-        vec![tidb_server::command::COM_SET_OPTION],
-        [&[COM_QUERY][..], b"panic"].concat(),
-    ] {
+    // Go answers a malformed COM_SET_OPTION with an ERR and keeps the
+    // connection (`dispatch` returns `ErrMalformPacket`, `Run` writes it).
+    {
+        let (mut client, mut reader) = authenticate(address);
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_packet(&mut client, 0, &[tidb_server::command::COM_SET_OPTION]);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap()[0], 0xff);
+        write_packet(&mut client, 0, &[COM_PING]);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap()[0], 0);
+        write_packet(&mut client, 0, &[COM_QUIT]);
+    }
+    for command in [[&[COM_QUERY][..], b"panic"].concat()] {
         let (mut client, mut reader) = authenticate(address);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))

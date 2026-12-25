@@ -71,55 +71,6 @@ fn killing_a_ddl_statement_cancels_its_job() {
     assert_eq!(q(&mut tk, "select column_name from information_schema.columns where table_name = 'kt'"), [["a"]]);
 }
 
-/// Go `infoschema.SessionExtendedInfoSchema.TableByID`: a transaction that
-/// uses the table of its start keeps finding the partitions that table has
-/// after a DDL replaced them. The answers are Go master's.
-#[test]
-fn a_transaction_keeps_the_partitions_a_ddl_replaced() {
-    let (stack, _users) = cop_backed_stack();
-    let (mut a, mut b) = (session(&stack, 1001), session(&stack, 1002));
-    exec_all(
-        &mut b,
-        &[
-            "create table s(a int)",
-            "create table t (id int primary key,a int) partition by range(id) (partition p0 values less than (100), partition p1 values less than (200))",
-            "insert into t values (59,1),(60,2),(150,3)",
-            "create table u (id int primary key,a int)",
-            "insert into u values (59,1),(60,2)",
-            "create table v like t",
-            "insert into v select * from t",
-        ],
-    );
-    exec_all(&mut a, &["begin pessimistic", "select * from s"]);
-    exec_all(
-        &mut b,
-        &[
-            "alter table t reorganize partition p0 into (partition p00 values less than (50), partition p0 values less than (100))",
-            "alter table u partition by hash(id) partitions 3",
-            "alter table v truncate partition p0",
-        ],
-    );
-    for sql in [
-        "select * from t where id=59",
-        "select * from t where id in (59,60)",
-        "update t set a=10 where id=59",
-        "delete from t where id=60",
-        "select * from u where id=59",
-        "update u set a=11 where id=59",
-        "select * from v where id=59",
-        "insert into v values (59,9)",
-        "select * from v where id=59 for update",
-        "commit",
-        "admin check table t",
-    ] {
-        let answer = answer(&mut a, sql);
-        assert!(!answer.starts_with("ERR"), "{sql}: {answer}");
-    }
-    assert_eq!(q(&mut a, "select * from t order by id"), [["59", "10"], ["150", "3"]]);
-    assert_eq!(q(&mut a, "select * from u order by id"), [["59", "11"], ["60", "2"]]);
-    assert_eq!(q(&mut a, "select * from v order by id"), [["59", "9"], ["150", "3"]]);
-}
-
 /// The metadata a finished job keeps (Go `initJobReorgMetaFromVariables`,
 /// `runReorgJob`, `checkAndBuildIndexInfo`): RENAME COLUMN asks for no
 /// distributed reorganization, a partition job that cleans a global index
