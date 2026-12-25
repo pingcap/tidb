@@ -206,6 +206,9 @@ func (m *TiFlashReplicaManagerCtx) SyncTiFlashTableSchema(tableID int64, tiFlash
 				zap.Int64("tableID", tableID))
 			return err
 		}
+		logutil.BgLogger().Info("Synced peer schema to TiFlash",
+			zap.Int64("storeID", store.Store.ID),
+			zap.Int64("tableID", tableID))
 	}
 	return nil
 }

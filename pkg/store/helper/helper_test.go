@@ -339,6 +339,35 @@ func TestCollectStorageClassStatusWithCtxRejectsBadResponse(t *testing.T) {
 	})
 }
 
+func TestSyncTableSchemaToTiFlash(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		wantError  bool
+	}{
+		{name: "success", statusCode: http.StatusOK},
+		{name: "accepted", statusCode: http.StatusAccepted},
+		{name: "server error", statusCode: http.StatusServiceUnavailable, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.WriteHeader(tc.statusCode)
+			}))
+			t.Cleanup(server.Close)
+
+			err := helper.SyncTableSchemaToTiFlash(strings.TrimPrefix(server.URL, "http://"), tikv.KeyspaceID(42), 123)
+			if tc.wantError {
+				require.ErrorContains(t, err, "status 503")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, "/tiflash/sync-schema/keyspace/42/table/123", gotPath)
+		})
+	}
+}
+
 func TestTiKVRegionsInfo(t *testing.T) {
 	store := createMockStore(t)
 

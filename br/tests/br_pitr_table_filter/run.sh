@@ -333,10 +333,10 @@ capture_log_phase_diagnostics() {
 
     for diagnostic in indexes tables segments replica jobs metadata_lock processlist; do
         case "$diagnostic" in
-            indexes) diagnostic_sql="select * from information_schema.tiflash_indexes where tidb_table='t_add_vector_index';" ;;
-            tables) diagnostic_sql="select tidb_database, tidb_table, table_id, is_tombstone, segment_count, total_rows, background_tasks_length, tiflash_instance from information_schema.tiflash_tables where tidb_table='t_add_vector_index';" ;;
-            segments) diagnostic_sql="select tidb_database, tidb_table, table_id, segment_id, rows, delta_memtable_rows, delta_persisted_rows, stable_rows, tiflash_instance from information_schema.tiflash_segments where tidb_table='t_add_vector_index';" ;;
-            replica) diagnostic_sql="select * from information_schema.tiflash_replica where table_name='t_add_vector_index';" ;;
+            indexes) diagnostic_sql="select * from information_schema.tiflash_indexes where tidb_database in ('test_snapshot_db_create', 'test_log_db_create') and tidb_table='t_add_vector_index' order by tidb_database, table_id, index_id;" ;;
+            tables) diagnostic_sql="select tidb_database, tidb_table, table_id, is_tombstone, segment_count, total_rows, background_tasks_length, tiflash_instance from information_schema.tiflash_tables where tidb_database in ('test_snapshot_db_create', 'test_log_db_create') and tidb_table='t_add_vector_index' order by tidb_database, table_id;" ;;
+            segments) diagnostic_sql="select tidb_database, tidb_table, table_id, segment_id, \`rows\`, delta_memtable_rows, delta_persisted_rows, stable_rows, tiflash_instance from information_schema.tiflash_segments where tidb_database in ('test_snapshot_db_create', 'test_log_db_create') and tidb_table='t_add_vector_index' order by tidb_database, table_id, segment_id;" ;;
+            replica) diagnostic_sql="select * from information_schema.tiflash_replica where table_schema in ('test_snapshot_db_create', 'test_log_db_create') and table_name='t_add_vector_index' order by table_schema;" ;;
             jobs) diagnostic_sql="admin show ddl jobs 10;" ;;
             metadata_lock) diagnostic_sql="select @@global.tidb_enable_metadata_lock;" ;;
             processlist) diagnostic_sql="show full processlist;" ;;
