@@ -616,18 +616,18 @@ func (s *Server) startHTTPServer() {
 			new(failpoint.HttpHandler).ServeHTTP(w, r)
 		})
 
+		// ddlHook is enabled only for tests so we can substitute the callback in the DDL.
+		// It must be registered before "/test/{mod}/{op}", which also matches its path.
+		router.Handle("/test/ddl/hook", tikvhandler.DDLHookHandler{})
 		router.Handle("/test/{mod}/{op}", tikvhandler.NewTestHandler(tikvHandlerTool, 0))
 		// used to delete so specific row or index KEY directly to mock the
 		// dangling index or dangling record for test.
 		router.Handle("/test/delete/rowkey/{db}/{table}", tikvhandler.NewDeleteKeyHandler(tikvHandlerTool)).Name("DeleteRowKey")
 		router.Handle("/test/delete/indexkey/{db}/{table}/{index}", tikvhandler.NewDeleteKeyHandler(tikvHandlerTool)).Name("DeleteIndexKey")
+
+		// ttlJobTriggerHandler is enabled only for tests, so we can accelerate the schedule of TTL job
+		router.Handle("/test/ttl/trigger/{db}/{table}", ttlhandler.NewTTLJobTriggerHandler(tikvHandlerTool.Store.(kv.Storage)))
 	})
-
-	// ddlHook is enabled only for tests so we can substitute the callback in the DDL.
-	router.Handle("/test/ddl/hook", tikvhandler.DDLHookHandler{})
-
-	// ttlJobTriggerHandler is enabled only for tests, so we can accelerate the schedule of TTL job
-	router.Handle("/test/ttl/trigger/{db}/{table}", ttlhandler.NewTTLJobTriggerHandler(tikvHandlerTool.Store.(kv.Storage)))
 
 	var (
 		httpRouterPage bytes.Buffer
