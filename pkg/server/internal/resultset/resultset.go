@@ -161,6 +161,19 @@ func (trs *tidbResultSet) OnFetchReturned() {
 	}
 }
 
+// FoundRows reports the final row count from the underlying record set once it reaches EOF.
+func (trs *tidbResultSet) FoundRows() (uint64, bool) {
+	trs.finishLock.Lock()
+	defer trs.finishLock.Unlock()
+	if trs.recordSet == nil {
+		return 0, false
+	}
+	if fr, ok := trs.recordSet.(interface{ FoundRows() (uint64, bool) }); ok {
+		return fr.FoundRows()
+	}
+	return 0, false
+}
+
 func (trs *tidbResultSet) setCursorRUV2Tracker(tracker *CursorRUV2Tracker) {
 	trs.cursorRUV2 = tracker
 }

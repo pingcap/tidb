@@ -430,13 +430,16 @@ func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatem
 // The first return value reports whether ownership has been detached from rs,
 // including on error. Only (false, nil) allows falling back to eager execution.
 func (cc *clientConn) executeWithLazyCursor(ctx context.Context, stmt PreparedStatement, rs resultset.ResultSet) (ok bool, err error) {
+	vars := (&cc.ctx).GetSessionVars()
+	preserveFoundRows := vars.StmtCtx != nil && vars.StmtCtx.PreserveFoundRows
+
 	drs, ok, err := rs.TryDetach()
 	if !ok || err != nil {
 		return ok, err
 	}
 
-	vars := (&cc.ctx).GetSessionVars()
 	crs := resultset.WrapWithLazyCursor(drs, vars.InitChunkSize, vars.MaxChunkSize)
+	resultset.SetLazyCursorPreserveFoundRows(crs, preserveFoundRows)
 	resultset.AttachCursorRUV2Tracker(crs, cc.buildCursorRUV2Tracker(ctx))
 	err = cc.writeExecuteResultWithCursor(ctx, stmt, crs)
 	return true, err
@@ -520,6 +523,17 @@ func (cc *clientConn) handleStmtFetch(ctx context.Context, data []byte) (err err
 	_, err = cc.writeResultSet(ctx, rs, true, cc.ctx.Status(), int(fetchSize))
 	// if the iterator reached the end before writing result, we could say the `FETCH` command will send EOF
 	if rs.GetRowIterator().Current(ctx) == rs.GetRowIterator().End() {
+		if err == nil && rs.GetRowIterator().Error() == nil {
+			if rows, preserve, ok := resultset.LazyCursorFoundRows(rs); ok {
+				vars := cc.ctx.GetSessionVars()
+				if vars.StmtCtx != nil {
+					vars.StmtCtx.SetFoundRows(rows)
+				}
+				if !preserve {
+					vars.LastFoundRows = rows
+				}
+			}
+		}
 		// also reset the statement when the cursor reaches the end
 		// don't overwrite the `err` in outer scope, to avoid redundant `Reset()` in `defer` statement (though, it's not
 		// a big problem, as the `Reset()` function call is idempotent.)

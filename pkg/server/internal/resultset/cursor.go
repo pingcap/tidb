@@ -103,7 +103,8 @@ var _ CursorResultSet = &tidbLazyCursorResultSet{}
 
 type tidbLazyCursorResultSet struct {
 	ResultSet
-	iter lazyRowIterator
+	iter              lazyRowIterator
+	preserveFoundRows bool
 }
 
 // WrapWithLazyCursor wraps a ResultSet into a CursorResultSet
@@ -117,6 +118,32 @@ func WrapWithLazyCursor(rs ResultSet, capacity, maxChunkSize int) CursorResultSe
 			chk: chk,
 		},
 	}
+}
+
+// SetLazyCursorPreserveFoundRows records whether exhausting a lazy cursor
+// should leave the session's preceding FOUND_ROWS() value unchanged.
+func SetLazyCursorPreserveFoundRows(rs CursorResultSet, preserve bool) {
+	if tcrs, ok := rs.(*tidbLazyCursorResultSet); ok {
+		tcrs.preserveFoundRows = preserve
+	}
+}
+
+// LazyCursorFoundRows reports the final row count and preserve flag for a lazy
+// cursor once its detached record set has reached EOF.
+func LazyCursorFoundRows(rs CursorResultSet) (rows uint64, preserve bool, ok bool) {
+	tcrs, isLazy := rs.(*tidbLazyCursorResultSet)
+	if !isLazy {
+		return 0, false, false
+	}
+	fr, hasFoundRows := tcrs.ResultSet.(interface{ FoundRows() (uint64, bool) })
+	if !hasFoundRows {
+		return 0, false, false
+	}
+	rows, ok = fr.FoundRows()
+	if !ok {
+		return 0, false, false
+	}
+	return rows, tcrs.preserveFoundRows, true
 }
 
 func (tcrs *tidbLazyCursorResultSet) GetRowIterator() RowIterator {

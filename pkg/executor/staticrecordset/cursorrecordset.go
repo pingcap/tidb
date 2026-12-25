@@ -49,6 +49,14 @@ func (c *cursorRecordSet) Close() error {
 	return c.recordSet.Close()
 }
 
+// FoundRows reports the final row count once the wrapped record set has reached EOF.
+func (c *cursorRecordSet) FoundRows() (uint64, bool) {
+	if fr, ok := c.recordSet.(interface{ FoundRows() (uint64, bool) }); ok {
+		return fr.FoundRows()
+	}
+	return 0, false
+}
+
 // GetExecutor4Test exports the internal executor for test purpose.
 func (c *cursorRecordSet) GetExecutor4Test() any {
 	return c.recordSet.(interface{ GetExecutor4Test() any }).GetExecutor4Test()

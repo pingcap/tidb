@@ -905,3 +905,180 @@ func TestCursorFetchSendLongDataReset(t *testing.T) {
 	require.NoError(t, c.flush(context.Background()))
 	require.Equal(t, expected, out.Bytes())
 }
+
+func TestLazyCursorFoundRows(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	srv := CreateMockServer(t, store)
+	srv.SetDomain(dom)
+	defer srv.Close()
+
+	appendUint32 := binary.LittleEndian.AppendUint32
+	ctx := context.Background()
+
+	newConn := func(t *testing.T) (*mockConn, *testkit.TestKit) {
+		c := CreateMockConn(t, srv).(*mockConn)
+		c.pkt.ResetBufWriter(new(bytes.Buffer))
+		c.capability |= mysql.ClientDeprecateEOF | mysql.ClientProtocol41
+		tk := testkit.NewTestKitWithSession(t, store, c.Context().Session)
+		tk.MustExec("use test")
+		return c, tk
+	}
+
+	_, setupTK := newConn(t)
+	setupTK.MustExec("drop table if exists t_lazy_found_rows")
+	setupTK.MustExec("create table t_lazy_found_rows(id int primary key, v int)")
+	setupTK.MustExec("insert into t_lazy_found_rows values (1, 10), (2, 20), (3, 30)")
+
+	execCursor := func(t *testing.T, c *mockConn, stmtID int, cursorFlag byte) {
+		require.NoError(t, c.Dispatch(ctx, append(
+			appendUint32([]byte{mysql.ComStmtExecute}, uint32(stmtID)),
+			cursorFlag, 0x1, 0x0, 0x0, 0x0,
+		)))
+	}
+	fetchCursor := func(t *testing.T, c *mockConn, stmtID int, fetchSize uint32) {
+		require.NoError(t, c.Dispatch(ctx, appendUint32(appendUint32([]byte{mysql.ComStmtFetch}, uint32(stmtID)), fetchSize)))
+	}
+
+	t.Run("lazy cursor updates FOUND_ROWS after final fetch", func(t *testing.T) {
+		for _, fetchSize := range []uint32{1, 2, 3, 10} {
+			c, tk := newConn(t)
+			tk.MustExec("set session tidb_enable_lazy_cursor_fetch = ON")
+			tk.MustQuery("select 1").Check(testkit.Rows("1"))
+			tk.MustQuery("select found_rows()").Check(testkit.Rows("1"))
+
+			stmt, _, _, err := c.Context().Prepare("select id from t_lazy_found_rows order by id")
+			require.NoError(t, err)
+			execCursor(t, c, stmt.ID(), mysql.CursorTypeReadOnly)
+			require.True(t, stmt.GetCursorActive())
+			require.Nil(t, stmt.GetRowContainer(), "expected lazy cursor path")
+
+			for stmt.GetCursorActive() {
+				fetchCursor(t, c, stmt.ID(), fetchSize)
+			}
+
+			tk.MustQuery("select found_rows()").Check(testkit.Rows("3"))
+		}
+	})
+
+	t.Run("lazy cursor FOUND_ROWS predicate matches immediate execution", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			lazy       string
+			cursorFlag byte
+		}{
+			{name: "lazy cursor", lazy: "ON", cursorFlag: mysql.CursorTypeReadOnly},
+			{name: "eager cursor", lazy: "OFF", cursorFlag: mysql.CursorTypeReadOnly},
+			{name: "immediate read", lazy: "ON", cursorFlag: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, tk := newConn(t)
+				tk.MustExec("set session tidb_enable_lazy_cursor_fetch = " + tc.lazy)
+				tk.MustQuery("select 1").Check(testkit.Rows("1"))
+
+				stmt, _, _, err := c.Context().Prepare("select id from t_lazy_found_rows order by id")
+				require.NoError(t, err)
+				execCursor(t, c, stmt.ID(), tc.cursorFlag)
+				if tc.cursorFlag == mysql.CursorTypeReadOnly {
+					if tc.lazy == "ON" {
+						require.Nil(t, stmt.GetRowContainer())
+					} else {
+						require.NotNil(t, stmt.GetRowContainer())
+					}
+					for stmt.GetCursorActive() {
+						fetchCursor(t, c, stmt.ID(), 1)
+					}
+				}
+
+				tk.MustQuery("select id from t_lazy_found_rows where id + found_rows() > 4 order by id").
+					Check(testkit.Rows("2", "3"))
+			})
+		}
+	})
+
+	t.Run("zero rows lazy cursor sets FOUND_ROWS to 0", func(t *testing.T) {
+		c, tk := newConn(t)
+		tk.MustExec("set session tidb_enable_lazy_cursor_fetch = ON")
+		tk.MustQuery("select 1").Check(testkit.Rows("1"))
+
+		stmt, _, _, err := c.Context().Prepare("select id from t_lazy_found_rows where id > 10 order by id")
+		require.NoError(t, err)
+		execCursor(t, c, stmt.ID(), mysql.CursorTypeReadOnly)
+		require.Nil(t, stmt.GetRowContainer())
+
+		fetchCursor(t, c, stmt.ID(), 1)
+		require.False(t, stmt.GetCursorActive())
+		tk.MustQuery("select found_rows()").Check(testkit.Rows("0"))
+	})
+
+	t.Run("early reset leaves previous FOUND_ROWS unchanged", func(t *testing.T) {
+		c, tk := newConn(t)
+		tk.MustExec("set session tidb_enable_lazy_cursor_fetch = ON")
+		tk.MustQuery("select 1").Check(testkit.Rows("1"))
+
+		stmt, _, _, err := c.Context().Prepare("select id from t_lazy_found_rows order by id")
+		require.NoError(t, err)
+		execCursor(t, c, stmt.ID(), mysql.CursorTypeReadOnly)
+		require.Nil(t, stmt.GetRowContainer())
+
+		fetchCursor(t, c, stmt.ID(), 1)
+		require.True(t, stmt.GetCursorActive())
+		require.NoError(t, c.Dispatch(ctx, appendUint32([]byte{mysql.ComStmtReset}, uint32(stmt.ID()))))
+		require.False(t, stmt.GetCursorActive())
+
+		tk.MustQuery("select found_rows()").Check(testkit.Rows("1"))
+	})
+
+	t.Run("interleaved EXPLAIN does not suppress cursor FOUND_ROWS update", func(t *testing.T) {
+		c, tk := newConn(t)
+		tk.MustExec("set session tidb_enable_lazy_cursor_fetch = ON")
+		tk.MustQuery("select 1").Check(testkit.Rows("1"))
+
+		stmt, _, _, err := c.Context().Prepare("select id from t_lazy_found_rows order by id")
+		require.NoError(t, err)
+		execCursor(t, c, stmt.ID(), mysql.CursorTypeReadOnly)
+		require.Nil(t, stmt.GetRowContainer())
+
+		fetchCursor(t, c, stmt.ID(), 1)
+		require.True(t, stmt.GetCursorActive())
+		// EXPLAIN sets StmtCtx.PreserveFoundRows = true on the session's current StmtCtx,
+		// which must not affect the already-opened lazy cursor.
+		tk.MustQuery("explain select id from t_lazy_found_rows")
+		for stmt.GetCursorActive() {
+			fetchCursor(t, c, stmt.ID(), 1)
+		}
+
+		tk.MustQuery("select found_rows()").Check(testkit.Rows("3"))
+	})
+
+	t.Run("SQL_CALC_FOUND_ROWS cursor keeps full found rows count", func(t *testing.T) {
+		c, tk := newConn(t)
+		tk.MustExec("set session tidb_enable_lazy_cursor_fetch = ON")
+		tk.MustQuery("select 1").Check(testkit.Rows("1"))
+
+		stmt, _, _, err := c.Context().Prepare("select sql_calc_found_rows id from t_lazy_found_rows order by id limit 1")
+		require.NoError(t, err)
+		execCursor(t, c, stmt.ID(), mysql.CursorTypeReadOnly)
+		require.NotNil(t, stmt.GetRowContainer(), "SQL_CALC_FOUND_ROWS should fall back to eager cursor")
+
+		for stmt.GetCursorActive() {
+			fetchCursor(t, c, stmt.ID(), 1)
+		}
+		tk.MustQuery("select found_rows()").Check(testkit.Rows("3"))
+	})
+
+	t.Run("fetch write failure leaves previous FOUND_ROWS unchanged", func(t *testing.T) {
+		c, tk := newConn(t)
+		tk.MustExec("set session tidb_enable_lazy_cursor_fetch = ON")
+		tk.MustQuery("select 1").Check(testkit.Rows("1"))
+
+		stmt, _, _, err := c.Context().Prepare("select id from t_lazy_found_rows order by id")
+		require.NoError(t, err)
+		execCursor(t, c, stmt.ID(), mysql.CursorTypeReadOnly)
+		require.Nil(t, stmt.GetRowContainer())
+
+		c.pkt.SetBufWriter(bufio.NewWriterSize(&failedWriteResponseWriter{failOnWrite: 1}, 1))
+		require.Error(t, c.Dispatch(ctx, appendUint32(appendUint32([]byte{mysql.ComStmtFetch}, uint32(stmt.ID())), 10)))
+		require.False(t, stmt.GetCursorActive())
+		tk.MustQuery("select found_rows()").Check(testkit.Rows("1"))
+	})
+}
