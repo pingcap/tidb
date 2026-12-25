@@ -52,6 +52,17 @@ import (
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 )
 
+func setSlowLogThreshold(t *testing.T, threshold time.Duration) {
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Instance.SlowThreshold = uint64(threshold.Milliseconds())
+	})
+}
+
+func slowLogThresholdMillis() uint64 {
+	return atomic.LoadUint64(&config.GetGlobalConfig().Instance.SlowThreshold)
+}
+
 func TestSlowQueryWithoutSlowLog(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	originCfg := config.GetGlobalConfig()
