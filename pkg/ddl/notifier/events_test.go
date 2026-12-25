@@ -85,6 +85,14 @@ func TestMVAlterEventConstructors(t *testing.T) {
 	require.Equal(t, model.ActionAlterMaterializedViewRefresh, alterMVRefresh.GetType())
 	require.Same(t, mvTbl, alterMVRefresh.GetAlterMaterializedViewRefreshInfo())
 	require.Same(t, oldMVTbl, alterMVRefresh.inner.OldTableInfo)
+	alterMVRefresh.SetMViewScheduleVersion(42, 101)
+	data, err := alterMVRefresh.MarshalJSON()
+	require.NoError(t, err)
+	var event SchemaChangeEvent
+	require.NoError(t, event.UnmarshalJSON(data))
+	jobID, ver := event.GetMViewScheduleVersion()
+	require.Equal(t, int64(42), jobID)
+	require.Equal(t, int64(101), ver)
 
 	alterMVAttrs := NewAlterMaterializedViewAttributesEvent(mvTbl, oldMVTbl)
 	require.Equal(t, model.ActionAlterMaterializedViewAttributes, alterMVAttrs.GetType())

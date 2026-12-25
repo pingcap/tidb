@@ -52,12 +52,13 @@ type MVTaskHandler interface {
 	TryBackoffPurgeManualCancel(ctx context.Context, sysSessionPool basic.SessionPool, mlogID int64, nextPurge time.Time) (applied bool, appliedNext time.Time, err error)
 	SyncMVRefreshAlertStates(ctx context.Context, sysSessionPool basic.SessionPool, updatedAt time.Time, states []refreshAlertTask) error
 	CleanupStaleMVRefreshAlerts(ctx context.Context, sysSessionPool basic.SessionPool) error
-	LoadAllTiDBMVLogPurge(ctx context.Context, sysSessionPool basic.SessionPool, canRepair func(int64) bool) (map[int64]*mlogPurgeTask, error)
+	RepairPendingMVSchedules(ctx context.Context, sysSessionPool basic.SessionPool) error
+	LoadAllTiDBMVLogPurge(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mlogPurgeTask, error)
 	LoadAllTiDBMVLogAccumulationTasks(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mlogAccumulationTask, error)
 	LoadTiDBMVLogAccumulationRowCounts(ctx context.Context, sysSessionPool basic.SessionPool, tasks map[int64]*mlogAccumulationTask) (map[int64]uint64, error)
 	LoadAllTiDBMVLogAnalyzeTasks(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mlogAnalyzeTask, error)
 	AnalyzeMVLog(ctx context.Context, sysSessionPool basic.SessionPool, mlogID int64) error
-	LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool, canRepair func(int64) bool) (map[int64]*mviewTask, error)
+	LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool, loadAlerts bool) (map[int64]*mviewTask, error)
 	GetCurrentTSO(ctx context.Context, sysSessionPool basic.SessionPool) (uint64, error)
 	PurgeMVHistoryBeforeTSO(
 		ctx context.Context,

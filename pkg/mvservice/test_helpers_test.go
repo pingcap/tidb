@@ -49,7 +49,7 @@ const (
 const (
 	testSQLCountMVLogRows         = `SELECT /*+ read_from_storage(tiflash[%n.%n]) */ COUNT(*) FROM %n.%n`
 	testSQLFetchMVLogAccumulation = `SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info`
-	testSQLFetchMVLogPurge        = `SELECT NEXT_PURGE_UNIX_SECONDS, MLOG_ID FROM mysql.tidb_mlog_purge_info`
+	testSQLFetchMVLogPurge        = `SELECT NEXT_PURGE_UNIX_SECONDS, MLOG_ID FROM mysql.tidb_mlog_purge_info WHERE NEXT_PURGE_UNIX_SECONDS IS NOT NULL`
 	testSQLRefreshMV              = `REFRESH MATERIALIZED VIEW %n.%n FAST`
 	testSQLFindMVNextTime         = `SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? AND NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
 	testSQLLockMVNextTime         = `SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT`
@@ -431,7 +431,11 @@ func (m *mockMVServiceHelper) TryBackoffPurgeManualCancel(_ context.Context, _ b
 	return m.purgeManualCancelBackoffApplied, m.purgeManualCancelBackoffNext, m.purgeManualCancelBackoffErr
 }
 
-func (m *mockMVServiceHelper) LoadAllTiDBMVLogPurge(context.Context, basic.SessionPool, func(int64) bool) (map[int64]*mlogPurgeTask, error) {
+func (*mockMVServiceHelper) RepairPendingMVSchedules(context.Context, basic.SessionPool) error {
+	return nil
+}
+
+func (m *mockMVServiceHelper) LoadAllTiDBMVLogPurge(context.Context, basic.SessionPool) (map[int64]*mlogPurgeTask, error) {
 	m.fetchLogsCalls.Add(1)
 	if m.fetchLogsErr != nil {
 		return nil, m.fetchLogsErr
@@ -439,7 +443,7 @@ func (m *mockMVServiceHelper) LoadAllTiDBMVLogPurge(context.Context, basic.Sessi
 	return m.fetchLogs, nil
 }
 
-func (m *mockMVServiceHelper) LoadAllTiDBMVRefresh(context.Context, basic.SessionPool, func(int64) bool) (map[int64]*mviewTask, error) {
+func (m *mockMVServiceHelper) LoadAllTiDBMVRefresh(context.Context, basic.SessionPool, bool) (map[int64]*mviewTask, error) {
 	m.fetchViewCalls.Add(1)
 	if m.fetchViewsErr != nil {
 		return nil, m.fetchViewsErr
