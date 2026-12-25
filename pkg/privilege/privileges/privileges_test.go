@@ -1358,12 +1358,16 @@ func TestAdminCommand(t *testing.T) {
 		"ADMIN RELOAD BINDINGS",
 		"ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
 		"ADMIN RELOAD OPT_RULE_BLACKLIST",
+		"ADMIN FLUSH INSTANCE PLAN_CACHE",
 	}
 	for _, sql := range reloadStmts {
 		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrSpecificAccessDenied, sql)
 	}
 	// Do not run it with the privilege, because it waits 40 seconds for TiDB nodes that do not exist.
 	require.ErrorIs(t, tk.ExecToErr("ADMIN RELOAD CLUSTER BINDINGS"), plannererrors.ErrSpecificAccessDenied)
+
+	// It clears only the plan cache of the own session.
+	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
 
 	root := testkit.NewTestKit(t, store)
 	require.NoError(t, root.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
