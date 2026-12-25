@@ -975,7 +975,7 @@ func applyCreateTable(b *Builder, m meta.Reader, dbInfo *model.DBInfo, tableID i
 			return nil, errors.Trace(err)
 		}
 	}
-	allocs = autoid.ReconcileAllocatorsFromTblInfo(b.Requirement, dbInfo.ID, tblInfo, allocs)
+	allocs = autoid.RebuildAllocatorsFromTblInfo(b.Requirement, dbInfo.ID, tblInfo, allocs)
 
 	tbl, err := tableFromMeta(allocs, b.factory, tblInfo)
 	if err != nil {

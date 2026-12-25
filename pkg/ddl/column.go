@@ -1023,13 +1023,14 @@ func updateObjectState(col *model.ColumnInfo, idxs []*model.IndexInfo, state mod
 }
 
 func autoRandomSourceID(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo) meta.AutoIDAccessor {
-	if !mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
+	switch {
+	case !mysql.HasAutoIncrementFlag(oldCol.GetFlag()):
 		return ids.RandomID()
-	}
-	if tblInfo.SepAutoInc() {
+	case tblInfo.SepAutoInc():
 		return ids.IncrementID(model.TableInfoVersion5)
+	default:
+		return ids.RowID()
 	}
-	return ids.RowID()
 }
 
 func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs) error {

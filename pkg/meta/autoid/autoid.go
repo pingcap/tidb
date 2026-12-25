@@ -707,9 +707,9 @@ func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInf
 	return NewAllocators(tblInfo.SepAutoInc(), allocs...)
 }
 
-// ReconcileAllocatorsFromTblInfo preserves cached batches only for allocators
+// RebuildAllocatorsFromTblInfo preserves cached batches only for allocators
 // that still match the table definition after a schema change.
-func ReconcileAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
+func RebuildAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
 	desired := NewAllocatorsFromTblInfo(r, dbID, tblInfo)
 	if len(kept.Allocs) == 0 {
 		return desired
@@ -734,7 +734,7 @@ func matchesAllocator(old, want Allocator) bool {
 			return false
 		}
 		// Alloc adjusts the default step under a.mu. Transfer updates dbID and tbID
-		// without this lock, so it must finish before reconciliation.
+		// without this lock, so it must finish before we rebuild the allocators.
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		return a.allocType == b.allocType && a.dbID == b.dbID && a.tbID == b.tbID &&

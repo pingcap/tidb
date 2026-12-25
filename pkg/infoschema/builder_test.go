@@ -115,7 +115,7 @@ func TestGetKeptAllocators(t *testing.T) {
 			SubActionTypes: []model.ActionType{model.ActionAddColumn, action},
 		}
 		kept := getKeptAllocators(diff, old)
-		result := autoid.ReconcileAllocatorsFromTblInfo(nil, 1, info, kept)
+		result := autoid.RebuildAllocatorsFromTblInfo(nil, 1, info, kept)
 		dropped, retained := autoid.RowIDAllocType, autoid.AutoRandomType
 		if action == model.ActionRebaseAutoRandomBase {
 			dropped, retained = retained, dropped
