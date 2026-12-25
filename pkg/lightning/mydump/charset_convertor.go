@@ -134,3 +134,76 @@ func (cc *CharsetConvertor) Encode(src string) (string, error) {
 	// Do the conversion then.
 	return cc.encoder.String(src)
 }
+
+// unescapeBinary preserves source bytes, including invalid character sequences.
+func (cc *CharsetConvertor) unescapeBinary(input string, escChar byte) string {
+	if cc == nil || (cc.sourceCharacterSet != config.GBK && cc.sourceCharacterSet != config.GB18030) {
+		return unescapeByChar(input, escChar)
+	}
+
+	enc := charset.FindEncoding(cc.sourceCharacterSet.String())
+	var result strings.Builder
+	result.Grow(len(input))
+	for len(input) > 0 {
+		if input[0] == escChar && len(input) > 1 {
+			input = input[1:]
+			// An escaped lead byte still starts a multibyte character.
+			// GBK and GB18030 share the same lead byte range.
+			if input[0] < 0x81 || input[0] > 0xfe {
+				result.WriteByte(escapedCharToByte(input[0]))
+				input = input[1:]
+				continue
+			}
+			// The digit after a GB18030 lead may itself be escaped. Check for a
+			// four-byte character before consuming an escaped two-byte trail.
+			if cc.sourceCharacterSet == config.GB18030 && len(input) > 4 &&
+				(input[1] == escChar || '0' <= input[1] && input[1] <= '9') {
+				if ch, n := unescapeGB18030FourBytes(input, escChar); n > 0 {
+					result.Write(ch[:])
+					input = input[n:]
+					continue
+				}
+			}
+			// A separately escaped trail belongs to this character too.
+			if len(input) > 2 && input[1] == escChar {
+				result.WriteByte(input[0])
+				result.WriteByte(escapedCharToByte(input[2]))
+				input = input[3:]
+				continue
+			}
+		}
+		// A GBK/GB18030 character can contain a backslash as its second byte.
+		// Only interpret escapes between characters, not inside them.
+		charEncoding := enc
+		if cc.sourceCharacterSet == config.GB18030 && len(input) < 4 {
+			// GB18030.MbLen requires four bytes for a four-byte prefix. A shorter
+			// suffix can only contain complete characters with GBK byte boundaries.
+			charEncoding = charset.EncodingGBKImpl
+		}
+		size := max(1, charEncoding.MbLen(input))
+		result.WriteString(input[:size])
+		input = input[size:]
+	}
+	return result.String()
+}
+
+// Leave invalid or incomplete sequences to the regular byte scanner so an
+// escape belonging to the next character isn't consumed as part of this one.
+func unescapeGB18030FourBytes(input string, escChar byte) (ch [4]byte, n int) {
+	ch[0], n = input[0], 1
+	for i := 1; i < len(ch); i++ {
+		if n == len(input) {
+			return ch, 0
+		}
+		ch[i] = input[n]
+		n++
+		if ch[i] == escChar && n < len(input) {
+			ch[i] = escapedCharToByte(input[n])
+			n++
+		}
+	}
+	if charset.EncodingGB18030Impl.MbLen(string(ch[:])) != len(ch) {
+		return ch, 0
+	}
+	return ch, n
+}

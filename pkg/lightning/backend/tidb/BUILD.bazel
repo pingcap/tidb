@@ -17,7 +17,9 @@ go_library(
         "//pkg/lightning/verification",
         "//pkg/meta/model",
         "//pkg/parser/ast",
+        "//pkg/parser/charset",
         "//pkg/parser/mysql",
+        "//pkg/parser/types",
         "//pkg/table",
         "//pkg/types",
         "//pkg/util",
@@ -40,7 +42,7 @@ go_test(
     timeout = "short",
     srcs = ["tidb_test.go"],
     flaky = True,
-    shard_count = 17,
+    shard_count = 19,
     deps = [
         ":tidb",
         "//lightning/pkg/errormanager",

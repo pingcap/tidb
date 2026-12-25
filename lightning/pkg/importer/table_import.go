@@ -1266,6 +1266,15 @@ update mysql.stats_meta
 	}
 }
 
+// Use the last occurrence of each normalized name for both CSV decoding and row encoding.
+func sourceColumnPositions(columns []string) map[string]int {
+	positions := make(map[string]int, len(columns))
+	for i, column := range columns {
+		positions[column] = i
+	}
+	return positions
+}
+
 func parseColumnPermutations(
 	tableInfo *model.TableInfo,
 	columns []string,
@@ -1274,10 +1283,7 @@ func parseColumnPermutations(
 ) ([]int, error) {
 	colPerm := make([]int, 0, len(tableInfo.Columns)+1)
 
-	columnMap := make(map[string]int)
-	for i, column := range columns {
-		columnMap[column] = i
-	}
+	columnMap := sourceColumnPositions(columns)
 
 	tableColumnMap := make(map[string]int)
 	for i, col := range tableInfo.Columns {

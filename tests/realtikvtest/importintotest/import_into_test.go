@@ -778,6 +778,48 @@ func (s *mockGCSSuite) TestOtherCharset() {
 	))
 }
 
+func (s *mockGCSSuite) TestBinaryCharset() {
+	s.prepareAndUseDB("load_binary_charset")
+	s.tk.MustExec(`CREATE TABLE t (
+		id INT PRIMARY KEY, img BLOB, sig VARBINARY(8), fixed BINARY(8),
+		bits BIT(16), txt VARCHAR(32)
+		) CHARACTER SET utf8mb4;`)
+
+	for _, tc := range []struct {
+		charset, raw, text, expected string
+	}{
+		{
+			charset: "latin1", raw: "\xa9J\x8f\xe5\xcc\xb1", text: "\xe9",
+			expected: "A94A8FE5CCB1 A94A8FE5CCB1 A94A8FE5CCB10000 FFFE C3A9",
+		},
+		{
+			charset: "gbk", raw: "\x89PNG\x1a", text: "\xd6\xd0\xce\xc4",
+			expected: "89504E471A 89504E471A 89504E471A000000 FFFE E4B8ADE69687",
+		},
+		{
+			charset: "gb18030", raw: "\x81\x30\x81\x30", text: "\x81\x30\x81\x30",
+			expected: "81308130 81308130 8130813000000000 FFFE C280",
+		},
+	} {
+		s.Run(tc.charset, func() {
+			s.tk.MustExec("TRUNCATE TABLE t")
+			s.server.CreateObject(fakestorage.Object{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: "test-load-binary-charset",
+					Name:       tc.charset + ".csv",
+				},
+				Content: []byte(fmt.Sprintf("%s,%s,\xff\xfe,%s,%s,1\n", tc.raw, tc.text, tc.raw, tc.raw)),
+			})
+			sql := fmt.Sprintf(`IMPORT INTO t (img,@text,bits,fixed,sig,id) SET txt=@text
+				FROM 'gs://test-load-binary-charset/%s.csv?endpoint=%s' WITH character_set='%s'`,
+				tc.charset, gcsEndpoint, tc.charset)
+			s.tk.MustQuery(sql)
+			s.tk.MustQuery("SELECT HEX(img), HEX(sig), HEX(fixed), HEX(bits), HEX(txt) FROM t").
+				Check(testkit.Rows(tc.expected))
+		})
+	}
+}
+
 func (s *mockGCSSuite) TestMaxWriteSpeed() {
 	if kerneltype.IsNextGen() {
 		s.T().Skip("we don't need to limit write speed with next-gen")
