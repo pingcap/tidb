@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dumpformat/parquetfile"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -151,9 +152,17 @@ func (p *postProcessStepExecutor) postProcess(ctx context.Context, subtaskMeta *
 		mgr := ingestctrl.NewTiKVChecksumManagerForImportInto(p.store, p.taskID,
 			uint(plan.DistSQLScanConcurrency), bfWeight, resourcegroup.DefaultResourceGroupName)
 		defer mgr.Close()
+		// The BR checksum manager builds checksum requests directly instead of
+		// going through ADMIN CHECKSUM, so the affinity-derived read deadline
+		// must be applied explicitly; 0 for non-affinity tables keeps the
+		// global copr-req-timeout default. Derive it inside the callback so a
+		// turned-off checksum does not pay the PD lookup.
 		return importer.VerifyChecksum(ctx, plan, finalChecksum, logger,
 			func() (*ingestctrl.RemoteChecksum, error) {
 				ctxWithLogger := logutil.WithLogger(ctx, logger)
+				if plan.TableInfo.Affinity != nil {
+					mgr.SetTiKVClientReadTimeout(executor.AffinityChecksumReadTimeoutMs(ctxWithLogger))
+				}
 				return mgr.Checksum(ctxWithLogger, &importdef.TableInfo{
 					DB:   plan.DBName,
 					Name: plan.TableInfo.Name.L,

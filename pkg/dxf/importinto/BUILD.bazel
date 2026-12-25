@@ -125,6 +125,7 @@ go_test(
         "//pkg/config/kerneltype",
         "//pkg/ddl",
         "//pkg/domain",
+        "//pkg/domain/infosync",
         "//pkg/domain/serverinfo",
         "//pkg/domain/sqlsvrapi/mock",
         "//pkg/dxf/framework/dxfmetric",
