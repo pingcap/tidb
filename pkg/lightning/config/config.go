@@ -306,14 +306,17 @@ func (cfg *Config) String() string {
 	return string(bytes)
 }
 
-// Redact redacts the sensitive information.
+// Redacted returns a shallow copy of the config with the sensitive information redacted.
+// It does not modify cfg, so it can be used while a task is running with cfg.
+func (cfg *Config) Redacted() *Config {
+	redacted := *cfg
+	redacted.Mydumper.SourceDir = objstore.RedactURL(cfg.Mydumper.SourceDir)
+	return &redacted
+}
+
+// Redact returns the string form of the config with the sensitive information redacted.
 func (cfg *Config) Redact() string {
-	originDir := cfg.Mydumper.SourceDir
-	defer func() {
-		cfg.Mydumper.SourceDir = originDir
-	}()
-	cfg.Mydumper.SourceDir = objstore.RedactURL(cfg.Mydumper.SourceDir)
-	return cfg.String()
+	return cfg.Redacted().String()
 }
 
 // ToTLS creates a common.TLS from the config.
