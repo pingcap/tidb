@@ -105,19 +105,38 @@ func TestOnlyPointRange(t *testing.T) {
 	tc := sctx.GetSessionVars().StmtCtx.TypeCtx()
 	intHandlePath := &util.AccessPath{IsIntHandlePath: true}
 	intHandlePath.Ranges = []*ranger.Range{&nullPointRange, &onePointRange}
-	require.True(t, intHandlePath.OnlyPointRange(tc))
+	require.True(t, intHandlePath.OnlyPointRange(tc, nil))
 	intHandlePath.Ranges = []*ranger.Range{&onePointRange, &one2TwoRange}
-	require.False(t, intHandlePath.OnlyPointRange(tc))
+	require.False(t, intHandlePath.OnlyPointRange(tc, nil))
 
 	indexPath := &util.AccessPath{Index: &model.IndexInfo{Columns: make([]*model.IndexColumn, 1)}}
 	indexPath.Ranges = []*ranger.Range{&onePointRange}
-	require.True(t, indexPath.OnlyPointRange(tc))
+	require.True(t, indexPath.OnlyPointRange(tc, nil))
 	indexPath.Ranges = []*ranger.Range{&nullPointRange, &onePointRange}
-	require.False(t, indexPath.OnlyPointRange(tc))
+	require.False(t, indexPath.OnlyPointRange(tc, nil))
 	indexPath.Ranges = []*ranger.Range{&onePointRange, &one2TwoRange}
-	require.False(t, indexPath.OnlyPointRange(tc))
+	require.False(t, indexPath.OnlyPointRange(tc, nil))
 
 	indexPath.Index.Columns = make([]*model.IndexColumn, 2)
 	indexPath.Ranges = []*ranger.Range{&onePointRange}
-	require.False(t, indexPath.OnlyPointRange(tc))
+	require.False(t, indexPath.OnlyPointRange(tc, nil))
+
+	// The attached columnar index has one column, but the table range is
+	// encoded by a two-column clustered primary key.
+	primary := &model.IndexInfo{Primary: true, Unique: true, Columns: make([]*model.IndexColumn, 2)}
+	tblInfo := &model.TableInfo{IsCommonHandle: true, Indices: []*model.IndexInfo{primary}}
+	path := &util.AccessPath{
+		IsCommonHandlePath: true,
+		Index:              &model.IndexInfo{Columns: make([]*model.IndexColumn, 1), FullTextInfo: &model.FullTextIndexInfo{}},
+		Ranges:             []*ranger.Range{&onePointRange},
+	}
+	require.False(t, path.OnlyPointRange(tc, tblInfo))
+	point := &ranger.Range{
+		LowVal: types.MakeDatums(1, 10), HighVal: types.MakeDatums(1, 10),
+		Collators: collate.GetBinaryCollatorSlice(2),
+	}
+	path.Ranges = []*ranger.Range{point}
+	require.True(t, path.OnlyPointRange(tc, tblInfo))
+	path.Ranges = append(path.Ranges, &onePointRange)
+	require.False(t, path.OnlyPointRange(tc, tblInfo))
 }
