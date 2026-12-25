@@ -6175,7 +6175,7 @@ impl StmtContext {
         modify_count: i64,
         item_id: i64,
         is_index: bool,
-        status: &str,
+        status: &'static str,
     ) {
         if physical_table_id <= 0 || item_id <= 0 {
             return;
@@ -6199,7 +6199,7 @@ impl StmtContext {
         } else {
             &mut entry.column_stats_load_status
         };
-        statuses.insert(item_id, status.to_owned());
+        statuses.insert(item_id, status);
     }
 
     /// Returns the statuses Go attaches to a physical table's scan plan.

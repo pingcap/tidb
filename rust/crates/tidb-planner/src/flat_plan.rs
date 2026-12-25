@@ -3726,7 +3726,7 @@ mod tests {
             .lock()
             .unwrap()
             .column_stats_load_status
-            .insert(2, "allEvicted".to_owned());
+            .insert(2, "allEvicted");
         assert_eq!(
             used_stats_suffix_for_scan(Some(&entry), 9, &base, &catalog).as_deref(),
             Some("stats:partial[ID 2:allEvicted]")

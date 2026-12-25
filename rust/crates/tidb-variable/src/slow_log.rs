@@ -1089,11 +1089,8 @@ mod tests {
         });
         exec_detail.cop_exec_details.time_detail.process_time = Duration::from_secs(2);
         exec_detail.cop_exec_details.time_detail.wait_time = Duration::from_secs(60);
-        let statuses = |pairs: &[(i64, &str)]| {
-            pairs
-                .iter()
-                .map(|(id, status)| (*id, (*status).to_owned()))
-                .collect::<BTreeMap<_, _>>()
+        let statuses = |pairs: &[(i64, &'static str)]| {
+            pairs.iter().copied().collect::<BTreeMap<_, _>>()
         };
         let mut used_stats = BTreeMap::new();
         used_stats.insert(

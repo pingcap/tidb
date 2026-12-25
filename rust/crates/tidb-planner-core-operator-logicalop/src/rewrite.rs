@@ -622,7 +622,6 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
     ) -> Descend<Self::Down, Self::Up> {
         let child_count = node.children().len();
         let schemas = child_schemas(node);
-        let all_join_leaf = all_join_leaf_schemas(node);
         let own_schema = effective_schema(node);
         let names = node.base().base.output_names_shared().cloned().unwrap_or_default();
         let query_block_offset = node.base().base.query_block_offset();
@@ -659,6 +658,8 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             // Go `LogicalJoin.PredicatePushDown` (`logical_join.go:171`).
             LogicalPlan::Join(op) => {
                 let opts = SubstituteOptions::new(self.ctx.builder);
+                let all_join_leaf: Vec<_> =
+                    op.base.children().iter().flat_map(all_join_leaf_schemas).collect();
                 let left_schema = schemas.first().unwrap_or(&own_schema);
                 let right_schema = schemas.get(1).unwrap_or(&own_schema);
                 let split = op.predicate_push_down_local(
@@ -712,6 +713,8 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             // spell out another override.
             LogicalPlan::Apply(op) => {
                 let opts = SubstituteOptions::new(self.ctx.builder);
+                let all_join_leaf: Vec<_> =
+                    op.join.base.children().iter().flat_map(all_join_leaf_schemas).collect();
                 let left_schema = schemas.first().unwrap_or(&own_schema);
                 let right_schema = schemas.get(1).unwrap_or(&own_schema);
                 let split = op.join.predicate_push_down_local(

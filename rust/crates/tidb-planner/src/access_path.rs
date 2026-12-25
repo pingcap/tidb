@@ -471,8 +471,9 @@ pub fn get_possible_access_paths(
     // through the implicit `_tidb_rowid`. `handle_is_int()` would misread
     // that case — the first version of this port did, and the test caught it.
     let is_common_handle = table.is_common_handle();
-    let mut paths = Vec::with_capacity(table.table_indices().len() + 1);
-    let primary_index = table.table_indices().iter().find(|index| index.read().primary).cloned();
+    let indices = table.table_indices();
+    let mut paths = Vec::with_capacity(indices.len() + 1);
+    let primary_index = indices.iter().find(|index| index.read().primary).cloned();
     // Go: `tp := kv.TiKV; if tbl.Type().IsClusterTable() { tp = kv.TiDB }`.
     let store_type = if table.is_cluster_table {
         tidb_kv::store_type::StoreType::TiDb
@@ -491,7 +492,7 @@ pub fn get_possible_access_paths(
     let mut check_latest_schema =
         (is_for_update_read || !repeatable_read) && connection_id.is_some_and(|id| id > 0);
     let mut latest_indexes = None;
-    for index in &table.table_indices() {
+    for index in &indices {
         if !index.read().is_public() {
             continue;
         }

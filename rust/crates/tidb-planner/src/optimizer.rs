@@ -1709,7 +1709,7 @@ mod predicate_column_tests {
         let context = tidb_sessionctx::StmtContext::default();
         source.record_used_item(Some(&StatementUsedStats { catalog: &catalog, context: &context }), 1, false);
         let recorded = context.used_stats_info(7).expect("the item is recorded");
-        assert_eq!(recorded.column_stats_load_status.get(&1).map(String::as_str), Some("unInitialized"));
+        assert_eq!(recorded.column_stats_load_status.get(&1).copied(), Some("unInitialized"));
     }
 }
 

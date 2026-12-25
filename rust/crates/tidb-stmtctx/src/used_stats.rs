@@ -40,9 +40,9 @@ pub struct UsedStatsInfoForTable {
     /// Modified row count.
     pub modify_count: i64,
     /// Index ID to load-status text.
-    pub index_stats_load_status: BTreeMap<i64, String>,
+    pub index_stats_load_status: BTreeMap<i64, &'static str>,
     /// Column ID to load-status text.
-    pub column_stats_load_status: BTreeMap<i64, String>,
+    pub column_stats_load_status: BTreeMap<i64, &'static str>,
 }
 
 impl UsedStatsInfoForTable {
@@ -80,7 +80,7 @@ impl UsedStatsInfoForTable {
 
         let mut output = String::from("stats:partial[");
         let mut output_left = 3;
-        let mut status_counts = BTreeMap::<String, usize>::new();
+        let mut status_counts = BTreeMap::<&'static str, usize>::new();
         let mut first = true;
         // Go `FormatForExplain` collects the INDEX statuses first
         // (`collectFromColOrIdxStatus(false, ...)`), then the columns'.
@@ -152,13 +152,13 @@ fn append_explain_statuses<'n>(
     output: &mut String,
     first: &mut bool,
     output_left: &mut usize,
-    status_counts: &mut BTreeMap<String, usize>,
-    statuses: &BTreeMap<i64, String>,
+    status_counts: &mut BTreeMap<&'static str, usize>,
+    statuses: &BTreeMap<i64, &'static str>,
     name_of: &dyn Fn(i64) -> Option<std::borrow::Cow<'n, str>>,
 ) {
     for (id, status) in statuses {
         if *output_left == 0 {
-            *status_counts.entry(status.clone()).or_default() += 1;
+            *status_counts.entry(status).or_default() += 1;
             continue;
         }
         if !*first {
@@ -177,7 +177,7 @@ fn append_explain_statuses<'n>(
     }
 }
 
-fn append_statuses(output: &mut String, statuses: &BTreeMap<i64, String>) {
+fn append_statuses(output: &mut String, statuses: &BTreeMap<i64, &'static str>) {
     let mut first = true;
     for (id, status) in statuses {
         if !first {

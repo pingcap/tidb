@@ -290,19 +290,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         outer_schema: &std::sync::Arc<Schema>,
     ) -> Result<Vec<Expr>, PlanError> {
         let mut lifted = Vec::new();
-        let mut clauses: Vec<&mut Expr> = Vec::new();
         // Go visits the select list, then HAVING, then ORDER BY, in that
         // order; the marker indices below follow it.
-        let mut field_exprs: Vec<Expr> = fields.iter().map(|field| field.expr.clone()).collect();
-        for expr in &mut field_exprs {
-            clauses.push(expr);
-        }
-        if let Some(having) = having {
-            clauses.push(having);
-        }
-        for item in order_by.iter_mut() {
-            clauses.push(&mut item.expr);
-        }
+        let clauses = fields
+            .iter_mut()
+            .map(|field| &mut field.expr)
+            .chain(having)
+            .chain(order_by.iter_mut().map(|item| &mut item.expr));
 
         // Markers number `correlatedAggMapper` slots across the statement.
         let slot_base = self.correlated_agg_columns.len();
@@ -339,9 +333,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.outer_names.truncate(block);
         if let Some(error) = error_slot {
             return Err(error);
-        }
-        for (index, expr) in field_exprs.into_iter().enumerate() {
-            fields[index].expr = expr;
         }
 
         // `:3350` each lifted aggregate becomes an auxiliary select field, and

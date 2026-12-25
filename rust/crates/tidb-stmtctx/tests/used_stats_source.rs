@@ -52,9 +52,9 @@ fn used_stats_slow_log_matches_source_cases() {
     // The source prints index statuses before column statuses and falls back
     // to `ID <id>` when TableInfo is nil.
     let mut index_status = BTreeMap::new();
-    index_status.insert(1, "allLoaded".to_owned());
+    index_status.insert(1, "allLoaded");
     let mut column_status = BTreeMap::new();
-    column_status.insert(2, "onlyCmsEvicted".to_owned());
+    column_status.insert(2, "onlyCmsEvicted");
     let with_status = UsedStatsInfoForTable {
         name: "t2".to_owned(),
         version: 10,
@@ -75,8 +75,8 @@ fn used_stats_status_ids_are_sorted_without_table_metadata() {
     // sorts map keys before writing status entries; BTreeMap carries that
     // deterministic order in this dependency-closed value owner.
     let mut index_status = BTreeMap::new();
-    index_status.insert(20, "second".to_owned());
-    index_status.insert(3, "first".to_owned());
+    index_status.insert(20, "second");
+    index_status.insert(3, "first");
     let stats = UsedStatsInfoForTable {
         name: "t".to_owned(),
         version: 1,
@@ -93,12 +93,12 @@ fn used_stats_status_ids_are_sorted_without_table_metadata() {
 fn used_stats_explain_matches_source_status_order_and_truncation() {
     // Source: pkg/sessionctx/stmtctx/stmtctx.go:1520-1620.
     let mut columns = BTreeMap::new();
-    columns.insert(1, "allEvicted".to_owned());
-    columns.insert(2, "onlyCmsEvicted".to_owned());
-    columns.insert(3, "onlyHistRemained".to_owned());
-    columns.insert(4, "allEvicted".to_owned());
+    columns.insert(1, "allEvicted");
+    columns.insert(2, "onlyCmsEvicted");
+    columns.insert(3, "onlyHistRemained");
+    columns.insert(4, "allEvicted");
     let mut indexes = BTreeMap::new();
-    indexes.insert(7, "allEvicted".to_owned());
+    indexes.insert(7, "allEvicted");
     let stats = UsedStatsInfoForTable {
         version: 10,
         column_stats_load_status: columns,
@@ -127,7 +127,7 @@ fn used_stats_explain_uses_source_pseudo_and_missing_name_rules() {
     );
 
     let mut indexes = BTreeMap::new();
-    indexes.insert(8, "missing".to_owned());
+    indexes.insert(8, "missing");
     let stats = UsedStatsInfoForTable {
         version: 1,
         index_stats_load_status: indexes,
