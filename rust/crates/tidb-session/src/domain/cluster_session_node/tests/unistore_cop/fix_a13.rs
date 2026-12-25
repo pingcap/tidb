@@ -54,6 +54,10 @@ fn autocommit_off_alone_does_not_stop_a_migration() {
 /// table another session changed is planned again once and commits.
 #[test]
 fn a_statement_replayed_after_a_schema_change_commits() {
+    // NextGen refuses to turn the metadata lock off.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     for (ddl, expected) in [
         ("alter table r1 add column c int default 4", "1|1|4;5|0|4"),
         ("truncate table r1", "5|0"),

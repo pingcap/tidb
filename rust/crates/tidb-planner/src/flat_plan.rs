@@ -400,7 +400,7 @@ fn join_info(
         let equal = equal_conditions
             .iter()
             .map(|condition| {
-                expression_text(
+                expression_string_text(
                     eval_ctx,
                     &tidb_expr::expression::Expression::ScalarFunction(condition.clone()),
                 )
@@ -418,7 +418,7 @@ fn join_info(
         let equal = na_equal_conditions
             .iter()
             .map(|condition| {
-                expression_text(
+                expression_string_text(
                     eval_ctx,
                     &tidb_expr::expression::Expression::ScalarFunction(condition.clone()),
                 )
@@ -463,10 +463,11 @@ fn join_info(
             ));
         } else {
             // Go's `PhysicalHashJoin` non-normalized `left cond` is the ONLY
-            // bracketed condition list, and it keeps the original order.
+            // bracketed condition list; it keeps the original order and
+            // prints each condition with `StringWithCtx`.
             let rendered = left_conditions
                 .iter()
-                .map(|expression| expression_text(eval_ctx, expression))
+                .map(|expression| expression_string_text(eval_ctx, expression))
                 .collect::<Vec<_>>()
                 .join(" ");
             parts.push(format!("left cond:[{rendered}]"));

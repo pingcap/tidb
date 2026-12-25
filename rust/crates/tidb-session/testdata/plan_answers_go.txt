@@ -1061,3 +1061,53 @@ execute s using @b
 => RS a|1|NULL|NULL
 select @@last_plan_from_cache
 => RS 0
+## explain_import_into
+create table im1(a int primary key,b int);
+create table im2(a int primary key,b int);
+explain import into im2 from (select * from im1);
+=> ROWS ImportInto_2|N/A|root||N/A;└─TableReader_7|10000.00|root||data:TableFullScan_6;  └─TableFullScan_6|10000.00|cop[tikv]|table:im1|keep order:false, stats:pseudo
+explain import into im2 from (select a,sum(b) from im1 group by a) with thread=2;
+=> ROWS ImportInto_2|N/A|root||N/A;└─Projection_7|10000.00|root||test.im1.a, cast(test.im1.b, decimal(32,0) BINARY)->Column#6;  └─TableReader_9|10000.00|root||data:TableFullScan_8;    └─TableFullScan_8|10000.00|cop[tikv]|table:im1|keep order:false, stats:pseudo
+explain import into im2 from '/tmp/x.csv';
+=> ROWS ImportInto_2|N/A|root||N/A
+explain format='brief' import into im2(a,b) from (select * from im1 where b>1 order by b limit 3);
+=> ROWS ImportInto|N/A|root||N/A;└─TopN|3.00|root||test.im1.b, offset:0, count:3;  └─TableReader|3.00|root||data:TopN;    └─TopN|3.00|cop[tikv]||test.im1.b, offset:0, count:3;      └─Selection|3333.33|cop[tikv]||gt(test.im1.b, 1);        └─TableFullScan|10000.00|cop[tikv]|table:im1|keep order:false, stats:pseudo
+explain format='plan_tree' import into im2 from (select * from im1);
+=> ROWS ImportInto|root||N/A;└─TableReader|root||data:TableFullScan;  └─TableFullScan|cop[tikv]|table:im1|keep order:false, stats:pseudo
+explain format='hint' import into im2 from (select * from im1);
+=> ROWS 
+explain import into im2 from (select nosuch from im1);
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+explain import into nosuch from (select * from im1);
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+explain import into im2 from (select a from im1);
+=> ERR 1136 Column count doesn't match value count at row 1
+explain import into im2 from (select im1.a,(select max(b) from im1 x where x.a=im1.b) from im1);
+=> ROWS ImportInto_2|N/A|root||N/A;└─Projection_13|12500.00|root||test.im1.a, Column#12;  └─HashJoin_15|12500.00|root||left outer join, left side:TableReader_24, equal:[eq(test.im1.b, test.im1.a)];    ├─TableReader_28(Build)|10000.00|root||data:TableFullScan_27;    │ └─TableFullScan_27|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;    └─TableReader_24(Probe)|10000.00|root||data:TableFullScan_23;      └─TableFullScan_23|10000.00|cop[tikv]|table:im1|keep order:false, stats:pseudo
+## hash_join_left_condition_text
+create table a1(id int primary key, d varchar(10), x int);
+create table a2(id int primary key, a int, d varchar(10));
+explain format='brief' select a1.id from a1 left join a2 on a1.x>a2.a and a1.d in ('Abd',null,'');
+=> ROWS HashJoin|99900000.00|root||CARTESIAN left outer join, left side:TableReader, left cond:[in(test.a1.d, Abd, <nil>, )], other cond:gt(test.a1.x, test.a2.a);├─TableReader(Build)|9990.00|root||data:Selection;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.a2.a));│   └─TableFullScan|10000.00|cop[tikv]|table:a2|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;  └─TableFullScan|10000.00|cop[tikv]|table:a1|keep order:false, stats:pseudo
+explain format='brief' select a1.id from a1 left join a2 on a1.x=a2.a and a1.d not in ('Abd','');
+=> ROWS HashJoin|12487.50|root||left outer join, left side:TableReader, equal:[eq(test.a1.x, test.a2.a)], left cond:[not(in(test.a1.d, Abd, ))];├─TableReader(Build)|9990.00|root||data:Selection;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.a2.a));│   └─TableFullScan|10000.00|cop[tikv]|table:a2|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;  └─TableFullScan|10000.00|cop[tikv]|table:a1|keep order:false, stats:pseudo
+explain format='brief' select a1.id from a1 right join a2 on a1.x>a2.a and a2.d in ('Abd',null,'');
+=> ROWS HashJoin|99900000.00|root||CARTESIAN right outer join, left side:TableReader, right cond:in(test.a2.d, "Abd", NULL, ""), other cond:gt(test.a1.x, test.a2.a);├─TableReader(Build)|9990.00|root||data:Selection;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.a1.x));│   └─TableFullScan|10000.00|cop[tikv]|table:a1|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;  └─TableFullScan|10000.00|cop[tikv]|table:a2|keep order:false, stats:pseudo
+explain format='brief' select /*+ MERGE_JOIN(a1) */ a1.id from a1 left join a2 on a1.x=a2.a and a1.d in ('Abd','');
+=> ROWS MergeJoin|12487.50|root||left outer join, left side:Sort, left key:test.a1.x, right key:test.a2.a, left cond:in(test.a1.d, "Abd", "");├─Sort(Build)|9990.00|root||test.a2.a;│ └─TableReader|9990.00|root||data:Selection;│   └─Selection|9990.00|cop[tikv]||not(isnull(test.a2.a));│     └─TableFullScan|10000.00|cop[tikv]|table:a2|keep order:false, stats:pseudo;└─Sort(Probe)|10000.00|root||test.a1.x;  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:a1|keep order:false, stats:pseudo
+## generated_target_column_ids
+create table g1(a int primary key,b int);
+create table g2(a int primary key,b int,c int as (a+b));
+explain insert into g2(a,b) select a,sum(b) from g1 group by a;
+=> ROWS Insert_1|N/A|root||N/A;└─Projection_7|10000.00|root||test.g1.a, cast(test.g1.b, decimal(32,0) BINARY)->Column#7;  └─TableReader_9|10000.00|root||data:TableFullScan_8;    └─TableFullScan_8|10000.00|cop[tikv]|table:g1|keep order:false, stats:pseudo
+explain insert into g2(a,b) select a+1,b from g1;
+=> ROWS Insert_1|N/A|root||N/A;└─Projection_5|10000.00|root||plus(test.g1.a, 1)->Column#7, test.g1.b;  └─TableReader_7|10000.00|root||data:TableFullScan_6;    └─TableFullScan_6|10000.00|cop[tikv]|table:g1|keep order:false, stats:pseudo
+explain insert into g2(a,b) select a+1,b from g1 on duplicate key update b=g1.b+1;
+=> ROWS Insert_1|N/A|root||N/A;└─Projection_5|10000.00|root||plus(test.g1.a, 1)->Column#7, test.g1.b;  └─TableReader_7|10000.00|root||data:TableFullScan_6;    └─TableFullScan_6|10000.00|cop[tikv]|table:g1|keep order:false, stats:pseudo
+explain import into g2(a,b) from (select a+1,b from g1);
+=> ROWS ImportInto_2|N/A|root||N/A;└─Projection_5|10000.00|root||plus(test.g1.a, 1)->Column#7, test.g1.b;  └─TableReader_7|10000.00|root||data:TableFullScan_6;    └─TableFullScan_6|10000.00|cop[tikv]|table:g1|keep order:false, stats:pseudo
+insert into g2(a,b) select 1,2;
+insert into g2(a,b) values (2,5) on duplicate key update b=7;
+insert into g2(a,b) values (2,5) on duplicate key update b=7;
+select * from g2;
+=> ROWS 1|2|3;2|7|9

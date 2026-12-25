@@ -65,6 +65,8 @@ pub fn gen_hints_from_physical_plan(
             let node_type = match dml.go_operator.as_str() {
                 "Update" => NodeType::Update,
                 "Delete" => NodeType::Delete,
+                // `GetSelectPlan` looks past INSERT, UPDATE and DELETE only.
+                "ImportInto" => return Vec::new(),
                 _ => NodeType::Select,
             };
             let Some(select) = dml.select_plan.as_deref() else {

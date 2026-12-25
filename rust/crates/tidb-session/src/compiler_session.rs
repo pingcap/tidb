@@ -38,6 +38,21 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
 
+    fn plan_import_into(
+        &self,
+        stmt: &tidb_ast::Stmt,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<Box<tidb_planner::common_plans::ImportInto>, DriverError> {
+        let (plan, visits) = self.with_planning_catalog(|catalog| {
+            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, ctx, self)
+        })?;
+        self.check_visit_infos(&visits)?;
+        match plan {
+            tidb_planner::common_plans::Plan::ImportInto(import) => Ok(import),
+            _ => unreachable!("an IMPORT INTO statement builds an ImportInto plan"),
+        }
+    }
+
     fn reset_statement_related_table_ids(&self) {
         self.statement_handles
             .stmt_related_table_ids

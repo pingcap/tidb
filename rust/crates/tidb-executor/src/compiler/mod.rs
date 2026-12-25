@@ -58,6 +58,18 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     >;
 
 
+    /// Go `buildExplain`'s `OptimizeAstNode` of an IMPORT INTO target: its
+    /// optimized plan, after `CheckPrivilege`.
+    ///
+    /// # Errors
+    ///
+    /// The builder's, the optimizer's or the privilege check's refusal.
+    fn plan_import_into(
+        &self,
+        stmt: &Stmt,
+        ctx: &crate::StmtContext,
+    ) -> Result<Box<tidb_planner::common_plans::ImportInto>, DriverError>;
+
     /// Go `ResetContextOfStmt`'s `clear(sc.RelatedTableIDs)`: a statement
     /// starts with no related tables.
     fn reset_statement_related_table_ids(&self) {}

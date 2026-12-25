@@ -702,9 +702,14 @@ impl<'a> Lexer<'a> {
                 }
             }
             let body = self.scan_var_body();
+            if body == Some(false) && self.r.eof() {
+                // Go's token is the byte that follows, and `peek` answers 0,
+                // the parser's end of input, at the end of the text.
+                return (TokenKind::Eof, start, self.r.offset());
+            }
             if body.is_none() || !body.unwrap_or(false) {
-                // `@@` and `@@global.` without a name are invalid in the Go
-                // scanner; a malformed quoted body is invalid as well.
+                // `@@` and `@@global.` without a name fit no statement; a
+                // malformed quoted body is Go's `invalid`.
                 return (TokenKind::Invalid, start, self.r.offset());
             }
             return (TokenKind::UserVar, start, self.r.offset());

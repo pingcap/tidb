@@ -286,6 +286,110 @@ pub trait ExplainCompile: super::CompilerSession {
         Ok(Some(StmtOutput::Rows { columns, rows }))
     }
 
+    /// The rows of an EXPLAIN ANALYZE: its target, or its cached plan
+    /// `planned`, runs under `ctx`.
+    fn explain_analyze_target(
+        &mut self,
+        target: &Stmt,
+        ctx: &crate::StmtContext,
+        planned: Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        current_db: &str,
+        format: crate::ExplainFormat,
+    ) -> Result<crate::SelectMeta, DriverError> {
+        Ok(match target {
+            Stmt::Query(_) if planned.is_some() => self.with_catalog_retrieving(ctx, |catalog| {
+                crate::explain_analyze_physical_plan(planned.expect("matched"), catalog, ctx, format)
+            })?,
+            Stmt::Query(query) => self.with_catalog_retrieving(ctx, |catalog| match &**query {
+                tidb_ast::QueryStmt::Select(select) => {
+                    crate::explain_analyze_select_stmt(
+                        select,
+                        catalog,
+                        current_db,
+                        ctx,
+                        format,
+                    )
+                }
+                tidb_ast::QueryStmt::SetOpr(set_opr) => {
+                    crate::explain_analyze_set_opr_stmt(
+                        set_opr,
+                        catalog,
+                        current_db,
+                        ctx,
+                        format,
+                    )
+                }
+            })?,
+            Stmt::Dml(dml) => {
+                let analyzed = match &**dml {
+                tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(ctx, |session| {
+                    session.with_batch_dml_catalog(|catalog, batch| {
+                        crate::explain_analyze_insert_stmt(
+                            insert,
+                            catalog,
+                            current_db,
+                            ctx,
+                            format,
+                            planned.cloned(),
+                            batch,
+                        )
+                    })
+                })?,
+                tidb_ast::DmlStmt::Update(update) => self.retrieving_memory_tables(ctx, |session| {
+                    session.with_staged_catalog(|catalog| {
+                        crate::explain_analyze_update_stmt(
+                            update,
+                            catalog,
+                            current_db,
+                            ctx,
+                            format,
+                            planned.cloned(),
+                        )
+                    })
+                })?,
+                tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(ctx, |session| {
+                    session.with_batch_dml_catalog(|catalog, batch| {
+                        crate::explain_analyze_delete_stmt(
+                            delete,
+                            catalog,
+                            current_db,
+                            ctx,
+                            format,
+                            planned.cloned(),
+                            batch,
+                        )
+                    })
+                })?,
+                other => {
+                    return Err(DriverError::unsupported(format!(
+                        "EXPLAIN ANALYZE of {} is not supported yet",
+                        variant_name(other)
+                    )));
+                }
+                };
+                // Go `runStmt` commits an autocommit `IsExplainAnalyzeDML`
+                // statement before its record set renders, so the RU
+                // stats and the rows wait for the statement's commit.
+                if self.in_txn() {
+                    // Nothing commits inside the transaction.
+                    analyzed.render(None)?
+                } else {
+                    self.defer_explain_analyze_render(analyzed);
+                    (Vec::new(), Vec::new())
+                }
+            }
+            // Go's `DDLExec` ran in `handleNoDelay` before the EXPLAIN
+            // renders (the server node runs the target first).
+            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, true)?,
+            other => {
+                return Err(DriverError::unsupported(format!(
+                    "EXPLAIN ANALYZE of {} is not supported yet",
+                    stmt_kind_name(other)
+                )));
+            }
+        })
+    }
+
     /// The rows of an EXPLAIN whose target -- or its cached plan, `planned` --
     /// runs or is only planned under `ctx`.
     fn explain_target(
@@ -298,98 +402,7 @@ pub trait ExplainCompile: super::CompilerSession {
         format: crate::ExplainFormat,
     ) -> Result<crate::SelectMeta, DriverError> {
         if explain.analyze {
-            return Ok(match target {
-                Stmt::Query(_) if planned.is_some() => self.with_catalog_retrieving(ctx, |catalog| {
-                    crate::explain_analyze_physical_plan(planned.expect("matched"), catalog, ctx, format)
-                })?,
-                Stmt::Query(query) => self.with_catalog_retrieving(ctx, |catalog| match &**query {
-                    tidb_ast::QueryStmt::Select(select) => {
-                        crate::explain_analyze_select_stmt(
-                            select,
-                            catalog,
-                            current_db,
-                            ctx,
-                            format,
-                        )
-                    }
-                    tidb_ast::QueryStmt::SetOpr(set_opr) => {
-                        crate::explain_analyze_set_opr_stmt(
-                            set_opr,
-                            catalog,
-                            current_db,
-                            ctx,
-                            format,
-                        )
-                    }
-                })?,
-                Stmt::Dml(dml) => {
-                    let analyzed = match &**dml {
-                    tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(ctx, |session| {
-                        session.with_batch_dml_catalog(|catalog, batch| {
-                            crate::explain_analyze_insert_stmt(
-                                insert,
-                                catalog,
-                                current_db,
-                                ctx,
-                                format,
-                                planned.cloned(),
-                                batch,
-                            )
-                        })
-                    })?,
-                    tidb_ast::DmlStmt::Update(update) => self.retrieving_memory_tables(ctx, |session| {
-                        session.with_staged_catalog(|catalog| {
-                            crate::explain_analyze_update_stmt(
-                                update,
-                                catalog,
-                                current_db,
-                                ctx,
-                                format,
-                                planned.cloned(),
-                            )
-                        })
-                    })?,
-                    tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(ctx, |session| {
-                        session.with_batch_dml_catalog(|catalog, batch| {
-                            crate::explain_analyze_delete_stmt(
-                                delete,
-                                catalog,
-                                current_db,
-                                ctx,
-                                format,
-                                planned.cloned(),
-                                batch,
-                            )
-                        })
-                    })?,
-                    other => {
-                        return Err(DriverError::unsupported(format!(
-                            "EXPLAIN ANALYZE of {} is not supported yet",
-                            variant_name(other)
-                        )));
-                    }
-                    };
-                    // Go `runStmt` commits an autocommit `IsExplainAnalyzeDML`
-                    // statement before its record set renders, so the RU
-                    // stats and the rows wait for the statement's commit.
-                    if self.in_txn() {
-                        // Nothing commits inside the transaction.
-                        analyzed.render(None)?
-                    } else {
-                        self.defer_explain_analyze_render(analyzed);
-                        (Vec::new(), Vec::new())
-                    }
-                }
-                // Go's `DDLExec` ran in `handleNoDelay` before the EXPLAIN
-                // renders (the server node runs the target first).
-                Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, true)?,
-                other => {
-                    return Err(DriverError::unsupported(format!(
-                        "EXPLAIN ANALYZE of {} is not supported yet",
-                        stmt_kind_name(other)
-                    )));
-                }
-            });
+            return self.explain_analyze_target(target, ctx, planned, current_db, format);
         }
         if let Some(physical) = planned {
             return self.with_catalog_retrieving(ctx, |catalog| {
@@ -426,6 +439,12 @@ pub trait ExplainCompile: super::CompilerSession {
                 tidb_ast::DmlStmt::Delete(delete) => self.with_catalog_retrieving(ctx, |catalog| {
                     crate::explain_delete_stmt(delete, catalog, current_db, ctx, format)
                 })?,
+                tidb_ast::DmlStmt::ImportInto(_) => {
+                    let import = self.plan_import_into(target, ctx)?;
+                    self.with_catalog_retrieving(ctx, |catalog| {
+                        crate::explain::explain_import_into(&import, catalog, ctx, format)
+                    })?
+                }
                 other => {
                     return Err(DriverError::unsupported(format!(
                         "EXPLAIN of {} is not supported yet",

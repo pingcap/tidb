@@ -848,6 +848,30 @@ pub fn explain_mview_delta_merge(
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
 
+/// Go `Explain.RenderResult` over `ImportInto`: the operator over its
+/// optimized SELECT, or alone for an import from files.
+pub fn explain_import_into(
+    import: &tidb_planner::common_plans::ImportInto,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    format: ExplainFormat,
+) -> Result<SelectMeta, DriverError> {
+    let select_plan = import.select_plan.as_deref().map(|select| match select {
+        tidb_planner::common_plans::Plan::Physical(select) => Box::new(select.deep_clone()),
+        _ => unreachable!("the SELECT of an import is optimized"),
+    });
+    let mut physical = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(
+        tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+            base: import.base.clone(),
+            go_operator: "ImportInto".to_owned(),
+            select_plan,
+            ..Default::default()
+        },
+    ));
+    crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    render_built_plan(ctx, &physical, catalog, format, &[])
+}
+
 /// Reports a plan the statement already has -- EXPLAIN FORMAT =
 /// 'plan_cache' over the plan the non-prepared cache gave it -- as EXPLAIN
 /// rows, executing nothing.

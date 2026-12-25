@@ -96,20 +96,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !table.columns.iter().any(|column| column.read().is_generated()) {
             return Ok(Vec::new());
         }
-        let mut schema = Schema::default();
-        let mut names = Vec::with_capacity(table.columns.len());
-        for column in table.columns.iter() {
-            let mut built = Column::new(self.column_ids.alloc(), column.read().field_type.clone());
-            built.orig_name = tidb_ast::format_name!("{}.{}.{}", table.db_name, table.table_name(), column.read().name);
-            schema.columns.push(built);
-            names.push(FieldName::new(FieldNameMetadata {
-                original_table: IdentifierMetadata::new(table.table_name().as_str()),
-                original_column: IdentifierMetadata::new(column.read().name.original()),
-                database: IdentifierMetadata::new(table.db_name.as_str()),
-                table: IdentifierMetadata::new(table.table_name().as_str()),
-                column: IdentifierMetadata::new(column.read().name.original()),
-            }));
-        }
+        let (schema, names) = self.table_info_2_schema_and_names(target);
         let saved_clause = self.cur_clause;
         let saved_array = self.allow_build_cast_array.replace(true);
         let mut resolved = Vec::with_capacity(table.columns.len());

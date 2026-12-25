@@ -656,6 +656,7 @@ fn a_prepared_import_job_moves_to_its_first_step() {
             state: tidb_dxf::TASK_STATE_RUNNING,
             step: tidb_dxf::STEP_PREPARED,
             required_slots: 2,
+            keyspace: stack.factory.store_keyspace().to_owned(),
             extra_params: tidb_dxf::ExtraParams { prepare_mode: tidb_dxf::PREPARE_MODE_REQUIRED, ..Default::default() },
             ..Default::default()
         },

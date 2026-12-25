@@ -226,7 +226,7 @@ impl<'a> Normalizer<'a> {
     ) -> String {
         loop {
             let source = self.lexer.next_token_borrowed();
-            if source.kind == TokenKind::Invalid {
+            if matches!(source.kind, TokenKind::Invalid | TokenKind::Eof) {
                 if !self.is_textless(&source) {
                     break;
                 }
@@ -235,9 +235,6 @@ impl<'a> Normalizer<'a> {
                     literal: Cow::Borrowed(""),
                 });
                 continue;
-            }
-            if source.kind == TokenKind::Eof {
-                break;
             }
             if source.offset == self.sql.len()
                 || (source.offset + 1 == self.sql.len()
@@ -284,9 +281,9 @@ impl<'a> Normalizer<'a> {
         output
     }
 
-    /// Whether Go's scanner reads this invalid token as one without text
-    /// rather than as `invalid`: an unclosed comment (`startWithSlash`), or
-    /// `@@` without a name (`startWithAt`).
+    /// Whether Go's scanner reads this token as one without text rather than
+    /// as `invalid` or the end of the text: an unclosed comment
+    /// (`startWithSlash`), or `@@` without a name (`startWithAt`).
     fn is_textless(&self, token: &BorrowedToken<'a>) -> bool {
         let raw = &self.sql[token.offset..token.end_offset];
         self.sql[token.offset..].starts_with("/*") || raw.starts_with("@@") && !raw.contains(['\'', '"', '`'])
@@ -346,7 +343,7 @@ impl<'a> Normalizer<'a> {
         {
             loop {
                 let next = self.lexer.next_token_borrowed();
-                if next.kind == TokenKind::Eof || next.kind == TokenKind::Invalid && !self.is_textless(&next) {
+                if matches!(next.kind, TokenKind::Invalid | TokenKind::Eof) && !self.is_textless(&next) {
                     break;
                 }
                 let ends_hint = if next.kind == TokenKind::Str {

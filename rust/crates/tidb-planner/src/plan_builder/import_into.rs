@@ -72,6 +72,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 "IMPORT INTO does not support cached table",
             ));
         }
+        let base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "ImportInto", 0);
         for (privilege, command) in [
             (tidb_mysql::SelectPriv, "SELECT"),
             (tidb_mysql::UpdatePriv, "UPDATE"),
@@ -123,12 +124,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let target = InsertTarget {
             database: table.db_name.clone(),
             table: table.table_name().to_string(),
-            columns: Vec::new(),
+            columns: table
+                .columns
+                .iter()
+                .map(|column| {
+                    let column = column.read();
+                    (column.name.original().into(), column.field_type.clone())
+                })
+                .collect(),
             generated: Vec::new(),
             hidden: Vec::new(),
             offsets: Vec::new(),
             extra_handle_offset: None,
         };
+        self.table_info_2_schema_and_names(&target);
         let gen_cols = self
             .resolve_generated_columns(&target)?
             .into_iter()
@@ -167,6 +176,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         };
         Ok(Plan::ImportInto(Box::new(ImportInto {
+            base,
             table: tidb_resolve::TableNameW {
                 table_name: TableRef {
                     identity: Default::default(),
