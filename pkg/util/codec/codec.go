@@ -1816,10 +1816,14 @@ func HashGroupKey(loc *time.Location, n int, col *chunk.Column, buf [][]byte, ft
 				buf[i] = append(buf[i], NilFlag)
 			} else {
 				buf[i] = append(buf[i], decimalFlag)
-				buf[i], err = EncodeDecimal(buf[i], &ds[i], ft.GetFlen(), ft.GetDecimal())
+				// Prefix with the hash key length so concatenated multi-column group keys remain unambiguous.
+				lenPos := len(buf[i])
+				buf[i] = append(buf[i], 0)
+				buf[i], err = ds[i].WriteHashKey(buf[i])
 				if err != nil {
 					return buf, err
 				}
+				buf[i][lenPos] = byte(len(buf[i]) - lenPos - 1)
 			}
 		}
 	case types.ETDatetime, types.ETTimestamp:

@@ -259,6 +259,26 @@ func TestToHashKey(t *testing.T) {
 			require.Equal(t, keys[0], keys[i])
 		}
 	}
+
+	// Verify WriteHashKey appends to an existing buffer and normalizes negative zero with fractional digits.
+	negZero := MyDecimal{digitsInt: 1, digitsFrac: 3, negative: true}
+	posZero := NewDecFromStringForTest("0.0")
+	k1, err := negZero.WriteHashKey([]byte("pre"))
+	require.NoError(t, err)
+	k2, err := posZero.WriteHashKey([]byte("pre"))
+	require.NoError(t, err)
+	require.Equal(t, k1, k2)
+
+	// Verify TrimTrailingZeros normalizes scale and negative zero without mutating the original.
+	d1 := NewDecFromStringForTest("1.000")
+	d2 := NewDecFromStringForTest("1.0")
+	t1 := d1.TrimTrailingZeros()
+	t2 := d2.TrimTrailingZeros()
+	require.Equal(t, "1", t1.String())
+	require.Equal(t, "1", t2.String())
+	require.Equal(t, "1.000", d1.String())
+	negZeroTrim := negZero.TrimTrailingZeros()
+	require.Equal(t, "0", negZeroTrim.String())
 }
 
 func TestRemoveTrailingZeros(t *testing.T) {
@@ -1038,4 +1058,46 @@ func TestMarshalMyDecimal(t *testing.T) {
 		require.NoError(t, json.Unmarshal(j, &v2))
 		require.Equal(t, 0, v1.Compare(&v2))
 	}
+}
+
+func TestHashKeyInternalScaleAboveMaxDecimalScale(t *testing.T) {
+	div := func(a, b string, inc int) MyDecimal {
+		var x, y, q MyDecimal
+		require.NoError(t, x.FromString([]byte(a)))
+		require.NoError(t, y.FromString([]byte(b)))
+		require.NoError(t, DecimalDiv(&x, &y, &q, inc))
+		return q
+	}
+	// Division results can keep more than mysql.MaxDecimalScale nonzero fractional digits internally.
+	pairs := [][2]MyDecimal{
+		{div("1", "3", 30), div("2", "3", 30)},
+		{div("1.000000000000000000000000000000", "7", 4), div("2.000000000000000000000000000000", "7", 4)},
+	}
+	for _, p := range pairs {
+		a, b := p[0], p[1]
+		_, fracA := a.removeTrailingZeros()
+		_, fracB := b.removeTrailingZeros()
+		require.Greater(t, fracA, 30)
+		require.Equal(t, fracA, fracB)
+		require.NotEqual(t, 0, a.Compare(&b))
+
+		keyA, err := a.ToHashKey()
+		require.NoError(t, err)
+		keyB, err := b.ToHashKey()
+		require.NoError(t, err)
+		// The key must contain the encoded digits, not only the trailing scale byte.
+		require.Greater(t, len(keyA), 1)
+		require.Equal(t, byte(fracA), keyA[len(keyA)-1])
+		require.NotEqual(t, keyA, keyB)
+
+		// Equal values that differ only in trailing fractional zeros still share a key.
+		same := a
+		keySame, err := same.WriteHashKey([]byte("prefix"))
+		require.NoError(t, err)
+		require.Equal(t, append([]byte("prefix"), keyA...), keySame)
+	}
+
+	// WriteBin keeps rejecting scales above mysql.MaxDecimalScale for other callers.
+	_, err := pairs[0][0].ToBin(40, 36)
+	require.Error(t, err)
 }

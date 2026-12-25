@@ -278,3 +278,39 @@ func TestIssue53867(t *testing.T) {
 	checker.Reset()
 	require.True(t, checker.IsExhausted())
 }
+
+func TestDecimalDifferentScalesAcrossChunks(t *testing.T) {
+	ctx := mock.NewContext()
+	tp := types.NewFieldType(mysql.TypeNewDecimal)
+	tp.SetFlen(22)
+	tp.SetDecimal(3)
+	col0 := &expression.Column{RetType: tp, Index: 0}
+	groupChecker := NewVecGroupChecker(ctx, ctx.GetSessionVars().EnableVectorizedExpression, []expression.Expression{col0})
+
+	chk1 := chunk.New([]*types.FieldType{tp}, 2, 2)
+	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("1.000"))
+	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("1.000"))
+
+	chk2 := chunk.New([]*types.FieldType{tp}, 2, 2)
+	chk2.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("1.0"))
+	chk2.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("2.00"))
+
+	same, err := groupChecker.SplitIntoGroups(chk1)
+	require.NoError(t, err)
+	require.False(t, same)
+	b, e := groupChecker.GetNextGroup()
+	require.Equal(t, 0, b)
+	require.Equal(t, 2, e)
+	require.True(t, groupChecker.IsExhausted())
+
+	same, err = groupChecker.SplitIntoGroups(chk2)
+	require.NoError(t, err)
+	require.True(t, same)
+	b, e = groupChecker.GetNextGroup()
+	require.Equal(t, 0, b)
+	require.Equal(t, 1, e)
+	b, e = groupChecker.GetNextGroup()
+	require.Equal(t, 1, b)
+	require.Equal(t, 2, e)
+	require.True(t, groupChecker.IsExhausted())
+}
