@@ -220,3 +220,44 @@ select a,max(b) as max_b from (select * from t union all select 1,2,3 ) x ;
 Error 8123 (HY000): In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'x.a'; this is incompatible with sql_mode=only_full_group_by
 select a,max(b) as max_b from (select * from t where a=1 union all select 1,2,3 ) x ;
 Error 8123 (HY000): In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'x.a'; this is incompatible with sql_mode=only_full_group_by
+drop table if exists t_paren;
+create table t_paren(a int, b int);
+insert into t_paren values (1, 1), (1, 2), (2, 1);
+set @@session.tidb_enable_new_only_full_group_by_check = 'off';
+select a+1, count(*) from t_paren group by (a+1);
+a+1	count(*)
+2	2
+3	1
+select a+1, count(*) from t_paren group by (a+1) with rollup;
+a+1	count(*)
+NULL	3
+2	2
+3	1
+select a+1 as x, count(*) from t_paren group by ((a+1)) with rollup;
+x	count(*)
+NULL	3
+2	2
+3	1
+select a + 1, grouping((a+1)), count(*) from t_paren group by (a+1) with rollup;
+a + 1	grouping((a+1))	count(*)
+NULL	1	3
+2	0	2
+3	0	1
+select a+1, count(*) from t_paren group by +(a+1);
+a+1	count(*)
+2	2
+3	1
+select a+2, count(*) from t_paren group by (a+1);
+Error 1055 (42000): Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'planner__funcdep__only_full_group_by.t_paren.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select b, count(*) from t_paren group by (a+1);
+Error 1055 (42000): Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'planner__funcdep__only_full_group_by.t_paren.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+set @@session.tidb_enable_new_only_full_group_by_check = 'on';
+select a+1, count(*) from t_paren group by (a+1) with rollup;
+a+1	count(*)
+NULL	3
+2	2
+3	1
+select a+2, count(*) from t_paren group by (a+1);
+Error 1055 (42000): Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'planner__funcdep__only_full_group_by.t_paren.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+set @@session.tidb_enable_new_only_full_group_by_check = default;
+drop table t_paren;

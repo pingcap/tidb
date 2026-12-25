@@ -395,3 +395,65 @@ func TestInSubqueryRewrite(t *testing.T) {
 		}
 	})
 }
+
+func TestSemiJoinRewriteDistinctKeys(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table l (k varchar(10) collate utf8mb4_bin)")
+	tk.MustExec("create table r (k varchar(10) collate utf8mb4_general_ci)")
+	tk.MustExec("insert into l values ('A'), ('a'), ('a'), ('b')")
+	tk.MustExec("insert into r values ('A'), ('a'), ('a')")
+	// GROUP BY r.k merges 'A' and 'a', but the binary comparison needs both.
+	for _, tc := range []struct {
+		name    string
+		enabled string
+		query   string
+	}{
+		{"exists with hint", "off", "select k from l where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=l.k)"},
+		{"in with session variable", "on", "select k from l where k in (select k from r)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_opt_enable_alternative_logical_plans=off, tidb_opt_insubq_to_join_and_agg=off")
+			tk.MustExec("set tidb_opt_enable_semi_join_rewrite=" + tc.enabled)
+			tk.MustQuery(tc.query).Sort().Check(testkit.Rows("A", "a", "a"))
+			plan := tk.MustQuery("explain format='brief' " + tc.query)
+			plan.CheckContain("inner join")
+			plan.CheckContain("group by:test.l._tidb_rowid")
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+		})
+	}
+	tk.MustExec("set tidb_opt_enable_semi_join_rewrite=off, tidb_opt_enable_alternative_logical_plans=off")
+	tk.MustExec("create table r_bin like l")
+	tk.MustExec("insert into r_bin select k from l")
+	query := "select k from l where exists (select /*+ semi_join_rewrite() */ 1 from r_bin where r_bin.k=l.k)"
+	plan := tk.MustQuery("explain format='brief' " + query)
+	plan.CheckContain("inner join")
+	plan.CheckContain("group by:test.r_bin.k")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("A", "a", "a", "b"))
+
+	// Both components of the clustered handle were pruned from the derived table.
+	tk.MustExec("create table c (a int, b int, k varchar(10) collate utf8mb4_bin, primary key(a,b) clustered)")
+	tk.MustExec("insert into c values (1,1,'a'), (1,2,'a'), (2,1,'a')")
+	query = "select d.* from (select k from c) d where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=d.k)"
+	tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.c.a, test.c.b")
+	tk.MustQuery(query).Check(testkit.Rows("a", "a", "a"))
+
+	// A secondary filter on the inner table still applies before deduplication.
+	tk.MustExec("create table ci (id bigint primary key clustered, k varchar(10) collate utf8mb4_general_ci)")
+	tk.MustExec("insert into r values ('b')")
+	tk.MustExec("insert into ci values (1,'A'), (2,'a'), (3,'b')")
+	query = "select k from ci where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=ci.k and r.k <> 'b')"
+	tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.ci.id")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("A", "a"))
+
+	// A string handle cannot establish row identity under the grouping rules.
+	tk.MustExec("create table s (k varchar(10) collate utf8mb4_bin primary key clustered)")
+	tk.MustExec("insert into s values ('A'), ('a')")
+	query = "select k from s where exists (select /*+ semi_join_rewrite() */ 1 from r where r.k=s.k)"
+	tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+	tk.MustQuery("show warnings").CheckAt([]int{1}, testkit.Rows("1815"))
+	tk.MustQuery(query).Sort().Check(testkit.Rows("A", "a"))
+}

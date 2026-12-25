@@ -271,7 +271,9 @@ func (p *QBHintHandler) handleViewHints(hints []*ast.TableOptimizerHint, offset 
 					}
 				}
 				if !ok {
-					p.warnHandler.SetHintWarning("Only one query block name is allowed in a view hint, otherwise the hint will be invalid")
+					if p.warnHandler != nil {
+						p.warnHandler.SetHintWarning("Only one query block name is allowed in a view hint, otherwise the hint will be invalid")
+					}
 					usedHints[i] = true
 				}
 			}

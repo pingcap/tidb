@@ -664,6 +664,11 @@ const (
 	// TiDBDDLReorgWorkerCount defines the count of ddl reorg workers.
 	TiDBDDLReorgWorkerCount = "tidb_ddl_reorg_worker_cnt"
 
+	// TiDBDDLReorgTaskConcurrencyLimit raises the number of concurrent DDL reorg jobs.
+	TiDBDDLReorgTaskConcurrencyLimit = "tidb_ddl_reorg_task_concurrency_limit"
+	// TiDBDXFTaskConcurrencyLimit raises the number of concurrent DXF tasks of all types.
+	TiDBDXFTaskConcurrencyLimit = "tidb_dxf_task_concurrency_limit"
+
 	// TiDBDDLFlashbackConcurrency defines the count of ddl flashback workers.
 	TiDBDDLFlashbackConcurrency = "tidb_ddl_flashback_concurrency"
 
@@ -1317,6 +1322,9 @@ const (
 	TiDBMaxAutoAnalyzeTime = "tidb_max_auto_analyze_time"
 	// TiDBAutoAnalyzeConcurrency is the concurrency of the auto analyze
 	TiDBAutoAnalyzeConcurrency = "tidb_auto_analyze_concurrency"
+	// TiDBEnableDistTaskAutoAnalyze indicates whether the stats owner runs the auto-analyze
+	// statements as DXF tasks.
+	TiDBEnableDistTaskAutoAnalyze = "tidb_enable_dist_task_auto_analyze"
 	// TiDBEnableDistTask indicates whether to enable the distributed execute background tasks(For example DDL, Import etc).
 	TiDBEnableDistTask = "tidb_enable_dist_task"
 	// TiDBMaxDistTaskNodes indicates the max node count that could be used by distributed execution framework.
@@ -1336,6 +1344,8 @@ const (
 	TiDBDDLEnableFastReorg = "tidb_ddl_enable_fast_reorg"
 	// TiDBDDLDiskQuota used to set disk quota for lightning add index.
 	TiDBDDLDiskQuota = "tidb_ddl_disk_quota"
+	// TiDBCloudStorageAllowedEndpoints extends the built-in endpoints for IMPORT INTO and LOAD DATA.
+	TiDBCloudStorageAllowedEndpoints = "tidb_cloud_storage_allowed_endpoints"
 	// TiDBCloudStorageURI used to set a cloud storage uri for ddl add index and import into.
 	TiDBCloudStorageURI = "tidb_cloud_storage_uri"
 	// The "exp" prefix in the following embedding system variables means experimental.
@@ -1383,6 +1393,11 @@ const (
 	TiDBGOGCTunerMinValue = "tidb_gogc_tuner_min_value"
 	// TiDBExternalTS is the ts to read through when the `TiDBEnableExternalTsRead` is on
 	TiDBExternalTS = "tidb_external_ts"
+	// TiDBEnableAffinityTableGroup controls whether affinity table groups can be created.
+	TiDBEnableAffinityTableGroup = "tidb_enable_affinity_table_group"
+	// TiDBAffinityTableGroupMaxGlobalID is the largest global ID that a new affinity table group can reserve.
+	// Dropping a group does not return its IDs, so this keeps repeated creations from using up the IDs of other DDL.
+	TiDBAffinityTableGroupMaxGlobalID = "tidb_affinity_table_group_max_global_id"
 	// TiDBTTLJobEnable is used to enable/disable scheduling ttl job
 	TiDBTTLJobEnable = "tidb_ttl_job_enable"
 	// TiDBTTLScanBatchSize is used to control the batch size in the SELECT statement for TTL jobs
@@ -1533,6 +1548,9 @@ const (
 	// MaxConfigurableConcurrency is the maximum number of "threads" (goroutines) that can be specified
 	// for any type of configuration item that has concurrent workers.
 	MaxConfigurableConcurrency = 256
+
+	// MaxDDLReorgTaskConcurrency caps the number of reorg workers on the DDL owner.
+	MaxDDLReorgTaskConcurrency = 128
 
 	// MaxShardRowIDBits is the maximum number of bits that can be used for row-id sharding.
 	MaxShardRowIDBits = 15
@@ -1842,6 +1860,7 @@ const (
 	DefTiDBMemOOMAction                               = "CANCEL"
 	DefTiDBMaxAutoAnalyzeTime                         = 12 * 60 * 60
 	DefTiDBAutoAnalyzeConcurrency                     = 3
+	DefTiDBEnableDistTaskAutoAnalyze                  = true
 	DefTiDBEnablePrepPlanCache                        = true
 	DefTiDBPrepPlanCacheSize                          = 100
 	DefTiDBSessionPlanCacheSize                       = 100
@@ -1911,6 +1930,9 @@ const (
 	DefTiDBEnablePlanReplayerCapture                  = true
 	DefTiDBPlanReplayerFileRetentionTime              = 7 * 24 * time.Hour
 	DefTiDBIndexMergeIntersectionConcurrency          = ConcurrencyUnset
+	DefTiDBEnableAffinityTableGroup                   = false
+	DefTiDBAffinityTableGroupMaxGlobalID              = 1 << 31 // BR does not reuse table IDs from 1<<32 - 1. Leave half of the IDs below it to other DDL.
+	MaxTiDBAffinityTableGroupMaxGlobalID              = 1 << 47 // Leave half of the global IDs to other DDL.
 	DefTiDBTTLJobEnable                               = true
 	DefTiDBTTLScanBatchSize                           = 500
 	DefTiDBTTLScanBatchMaxSize                        = 10240
@@ -2093,11 +2115,14 @@ var (
 	InstancePlanCacheReservedPercentage = atomic.NewFloat64(0.1)
 	InstancePlanCacheMaxMemSize         = atomic.NewInt64(int64(DefTiDBInstancePlanCacheMaxMemSize))
 	EnableDistTask                      = atomic.NewBool(DefTiDBEnableDistTask)
+	DDLReorgTaskConcurrencyLimit        = atomic.NewInt32(0)
+	DXFTaskConcurrencyLimit             = atomic.NewInt32(0)
 	EnableFastCreateTable               = atomic.NewBool(DefTiDBEnableFastCreateTable)
 	EnableNoopVariables                 = atomic.NewBool(DefTiDBEnableNoopVariables)
 	enableMDL                           = atomic.NewBool(false)
 	AutoAnalyzePartitionBatchSize       = atomic.NewInt64(DefTiDBAutoAnalyzePartitionBatchSize)
 	AutoAnalyzeConcurrency              = atomic.NewInt32(DefTiDBAutoAnalyzeConcurrency)
+	EnableDistTaskAutoAnalyze           = atomic.NewBool(DefTiDBEnableDistTaskAutoAnalyze)
 	// TODO: set value by session variable
 	EnableWorkloadBasedLearning   = atomic.NewBool(DefTiDBEnableWorkloadBasedLearning)
 	WorkloadBasedLearningInterval = atomic.NewDuration(DefTiDBWorkloadBasedLearningInterval)
@@ -2120,6 +2145,8 @@ var (
 	PasswordValidationMixedCaseCount   = atomic.NewInt32(1)
 	PasswordValidtaionNumberCount      = atomic.NewInt32(1)
 	PasswordValidationSpecialCharCount = atomic.NewInt32(1)
+	EnableAffinityTableGroup           = atomic.NewBool(DefTiDBEnableAffinityTableGroup)
+	AffinityTableGroupMaxGlobalID      = atomic.NewInt64(DefTiDBAffinityTableGroupMaxGlobalID)
 	EnableTTLJob                       = atomic.NewBool(DefTiDBTTLJobEnable)
 	TTLEnableIndexScan                 = atomic.NewBool(DefTiDBTTLEnableIndexScan)
 	TTLScanBatchSize                   = atomic.NewInt64(DefTiDBTTLScanBatchSize)

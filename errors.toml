@@ -1301,6 +1301,11 @@ error = '''
 Expression of expression index '%s' contains a disallowed function
 '''
 
+["ddl:3760"]
+error = '''
+Spatial expression index is not supported
+'''
+
 ["ddl:3761"]
 error = '''
 The used storage engine cannot index the expression '%s'
@@ -1694,6 +1699,26 @@ Cannot drop, change or modify column '%s': it is referenced in partial index '%s
 ["ddl:8276"]
 error = '''
 Job [%v] has been paused by TiDB because a storage node does not have enough disk space: %s
+'''
+
+["ddl:8281"]
+error = '''
+Affinity table groups are unavailable: %s
+'''
+
+["ddl:8282"]
+error = '''
+Invalid affinity table group: %s
+'''
+
+["ddl:8283"]
+error = '''
+Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and it cannot exceed %s = %d after the reservation
+'''
+
+["ddl:8284"]
+error = '''
+Affinity table group conflicts with PD: %s
 '''
 
 ["ddl:9014"]
@@ -3141,6 +3166,16 @@ error = '''
 Invalid mode set from (or by default) %s to %s for table %s
 '''
 
+["schema:8279"]
+error = '''
+Affinity table group '%-.192s' already exists
+'''
+
+["schema:8280"]
+error = '''
+Unknown affinity table group '%-.192s'
+'''
+
 ["server:1040"]
 error = '''
 Too many connections
@@ -3584,6 +3619,11 @@ The path expression '$' is not allowed in this context.
 ["types:3154"]
 error = '''
 The oneOrAll argument to %s may take these values: 'one' or 'all'.
+'''
+
+["types:3548"]
+error = '''
+There's no spatial reference system with SRID %d.
 '''
 
 ["types:8029"]

@@ -72,6 +72,9 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 		newProps = append(newProps, mppProp)
 	}
 	// lift the recursive check of canPushToCop(tikv)
+	if newProp.TaskTp != property.CopSingleReadTaskType {
+		sessionVars.RecordRelevantOptVar(vardef.TiDBOptProjectionPushDown)
+	}
 	if newProp.TaskTp != property.CopSingleReadTaskType && sessionVars.AllowProjectionPushDown &&
 		expression.CanExprsPushDown(pushDownCtx, p.Exprs, kv.TiKV) && !expression.ContainVirtualColumn(p.Exprs) &&
 		expression.ProjectionBenefitsFromPushedDown(p.Exprs, childSchema.Len()) {

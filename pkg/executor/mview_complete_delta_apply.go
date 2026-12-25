@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	executil "github.com/pingcap/tidb/pkg/executor/internal/util"
+	"github.com/pingcap/tidb/pkg/executor/mviewdeltamergeagg"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -560,7 +561,7 @@ func validateMViewCompleteDeltaWritableInputColTypes(target table.Table, childTy
 			return errors.Errorf("MViewCompleteDeltaApply writable input col id %d type is unavailable", inputColID)
 		}
 		targetTp := &writableCols[i].FieldType
-		if !targetTp.Equal(inputTp) {
+		if !mviewdeltamergeagg.MatchesOutputType(targetTp, inputTp) {
 			return errors.Errorf(
 				"MViewCompleteDeltaApply writable input col id %d type mismatch, target col `%s` expects %s but input is %s",
 				inputColID, writableCols[i].Name.O, targetTp.String(), inputTp.String(),

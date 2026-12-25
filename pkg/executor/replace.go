@@ -129,7 +129,7 @@ func (e *ReplaceExec) replaceRow(ctx context.Context, r toBeCheckedRow, dupKeyCh
 //  3. error: the error.
 func (e *ReplaceExec) removeIndexRow(ctx context.Context, txn kv.Transaction, r toBeCheckedRow) (rowUnchanged, foundDupKey bool, err error) {
 	for _, uk := range r.uniqueKeys {
-		handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
+		handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn, uk.tempKeyVer)
 		if err != nil {
 			return false, false, err
 		}

@@ -603,6 +603,7 @@ type PlanCacheValue struct {
 	SQLText          string
 	StmtType         string             // select, update, insert, delete, etc.
 	ParseUser        string             // the user who parses/compiles this plan.
+	ParseHost        string             // the host of the user who parses/compiles this plan.
 	Binding          string             // the binding of this plan.
 	OptimizerEnvHash string             // other environment information that might affect the plan like "time_zone", "sql_mode".
 	ParseValues      string             // the actual values used when parsing/compiling this plan.
@@ -693,7 +694,7 @@ func (v *PlanCacheValue) MemoryUsage() (sum int64) {
 		sum += name.MemoryUsage()
 	}
 	sum += int64(len(v.SQLDigest)) + int64(len(v.SQLText)) + int64(len(v.StmtType)) + int64(len(v.BinaryPlan)) +
-		int64(len(v.ParseUser)) + int64(len(v.Binding)) + int64(len(v.OptimizerEnvHash)) + int64(len(v.ParseValues))
+		int64(len(v.ParseUser)) + int64(len(v.ParseHost)) + int64(len(v.Binding)) + int64(len(v.OptimizerEnvHash)) + int64(len(v.ParseValues))
 
 	// Runtime Info Size
 	sum += size.SizeOfFloat64 * 7
@@ -728,9 +729,10 @@ func NewPlanCacheValue(
 	for i, tp := range paramTypes {
 		userParamTypes[i] = tp.Clone()
 	}
-	var userName string
+	var userName, hostName string
 	if sctx.GetSessionVars().User != nil { // might be nil if in test
 		userName = sctx.GetSessionVars().User.AuthUsername
+		hostName = sctx.GetSessionVars().User.AuthHostname
 	}
 
 	flat := FlattenPhysicalPlan(plan, false)
@@ -753,6 +755,7 @@ func NewPlanCacheValue(
 		SQLText:          stmt.StmtText,
 		StmtType:         stmt.PreparedAst.StmtType,
 		ParseUser:        userName,
+		ParseHost:        hostName,
 		Binding:          binding,
 		OptimizerEnvHash: optEnvHash,
 		ParseValues:      types.DatumsToStrNoErr(sctx.GetSessionVars().PlanCacheParams.AllParamValues()),

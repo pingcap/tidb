@@ -414,7 +414,7 @@ func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
 // Therefore, please make sure any modification is compatible with BR.
 func JobNeedGC(job *model.Job) bool {
 	spec, ok := lookupActionSpec(job.Type)
-	if !ok {
+	if !ok || spec.gc == nil || spec.gc.needGC == nil {
 		return false
 	}
 	if !job.IsCancelled() && job.Warning != nil && dbterror.ErrCantDropFieldOrKey.Equal(job.Warning) {
@@ -422,7 +422,7 @@ func JobNeedGC(job *model.Job) bool {
 		// delete the ranges.
 		return false
 	}
-	return spec.needGC(job)
+	return spec.gc.needGC(job)
 }
 
 // finishDDLJob deletes the finished DDL job from the DDL queue and puts it in the history queue.
@@ -696,7 +696,6 @@ func (w *worker) transitOneJobStep(
 			case model.ActionAlterTableAffinity:
 				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
 			}
-			cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 			job.State = model.JobStateSynced
 		}
 		// Inject the failpoint to prevent the progress of index creation.
@@ -741,12 +740,27 @@ func (w *worker) transitOneJobStep(
 	return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
 }
 
+func (w *worker) waitBeforeRetry(jobCtx *jobContext, jobID int64, waitErr error, panicked bool) {
+	// Do not hold the global schema version lock during the retry sleep.
+	jobCtx.unlockSchemaVersion(jobCtx, jobID)
+	waitTime := GetWaitTimeWhenErrorOccurred()
+	jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
+		zap.Duration("waitTime", waitTime), zap.Error(waitErr), zap.Bool("panicked", panicked))
+	// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
+	// which may act like a deadlock.
+	select {
+	case <-time.After(waitTime):
+	case <-w.workCtx.Done():
+	}
+}
+
 func (w *worker) commitActiveJobStep(
 	jobCtx *jobContext,
 	jobW *model.JobW,
 	schemaVer int64,
 	updateRawArgs bool,
 	runJobErr error,
+	panicked bool,
 ) (int64, error) {
 	job := jobW.Job
 	err := w.registerMDLInfo(job, schemaVer)
@@ -782,21 +796,14 @@ func (w *worker) commitActiveJobStep(
 	}
 	jobCtx.addUnSynced(job.ID)
 
-	// If error is non-retryable, we can ignore the sleep unless the job is
-	// rolling back or in a non-rollbackable state and must keep retrying.
+	// If error is non-retryable, we can ignore the sleep unless the job panicked
+	// and must retry, or is rolling back / in a non-rollbackable state.
 	retryableErr := runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount)
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	if retryableErr || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
-		jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
-			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr))
-		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
-		// which may act like a deadlock.
-		select {
-		case <-time.After(GetWaitTimeWhenErrorOccurred()):
-		case <-w.workCtx.Done():
-		}
+	if retryableErr || panicked || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
+		w.waitBeforeRetry(jobCtx, job.ID, runJobErr, panicked)
 	}
 
 	return schemaVer, nil
@@ -850,10 +857,15 @@ func chooseLeaseTime(t, maxv time.Duration) time.Duration {
 }
 
 // countForPanic records the error count for DDL job.
-func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
-	// If run DDL job panic, just cancel the DDL jobs.
-	if job.State == model.JobStateRollingback && !needsSchemaReadOnlyRollback(job) {
-		job.State = model.JobStateCancelled
+func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job, entryState model.JobState) {
+	// Keep an already-persisted rollback job in JobStateRollingback so a
+	// transient panic does not abandon non-public schema cleanup on the first
+	// failure. If a running or cancelling step panicked after mutating
+	// job.State to JobStateRollingback in memory before commit, the step
+	// savepoint restores the pre-rollback entry job and RawArgs, so move to
+	// JobStateCancelling to re-enter rollback conversion cleanly.
+	if entryState == model.JobStateRollingback {
+		job.State = model.JobStateRollingback
 	} else {
 		job.State = model.JobStateCancelling
 	}
@@ -944,6 +956,7 @@ func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
 ) (res runStepResult) {
+	entryState := job.State
 	prevStepOutcome := jobCtx.stepOutcome
 	jobCtx.stepOutcome = nil
 	defer func() {
@@ -954,7 +967,7 @@ func (w *worker) runOneJobStep(
 		func() {
 			res.panicked = true
 			if !jobCtx.inInnerRunOneJobStep {
-				w.countForPanic(jobCtx, job)
+				w.countForPanic(jobCtx, job, entryState)
 			}
 		}, false)
 

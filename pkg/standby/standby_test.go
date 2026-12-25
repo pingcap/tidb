@@ -16,10 +16,21 @@ package standby
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -280,4 +291,90 @@ func TestStatusDoesNotReturnExportIDOutsideStarter(t *testing.T) {
 	statusHandler(recorder, httptest.NewRequest("GET", "/tidb-pool/status", nil))
 
 	require.JSONEq(t, `{"state": "standby", "keyspace_name": "ks1"}`, recorder.Body.String())
+}
+
+func TestStandbyListenerVerifiesClientCN(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	writePEM := func(name, blockType string, der []byte) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600))
+		return path
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caPath := writePEM("ca.pem", "CERTIFICATE", caDER)
+	newCert := func(cn string, serial int64) (certPath, keyPath string) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		}, caTemplate, &key.PublicKey, caKey)
+		require.NoError(t, err)
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		require.NoError(t, err)
+		return writePEM(cn+".pem", "CERTIFICATE", der), writePEM(cn+"-key.pem", "EC PRIVATE KEY", keyDER)
+	}
+	serverCert, serverKey := newCert("tidb-server", 2)
+	managerCert, managerKey := newCert("manager", 3)
+	otherCert, otherKey := newCert("other", 4)
+
+	// request sends a request to a standby listener, and returns the error seen by the client.
+	request := func(verifyCN []string, certPath, keyPath string) error {
+		l, err := listenStandbyHTTP("127.0.0.1:0", &config.Security{
+			ClusterSSLCA:    caPath,
+			ClusterSSLCert:  serverCert,
+			ClusterSSLKey:   serverKey,
+			ClusterVerifyCN: verifyCN,
+		})
+		require.NoError(t, err)
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})}
+		go func() { _ = srv.Serve(l) }()
+		defer func() { require.NoError(t, srv.Close()) }()
+
+		roots := x509.NewCertPool()
+		caPEM, err := os.ReadFile(caPath)
+		require.NoError(t, err)
+		require.True(t, roots.AppendCertsFromPEM(caPEM))
+		clientTLS := &tls.Config{RootCAs: roots}
+		if certPath != "" {
+			cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+			require.NoError(t, err)
+			clientTLS.Certificates = []tls.Certificate{cert}
+		}
+		transport := &http.Transport{TLSClientConfig: clientTLS}
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		resp, err := client.Get("https://" + l.Addr().String() + "/status")
+		if err != nil {
+			return err
+		}
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return resp.Body.Close()
+	}
+
+	verifyCN := []string{"manager"}
+	require.NoError(t, request(verifyCN, managerCert, managerKey))
+	require.ErrorContains(t, request(verifyCN, otherCert, otherKey), "tls: ")
+	require.ErrorContains(t, request(verifyCN, "", ""), "tls: ")
+	// The client certificate is not required if cluster-verify-cn is not configured.
+	require.NoError(t, request(nil, "", ""))
 }

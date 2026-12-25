@@ -47,6 +47,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
@@ -948,6 +949,7 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 	// riskResult: comparison result of risk factor (1=LHS better, -1=RHS better, 0=equal)
 	riskResult, _ := compareRiskRatio(lhs, rhs)
 	// eqOrInResult: comparison result of equal/IN predicate coverage (1=LHS better, -1=RHS better, 0=equal)
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRangeMaxCount)
 	eqOrInResult := compareEqOrIn(lhs, rhs, sctx.GetSessionVars().RangeMaxCount)
 
 	// predicateResult is separated out. An index may "win" because it has a better
@@ -1792,7 +1794,7 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 			// if matchIdxes greater than 1, we should sort this match alternative path by its CountAfterAccess.
 			alternatives := oneORBranch
 			slices.SortStableFunc(matchIdxes, func(a, b int) int {
-				res := cmpAlternatives(ds.SCtx().GetSessionVars())(alternatives[a], alternatives[b])
+				res := cmpAlternatives(ds)(alternatives[a], alternatives[b])
 				if res != 0 {
 					return res
 				}
@@ -2151,6 +2153,7 @@ func appendPrunedRangeCandidates(ds *logicalop.DataSource, prop *property.Physic
 		// [Batch]PointGet, so shortening them normally adds scan work for no benefit.
 		// Above a positive RangeMaxCount, still consider shorter prefixes in case
 		// probing many missing keys costs more than scanning a prefix.
+		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRangeMaxCount)
 		threshold := ds.SCtx().GetSessionVars().RangeMaxCount
 		if path.Index.Unique && rangesCoverAllIndexColumns(path) && (threshold == 0 || int64(len(path.Ranges)) <= threshold) {
 			continue
@@ -2586,6 +2589,7 @@ func accessesExtraCommitTSColumn(ds *logicalop.DataSource) bool {
 // See #46177 for more information.
 func exploreEnforcedPlan(ds *logicalop.DataSource) bool {
 	// default value is true which is different than original implementation.
+	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix46177, "ON")
 	return fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix46177, true)
 }
 
@@ -3604,8 +3608,13 @@ func addPushedDownSelection4PhysicalIndexScan(is *physicalop.PhysicalIndexScan, 
 func splitIndexFilterConditions(ds *logicalop.DataSource, conditions []expression.Expression, indexColumns []*expression.Column,
 	idxColLens []int) (indexConds, tableConds []expression.Expression) {
 	var indexConditions, tableConditions []expression.Expression
+	// tidb_opt_prefix_index_single_scan only matters when the index has a prefix column.
+	hasPrefixLen := slices.ContainsFunc(idxColLens, func(l int) bool { return l != types.UnspecifiedLength })
 	for _, cond := range conditions {
 		var covered bool
+		if hasPrefixLen {
+			ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPrefixIndexSingleScan)
+		}
 		if ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan {
 			covered = ds.IsIndexCoveringCondition(cond, indexColumns, idxColLens)
 		} else {

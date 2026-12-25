@@ -208,6 +208,7 @@ func RegisterMetrics() {
 	prometheus.MustRegister(IARemoteReadSegmentSize)
 	prometheus.MustRegister(IARemoteReadSegmentWaitDuration)
 	prometheus.MustRegister(QueryTotalCounter)
+	prometheus.MustRegister(QueryBySQLTypeTotalCounter)
 	prometheus.MustRegister(AffectedRowsCounter)
 	prometheus.MustRegister(SchemaLeaseErrorCounter)
 	prometheus.MustRegister(ServerEventCounter)

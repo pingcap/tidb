@@ -143,6 +143,10 @@ type Misc interface {
 	AllResourceGroups() []*model.ResourceGroupInfo
 	// CloneResourceGroups returns a copy of all resource groups.
 	CloneResourceGroups() map[string]*model.ResourceGroupInfo
+	// AffinityTableGroupByName returns the affinity table group, which may be in a non-public state.
+	AffinityTableGroupByName(name ast.CIStr) (*model.AffinityTableGroupInfo, bool)
+	// AllAffinityTableGroups returns all affinity table groups, including those in a non-public state.
+	AllAffinityTableGroups() []*model.AffinityTableGroupInfo
 	// HasTemporaryTable returns whether information schema has temporary table
 	HasTemporaryTable() bool
 }
