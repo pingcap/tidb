@@ -1047,20 +1047,19 @@ join t4 on dt1.key_a = t4.a) dt2
 where outer_t.b = dt2.adjusted;
 id	task	access object	operator info
 Projection	root		planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.a, plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)->Column
-└─MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t4.a
-  ├─TableReader(Build)	root		data:TableFullScan
-  │ └─TableFullScan	cop[tikv]	table:t4	keep order:true, stats:pseudo
-  └─MergeJoin(Probe)	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
-    ├─TableReader(Build)	root		data:TableFullScan
-    │ └─TableFullScan	cop[tikv]	table:t3	keep order:true, stats:pseudo
-    └─IndexHashJoin(Probe)	root		inner join, inner:IndexReader, outer key:Column, inner key:planner__core__join_reorder_through_projection.t1.b, equal cond:eq(Column, planner__core__join_reorder_through_projection.t1.b)
+└─HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t4.a)]
+  ├─IndexReader(Build)	root		index:IndexFullScan
+  │ └─IndexFullScan	cop[tikv]	table:t4, index:b(b)	keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t3.a)]
+    ├─IndexReader(Build)	root		index:IndexFullScan
+    │ └─IndexFullScan	cop[tikv]	table:t3, index:b(b)	keep order:false, stats:pseudo
+    └─HashJoin(Probe)	root		inner join, equal:[eq(Column, planner__core__join_reorder_through_projection.t1.b)]
       ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t2.b, plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)->Column
-      │ └─TableReader	root		data:Selection
+      │ └─IndexReader	root		index:Selection
       │   └─Selection	cop[tikv]		not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
-      │     └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-      └─IndexReader(Probe)	root		index:Selection
-        └─Selection	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
-          └─IndexRangeScan	cop[tikv]	table:outer_t, index:b(b)	range: decided by [eq(planner__core__join_reorder_through_projection.t1.b, Column)], keep order:false, stats:pseudo
+      │     └─IndexFullScan	cop[tikv]	table:t2, index:b(b)	keep order:false, stats:pseudo
+      └─IndexReader(Probe)	root		index:IndexFullScan
+        └─IndexFullScan	cop[tikv]	table:outer_t, index:b(b)	keep order:false, stats:pseudo
 select outer_t.a, dt2.* from t1 outer_t,
 (select dt1.key_a, dt1.doubled_b + 10 as adjusted from
 (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt1
@@ -1163,16 +1162,16 @@ explain format = 'plan_tree' select s.*, dt.* from expr_small s,
 where s.a = dt.expr_key;
 id	task	access object	operator info
 Projection	root		planner__core__join_reorder_through_projection.expr_small.a, planner__core__join_reorder_through_projection.expr_small.b, planner__core__join_reorder_through_projection.expr_medium.a, plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)->Column, planner__core__join_reorder_through_projection.expr_large.b
-└─MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.expr_medium.a, right key:planner__core__join_reorder_through_projection.expr_large.a
-  ├─TableReader(Build)	root		data:TableFullScan
-  │ └─TableFullScan	cop[tikv]	table:l	keep order:true
-  └─IndexJoin(Probe)	root		inner join, inner:TableReader, outer key:Column, inner key:planner__core__join_reorder_through_projection.expr_small.a, equal cond:eq(Column, planner__core__join_reorder_through_projection.expr_small.a)
-    ├─Projection(Build)	root		planner__core__join_reorder_through_projection.expr_medium.a, planner__core__join_reorder_through_projection.expr_medium.b, plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)->Column
-    │ └─TableReader	root		data:Selection
-    │   └─Selection	cop[tikv]		not(isnull(plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)))
-    │     └─TableFullScan	cop[tikv]	table:m	keep order:true
-    └─TableReader(Probe)	root		data:TableRangeScan
-      └─TableRangeScan	cop[tikv]	table:s	range: decided by [Column], keep order:false
+└─HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.expr_medium.a, planner__core__join_reorder_through_projection.expr_large.a)]
+  ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.expr_small.a, Column)]
+  │ ├─TableReader(Build)	root		data:TableFullScan
+  │ │ └─TableFullScan	cop[tikv]	table:s	keep order:false
+  │ └─Projection(Probe)	root		planner__core__join_reorder_through_projection.expr_medium.a, planner__core__join_reorder_through_projection.expr_medium.b, plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)->Column
+  │   └─TableReader	root		data:Selection
+  │     └─Selection	cop[tikv]		not(isnull(plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)))
+  │       └─TableFullScan	cop[tikv]	table:m	keep order:false
+  └─TableReader(Probe)	root		data:TableFullScan
+    └─TableFullScan	cop[tikv]	table:l	keep order:false
 select s.*, dt.* from expr_small s,
 (select m.a as key_a, m.b + 1 as expr_key, l.b as lb from expr_medium m join expr_large l on m.a = l.a) dt
 where s.a = dt.expr_key
@@ -1320,20 +1319,19 @@ explain format = 'plan_tree' select t1.a, dt.key_a from t1, t5,
 (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt
 where t1.b = dt.doubled_b and dt.key_a = t5.a;
 id	task	access object	operator info
-MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
-├─TableReader(Build)	root		data:TableFullScan
-│ └─TableFullScan	cop[tikv]	table:t5	keep order:true, stats:pseudo
-└─MergeJoin(Probe)	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
-  ├─TableReader(Build)	root		data:TableFullScan
-  │ └─TableFullScan	cop[tikv]	table:t3	keep order:true, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:IndexReader, outer key:Column, inner key:planner__core__join_reorder_through_projection.t1.b, equal cond:eq(Column, planner__core__join_reorder_through_projection.t1.b)
+HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t5.a)]
+├─IndexReader(Build)	root		index:IndexFullScan
+│ └─IndexFullScan	cop[tikv]	table:t5, index:b(b)	keep order:false, stats:pseudo
+└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t3.a)]
+  ├─IndexReader(Build)	root		index:IndexFullScan
+  │ └─IndexFullScan	cop[tikv]	table:t3, index:b(b)	keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column)]
     ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column
-    │ └─TableReader	root		data:Selection
+    │ └─IndexReader	root		index:Selection
     │   └─Selection	cop[tikv]		not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
-    │     └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-    └─IndexReader(Probe)	root		index:Selection
-      └─Selection	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
-        └─IndexRangeScan	cop[tikv]	table:t1, index:b(b)	range: decided by [eq(planner__core__join_reorder_through_projection.t1.b, Column)], keep order:false, stats:pseudo
+    │     └─IndexFullScan	cop[tikv]	table:t2, index:b(b)	keep order:false, stats:pseudo
+    └─IndexReader(Probe)	root		index:IndexFullScan
+      └─IndexFullScan	cop[tikv]	table:t1, index:b(b)	keep order:false, stats:pseudo
 select t1.a, dt.key_a from t1, t5,
 (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt
 where t1.b = dt.doubled_b and dt.key_a = t5.a
@@ -1370,22 +1368,20 @@ explain format = 'plan_tree' select t1.a from t1, t5,
 (select t2.a as key_a, t2.b * 2 as doubled_b, upper(t2.c) as upper_c from t2 join t3 on t2.a = t3.a) dt
 where t1.b = dt.doubled_b and t1.c = dt.upper_c and dt.key_a = t5.a;
 id	task	access object	operator info
-MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
-├─TableReader(Build)	root		data:TableFullScan
-│ └─TableFullScan	cop[tikv]	table:t5	keep order:true, stats:pseudo
-└─MergeJoin(Probe)	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
-  ├─TableReader(Build)	root		data:TableFullScan
-  │ └─TableFullScan	cop[tikv]	table:t3	keep order:true, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:IndexLookUp, outer key:Column, inner key:planner__core__join_reorder_through_projection.t1.b, equal cond:eq(Column, planner__core__join_reorder_through_projection.t1.b), eq(Column, planner__core__join_reorder_through_projection.t1.c)
-    ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column, upper(planner__core__join_reorder_through_projection.t2.c)->Column
-    │ └─TableReader	root		data:Selection
-    │   └─Selection	cop[tikv]		not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2))), not(isnull(upper(planner__core__join_reorder_through_projection.t2.c)))
-    │     └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-    └─IndexLookUp(Probe)	root		
-      ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
-      │ └─IndexRangeScan	cop[tikv]	table:t1, index:b(b)	range: decided by [eq(planner__core__join_reorder_through_projection.t1.b, Column)], keep order:false, stats:pseudo
-      └─Selection(Probe)	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.c))
-        └─TableRowIDScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t5.a)]
+├─IndexReader(Build)	root		index:IndexFullScan
+│ └─IndexFullScan	cop[tikv]	table:t5, index:b(b)	keep order:false, stats:pseudo
+└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t3.a)]
+  ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column) eq(planner__core__join_reorder_through_projection.t1.c, Column)]
+  │ ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column, upper(planner__core__join_reorder_through_projection.t2.c)->Column
+  │ │ └─TableReader	root		data:Selection
+  │ │   └─Selection	cop[tikv]		not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2))), not(isnull(upper(planner__core__join_reorder_through_projection.t2.c)))
+  │ │     └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
+  │ └─TableReader(Probe)	root		data:Selection
+  │   └─Selection	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b)), not(isnull(planner__core__join_reorder_through_projection.t1.c))
+  │     └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+  └─IndexReader(Probe)	root		index:IndexFullScan
+    └─IndexFullScan	cop[tikv]	table:t3, index:b(b)	keep order:false, stats:pseudo
 select t1.a from t1, t5,
 (select t2.a as key_a, t2.b * 2 as doubled_b, upper(t2.c) as upper_c from t2 join t3 on t2.a = t3.a) dt
 where t1.b = dt.doubled_b and t1.c = dt.upper_c and dt.key_a = t5.a
@@ -1479,23 +1475,22 @@ explain format = 'plan_tree' select t1.a, dt2.key_a from t1, t5,
 join t4 on dt1.key_a = t4.a) dt2
 where t1.b = dt2.adjusted and dt2.key_a = t5.a;
 id	task	access object	operator info
-MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
-├─TableReader(Build)	root		data:TableFullScan
-│ └─TableFullScan	cop[tikv]	table:t5	keep order:true, stats:pseudo
-└─MergeJoin(Probe)	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t4.a
-  ├─TableReader(Build)	root		data:TableFullScan
-  │ └─TableFullScan	cop[tikv]	table:t4	keep order:true, stats:pseudo
-  └─MergeJoin(Probe)	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
-    ├─TableReader(Build)	root		data:TableFullScan
-    │ └─TableFullScan	cop[tikv]	table:t3	keep order:true, stats:pseudo
-    └─IndexHashJoin(Probe)	root		inner join, inner:IndexReader, outer key:Column, inner key:planner__core__join_reorder_through_projection.t1.b, equal cond:eq(Column, planner__core__join_reorder_through_projection.t1.b)
+HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t5.a)]
+├─IndexReader(Build)	root		index:IndexFullScan
+│ └─IndexFullScan	cop[tikv]	table:t5, index:b(b)	keep order:false, stats:pseudo
+└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t4.a)]
+  ├─IndexReader(Build)	root		index:IndexFullScan
+  │ └─IndexFullScan	cop[tikv]	table:t4, index:b(b)	keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t3.a)]
+    ├─IndexReader(Build)	root		index:IndexFullScan
+    │ └─IndexFullScan	cop[tikv]	table:t3, index:b(b)	keep order:false, stats:pseudo
+    └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column)]
       ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)->Column
-      │ └─TableReader	root		data:Selection
+      │ └─IndexReader	root		index:Selection
       │   └─Selection	cop[tikv]		not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
-      │     └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-      └─IndexReader(Probe)	root		index:Selection
-        └─Selection	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
-          └─IndexRangeScan	cop[tikv]	table:t1, index:b(b)	range: decided by [eq(planner__core__join_reorder_through_projection.t1.b, Column)], keep order:false, stats:pseudo
+      │     └─IndexFullScan	cop[tikv]	table:t2, index:b(b)	keep order:false, stats:pseudo
+      └─IndexReader(Probe)	root		index:IndexFullScan
+        └─IndexFullScan	cop[tikv]	table:t1, index:b(b)	keep order:false, stats:pseudo
 select t1.a, dt2.key_a from t1, t5,
 (select dt1.key_a, dt1.doubled_b + 10 as adjusted from
 (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt1
@@ -1651,19 +1646,17 @@ from t2 join t3 on t2.a = t3.a) dt
 where t1.b = dt.doubled_b and t1.c = dt.upper_c;
 id	task	access object	operator info
 Projection	root		planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column, upper(planner__core__join_reorder_through_projection.t2.c)->Column
-└─MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
-  ├─TableReader(Build)	root		data:TableFullScan
-  │ └─TableFullScan	cop[tikv]	table:t3	keep order:true, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:IndexLookUp, outer key:Column, inner key:planner__core__join_reorder_through_projection.t1.b, equal cond:eq(Column, planner__core__join_reorder_through_projection.t1.b), eq(Column, planner__core__join_reorder_through_projection.t1.c)
+└─HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t3.a)]
+  ├─IndexReader(Build)	root		index:IndexFullScan
+  │ └─IndexFullScan	cop[tikv]	table:t3, index:b(b)	keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(Column, planner__core__join_reorder_through_projection.t1.b) eq(Column, planner__core__join_reorder_through_projection.t1.c)]
     ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t2.c, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column, upper(planner__core__join_reorder_through_projection.t2.c)->Column
     │ └─TableReader	root		data:Selection
     │   └─Selection	cop[tikv]		not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2))), not(isnull(upper(planner__core__join_reorder_through_projection.t2.c)))
-    │     └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-    └─IndexLookUp(Probe)	root		
-      ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
-      │ └─IndexRangeScan	cop[tikv]	table:t1, index:b(b)	range: decided by [eq(planner__core__join_reorder_through_projection.t1.b, Column)], keep order:false, stats:pseudo
-      └─Selection(Probe)	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.c))
-        └─TableRowIDScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+    │     └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
+    └─TableReader(Probe)	root		data:Selection
+      └─Selection	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b)), not(isnull(planner__core__join_reorder_through_projection.t1.c))
+        └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 select t1.*, dt.* from t1,
 (select t2.a as key_a, t2.b * 2 as doubled_b, upper(t2.c) as upper_c
 from t2 join t3 on t2.a = t3.a) dt
@@ -1704,21 +1697,20 @@ where t1.b = dt.doubled_b and dt.key_a = t5.a;
 id	task	access object	operator info
 Projection	root		planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t2.a, Column, planner__core__join_reorder_through_projection.t5.a
 └─Projection	root		planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column
-  └─MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
-    ├─TableReader(Build)	root		data:TableFullScan
-    │ └─TableFullScan	cop[tikv]	table:t3	keep order:true, stats:pseudo
-    └─MergeJoin(Probe)	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
-      ├─TableReader(Build)	root		data:TableFullScan
-      │ └─TableFullScan	cop[tikv]	table:t5	keep order:true, stats:pseudo
-      └─IndexHashJoin(Probe)	root		inner join, inner:IndexLookUp, outer key:Column, inner key:planner__core__join_reorder_through_projection.t1.b, equal cond:eq(Column, planner__core__join_reorder_through_projection.t1.b)
+  └─HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t3.a)]
+    ├─IndexReader(Build)	root		index:IndexFullScan
+    │ └─IndexFullScan	cop[tikv]	table:t3, index:b(b)	keep order:false, stats:pseudo
+    └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t5.a)]
+      ├─IndexReader(Build)	root		index:IndexFullScan
+      │ └─IndexFullScan	cop[tikv]	table:t5, index:b(b)	keep order:false, stats:pseudo
+      └─HashJoin(Probe)	root		inner join, equal:[eq(Column, planner__core__join_reorder_through_projection.t1.b)]
         ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t2.b, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column
-        │ └─TableReader	root		data:Selection
+        │ └─IndexReader	root		index:Selection
         │   └─Selection	cop[tikv]		not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
-        │     └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-        └─IndexLookUp(Probe)	root		
-          ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
-          │ └─IndexRangeScan	cop[tikv]	table:t1, index:b(b)	range: decided by [eq(planner__core__join_reorder_through_projection.t1.b, Column)], keep order:false, stats:pseudo
-          └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+        │     └─IndexFullScan	cop[tikv]	table:t2, index:b(b)	keep order:false, stats:pseudo
+        └─TableReader(Probe)	root		data:Selection
+          └─Selection	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
+            └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 select t1.*, dt.*, t5.a as t5_a from t1, t5,
 (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt
 where t1.b = dt.doubled_b and dt.key_a = t5.a
@@ -1762,21 +1754,20 @@ join t4 on dt1.key_a = t4.a) dt2
 where t1.b = dt2.adjusted;
 id	task	access object	operator info
 Projection	root		planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t2.a, plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)->Column
-└─MergeJoin	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t4.a
-  ├─TableReader(Build)	root		data:TableFullScan
-  │ └─TableFullScan	cop[tikv]	table:t4	keep order:true, stats:pseudo
-  └─MergeJoin(Probe)	root		inner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
-    ├─TableReader(Build)	root		data:TableFullScan
-    │ └─TableFullScan	cop[tikv]	table:t3	keep order:true, stats:pseudo
-    └─IndexHashJoin(Probe)	root		inner join, inner:IndexLookUp, outer key:Column, inner key:planner__core__join_reorder_through_projection.t1.b, equal cond:eq(Column, planner__core__join_reorder_through_projection.t1.b)
+└─HashJoin	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t4.a)]
+  ├─IndexReader(Build)	root		index:IndexFullScan
+  │ └─IndexFullScan	cop[tikv]	table:t4, index:b(b)	keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t3.a)]
+    ├─IndexReader(Build)	root		index:IndexFullScan
+    │ └─IndexFullScan	cop[tikv]	table:t3, index:b(b)	keep order:false, stats:pseudo
+    └─HashJoin(Probe)	root		inner join, equal:[eq(Column, planner__core__join_reorder_through_projection.t1.b)]
       ├─Projection(Build)	root		planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t2.b, plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)->Column
-      │ └─TableReader	root		data:Selection
+      │ └─IndexReader	root		index:Selection
       │   └─Selection	cop[tikv]		not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
-      │     └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-      └─IndexLookUp(Probe)	root		
-        ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
-        │ └─IndexRangeScan	cop[tikv]	table:t1, index:b(b)	range: decided by [eq(planner__core__join_reorder_through_projection.t1.b, Column)], keep order:false, stats:pseudo
-        └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+      │     └─IndexFullScan	cop[tikv]	table:t2, index:b(b)	keep order:false, stats:pseudo
+      └─TableReader(Probe)	root		data:Selection
+        └─Selection	cop[tikv]		not(isnull(planner__core__join_reorder_through_projection.t1.b))
+          └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 select t1.*, dt2.* from t1,
 (select dt1.key_a, dt1.doubled_b + 10 as adjusted from
 (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt1

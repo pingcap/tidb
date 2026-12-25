@@ -262,21 +262,22 @@ WHERE
       w
   );`).Check(testkit.Rows(
 		"Projection 9990.00 root  1->Column#22",
-		"└─IndexJoin 9990.00 root  inner join, inner:IndexReader, outer key:test.p.groupid, inner key:test.g.groupid, equal cond:eq(test.p.groupid, test.g.groupid)",
-		"  ├─HashAgg(Build) 12800.00 root  group by:test.p.groupid, funcs:firstrow(test.p.groupid)->test.p.groupid",
-		"  │ └─Selection 12800.00 root  not(isnull(test.p.groupid))",
-		"  │   └─CTEFullScan 16000.00 root CTE:w data:CTE_0",
-		"  └─IndexReader(Probe) 9990.00 root  index:Selection",
-		"    └─Selection 9990.00 cop[tikv]  not(isnull(test.g.groupid))",
-		"      └─IndexRangeScan 10000.00 cop[tikv] table:g, index:k2(groupid, parentid) range: decided by [eq(test.g.groupid, test.p.groupid)], keep order:false, stats:pseudo",
+		"└─MergeJoin 9990.00 root  inner join, left key:test.g.groupid, right key:test.p.groupid",
+		"  ├─Sort(Build) 12800.00 root  test.p.groupid",
+		"  │ └─HashAgg 12800.00 root  group by:test.p.groupid, funcs:firstrow(test.p.groupid)->test.p.groupid",
+		"  │   └─Selection 12800.00 root  not(isnull(test.p.groupid))",
+		"  │     └─CTEFullScan 16000.00 root CTE:w data:CTE_0",
+		"  └─IndexReader(Probe) 9990.00 root  index:IndexFullScan",
+		"    └─IndexFullScan 9990.00 cop[tikv] table:g, index:k2(groupid, parentid) keep order:true, stats:pseudo",
 		"CTE_0 16000.00 root  Recursive CTE",
 		"├─IndexReader(Seed Part) 10000.00 root  index:IndexFullScan",
 		"│ └─IndexFullScan 10000.00 cop[tikv] table:p, index:k1(groupid) keep order:false, stats:pseudo",
-		"└─IndexHashJoin(Recursive Part) 10000.00 root  inner join, inner:IndexLookUp, outer key:test.p.groupid, inner key:test.g.parentid, equal cond:eq(test.p.groupid, test.g.parentid)",
-		"  ├─Selection(Build) 8000.00 root  not(isnull(test.p.groupid))",
-		"  │ └─CTETable 10000.00 root  Scan on CTE_0",
-		"  └─IndexLookUp(Probe) 10000.00 root  ",
-		"    ├─IndexRangeScan(Build) 10000.00 cop[tikv] table:g, index:k1(parentid) range: decided by [eq(test.g.parentid, test.p.groupid)], keep order:false, stats:pseudo",
-		"    └─TableRowIDScan(Probe) 10000.00 cop[tikv] table:g keep order:false, stats:pseudo"))
+		"└─MergeJoin(Recursive Part) 10000.00 root  inner join, left key:test.g.parentid, right key:test.p.groupid",
+		"  ├─Sort(Build) 8000.00 root  test.p.groupid",
+		"  │ └─Selection 8000.00 root  not(isnull(test.p.groupid))",
+		"  │   └─CTETable 10000.00 root  Scan on CTE_0",
+		"  └─Sort(Probe) 10000.00 root  test.g.parentid",
+		"    └─IndexReader 10000.00 root  index:IndexFullScan",
+		"      └─IndexFullScan 10000.00 cop[tikv] table:g, index:k2(groupid, parentid) keep order:false, stats:pseudo"))
 	tk.MustQuery(`show warnings`).Check(testkit.Rows())
 }

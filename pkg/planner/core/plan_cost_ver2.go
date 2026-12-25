@@ -749,7 +749,7 @@ func getPlanCostVer24PhysicalHashAgg(pp base.PhysicalPlan, taskType property.Tas
 }
 
 // getPlanCostVer24PhysicalMergeJoin returns the plan-cost of this sub-plan, which is:
-// plan-cost = left-child-cost + right-child-cost + filter-cost + group-cost
+// plan-cost = left-child-cost + right-child-cost + filter-cost + compare-cost
 func getPlanCostVer24PhysicalMergeJoin(pp base.PhysicalPlan, taskType property.TaskType, option *costusage.PlanCostOption, _ ...bool) (costusage.CostVer2, error) {
 	p := pp.(*physicalop.PhysicalMergeJoin)
 	if p.PlanCostInit && !hasCostFlag(option.CostFlag, costusage.CostFlagRecalculate) {
@@ -763,8 +763,18 @@ func getPlanCostVer24PhysicalMergeJoin(pp base.PhysicalPlan, taskType property.T
 	filterCost := costusage.SumCostVer2(filterCostVer2(option, leftRows, p.LeftConditions, cpuFactor),
 		filterCostVer2(option, rightRows, p.RightConditions, cpuFactor),
 		filterCostVer2(option, leftRows+rightRows, p.OtherConditions, cpuFactor)) // OtherConditions are applied to both sides
-	groupCost := costusage.SumCostVer2(groupCostVer2(option, leftRows, expression.Column2Exprs(p.LeftJoinKeys), cpuFactor),
-		groupCostVer2(option, rightRows, expression.Column2Exprs(p.RightJoinKeys), cpuFactor))
+	// A merge join compares the join keys of the rows of both inputs on a single thread. The keys are
+	// columns, which groupCostVer2 counts as nearly free, so a row of a merge join was costed about 40
+	// times cheaper than a row probed by a hash join with 5 workers. mergeJoinCompareRatio is measured:
+	// with it a merge join that reads all of a large input costs the same as the index join or hash join
+	// that takes the same time.
+	const mergeJoinCompareRatio = 0.5
+	numKeys := max(1, float64(len(p.LeftJoinKeys)))
+	groupCost := costusage.NewCostVer2(option, cpuFactor,
+		(leftRows+rightRows)*numKeys*mergeJoinCompareRatio*cpuFactor.Value,
+		func() string {
+			return fmt.Sprintf("compare((%v+%v)*keys(%v)*%v*%v)", leftRows, rightRows, numKeys, mergeJoinCompareRatio, cpuFactor)
+		})
 
 	leftChildCost, err := p.Children()[0].GetPlanCostVer2(taskType, option)
 	if err != nil {
@@ -864,7 +874,9 @@ func getIndexJoinCostVer24PhysicalIndexJoin(pp base.PhysicalPlan, taskType prope
 	cpuFactor := getTaskCPUFactorVer2(p, taskType)
 	memFactor := getTaskMemFactorVer2(p, taskType)
 	requestFactor := getTaskRequestFactorVer2(p, taskType)
-	scanFactor := getTaskScanFactorVer2(p, kv.TiKV, taskType)
+	// The seeks are done on the probe side, so the factor is the one of its table: getTaskScanFactorVer2
+	// on the join itself would look at the table of its first child, which may be the build side.
+	scanFactor := getTaskScanFactorVer2(probe, kv.TiKV, taskType)
 
 	buildFilterCost := filterCostVer2(option, buildRows, buildFilters, cpuFactor)
 	buildChildCost, err := build.GetPlanCostVer2(taskType, option)
@@ -1108,11 +1120,13 @@ func getPlanCostVer24PhysicalCTE(pp base.PhysicalPlan, taskType property.TaskTyp
 }
 
 func indexJoinSeekingCostVer2(option *costusage.PlanCostOption, buildRows, numRanges float64, scanFactor costusage.CostVer2Factor) costusage.CostVer2 {
-	if buildRows <= 1 || numRanges <= 1 { // ignore seeking cost
-		return costusage.ZeroCostVer2
-	}
+	// Every lookup of an outer row seeks once per range of the inner side, and at least once: the
+	// inner scan is costed as a scan of the rows that one lookup returns, which is far less than the
+	// seek that finds them. Without this cost a lookup looks about as cheap as scanning a few rows, and
+	// an IndexJoin with many outer rows is chosen over a HashJoin that scans the inner side once.
 	// Large IN lists like `a in (1, 2, 3...)` could generate a large number of ranges and seeking operations, which could be magnified by IndexJoin
 	// and slow down the query performance obviously, we need to consider this part of cost. Please see a case in issue #62499.
+	numRanges = max(numRanges, 1)
 	// To simplify the calculation of seeking cost, we treat a seeking operation as a scan of 10 rows with 8 row-width.
 	// 10 is based on a simple experiment, please see https://github.com/pingcap/tidb/issues/62499#issuecomment-3301796153.
 	return costusage.NewCostVer2(option, scanFactor,

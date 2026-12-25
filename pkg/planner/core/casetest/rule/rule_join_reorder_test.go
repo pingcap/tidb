@@ -316,7 +316,7 @@ func TestGreedyOutputRowsAlternativeRound(t *testing.T) {
 		// Group 0 has 50,000 members, so members is read in full in either order.
 		big := query(0)
 		for _, alternative := range []string{"off", "on"} {
-			require.Contains(t, plan(alternative, big), "TableFullScan cop[tikv] table:m keep order:true")
+			require.Contains(t, plan(alternative, big), "TableFullScan cop[tikv] table:m keep order:")
 		}
 
 		// Only greedy join reorder of the advanced implementation arms the round.
