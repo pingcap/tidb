@@ -1683,10 +1683,10 @@ github.com/envoyproxy/protoc-gen-validate v1.0.4/go.mod h1:qys6tmnRsYrQqIhm2bvKZ
 github.com/envoyproxy/protoc-gen-validate v1.1.0/go.mod h1:sXRDRVmzEbkM7CVcM06s9shE/m23dg3wzjl0UWqJ2q4=
 github.com/envoyproxy/protoc-gen-validate v1.3.3 h1:MVQghNeW+LZcmXe7SY1V36Z+WFMDjpqGAGacLe2T0ds=
 github.com/envoyproxy/protoc-gen-validate v1.3.3/go.mod h1:TsndJ/ngyIdQRhMcVVGDDHINPLWB7C82oDArY51KfB0=
-github.com/exit-code-1/client-go/v2 v2.0.0-20261225025831-9dc9ef389339 h1:HI4qX2eKZIzG0Tbu31pFbvXrFZtrLmdZNagCShW8kkc=
-github.com/exit-code-1/client-go/v2 v2.0.0-20261225025831-9dc9ef389339/go.mod h1:HJ1MSlSg1IKokmIuyr6ere+qS2dDHeqepcrRwhwz5dI=
-github.com/exit-code-1/kvproto v0.0.0-20261224171743-7c12e0e7ce17 h1:JQhyz+bRv0goeh52D9YzFHIULRR4qSNWM0fgKxDFN7c=
-github.com/exit-code-1/kvproto v0.0.0-20261224171743-7c12e0e7ce17/go.mod h1:qG7j7SYAf4RELZLKRljP02ivjFhr0gJL7ii1t13Js+k=
+github.com/exit-code-1/client-go/v2 v2.0.0-20261225055005-ef2847df50d2 h1:7GLAkKVccAHQ2SxEpyFAof66ED85kQvNBCnZ+2s6l7M=
+github.com/exit-code-1/client-go/v2 v2.0.0-20261225055005-ef2847df50d2/go.mod h1:AYC1MmL0EKXxroq4K3/UgR9rHTIAuQkUiHakqYhdJ9I=
+github.com/exit-code-1/kvproto v0.0.0-20261225054805-e9c5b580287c h1:1J0sfBxPifVn3ucUd4S4DNuKCpzaoZ8T7B30QyUNhns=
+github.com/exit-code-1/kvproto v0.0.0-20261225054805-e9c5b580287c/go.mod h1:qG7j7SYAf4RELZLKRljP02ivjFhr0gJL7ii1t13Js+k=
 github.com/fatih/color v1.10.0/go.mod h1:ELkj/draVOlAH/xkhN6mQ50Qd0MPOk5AAr3maGEBuJM=
 github.com/fatih/color v1.13.0/go.mod h1:kLAiJbzzSOZDVNGyDpeOxJ47H46qBXwg5ILebYFFOfk=
 github.com/fatih/color v1.15.0/go.mod h1:0h5ZqXfHYED7Bhv2ZJamyIOUej9KtShiJESRwBDUSsw=
