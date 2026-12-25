@@ -52,7 +52,7 @@ use crate::resource_control::{
     ResponseInfo as ResourceControlResponseInfo,
 };
 use crate::retry::{
-    RetryBackoffer, BO_COMMIT_TS_LAG, BO_PD_RPC, BO_REGION_MISS, BO_TIKV_RPC, BO_TXN_LOCK,
+    RetryBackoffer, BO_COMMIT_TS_LAG, BO_PD_RPC, BO_REGION_MISS, BO_TXN_LOCK,
 };
 use crate::store::Request as StoreRequest;
 use crate::tikv::MAX_WRITE_EXECUTION_TIME;
@@ -78,6 +78,8 @@ use crate::transaction::txn_request::{TxnRequest, TxnResponse, TxnShard};
 use crate::transaction::unionstore::{
     ManagedPipelinedFlushMetadata, ManagedPipelinedFlushOutcome, MemDb, PipelinedError,
 };
+use crate::region::RegionWithLeader;
+use crate::transaction::LockResolver;
 use crate::transaction::ReadLockContext;
 use crate::transaction::ResolveLocksContext;
 use crate::transaction::SnapshotRuntimeStats;
@@ -465,24 +467,6 @@ fn is_transaction_transport_error(error: &Error) -> bool {
         }
         Error::PessimisticLockError { inner, .. } => is_transaction_transport_error(inner),
         other => crate::request::plan::is_batch_transport_error(other),
-    }
-}
-
-fn is_txn_file_retryable_transport_error(error: &Error) -> bool {
-    match error {
-        // client-go's RegionRequestSender returns a cancelled request context
-        // directly. Retrying it loses the original cause and can duplicate a
-        // transaction-file request that the caller has already abandoned.
-        Error::ContextCanceled => false,
-        Error::GrpcAPI(status) if status.code() == tonic::Code::Cancelled => false,
-        Error::Connection { source, .. } | Error::UndeterminedError(source) => {
-            is_txn_file_retryable_transport_error(source)
-        }
-        Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => {
-            errors.iter().any(is_txn_file_retryable_transport_error)
-        }
-        Error::PessimisticLockError { inner, .. } => is_txn_file_retryable_transport_error(inner),
-        _ => is_transaction_transport_error(error),
     }
 }
 
@@ -998,114 +982,36 @@ impl std::fmt::Display for TxnFileAction {
     }
 }
 
+/// The Backoffer client-go hands a file-based transaction's action, shared
+/// with every sender and lock resolver the action calls.
 #[derive(Clone)]
-enum TxnFileRetryBackoff {
-    Source(Arc<tokio::sync::Mutex<RetryBackoffer>>),
-    Legacy(crate::backoff::Backoff),
-}
+struct TxnFileRetryBackoff(Arc<tokio::sync::Mutex<RetryBackoffer>>);
 
 impl TxnFileRetryBackoff {
-    async fn is_retry_request(&self, explicit_retry: bool) -> bool {
-        match self {
-            Self::Source(owner) => explicit_retry || owner.lock().await.total_sleep_ms() > 0,
-            Self::Legacy(_) => explicit_retry,
-        }
+    /// client-go `markTxnFileRetryRequest`.
+    async fn is_retry_request(&self) -> bool {
+        self.0.lock().await.total_sleep_ms() > 0
     }
 
-    async fn backoff_region_error(&mut self, error: &crate::proto::errorpb::Error) -> Result<()> {
-        match self {
-            Self::Source(owner) => owner
-                .lock()
-                .await
-                .may_backoff_region_error(Some(error))
-                .await
-                .map_err(Error::from),
-            Self::Legacy(backoff) => {
-                if error.epoch_not_match.is_some()
-                    && !crate::retry::is_fake_region_error(Some(error))
-                {
-                    return Ok(());
-                }
-                let delay = backoff.next_delay_duration().ok_or_else(|| {
-                    Error::StringError("txn file: region retry exhausted".to_owned())
-                })?;
-                crate::go::transport::sleep(delay).await;
-                Ok(())
-            }
-        }
+    async fn backoff_region_miss(&self, reason: impl Into<String>) -> Result<()> {
+        let mut bo = self.0.lock().await;
+        bo.backoff(BO_REGION_MISS, reason.into()).await.map_err(Error::from)
     }
 
-    async fn backoff_region_miss(&mut self, reason: impl Into<String>) -> Result<()> {
-        let reason = reason.into();
-        match self {
-            Self::Source(owner) => owner
-                .lock()
-                .await
-                .backoff(BO_REGION_MISS, reason)
-                .await
-                .map_err(Error::from),
-            Self::Legacy(backoff) => {
-                let delay = backoff.next_delay_duration().ok_or_else(|| {
-                    Error::StringError("txn file: region retry exhausted".to_owned())
-                })?;
-                crate::go::transport::sleep(delay).await;
-                Ok(())
-            }
-        }
-    }
-
-    async fn backoff_rpc(&mut self, reason: impl Into<String>) -> Result<()> {
-        let reason = reason.into();
-        match self {
-            Self::Source(owner) => owner
-                .lock()
-                .await
-                .backoff(BO_TIKV_RPC, reason)
-                .await
-                .map_err(Error::from),
-            Self::Legacy(backoff) => {
-                let delay = backoff.next_delay_duration().ok_or_else(|| {
-                    Error::StringError("txn file: RPC retry exhausted".to_owned())
-                })?;
-                crate::go::transport::sleep(delay).await;
-                Ok(())
-            }
-        }
-    }
-
-    async fn backoff_lock(&mut self, max_sleep_ms: u64, reason: impl Into<String>) -> Result<()> {
-        let reason = reason.into();
-        match self {
-            Self::Source(owner) => owner
-                .lock()
-                .await
-                .backoff_with_config_and_max_sleep(BO_TXN_LOCK, Some(max_sleep_ms), reason)
-                .await
-                .map_err(Error::from),
-            Self::Legacy(_) => {
-                crate::go::transport::sleep(Duration::from_millis(max_sleep_ms)).await;
-                Ok(())
-            }
-        }
+    async fn backoff_lock(&self, max_sleep_ms: u64, reason: String) -> Result<()> {
+        let mut bo = self.0.lock().await;
+        bo.backoff_with_config_and_max_sleep(BO_TXN_LOCK, Some(max_sleep_ms), reason)
+            .await
+            .map_err(Error::from)
     }
 
     async fn fork(&self) -> Self {
-        match self {
-            Self::Source(owner) => {
-                let (forked, _) = owner.lock().await.fork();
-                Self::Source(Arc::new(tokio::sync::Mutex::new(forked)))
-            }
-            Self::Legacy(backoff) => Self::Legacy(backoff.clone()),
-        }
+        let (forked, _) = self.0.lock().await.fork();
+        Self(Arc::new(tokio::sync::Mutex::new(forked)))
     }
 
     async fn detached_clone(&self) -> Self {
-        match self {
-            Self::Source(owner) => Self::Source(Arc::new(tokio::sync::Mutex::new(
-                owner.lock().await.clone(),
-            ))),
-            Self::Legacy(backoff) => Self::Legacy(backoff.clone()),
-        }
+        Self(Arc::new(tokio::sync::Mutex::new(self.0.lock().await.clone())))
     }
 }
 
@@ -1407,6 +1313,52 @@ fn publish_commit_details(detail: &Mutex<crate::util::CommitDetails>) {
             published.prewrite_request_num = detail.prewrite_request_num;
             *slot = Some(published);
         }
+    }
+}
+
+/// client-go `RegionRequestSender.rpcError`: whether a send failed without an
+/// answer.
+struct SendFailures(Arc<atomic::AtomicBool>);
+
+impl SendFailures {
+    fn observe(&self, result: &crate::interceptor::RpcDispatchResult) {
+        if result.as_ref().is_err_and(is_transaction_transport_error) {
+            self.0.store(true, atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl crate::interceptor::RpcInterceptor for SendFailures {
+    fn name(&self) -> &str {
+        "tikv-client-transaction-send-failures"
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        _target: &'a str,
+        _request: &'a dyn crate::store::Request,
+        next: crate::interceptor::RpcNext<'a>,
+    ) -> futures::future::BoxFuture<'a, crate::interceptor::RpcDispatchResult> {
+        Box::pin(async move {
+            let result = next().await;
+            self.observe(&result);
+            result
+        })
+    }
+
+    fn supports_blocking(&self) -> bool {
+        true
+    }
+
+    fn wrap_blocking(
+        &self,
+        _target: &str,
+        _request: &dyn crate::store::Request,
+        next: crate::interceptor::RpcNextBlocking<'_>,
+    ) -> crate::interceptor::RpcDispatchResult {
+        let result = next();
+        self.observe(&result);
+        result
     }
 }
 
@@ -9121,11 +9073,41 @@ impl<PdC: PdClient> Committer<PdC> {
     }
 
     fn txn_file_retry_backoff(&self, max_sleep_ms: u64) -> TxnFileRetryBackoff {
-        self.source_retry_owner(max_sleep_ms)
-            .map(TxnFileRetryBackoff::Source)
-            .unwrap_or_else(|| {
-                TxnFileRetryBackoff::Legacy(self.options.retry_options.region_backoff.clone())
-            })
+        TxnFileRetryBackoff(Arc::new(tokio::sync::Mutex::new(RetryBackoffer::with_variables(
+            crate::async_util::background_rpc_cancellation().unwrap_or_default(),
+            max_sleep_ms,
+            self.settings.variables.clone(),
+        ))))
+    }
+
+    /// client-go `RegionRequestSender.SendReq(bo, req, regionID, timeout)`
+    /// with what the committer puts in its requests' context.
+    async fn send_req<Req>(
+        &self,
+        retry_backoff: &TxnFileRetryBackoff,
+        region: RegionWithLeader,
+        rpc_interceptor: Option<RpcInterceptorChain>,
+        request: Req,
+        timeout: Duration,
+    ) -> Result<Req::Response>
+    where
+        Req: KvRequest + crate::request::Shardable,
+        Req::Response: crate::store::HasKeyErrors + crate::store::HasRegionError,
+    {
+        plan_with_keyspace_name(
+            self.rpc.clone(),
+            self.keyspace,
+            self.keyspace_name.as_deref(),
+            rpc_interceptor,
+            self.resource_group_name.as_deref(),
+            self.resource_control.clone(),
+            self.ru_details.clone(),
+            ReplicaReadConfig::default(),
+            request,
+        )
+        .priority(self.options.priority)
+        .send_req(region, &retry_backoff.0, timeout)
+        .await
     }
 
     /// Go `twoPhaseCommitter.extractKeyExistsErr`: match the decoded error
@@ -10048,97 +10030,50 @@ impl<PdC: PdClient> Committer<PdC> {
         })
     }
 
-    /// [`Self::resolve_pipelined_lock_range`] on the caller's goroutine.
+    /// [`Self::resolve_pipelined_lock_range`] on the caller's goroutine:
+    /// client-go `buildPipelinedResolveHandler`'s handler, whose every pass
+    /// makes its own Backoffer.
     pub(crate) fn resolve_pipelined_lock_range_blocking(
-        &self,
-        next: Vec<u8>,
-        exclusive_end: Vec<u8>,
-        commit_version: u64,
-        resolved: &atomic::AtomicU64,
-    ) -> Result<()> {
-        let mut retry_backoff = self.pipelined_resolve_backoff(commit_version);
-        self.resolve_pipelined_lock_range_with_backoff_blocking(
-            next,
-            exclusive_end,
-            commit_version,
-            &mut retry_backoff,
-            resolved,
-        )
-    }
-
-    #[cfg(test)]
-    async fn resolve_pipelined_lock_range_with_backoff(
-        &self,
-        next: Vec<u8>,
-        exclusive_end: Vec<u8>,
-        commit_version: u64,
-        retry_backoff: &mut TxnFileRetryBackoff,
-    ) -> Result<()> {
-        crate::go::run_sync(move || self.resolve_pipelined_lock_range_with_backoff_blocking(next, exclusive_end, commit_version, retry_backoff, &atomic::AtomicU64::new(0)))
-    }
-
-    /// [`Self::resolve_pipelined_lock_range_with_backoff`] on the caller's goroutine.
-    pub(crate) fn resolve_pipelined_lock_range_with_backoff_blocking(
         &self,
         mut next: Vec<u8>,
         exclusive_end: Vec<u8>,
         commit_version: u64,
-        retry_backoff: &mut TxnFileRetryBackoff,
         resolved: &atomic::AtomicU64,
     ) -> Result<()> {
-        while next < exclusive_end {
-            let store = crate::go::block_on(self
-                .rpc
-                .clone()
-                .store_for_key(&Key::from(next.clone())))?;
+        loop {
+            let retry_backoff = self.pipelined_resolve_backoff(commit_version);
+            let region = crate::go::block_on(self.rpc.region_for_key(&Key::from(next.clone())))?;
+            let region_end = region.region.end_key.clone();
             let mut request =
                 new_resolve_lock_request(self.start_version.version(), commit_version, false);
             self.settings.apply_pipelined_resolve_request(&mut request);
-            if crate::go::block_on(retry_backoff.is_retry_request(false)) {
-                request.set_is_retry_request();
-            }
-            let response = crate::go::block_on(crate::go::block_on(plan_with_keyspace_name(
-                self.rpc.clone(),
-                self.keyspace,
-                self.keyspace_name.as_deref(),
+            let sent = crate::go::block_on(self.send_req(
+                &retry_backoff,
+                region,
                 self.rpc_interceptor.clone(),
-                self.resource_group_name.as_deref(),
-                self.resource_control.clone(),
-                self.ru_details.clone(),
-                ReplicaReadConfig::default(),
                 request,
-            )
-            .priority(self.options.priority)
-            .single_region_with_store(store.clone()))?
-            .plan()
-            .execute());
-            let response = match response {
+                MAX_WRITE_EXECUTION_TIME,
+            ));
+            let response = match sent {
                 Ok(response) => response,
                 Err(error) => {
-                    crate::go::block_on(self.rpc
-                        .invalidate_region_cache(store.region_with_leader.ver_id()));
-                    crate::go::block_on(retry_backoff
-                        .backoff_region_miss(format!(
-                            "send pipelined resolve lock request error: {error}"
-                        )))?;
+                    let (reason, failure) = match &error {
+                        Error::RegionError(region_error) => (
+                            crate::error::protobuf_text(&**region_error).to_string(),
+                            "send resolve lock get region error",
+                        ),
+                        error => (error.to_string(), "send resolve lock request error"),
+                    };
+                    if let Err(error) = crate::go::block_on(retry_backoff.backoff_region_miss(reason)) {
+                        log::error!(error:% = error; "{failure}");
+                        return Err(error);
+                    }
                     continue;
                 }
             };
-            if let Some(region_error) = response.region_error {
-                crate::go::block_on(self.rpc
-                    .invalidate_region_cache(store.region_with_leader.ver_id()));
-                crate::go::block_on(retry_backoff
-                    .backoff_region_miss(format!(
-                        "send pipelined resolve lock get region error: {region_error:?}"
-                    )))?;
-                // client-go makes a new Backoffer for every pass, so only the
-                // sends of one pass, which its `SendReq` retries, share one.
-                *retry_backoff = self.pipelined_resolve_backoff(commit_version);
-                continue;
-            }
             if let Some(error) = response.error {
                 log::error!(
-                    error:% = crate::error::protobuf_text(&*error),
+                    error:% = format!("unexpected resolve err: {}", crate::error::protobuf_text(&*error)),
                     startVer = self.start_version.version(),
                     commitVer = commit_version,
                     debugInfo:% = crate::error::extract_debug_info_string(&error);
@@ -10147,19 +10082,11 @@ impl<PdC: PdClient> Committer<PdC> {
                 return Err(Error::KeyError(error));
             }
             resolved.fetch_add(1, atomic::Ordering::Relaxed);
-            let region_end = store.region_with_leader.region.end_key.clone();
             if region_end.is_empty() || region_end >= exclusive_end {
                 return Ok(());
             }
-            if region_end <= next {
-                return Err(Error::StringError(
-                    "pipelined resolve-lock region does not advance".to_owned(),
-                ));
-            }
             next = region_end;
-            *retry_backoff = self.pipelined_resolve_backoff(commit_version);
         }
-        Ok(())
     }
 
     /// client-go `broadcastToAllStores`: the status goes to every TiKV store
@@ -10490,101 +10417,21 @@ impl<PdC: PdClient> Committer<PdC> {
         })
     }
 
+    /// client-go `preSplitTxnFileRegions`.
     async fn pre_split_txn_file_regions(&self, chunks: &TxnChunkSlice) -> Result<()> {
         let batches = chunks.group_to_batches(&self.rpc, &self.mutations).await?;
-        let mut pending = txn_file_pre_split_keys(&batches);
-        if pending.is_empty() {
+        let split_keys = txn_file_pre_split_keys(&batches);
+        if split_keys.is_empty() {
             return Ok(());
         }
-        let mut backoff = self.options.retry_options.region_backoff.clone();
-        while !pending.is_empty() {
-            let mut grouped = BTreeMap::<u64, (crate::store::RegionStore, Vec<Vec<u8>>)>::new();
-            for key in pending.drain(..) {
-                let store = self
-                    .rpc
-                    .clone()
-                    .store_for_key(&Key::from(key.clone()))
-                    .await?;
-                // A key equal to the region start was already split by an
-                // earlier retry and is deliberately filtered by client-go.
-                if store.region_with_leader.region.start_key == key {
-                    continue;
-                }
-                grouped
-                    .entry(store.region_with_leader.id())
-                    .or_insert_with(|| (store.clone(), Vec::new()))
-                    .1
-                    .push(key);
-            }
-            let mut retry_keys = Vec::new();
-            for (_, (store, keys)) in grouped {
-                let mut request =
-                    crate::transaction::requests::new_split_region_request(keys.clone(), false);
-                self.attach_resource_group_name(&mut request);
-                self.settings
-                    .apply_request(&mut request, SNAPSHOT_READ_TIMEOUT_SHORT);
-                let response = plan_with_keyspace_name(
-                    self.rpc.clone(),
-                    self.keyspace,
-                    self.keyspace_name.as_deref(),
-                    self.rpc_interceptor.clone(),
-                    self.resource_group_name.as_deref(),
-                    self.resource_control.clone(),
-                    self.ru_details.clone(),
-                    ReplicaReadConfig::default(),
-                    request,
-                )
-                .priority(self.options.priority)
-                .single_region_with_store(store.clone())
-                .await?
-                .plan()
-                .execute()
-                .await?;
-                if response.region_error.is_some() {
-                    self.rpc
-                        .invalidate_region_cache(store.region_with_leader.ver_id())
-                        .await;
-                    retry_keys.extend(keys);
-                    continue;
-                }
-                if !response.errors.is_empty() {
-                    let mut locks = Vec::new();
-                    for key_error in response.errors {
-                        let extracted =
-                            crate::transaction::extract_locks_from_key_error(&key_error)
-                                .map_err(|_| Error::KeyError(Box::new(key_error)))?;
-                        locks.extend(extracted);
-                    }
-                    let mut lock_resolver_context = self.lock_resolver_context.clone();
-                    lock_resolver_context.pessimistic_region_resolve = true;
-                    let resolution = crate::transaction::resolve_locks_with_context_result(
-                        locks,
-                        Timestamp::from_version(u64::MAX),
-                        self.rpc.clone(),
-                        self.keyspace,
-                        self.keyspace_name.as_deref(),
-                        lock_resolver_context,
-                    )
-                    .await?;
-                    if resolution.ms_before_expired > 0 {
-                        crate::go::transport::sleep(Duration::from_millis(
-                            resolution.ms_before_expired as u64,
-                        ))
-                        .await;
-                    }
-                    retry_keys.extend(keys);
-                }
-            }
-            if retry_keys.is_empty() {
-                return Ok(());
-            }
-            let delay = backoff.next_delay_duration().ok_or_else(|| {
-                Error::StringError("txn file: pre-split retry exhausted".to_owned())
-            })?;
-            crate::go::transport::sleep(delay).await;
-            pending = retry_keys;
+        crate::tikv::RegionSplitter {
+            pd_client: self.rpc.clone(),
+            keyspace: self.keyspace,
+            keyspace_name: self.keyspace_name.clone(),
+            lock_resolver_context: self.lock_resolver_context.clone(),
         }
-        Ok(())
+        .split_txn_file_regions(split_keys)
+        .await
     }
 
     async fn execute_txn_file_action(
@@ -10598,8 +10445,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed)
             }
         };
-        let mut retry_backoff = self.txn_file_retry_backoff(max_sleep_ms);
-        let mut is_retry_request = false;
+        let retry_backoff = self.txn_file_retry_backoff(max_sleep_ms);
         loop {
             let mut batches = chunks.group_to_batches(&self.rpc, &self.mutations).await?;
             let primary_index = self.txn_file_primary_batch_index(&batches)?;
@@ -10609,18 +10455,13 @@ impl<PdC: PdClient> Committer<PdC> {
                 .execute_txn_file_batch(
                     &primary_batch,
                     action,
-                    &mut retry_backoff,
-                    is_retry_request,
+                    &retry_backoff,
                 )
                 .await?
             {
-                self.rpc
-                    .invalidate_region_cache(primary_batch.region.ver_id())
-                    .await;
                 retry_backoff
                     .backoff_region_miss("txn file: execute primary batch failed")
                     .await?;
-                is_retry_request = true;
                 continue;
             }
             if action == TxnFileAction::Commit {
@@ -10640,8 +10481,7 @@ impl<PdC: PdClient> Committer<PdC> {
                         chunks.clone(),
                         Some(batches),
                         action,
-                        &mut retry_backoff,
-                        is_retry_request,
+                        &retry_backoff,
                     )
                     .await;
             }
@@ -10652,7 +10492,7 @@ impl<PdC: PdClient> Committer<PdC> {
             crate::go::spawn(crate::async_util::with_background_rpc_context(
                 secondary.lock_resolver_context.background_cancellation(),
                 async move {
-                    let mut retry_backoff =
+                    let retry_backoff =
                         secondary.txn_file_retry_backoff(COMMIT_SECONDARY_MAX_BACKOFF);
                     if let Some(pre) = hooks.pre {
                         pre();
@@ -10662,8 +10502,7 @@ impl<PdC: PdClient> Committer<PdC> {
                             secondary_chunks,
                             Some(batches),
                             action,
-                            &mut retry_backoff,
-                            is_retry_request,
+                            &retry_backoff,
                         )
                         .await
                     {
@@ -10696,8 +10535,7 @@ impl<PdC: PdClient> Committer<PdC> {
         mut chunks: TxnChunkSlice,
         mut batches: Option<Vec<ChunkBatch>>,
         action: TxnFileAction,
-        retry_backoff: &mut TxnFileRetryBackoff,
-        mut is_retry_request: bool,
+        retry_backoff: &TxnFileRetryBackoff,
     ) -> Result<()> {
         loop {
             let mut current_batches = match batches.take() {
@@ -10712,14 +10550,11 @@ impl<PdC: PdClient> Committer<PdC> {
             if current_batches.len() == 1 {
                 let batch = current_batches.pop().unwrap();
                 let result = self
-                    .execute_txn_file_batch(&batch, action, retry_backoff, is_retry_request)
+                    .execute_txn_file_batch(&batch, action, retry_backoff)
                     .await;
                 match result {
                     Ok(false) => {}
                     Ok(true) => {
-                        self.rpc
-                            .invalidate_region_cache(batch.region.ver_id())
-                            .await;
                         region_error_chunks.append(&batch.chunks);
                     }
                     Err(error) if action == TxnFileAction::Prewrite => return Err(error),
@@ -10747,15 +10582,14 @@ impl<PdC: PdClient> Committer<PdC> {
                 }
                 let template = self.clone();
                 let mut results = stream::iter(work.into_iter().map(
-                    move |(batch, mut batch_retry_backoff)| {
+                    move |(batch, batch_retry_backoff)| {
                         let mut committer = template.clone();
                         async move {
                             let result = committer
                                 .execute_txn_file_batch(
                                     &batch,
                                     action,
-                                    &mut batch_retry_backoff,
-                                    is_retry_request,
+                                    &batch_retry_backoff,
                                 )
                                 .await;
                             (batch, result)
@@ -10767,9 +10601,6 @@ impl<PdC: PdClient> Committer<PdC> {
                     match result {
                         Ok(false) => {}
                         Ok(true) => {
-                            self.rpc
-                                .invalidate_region_cache(batch.region.ver_id())
-                                .await;
                             region_error_chunks.append(&batch.chunks);
                         }
                         Err(error) if action == TxnFileAction::Prewrite => return Err(error),
@@ -10792,7 +10623,6 @@ impl<PdC: PdClient> Committer<PdC> {
                 .backoff_region_miss("txn file: execute failed, region miss")
                 .await?;
             chunks = region_error_chunks;
-            is_retry_request = true;
         }
     }
 
@@ -10800,20 +10630,19 @@ impl<PdC: PdClient> Committer<PdC> {
         &mut self,
         batch: &ChunkBatch,
         action: TxnFileAction,
-        retry_backoff: &mut TxnFileRetryBackoff,
-        is_retry_request: bool,
+        retry_backoff: &TxnFileRetryBackoff,
     ) -> Result<bool> {
         match action {
             TxnFileAction::Prewrite => {
-                self.prewrite_txn_file_batch_with_backoff(batch, retry_backoff, is_retry_request)
+                self.prewrite_txn_file_batch_with_backoff(batch, retry_backoff)
                     .await
             }
             TxnFileAction::Commit => {
-                self.commit_txn_file_batch_with_backoff(batch, retry_backoff, is_retry_request)
+                self.commit_txn_file_batch_with_backoff(batch, retry_backoff)
                     .await
             }
             TxnFileAction::Rollback => {
-                self.rollback_txn_file_batch_with_backoff(batch, retry_backoff, is_retry_request)
+                self.rollback_txn_file_batch_with_backoff(batch, retry_backoff)
                     .await
             }
         }
@@ -10821,26 +10650,16 @@ impl<PdC: PdClient> Committer<PdC> {
 
     #[cfg(test)]
     async fn prewrite_txn_file_batch(&mut self, batch: &ChunkBatch) -> Result<bool> {
-        self.prewrite_txn_file_batch_with_retry(batch, false).await
-    }
-
-    #[cfg(test)]
-    async fn prewrite_txn_file_batch_with_retry(
-        &mut self,
-        batch: &ChunkBatch,
-        is_retry_request: bool,
-    ) -> Result<bool> {
-        let mut retry_backoff =
+        let retry_backoff =
             self.txn_file_retry_backoff(PREWRITE_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
-        self.prewrite_txn_file_batch_with_backoff(batch, &mut retry_backoff, is_retry_request)
+        self.prewrite_txn_file_batch_with_backoff(batch, &retry_backoff)
             .await
     }
 
     async fn prewrite_txn_file_batch_with_backoff(
         &mut self,
         batch: &ChunkBatch,
-        retry_backoff: &mut TxnFileRetryBackoff,
-        is_retry_request: bool,
+        retry_backoff: &TxnFileRetryBackoff,
     ) -> Result<bool> {
         let mut request = new_prewrite_request(
             Vec::new(),
@@ -10857,66 +10676,48 @@ impl<PdC: PdClient> Committer<PdC> {
             &batch.first_key,
             SNAPSHOT_READ_TIMEOUT_MEDIUM,
         );
+        if retry_backoff.is_retry_request().await {
+            request.set_is_retry_request();
+        }
         loop {
             if batch.is_primary {
                 request.lock_ttl =
                     self.calc_txn_lock_ttl() + self.start_instant.elapsed().as_millis() as u64;
             }
-            if retry_backoff.is_retry_request(is_retry_request).await {
-                request.set_is_retry_request();
-            }
-            let store = self
-                .rpc
-                .clone()
-                .store_for_key(&Key::from(batch.first_key.clone()))
-                .await?;
-            let response = plan_with_keyspace_name(
-                self.rpc.clone(),
-                self.keyspace,
-                self.keyspace_name.as_deref(),
-                self.rpc_interceptor.clone(),
-                self.resource_group_name.as_deref(),
-                self.resource_control.clone(),
-                self.ru_details.clone(),
-                ReplicaReadConfig::default(),
-                request.clone(),
-            )
-            .priority(self.options.priority)
-            .single_region_with_store(store)
-            .await?
-            .plan()
-            .execute()
-            .await;
-            let response = match response {
+            let sent = self
+                .send_req(
+                    retry_backoff,
+                    batch.region.clone(),
+                    self.rpc_interceptor.clone(),
+                    request.clone(),
+                    SNAPSHOT_READ_TIMEOUT_MEDIUM,
+                )
+                .await;
+            let response = match sent {
                 Ok(response) => response,
-                Err(error) if is_txn_file_retryable_transport_error(&error) => {
-                    retry_backoff
-                        .backoff_rpc(format!("txn file prewrite request failed: {error}"))
-                        .await?;
-                    continue;
+                Err(Error::RegionError(region_error)) => {
+                    // For other region error and the fake region error, backoff because
+                    // there's something wrong.
+                    // For the real EpochNotMatch error, don't backoff.
+                    if region_error.epoch_not_match.is_none()
+                        || crate::retry::is_fake_region_error(Some(&region_error))
+                    {
+                        let reason = crate::error::protobuf_text(&*region_error).to_string();
+                        retry_backoff.backoff_region_miss(reason).await?;
+                    }
+                    if region_error.disk_full.is_some() {
+                        return Err(Error::RegionError(region_error));
+                    }
+                    if let Some(key) = batch.sample_data_keys.first() {
+                        let region = self.rpc.region_for_key(&Key::from(key.clone())).await?;
+                        if region.ver_id() == batch.region.ver_id() {
+                            continue;
+                        }
+                    }
+                    return Ok(true);
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(region_error) = response.region_error {
-                if region_error.disk_full.is_some() {
-                    return Err(Error::RegionError(region_error));
-                }
-                let real_epoch_not_match = region_error.epoch_not_match.is_some()
-                    && !crate::retry::is_fake_region_error(Some(&region_error));
-                retry_backoff.backoff_region_error(&region_error).await?;
-                if real_epoch_not_match {
-                    return Ok(true);
-                }
-                let relocated = self
-                    .rpc
-                    .clone()
-                    .store_for_key(&Key::from(batch.first_key.clone()))
-                    .await?;
-                if relocated.region_with_leader.ver_id() == batch.region.ver_id() {
-                    continue;
-                }
-                return Ok(true);
-            }
             if response.errors.is_empty() {
                 return Ok(false);
             }
@@ -10948,18 +10749,21 @@ impl<PdC: PdClient> Committer<PdC> {
                 locks.append(&mut extracted);
             }
             let lock_count = locks.len();
-            let mut lock_resolver_context = self.lock_resolver_context.clone();
-            lock_resolver_context.pessimistic_region_resolve = true;
             let resolve_started = Instant::now();
-            let resolution = crate::transaction::resolve_locks_with_context_result(
-                locks,
-                self.start_version.clone(),
-                self.rpc.clone(),
-                self.keyspace,
-                self.keyspace_name.as_deref(),
-                lock_resolver_context,
-            )
-            .await;
+            let resolution = LockResolver::new(self.lock_resolver_context.clone())
+                .resolve_locks_with_opts(
+                    self.rpc.clone(),
+                    self.keyspace,
+                    self.keyspace_name.as_deref(),
+                    Arc::clone(&retry_backoff.0),
+                    crate::txnkv::txnlock::ResolveLocksOptions {
+                        caller_start_ts: self.start_version.version(),
+                        locks,
+                        pessimistic_region_resolve: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
             // client-go's txn-file prewrite resolves into the committer's
             // `ResolveLock` detail.
             if lock_count > 0 {
@@ -10969,10 +10773,10 @@ impl<PdC: PdClient> Committer<PdC> {
                 );
             }
             let resolution = resolution?;
-            if resolution.ms_before_expired > 0 {
+            if resolution.ttl > 0 {
                 retry_backoff
                     .backoff_lock(
-                        resolution.ms_before_expired as u64,
+                        resolution.ttl as u64,
                         format!("2PC txn file prewrite lockedKeys: {lock_count}"),
                     )
                     .await?;
@@ -10982,26 +10786,16 @@ impl<PdC: PdClient> Committer<PdC> {
 
     #[cfg(test)]
     async fn commit_txn_file_batch(&mut self, batch: &ChunkBatch) -> Result<bool> {
-        self.commit_txn_file_batch_with_retry(batch, false).await
-    }
-
-    #[cfg(test)]
-    async fn commit_txn_file_batch_with_retry(
-        &mut self,
-        batch: &ChunkBatch,
-        is_retry_request: bool,
-    ) -> Result<bool> {
-        let mut retry_backoff =
+        let retry_backoff =
             self.txn_file_retry_backoff(COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
-        self.commit_txn_file_batch_with_backoff(batch, &mut retry_backoff, is_retry_request)
+        self.commit_txn_file_batch_with_backoff(batch, &retry_backoff)
             .await
     }
 
     async fn commit_txn_file_batch_with_backoff(
         &mut self,
         batch: &ChunkBatch,
-        retry_backoff: &mut TxnFileRetryBackoff,
-        is_retry_request: bool,
+        retry_backoff: &TxnFileRetryBackoff,
     ) -> Result<bool> {
         let commit_timestamp = self
             .txn_file_commit_timestamp
@@ -11013,62 +10807,45 @@ impl<PdC: PdClient> Committer<PdC> {
         self.attach_resource_group_name(&mut request);
         self.settings
             .apply_request(&mut request, SNAPSHOT_READ_TIMEOUT_MEDIUM);
+        if retry_backoff.is_retry_request().await {
+            request.set_is_retry_request();
+        }
+        // client-go `sender.GetRPCError()`: a send of the primary whose
+        // outcome this client never learned.
+        let send_failed = Arc::new(atomic::AtomicBool::new(false));
+        let mut rpc_interceptor = RpcInterceptorChain::new();
+        rpc_interceptor.link(Arc::new(SendFailures(Arc::clone(&send_failed))));
+        if let Some(existing) = self.rpc_interceptor.clone() {
+            rpc_interceptor.link(Arc::new(existing));
+        }
         loop {
-            if retry_backoff.is_retry_request(is_retry_request).await {
-                request.set_is_retry_request();
+            let sent = self
+                .send_req(
+                    retry_backoff,
+                    batch.region.clone(),
+                    Some(rpc_interceptor.clone()),
+                    request.clone(),
+                    SNAPSHOT_READ_TIMEOUT_MEDIUM,
+                )
+                .await;
+            if batch.is_primary && send_failed.load(atomic::Ordering::SeqCst) {
+                self.undetermined = true;
             }
-            let store = self
-                .rpc
-                .clone()
-                .store_for_key(&Key::from(batch.first_key.clone()))
-                .await?;
-            let result = plan_with_keyspace_name(
-                self.rpc.clone(),
-                self.keyspace,
-                self.keyspace_name.as_deref(),
-                self.rpc_interceptor.clone(),
-                self.resource_group_name.as_deref(),
-                self.resource_control.clone(),
-                self.ru_details.clone(),
-                ReplicaReadConfig::default(),
-                request.clone(),
-            )
-            .priority(self.options.priority)
-            .single_region_with_store(store)
-            .await?
-            .plan()
-            .execute()
-            .await;
-            let response = match result {
+            let response = match sent {
                 Ok(response) => response,
-                Err(error) if is_transaction_transport_error(&error) => {
-                    if batch.is_primary {
-                        // Keep prior ambiguity until TiKV returns a definitive
-                        // primary response. A later local/non-transport error
-                        // cannot prove that an earlier request was not applied.
+                Err(Error::RegionError(region_error)) => {
+                    if batch.is_primary && region_error.undetermined_result.is_some() {
                         self.undetermined = true;
+                        return Err(Error::RegionError(region_error));
                     }
-                    if !is_txn_file_retryable_transport_error(&error) {
-                        return Err(error);
-                    }
-                    retry_backoff
-                        .backoff_rpc(format!("txn file commit request failed: {error}"))
-                        .await?;
-                    continue;
+                    return Ok(true);
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(region_error) = response.region_error {
-                if batch.is_primary && region_error.undetermined_result.is_some() {
-                    self.undetermined = true;
-                    return Err(Error::RegionError(region_error));
-                }
-                return Ok(true);
-            }
-            if batch.is_primary {
-                self.undetermined = false;
-            }
             let Some(key_error) = response.error else {
+                if batch.is_primary {
+                    self.undetermined = false;
+                }
                 return Ok(false);
             };
             if let Some(expired) = key_error.commit_ts_expired.as_ref() {
@@ -11080,18 +10857,38 @@ impl<PdC: PdClient> Committer<PdC> {
                 let primary = self.primary_key.as_ref().ok_or(Error::NoPrimaryKey)?;
                 let logical_primary = primary.clone().truncate_keyspace(self.keyspace);
                 if !batch.is_primary || expired.key.as_slice() != <&[u8]>::from(&logical_primary) {
+                    log::error!(
+                        txnStartTS = self.start_version.version(),
+                        "key":% = crate::redact::key(&expired.key),
+                        primary:% = crate::redact::key(<&[u8]>::from(&logical_primary)),
+                        batchIsPrimary = batch.is_primary;
+                        "2PC commitTS rejected by TiKV, but the key is not the primary key"
+                    );
                     return Err(Error::StringError(
                         "2PC commitTS rejected by TiKV, but the key is not the primary key"
                             .to_owned(),
                     ));
                 }
+                // The primary lock still exists, so earlier commit attempts did not succeed.
+                self.undetermined = false;
+                send_failed.store(false, atomic::Ordering::SeqCst);
                 if commit_ts_expired_gap_is_too_large(expired) {
                     return Err(Error::StringError(format!(
-                        "2PC min_commit_ts is too large, we got min_commit_ts: {}, and attempted_commit_ts: {}",
+                        "2PC MinCommitTS is too large, we got MinCommitTS: {}, and AttemptedCommitTS: {}",
                         expired.min_commit_ts, expired.attempted_commit_ts
                     )));
                 }
-                let commit_timestamp = self.prepare_txn_file_commit_timestamp().await?;
+                let commit_timestamp = match self.prepare_txn_file_commit_timestamp().await {
+                    Ok(commit_timestamp) => commit_timestamp,
+                    Err(error) => {
+                        log::warn!(
+                            error:% = error,
+                            txnStartTS = self.start_version.version();
+                            "2PC get commitTS failed"
+                        );
+                        return Err(error);
+                    }
+                };
                 request.commit_version = commit_timestamp.version();
                 self.txn_file_commit_timestamp = Some(commit_timestamp);
                 continue;
@@ -11102,26 +10899,16 @@ impl<PdC: PdClient> Committer<PdC> {
 
     #[cfg(test)]
     async fn rollback_txn_file_batch(&mut self, batch: &ChunkBatch) -> Result<bool> {
-        self.rollback_txn_file_batch_with_retry(batch, false).await
-    }
-
-    #[cfg(test)]
-    async fn rollback_txn_file_batch_with_retry(
-        &mut self,
-        batch: &ChunkBatch,
-        is_retry_request: bool,
-    ) -> Result<bool> {
-        let mut retry_backoff =
+        let retry_backoff =
             self.txn_file_retry_backoff(COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
-        self.rollback_txn_file_batch_with_backoff(batch, &mut retry_backoff, is_retry_request)
+        self.rollback_txn_file_batch_with_backoff(batch, &retry_backoff)
             .await
     }
 
     async fn rollback_txn_file_batch_with_backoff(
         &mut self,
         batch: &ChunkBatch,
-        retry_backoff: &mut TxnFileRetryBackoff,
-        is_retry_request: bool,
+        retry_backoff: &TxnFileRetryBackoff,
     ) -> Result<bool> {
         let keys = batch.sample_data_keys.iter().cloned().map(Key::from);
         let mut request = new_batch_rollback_request(keys, self.start_version.clone());
@@ -11129,46 +10916,23 @@ impl<PdC: PdClient> Committer<PdC> {
         self.attach_resource_group_name(&mut request);
         self.settings
             .apply_request(&mut request, SNAPSHOT_READ_TIMEOUT_SHORT);
-        if retry_backoff.is_retry_request(is_retry_request).await {
+        if retry_backoff.is_retry_request().await {
             request.set_is_retry_request();
         }
-        let store = self
-            .rpc
-            .clone()
-            .store_for_key(&Key::from(batch.first_key.clone()))
-            .await?;
-        let response = loop {
-            match plan_with_keyspace_name(
-                self.rpc.clone(),
-                self.keyspace,
-                self.keyspace_name.as_deref(),
+        let sent = self
+            .send_req(
+                retry_backoff,
+                batch.region.clone(),
                 self.rpc_interceptor.clone(),
-                self.resource_group_name.as_deref(),
-                self.resource_control.clone(),
-                self.ru_details.clone(),
-                ReplicaReadConfig::default(),
-                request.clone(),
+                request,
+                SNAPSHOT_READ_TIMEOUT_SHORT,
             )
-            .priority(self.options.priority)
-            .single_region_with_store(store.clone())
-            .await?
-            .plan()
-            .execute()
-            .await
-            {
-                Ok(response) => break response,
-                Err(error) if is_txn_file_retryable_transport_error(&error) => {
-                    retry_backoff
-                        .backoff_rpc(format!("txn file rollback request failed: {error}"))
-                        .await?;
-                    request.set_is_retry_request();
-                }
-                Err(error) => return Err(error),
-            }
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(Error::RegionError(_)) => return Ok(true),
+            Err(error) => return Err(error),
         };
-        if response.region_error.is_some() {
-            return Ok(true);
-        }
         if let Some(error) = response.error {
             return Err(Error::StringError(format!(
                 "session {} txn file cleanup failed: {:?}",
@@ -12656,43 +12420,23 @@ mod tests {
 
     #[tokio::test]
     async fn source_transaction_file_retry_preserves_terminal_error_identity() {
-        for kind in 0..4 {
-            let mut backoff = super::TxnFileRetryBackoff::Source(Arc::new(
-                tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
-                    crate::async_util::Cancellation::default(),
-                    1,
-                )),
-            ));
-            let expected = match kind {
-                1 => crate::error::ERR_TIKV_SERVER_TIMEOUT,
-                2 => crate::error::ERR_RESOLVE_LOCK_TIMEOUT,
-                _ => crate::error::ERR_REGION_UNAVAILABLE,
-            };
+        for (lock, expected) in [
+            (false, crate::error::ERR_REGION_UNAVAILABLE),
+            (true, crate::error::ERR_RESOLVE_LOCK_TIMEOUT),
+        ] {
+            let backoff = source_txn_file_retry_backoff(1);
             let mut terminal = None;
-            for _ in 0..8 {
-                let result = match kind {
-                    0 => backoff.backoff_region_miss("missing region").await,
-                    1 => backoff.backoff_rpc("RPC failed").await,
-                    2 => backoff.backoff_lock(1, "live lock").await,
-                    _ => {
-                        backoff
-                            .backoff_region_error(&crate::proto::errorpb::Error {
-                                region_not_found: Some(
-                                    crate::proto::errorpb::RegionNotFound::default(),
-                                ),
-                                ..Default::default()
-                            })
-                            .await
-                    }
+            while terminal.is_none() {
+                let result = if lock {
+                    backoff.backoff_lock(1, "live lock".to_owned()).await
+                } else {
+                    backoff.backoff_region_miss("missing region").await
                 };
-                if let Err(error) = result {
-                    terminal = Some(error);
-                    break;
-                }
+                terminal = result.err();
             }
             assert!(
                 matches!(terminal, Some(Error::Static(error)) if error == expected),
-                "kind={kind}: {terminal:?}"
+                "lock={lock}: {terminal:?}"
             );
         }
     }
@@ -12701,11 +12445,7 @@ mod tests {
     fn source_cancellation_uses_identity_not_error_text() {
         let text = crate::Error::StringError("context canceled".to_owned());
         assert!(!super::is_transaction_transport_error(&text));
-        assert!(!super::is_txn_file_retryable_transport_error(&text));
         assert!(super::is_transaction_transport_error(
-            &crate::Error::ContextCanceled
-        ));
-        assert!(!super::is_txn_file_retryable_transport_error(
             &crate::Error::ContextCanceled
         ));
         let wrapped = crate::Error::Connection {
@@ -12714,7 +12454,6 @@ mod tests {
             version: 1,
         };
         assert!(super::is_transaction_transport_error(&wrapped));
-        assert!(!super::is_txn_file_retryable_transport_error(&wrapped));
     }
 
     #[test]
@@ -18455,6 +18194,84 @@ mod tests {
         assert_eq!(batch_attempts.load(Ordering::SeqCst), 2);
     }
 
+    /// client-go `SendReqCtx` sends to every replica with the timeout its
+    /// caller gave it; the caller's loop then goes on with the operation's
+    /// own, and a batch whose region split starts over as new batches.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_read_round_keeps_the_configurable_timeout() {
+        let region_of = |id: u64, start: &[u8], end: &[u8]| {
+            let mut region = MockPdClient::region1();
+            region.region.id = id;
+            region.region.start_key = start.to_vec();
+            region.region.end_key = end.to_vec();
+            region.region.peers = (1..=3)
+                .map(|peer| crate::proto::metapb::Peer {
+                    id: id * 10 + peer,
+                    store_id: 40 + peer,
+                    ..Default::default()
+                })
+                .collect();
+            region.leader = Some(region.region.peers[0].clone());
+            region
+        };
+        // Per request: its region and its deadline.
+        type Sent = Arc<Mutex<Vec<(u64, u64)>>>;
+        let sent = Sent::default();
+        let captured = Arc::clone(&sent);
+        let pd_client = Arc::new_cyclic(|pd: &std::sync::Weak<MockPdClient>| {
+            let pd = pd.clone();
+            let client = MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                let record = |context: &kvrpcpb::Context| {
+                    let mut sent = captured.lock().unwrap();
+                    sent.push((context.region_id, context.max_execution_duration_ms));
+                    sent.len()
+                };
+                if let Some(request) = request.downcast_ref::<kvrpcpb::GetRequest>() {
+                    if record(request.context.as_ref().unwrap()) < 3 {
+                        return Err(Error::GrpcAPI(tonic::Status::deadline_exceeded("hangs")));
+                    }
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        not_found: true,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                let request = request.downcast_ref::<kvrpcpb::BatchGetRequest>().unwrap();
+                let regions = match record(request.context.as_ref().unwrap()) {
+                    1 => vec![region_of(2, b"", b"")],
+                    2 => vec![region_of(3, b"", b"b"), region_of(4, b"b", b"")],
+                    _ => return Ok(Box::new(kvrpcpb::BatchGetResponse::default()) as Box<dyn Any>),
+                };
+                pd.upgrade().unwrap().replace_regions(regions);
+                Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
+                        epoch_not_match: Some(crate::proto::errorpb::EpochNotMatch::default()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            });
+            MockPdClient::with_client_and_regions(client, vec![region_of(1, b"", b"")])
+        });
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(20),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        transaction.set_snapshot_read_timeout(Duration::from_millis(17));
+
+        assert_eq!(transaction.get("a".to_owned()).await.unwrap(), None);
+        let gets = std::mem::take(&mut *sent.lock().unwrap());
+        assert_eq!(gets, [(1, 17), (1, 17), (1, 17)]);
+
+        let mut found = transaction.batch_get(vec!["aa".to_owned(), "c".to_owned()]).await.unwrap();
+        assert!(found.next().is_none());
+        let mut batches = std::mem::take(&mut *sent.lock().unwrap());
+        batches[2..].sort_unstable();
+        // Moved whole into region 2, then split into regions 3 and 4.
+        assert_eq!(batches, [(1, 17), (2, 60_000), (3, 17), (4, 17)]);
+    }
+
     #[cfg(not(feature = "nextgen"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn source_stale_snapshot_lock_retry_is_a_threshold_free_leader_read() {
@@ -21809,11 +21626,8 @@ mod tests {
             TransactionOptions::new_optimistic(),
             CommitSettings::default(),
         );
-        let mut retry_backoff = super::TxnFileRetryBackoff::Source(Arc::new(tokio::sync::Mutex::new(
-            super::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1),
-        )));
         committer
-            .resolve_pipelined_lock_range_with_backoff(b"a".to_vec(), b"z".to_vec(), 9, &mut retry_backoff)
+            .resolve_pipelined_lock_range(b"a".to_vec(), b"z".to_vec(), 9)
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 5);
@@ -23039,7 +22853,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn source_pipelined_resolve_retries_transport_with_its_action_context() {
+    async fn source_pipelined_resolve_sends_again_with_its_action_context() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured_requests = Arc::clone(&requests);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -23054,9 +22868,13 @@ mod tests {
                     .unwrap()
                     .push((request.clone(), request.context.clone().unwrap()));
                 if captured_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(Error::GrpcAPI(tonic::Status::unavailable(
-                        "resolve response lost",
-                    )));
+                    return Ok(Box::new(kvrpcpb::ResolveLockResponse {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
+                            stale_command: Some(Default::default()),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
                 }
                 Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>)
             },
@@ -23078,19 +22896,8 @@ mod tests {
             TransactionOptions::new_optimistic().priority(Priority::High),
             settings,
         );
-        let owner = Arc::new(tokio::sync::Mutex::new(super::RetryBackoffer::new(
-            crate::async_util::Cancellation::default(),
-            1,
-        )));
-        let mut retry_backoff = super::TxnFileRetryBackoff::Source(Arc::clone(&owner));
-
         committer
-            .resolve_pipelined_lock_range_with_backoff(
-                b"a".to_vec(),
-                b"z".to_vec(),
-                9,
-                &mut retry_backoff,
-            )
+            .resolve_pipelined_lock_range(b"a".to_vec(), b"z".to_vec(), 9)
             .await
             .unwrap();
 
@@ -23106,11 +22913,11 @@ mod tests {
             assert_eq!(context.txn_source, 77);
             assert_eq!(context.request_source, "external_pdml");
             assert!(context.resource_group_tag.is_empty());
-            assert_eq!(context.max_execution_duration_ms, 0);
+            // client-go `MaxWriteExecutionTime`, the sender's timeout.
+            assert_eq!(context.max_execution_duration_ms, 20_000);
         }
         drop(requests);
         assert_eq!(tagger_calls.load(Ordering::SeqCst), 0);
-        assert!(owner.lock().await.total_sleep_ms() >= 1);
     }
 
     #[rstest::rstest]
@@ -24509,18 +24316,12 @@ mod tests {
         committer.txn_file_commit_timestamp = Some(Timestamp::from_version(2));
         let batch = source_test_chunk_batch(true);
 
-        assert!(!committer
-            .prewrite_txn_file_batch_with_retry(&batch, true)
-            .await
-            .unwrap());
-        assert!(!committer
-            .commit_txn_file_batch_with_retry(&batch, true)
-            .await
-            .unwrap());
-        assert!(!committer
-            .rollback_txn_file_batch_with_retry(&batch, true)
-            .await
-            .unwrap());
+        // client-go `markTxnFileRetryRequest`: the action already backed off.
+        let slept = source_txn_file_retry_backoff(40_000);
+        slept.backoff_region_miss("an earlier region miss").await.unwrap();
+        for action in [TxnFileAction::Prewrite, TxnFileAction::Commit, TxnFileAction::Rollback] {
+            assert!(!committer.execute_txn_file_batch(&batch, action, &slept).await.unwrap());
+        }
         assert_eq!(
             *observed.lock().unwrap(),
             vec![("prewrite", true), ("commit", true), ("rollback", true)]
@@ -24571,7 +24372,7 @@ mod tests {
         );
         let batch = source_test_chunk_batch(true);
         committer
-            .prewrite_txn_file_batch_with_retry(&batch, false)
+            .prewrite_txn_file_batch(&batch)
             .await
             .unwrap();
         assert_eq!(prewrites.load(Ordering::SeqCst), 2);
@@ -24774,13 +24575,15 @@ mod tests {
             TransactionOptions::new_optimistic(),
             CommitSettings::default(),
         );
-        assert!(matches!(
-            disk_full
-                .prewrite_txn_file_batch(&source_test_chunk_batch(true))
-                .await
-                .unwrap_err(),
-            Error::RegionError(error) if error.disk_full.is_some()
-        ));
+        // The sender's own retries of a full disk use the budget up.
+        let error = disk_full
+            .prewrite_txn_file_batch_with_backoff(
+                &source_test_chunk_batch(true),
+                &source_txn_file_retry_backoff(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Static(error) if error == crate::error::ERR_TIKV_DISK_FULL), "{error:?}");
 
         let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
             Ok(Box::new(kvrpcpb::PrewriteResponse {
@@ -25420,7 +25223,7 @@ mod tests {
     }
 
     fn source_txn_file_retry_backoff(max_sleep_ms: u64) -> super::TxnFileRetryBackoff {
-        super::TxnFileRetryBackoff::Source(Arc::new(tokio::sync::Mutex::new(
+        super::TxnFileRetryBackoff(Arc::new(tokio::sync::Mutex::new(
             super::RetryBackoffer::new(crate::async_util::Cancellation::default(), max_sleep_ms),
         )))
     }
@@ -25430,9 +25233,7 @@ mod tests {
     async fn source_go_txnkv_transaction_TestTxnFileCommitPrimaryRPCErrorMarksResultUndetermined() {
         let batch = source_test_chunk_batch(true);
         let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
-            Err(Error::GrpcAPI(tonic::Status::unavailable(
-                "primary unavailable",
-            )))
+            Err(Error::ContextCanceled)
         })));
         let mut primary = source_test_committer(
             rpc,
@@ -25445,8 +25246,7 @@ mod tests {
         let error = primary
             .commit_txn_file_batch_with_backoff(
                 &batch,
-                &mut source_txn_file_retry_backoff(1),
-                false,
+                &source_txn_file_retry_backoff(1),
             )
             .await
             .unwrap_err();
@@ -25463,9 +25263,7 @@ mod tests {
     {
         let batch = source_test_chunk_batch(true);
         let secondary_rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
-            Err(Error::GrpcAPI(tonic::Status::unavailable(
-                "secondary unavailable",
-            )))
+            Err(Error::ContextCanceled)
         })));
         let mut secondary = source_test_committer(
             secondary_rpc,
@@ -25480,8 +25278,7 @@ mod tests {
         let error = secondary
             .commit_txn_file_batch_with_backoff(
                 &secondary_batch,
-                &mut source_txn_file_retry_backoff(1),
-                false,
+                &source_txn_file_retry_backoff(1),
             )
             .await
             .unwrap_err();
@@ -25494,7 +25291,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(non_snake_case)]
-    async fn source_go_txnkv_transaction_TestTxnFileCommitClearsUndeterminedErrOnDefinitivePrimaryResponse(
+    async fn source_go_txnkv_transaction_TestTxnFileCommitPrimaryResponseResolvesUndeterminedErr(
     ) {
         let batch = source_test_chunk_batch(true);
         let definitive_rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
@@ -25534,7 +25331,10 @@ mod tests {
             .commit_txn_file_batch(&batch)
             .await
             .unwrap_err();
-        assert!(!definitive_key_error.undetermined);
+        assert!(
+            definitive_key_error.undetermined,
+            "an abort does not tell what an earlier lost commit did"
+        );
     }
 
     #[tokio::test]
@@ -25758,9 +25558,7 @@ mod tests {
                 if let Some(request) = request.downcast_ref::<kvrpcpb::CommitRequest>() {
                     assert!(request.is_txn_file);
                     captured_commits.fetch_add(1, Ordering::SeqCst);
-                    return Err(Error::GrpcAPI(tonic::Status::cancelled(
-                        "primary response lost",
-                    )));
+                    return Err(Error::ContextCanceled);
                 }
                 captured_rollbacks.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>)
@@ -25792,7 +25590,7 @@ mod tests {
             matches!(
                 error,
                 Error::UndeterminedError(ref source)
-                    if matches!(source.as_ref(), Error::GrpcAPI(status) if status.code() == tonic::Code::Cancelled)
+                    if matches!(source.as_ref(), Error::ContextCanceled)
             ),
             "unexpected normalized error: {error:?}"
         );
@@ -26973,6 +26771,9 @@ mod tests {
         let mut right = MockPdClient::region2();
         right.region.start_key = b"m".to_vec();
         right.region.end_key.clear();
+        for region in [&mut left, &mut right] {
+            region.region.region_epoch.as_mut().unwrap().version += 1;
+        }
         let split_regions = vec![left, right];
         let split_regions_for_hook = split_regions.clone();
         let client = MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
@@ -26987,9 +26788,13 @@ mod tests {
                 attempt == 1,
             ));
             if attempt == 0 {
-                return Err(Error::GrpcAPI(tonic::Status::unavailable(
-                    "txn-file prewrite response lost",
-                )));
+                return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
+                        stale_command: Some(Default::default()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }) as Box<dyn Any>);
             }
             if attempt == 1 {
                 captured_pd_slot
@@ -27047,7 +26852,7 @@ mod tests {
             .unwrap();
 
         let observed = observed.lock().unwrap();
-        assert_eq!(observed.len(), 4);
+        assert_eq!(observed.len(), 4, "{observed:?}");
         assert!(observed
             .iter()
             .all(|(chunk_ids, txn_size, _, _)| chunk_ids == &[9] && *txn_size == 2));

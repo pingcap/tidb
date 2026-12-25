@@ -97,20 +97,6 @@ pub(crate) fn killed_error(signal: u32) -> NativeCopError {
     tikv_client::Error::QueryInterruptedWithSignal(tikv_client::error::QueryInterruptedWithSignalError { signal }).into()
 }
 
-/// The response's `other_error`, which the client hands back as its single
-/// key error (`HasKeyErrors for coprocessor::Response`).
-fn cop_other_error(error: &tikv_client::Error) -> Option<&str> {
-    match error {
-        tikv_client::Error::KvError { message } => Some(message),
-        tikv_client::Error::MultipleKeyErrors(errors) | tikv_client::Error::ExtractedErrors(errors)
-            if errors.len() == 1 =>
-        {
-            cop_other_error(&errors[0])
-        }
-        _ => None,
-    }
-}
-
 impl From<NativeCopError> for QueryResponseError {
     fn from(error: NativeCopError) -> Self {
         match error {
@@ -118,18 +104,18 @@ impl From<NativeCopError> for QueryResponseError {
                 code: tidb_errno::errcode::ErrMaxKeysReadExceeded,
                 message: "tidb_max_keys_read limit exceeded".to_owned(),
             },
-            NativeCopError::Task(error) => Self::Source(format!("cop read task failed: {error}")),
-            // Go `handleCopResponse`: an other error that reports a write
-            // conflict (an `RCCheckTS` read meeting newer data) is
+            // Go `handleCopOtherError`: one that reports a write conflict (an
+            // `RCCheckTS` read meeting newer data) is
             // `kv.ErrWriteConflict.FastGen("%s", otherErr)`.
-            NativeCopError::Client(error)
-                if cop_other_error(&error).is_some_and(|other| other.contains("write conflict")) =>
-            {
-                Self::Sql {
-                    code: tidb_errno::errcode::ErrWriteConflict,
-                    message: cop_other_error(&error).unwrap_or_default().to_owned(),
+            NativeCopError::Task(CopReadTaskError::OtherError(other)) => {
+                if other.contains("write conflict") {
+                    Self::Sql { code: tidb_errno::errcode::ErrWriteConflict, message: other }
+                } else {
+                    Self::Source(format!("other error: {other}"))
                 }
             }
+            NativeCopError::Task(error @ CopReadTaskError::BatchedTaskNotFound(_)) => Self::Source(error.to_string()),
+            NativeCopError::Task(error) => Self::Source(format!("cop read task failed: {error}")),
             // Go `handleTaskOnce`: `derr.ToTiDBErr(err)` of every send error.
             NativeCopError::Client(error) => {
                 match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
@@ -1471,8 +1457,24 @@ impl<S: ?Sized> Drop for NativeCopResponse<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::NativeCopError;
+    use super::{CopReadTaskError, NativeCopError};
     use tidb_kv::QueryResponseError;
+
+    /// Go `handleCopOtherError` and `handleBatchCopResponse`.
+    #[test]
+    fn a_task_other_error_keeps_gos_text() {
+        let message = |error| match QueryResponseError::from(NativeCopError::Task(error)) {
+            QueryResponseError::Source(message) => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(message(CopReadTaskError::OtherError("boom".to_owned())), "other error: boom");
+        assert_eq!(message(CopReadTaskError::BatchedTaskNotFound(7)), "task id 7 not found");
+        let conflict = "write conflict, txnStartTS=1".to_owned();
+        assert!(matches!(
+            QueryResponseError::from(NativeCopError::Task(CopReadTaskError::OtherError(conflict.clone()))),
+            QueryResponseError::Sql { code: tidb_errno::errcode::ErrWriteConflict, message } if message == conflict
+        ));
+    }
 
     /// Go `ToTiDBErr`: a read whose region-miss budget ran out fails with
     /// `ErrRegionUnavailable` (9005), and the task state machine's

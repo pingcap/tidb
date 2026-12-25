@@ -418,8 +418,11 @@ pub enum CopReadTaskError {
     RegionError,
     /// Lock errors require a future lock resolver and backoff owner.
     LockError,
-    /// Other TiKV errors require the future transport error pipeline.
+    /// The response's (or a store-batched child's) `other_error`, as TiKV
+    /// words it.
     OtherError(String),
+    /// Go `handleBatchCopResponse`: a child answer to no batched task.
+    BatchedTaskNotFound(u64),
     /// Cache restoration or admission rejected the response.
     Cache(CoprCacheError),
     /// Bounded response publication or paging advancement failed.
@@ -444,6 +447,7 @@ impl CopReadTaskError {
             Self::RegionError => "region_error",
             Self::LockError => "lock_error",
             Self::OtherError(_) => "other_error",
+            Self::BatchedTaskNotFound(_) => "batched_task_not_found",
             Self::Cache(_) => "cache",
             Self::Paging(_) => "paging",
         }
@@ -453,7 +457,8 @@ impl CopReadTaskError {
 impl std::fmt::Display for CopReadTaskError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::OtherError(message) => write!(formatter, "coprocessor other error: {message}"),
+            Self::OtherError(message) => write!(formatter, "other error: {message}"),
+            Self::BatchedTaskNotFound(task_id) => write!(formatter, "task id {task_id} not found"),
             Self::Cache(error) => error.fmt(formatter),
             Self::Paging(error) => error.fmt(formatter),
             _ => formatter.write_str(self.kind()),
@@ -1275,7 +1280,7 @@ impl CopReadTaskRuntime {
                 .iter()
                 .position(|task| task.task_id == batch.task_id)
                 .map(|index| pending.remove(index))
-                .ok_or_else(|| CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id)))?;
+                .ok_or(CopReadTaskError::BatchedTaskNotFound(batch.task_id))?;
             // Go handleBatchCopResponse consumes a merge acknowledgement
             // by task ID. Its samples are already in the parent's data.
             if batch.data_merged_into_response {

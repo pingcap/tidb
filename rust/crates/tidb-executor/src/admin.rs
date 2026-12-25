@@ -181,14 +181,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             .session_vars()
             .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_FINISH)
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
-        // Go `GetSplitRegionTimeout`: `tidb_wait_split_region_timeout` seconds.
-        let timeout = std::time::Duration::from_secs(
-            self.session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(300),
-        );
+        let timeout = self.session_vars().split_region_timeout();
         let row = self.with_catalog_mut(|catalog| {
             let catalog = &*catalog;
             match catalog.table_in(&database, &name) {

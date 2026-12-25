@@ -194,7 +194,7 @@ impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportC
         let keys = keys.to_vec();
         let (ids, result) = self
             .store
-            .block_on(self.store.store().split_regions(keys, true, None));
+            .block_on(tidb_kv::rpc::with_client_ctx(ctx, self.store.store().split_regions(keys, true, None)));
         result.map_err(|error| Error::Other(error.to_string()))?;
         Ok(ids)
     }
@@ -207,7 +207,7 @@ impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportC
             }
             if self
                 .store
-                .block_on(self.store.store().wait_scatter_region_finish(*id, 120_000))
+                .block_on(tidb_kv::rpc::with_client_ctx(ctx, self.store.store().wait_scatter_region_finish(*id, 120_000)))
                 .is_ok()
             {
                 remaining -= 1;

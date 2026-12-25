@@ -328,6 +328,7 @@ pub(super) fn on_truncate_table(
             &info,
             &scatter_scope,
             &crate::pre_split::system_session_zone(),
+            crate::pre_split::SPLIT_REGION_TIMEOUT,
         );
     }
     // Create the new affinity groups first (critical: a failure cancels).

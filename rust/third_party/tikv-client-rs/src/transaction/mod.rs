@@ -90,8 +90,8 @@ mod rbt;
 pub(crate) mod requests;
 pub use crate::txnkv::txnlock::lock::extract_lock_from_key_error;
 pub use crate::txnkv::txnlock::lock::extract_locks_from_key_error;
-pub(crate) use lock::reject_shared_locks;
 pub(crate) use lock::resolve_locks_for_read_with_context_result;
+#[cfg(test)]
 pub(crate) use lock::resolve_locks_with_context;
 pub(crate) use lock::resolve_locks_with_context_result;
 pub use lock::Lock;
@@ -100,7 +100,7 @@ pub(crate) use lock::ReadLockContext;
 pub(crate) use lock::ReadLockHintsInRequest;
 pub use lock::ResolveLocksContext;
 pub use lock::ResolveLocksOptions;
-pub(crate) use lock::ResolveLocksResult;
+
 pub use lock::ResolvingLock;
 pub use lock::ResolvingLocksGuard;
 pub use lock::ASYNC_RESOLVE_LOCK_SEMAPHORE_LIMIT;

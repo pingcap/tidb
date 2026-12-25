@@ -277,7 +277,7 @@ impl tidb_kv::Client for UnistoreCoprocessor {
         );
         if !response.other_error.is_empty() {
             return tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(format!(
-                "coprocessor other error: {}",
+                "other error: {}",
                 response.other_error
             )));
         }

@@ -14,7 +14,7 @@ use crate::oracle::{OracleError, OracleOption, ReadTimestampValidator};
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
 use crate::proto::pdpb::Timestamp;
-use crate::request::plan::CleanupLocksResult;
+use crate::transaction::gc::CleanupLocksResult;
 use crate::request::Dispatch;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
@@ -32,15 +32,11 @@ use crate::transaction::lowering::new_delete_range_request;
 use crate::transaction::lowering::new_scan_lock_request;
 use crate::transaction::lowering::new_unsafe_destroy_range_request;
 use crate::transaction::range_task::{RangeTaskHandler, Runner, TaskStat};
-use crate::transaction::resolve_locks_with_context;
-use crate::transaction::resolve_locks_with_context_result;
 use crate::transaction::KvSnapshot;
 use crate::transaction::ResolveLocksContext;
-use crate::transaction::ResolveLocksResult;
 use crate::transaction::Snapshot;
 use crate::transaction::Transaction;
 use crate::transaction::TransactionOptions;
-use crate::Backoff;
 use crate::BoundRange;
 use crate::Result;
 
@@ -615,19 +611,24 @@ impl<PdC: PdClient> Client<PdC> {
         safepoint: &Timestamp,
         options: ResolveLocksOptions,
     ) -> Result<CleanupLocksResult> {
-        // scan all locks with ts <= safepoint
-        let ctx = self.lock_resolver_context.clone();
-        let backoff = Backoff::equal_jitter_backoff(100, 10000, 50);
-        let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
-        let req = new_scan_lock_request(range, safepoint, options.batch_size);
-        let plan = self
-            .plan(req)
-            .cleanup_locks(ctx.clone(), options, backoff, self.keyspace)
-            .retry_multi_region(DEFAULT_REGION_BACKOFF)
-            .extract_error()
-            .merge(crate::request::Collect)
-            .plan();
-        plan.execute().await
+        let (start_key, end_key) = range.into().into_keys();
+        let resolver = super::gc::CleanupLocksResolver {
+            base: super::gc::BaseRegionLockResolver::new("cleanup-locks", self.clone()),
+            async_commit_only: options.async_commit_only,
+            resolved_locks: Default::default(),
+        };
+        let (_, result) = super::gc::resolve_locks_for_range(
+            Cancellation::background(),
+            &resolver,
+            safepoint.version(),
+            start_key.into(),
+            end_key.map(Into::into).unwrap_or_default(),
+            &super::gc::new_gc_resolve_lock_max_backoffer,
+            options.batch_size,
+        )
+        .await;
+        result?;
+        Ok(CleanupLocksResult { resolved_locks: resolver.resolved_locks.into_inner() })
     }
 
     /// Runs lock cleanup as client-go's GC range-task runner: ordered region
@@ -677,7 +678,7 @@ impl<PdC: PdClient> Client<PdC> {
             max_version.version(),
             range.0,
             range.1,
-            &super::gc::new_gc_resolve_lock_max_backoff,
+            &super::gc::new_gc_resolve_lock_max_backoffer,
             scan_limit,
         )
         .await
@@ -712,81 +713,29 @@ impl<PdC: PdClient> Client<PdC> {
             .collect())
     }
 
-    /// Resolves the given locks and returns any that remain live.
-    ///
-    /// This method retries until either all locks are resolved or the provided
-    /// `backoff` is exhausted. The `timestamp` is used as the caller start
-    /// timestamp when checking transaction status.
+    /// client-go `KVStore.GetLockResolver().ResolveLocks(bo, callerStartTS,
+    /// locks)`: the expired locks are resolved, and the result tells how long
+    /// the others still live. The locks' keys are the logical ones a scan
+    /// answers.
     pub async fn resolve_locks(
         &self,
+        bo: &super::gc::SharedBackoffer,
+        caller_start_ts: u64,
         locks: Vec<ProtoLockInfo>,
-        timestamp: Timestamp,
-        backoff: Backoff,
-    ) -> Result<Vec<ProtoLockInfo>> {
-        self.resolve_locks_inner(locks, timestamp, backoff, false)
-            .await
-    }
-
-
-    /// Runs one source `ResolveLocksWithOpts` pass for root split-region
-    /// callers. The caller owns the cumulative retry budget and uses the
-    /// returned minimum TTL to cap its next lock backoff.
-    pub(crate) async fn resolve_locks_once_with_pessimistic_region(
-        &self,
-        locks: Vec<ProtoLockInfo>,
-        timestamp: Timestamp,
-    ) -> Result<ResolveLocksResult> {
-        use crate::request::TruncateKeyspace;
-
-        let mut lock_resolver_context = self.lock_resolver_context.clone();
-        lock_resolver_context.pessimistic_region_resolve = true;
-        let mut result = resolve_locks_with_context_result(
-            locks.encode_keyspace(self.keyspace, KeyMode::Txn),
-            timestamp,
-            self.pd.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            lock_resolver_context,
-        )
-        .await?;
-        result.live_locks = result.live_locks.truncate_keyspace(self.keyspace);
-        Ok(result)
-    }
-
-    async fn resolve_locks_inner(
-        &self,
-        locks: Vec<ProtoLockInfo>,
-        timestamp: Timestamp,
-        mut backoff: Backoff,
-        pessimistic_region_resolve: bool,
-    ) -> Result<Vec<ProtoLockInfo>> {
-        use crate::request::TruncateKeyspace;
-
-        let mut live_locks = locks;
-        loop {
-            let mut lock_resolver_context = self.lock_resolver_context.clone();
-            lock_resolver_context.pessimistic_region_resolve = pessimistic_region_resolve;
-            let resolved_locks = resolve_locks_with_context(
-                live_locks.encode_keyspace(self.keyspace, KeyMode::Txn),
-                timestamp.clone(),
+    ) -> Result<crate::txnkv::txnlock::ResolveLockResult> {
+        super::lock::LockResolver::new(self.lock_resolver_context())
+            .resolve_locks_with_opts(
                 self.pd.clone(),
                 self.keyspace,
                 self.keyspace_name.as_deref(),
-                lock_resolver_context,
+                Arc::clone(bo),
+                crate::txnkv::txnlock::ResolveLocksOptions {
+                    caller_start_ts,
+                    locks,
+                    ..Default::default()
+                },
             )
-            .await?;
-            live_locks = resolved_locks.truncate_keyspace(self.keyspace);
-            if live_locks.is_empty() {
-                return Ok(live_locks);
-            }
-
-            match backoff.next_delay_duration() {
-                None => return Ok(live_locks),
-                Some(delay_duration) => {
-                    crate::go::transport::sleep(delay_duration).await;
-                }
-            }
-        }
+            .await
     }
 
     /// Cleans up all keys in a range and quickly reclaim disk space.

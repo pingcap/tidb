@@ -39,8 +39,6 @@ pub use self::plan_builder::PlanBuilder;
 pub use self::plan_builder::SingleKey;
 pub(crate) use self::shard::key_batches;
 pub use self::shard::Batchable;
-pub use self::shard::HasNextBatch;
-pub use self::shard::NextBatch;
 pub use self::shard::RangeRequest;
 pub use self::shard::RegionPinned;
 pub use self::shard::Shardable;

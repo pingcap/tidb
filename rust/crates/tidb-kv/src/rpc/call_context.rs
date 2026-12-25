@@ -52,6 +52,31 @@ pub fn time_until_deadline(ctx: &Context) -> Duration {
         .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
+/// Runs the client-go `call` under `ctx`, the one context Go hands it: the
+/// call's requests and waits end with `ctx`, by cancel or by deadline, and
+/// see its trace values (the request source).
+pub async fn with_client_ctx<F: std::future::Future>(ctx: &Context, call: F) -> F::Output {
+    let caller = CancelHandle::under(ctx).client.clone();
+    let scope = ctx.deadline().map_or_else(|| caller.clone(), |deadline| caller.with_deadline(deadline));
+    let client_ctx = tikv_client::context::Context::background().with_cancellation(scope.clone());
+    let call = client_ctx.scope(call);
+    let call = match crate::option::trace_context(ctx) {
+        Some(trace) => futures::future::Either::Left(tikv_client::trace::with_trace_context(trace.clone(), call)),
+        None => futures::future::Either::Right(call),
+    };
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        output = &mut call => return output,
+        () = ctx.done_async() => {}
+    }
+    // The deadline ends the client's scope by itself, as a deadline.
+    if ctx.err() == Some(tidb_gocontext::CtxError::Canceled) {
+        scope.cancel();
+    }
+    call.await
+}
+
 /// A `context.WithCancel` scope shared by detached execution and its
 /// requests: each request takes a child (`request_child`), and cancelling
 /// the scope cancels them all, as Go's derived contexts are.

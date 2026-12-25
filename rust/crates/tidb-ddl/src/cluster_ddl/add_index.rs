@@ -1452,14 +1452,37 @@ pub(super) fn plan_persisted_add_index_job_step(
                     }
                 }
             }
-            if let Err(error) = crate::index_presplit::pre_split_index_regions(
-                txn.region_store().as_deref(),
-                &info,
-                &indexes,
-                reorg_type,
-                &args.read(),
-                &tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-            ) {
+            if reorg_type == tidb_model::ReorgType::TXN_MERGE {
+                if let Err(error) = check_partial_index_on_txn_merge(&info, &indexes) {
+                    return Err(cancel_ddl_job(active, error));
+                }
+            }
+            // Only a split waits, so only one needs the step's context.
+            let pre_split = if index_args.iter().any(|arg| arg.split_opt.is_some()) {
+                crate::real_tikv_ddl::add_index_reorg::with_step_ctx(
+                    sessions.sess_pool.as_ref(),
+                    active.job.id,
+                    sessions.check_owner.as_ref(),
+                    |ctx| {
+                        crate::index_presplit::pre_split_index_regions(
+                            ctx,
+                            txn.region_store().as_deref(),
+                            &info,
+                            &indexes,
+                            reorg_type,
+                            &args.read(),
+                            &tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
+                        )
+                    },
+                )
+            } else {
+                Ok(())
+            };
+            if let Err(error) = pre_split {
+                // Go: the step of a paused job ends as it is.
+                if error.mysql_error_code() == Some(tidb_errno::errcode::ErrPausedDDLJob) {
+                    return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                }
                 if !crate::real_tikv_ddl::is_retryable_job_error(
                     &error,
                     active.job.error_count,
@@ -1468,11 +1491,6 @@ pub(super) fn plan_persisted_add_index_job_step(
                     return Err(cancel_ddl_job(active, error));
                 }
                 return Err(error);
-            }
-            if reorg_type == tidb_model::ReorgType::TXN_MERGE {
-                if let Err(error) = check_partial_index_on_txn_merge(&info, &indexes) {
-                    return Err(cancel_ddl_job(active, error));
-                }
             }
             for index in &indexes {
                 let mut index = index.write();

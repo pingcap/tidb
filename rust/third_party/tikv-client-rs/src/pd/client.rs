@@ -2991,6 +2991,11 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         ResolveCodec: FnOnce(Arc<P>) -> CodecFut,
     {
         let (region_codec, keyspace_meta) = resolve_codec(pd.clone()).await?;
+        let kv_connect = kv_connect(security_mgr.clone());
+        let kv_connect = match &region_codec {
+            PdRegionCodec::V1(_) => kv_connect,
+            PdRegionCodec::V2(codec) => kv_connect.with_keyspace_id(codec.keyspace_id()),
+        };
         let kv_client_cache = Default::default();
         let kv_client_versions = Default::default();
         let kv_client_lifecycle = Default::default();
@@ -3009,7 +3014,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
             kv_client_lifecycle,
             kv_client_closed,
             close_complete: tokio::sync::OnceCell::new(),
-            kv_connect: kv_connect(security_mgr.clone()),
+            kv_connect,
             keyspace_meta,
             enable_forwarding: config.enable_forwarding,
             zone_label: config.zone_label,

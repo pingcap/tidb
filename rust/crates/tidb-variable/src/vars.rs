@@ -1682,6 +1682,18 @@ impl SessionVars {
         &self.scatter_region
     }
 
+    /// Go `SessionVars.GetSplitRegionTimeout`: `tidb_wait_split_region_timeout`
+    /// seconds.
+    #[must_use]
+    pub fn split_region_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(tidb_vardef::defaults::DEF_WAIT_SPLIT_REGION_TIMEOUT.unsigned_abs()),
+        )
+    }
+
     /// Go `SessionVars.EnablePlanReplayedContinuesCapture`.
     #[must_use]
     pub const fn enable_plan_replayed_continues_capture(&self) -> bool {

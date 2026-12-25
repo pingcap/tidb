@@ -108,17 +108,23 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
     /// client-go `SplitRegions(keys, scatter, tableID)`: the ids of the
     /// regions the split produced -- one per region it created, as client-go
     /// drops each response's last region -- and the error that stopped it
-    /// part way, if any.
+    /// part way, if any. It ends with `ctx`.
     fn split_regions(
         &self,
+        ctx: &tidb_gocontext::Context,
         keys: Vec<Vec<u8>>,
         scatter: bool,
         table_id: Option<i64>,
     ) -> (Vec<u64>, Option<String>);
 
     /// client-go `WaitScatterRegionFinish` with a backoff budget in
-    /// milliseconds.
-    fn wait_scatter_region_finish(&self, region_id: u64, backoff_ms: i64) -> Result<(), String>;
+    /// milliseconds, ending with `ctx`.
+    fn wait_scatter_region_finish(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        region_id: u64,
+        backoff_ms: i64,
+    ) -> Result<(), String>;
 
     /// client-go `CheckRegionInScattering`.
     fn check_region_in_scattering(&self, region_id: u64) -> Result<bool, String>;
@@ -345,6 +351,7 @@ pub struct LocalRegionStore(tidb_goruntime::sync::RwLock<RegionMap>);
 impl RegionStore for LocalRegionStore {
     fn split_regions(
         &self,
+        _ctx: &tidb_gocontext::Context,
         keys: Vec<Vec<u8>>,
         _scatter: bool,
         _table_id: Option<i64>,
@@ -357,7 +364,7 @@ impl RegionStore for LocalRegionStore {
         (ids, None)
     }
 
-    fn wait_scatter_region_finish(&self, _region_id: u64, _backoff_ms: i64) -> Result<(), String> {
+    fn wait_scatter_region_finish(&self, _ctx: &tidb_gocontext::Context, _region_id: u64, _backoff_ms: i64) -> Result<(), String> {
         Ok(())
     }
 

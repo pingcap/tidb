@@ -979,6 +979,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             scatter_region: self
                 .session_vars()
                 .scatter_region().to_owned(),
+            split_region_timeout: self.session_vars().split_region_timeout(),
             time_zone_name,
             time_zone_offset,
             div_precision_increment: int_var(

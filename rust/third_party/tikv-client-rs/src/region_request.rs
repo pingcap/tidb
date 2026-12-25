@@ -1355,7 +1355,7 @@ where
 }
 
 /// A region request goes to one region, so it has one answer.
-fn only_response<T>(mut responses: Vec<crate::Result<T>>) -> crate::Result<T> {
+pub(crate) fn only_response<T>(mut responses: Vec<crate::Result<T>>) -> crate::Result<T> {
     match (responses.pop(), responses.is_empty()) {
         (Some(response), true) => response,
         _ => Err(Error::StringError("a region request answered other than once".to_owned())),
@@ -1434,6 +1434,34 @@ mod send_req_tests {
             region_error: Some(Box::new(error)),
             ..Default::default()
         }
+    }
+
+    /// client-go's `SendReqCtx` hands a coprocessor's `other_error` back with
+    /// its response: rebuilding the task is the caller's.
+    #[tokio::test]
+    async fn a_coprocessor_other_error_stays_in_its_response() {
+        let (pd, sent) = client(|_| coprocessor::Response {
+            other_error: "Request range exceeds bound".to_owned(),
+            ..Default::default()
+        });
+        let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+            crate::async_util::Cancellation::background(),
+            1_000,
+        )));
+        let (response, _) = super::send_req_ctx_with_stats(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            backoffer,
+            Duration::from_secs(1),
+            None,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.other_error, "Request range exceeds bound");
+        assert_eq!(sent.load(AtomicOrdering::SeqCst), 1);
     }
 
     #[tokio::test]

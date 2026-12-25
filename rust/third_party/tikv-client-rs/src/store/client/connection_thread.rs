@@ -273,7 +273,7 @@ async fn dial(
     let connections = pool_connections(connector.grpc_connection_count, home);
     let mut client = crate::go::transport::timeout(
         shared.timeout,
-        connector.connect_channels_with_count(&identity.address, connections),
+        connector.connect_channels_with_count(&identity.address, connections, true),
     )
     .await
     .map_err(|_| {

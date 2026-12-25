@@ -705,7 +705,7 @@ pub(super) fn on_flashback_cluster(
             // Split region by keyRanges, make sure no unrelated key ranges be locked.
             let region_store = flashback_region_store(sessions)?;
             let concurrency = tidb_vardef::get_ddl_flashback_concurrency() as usize;
-            split_regions_by_key_ranges(region_store.as_ref(), &key_ranges);
+            split_regions_by_key_ranges(&tidb_gocontext::Context::background(), region_store.as_ref(), &key_ranges);
             let mut total_regions = 0_u64;
             for (start_key, end_key) in &key_ranges {
                 total_regions += region_store
@@ -782,11 +782,11 @@ fn flashback_region_store(
 
 /// Go `splitRegionsByKeyRanges`: the regions are split at both ends of every
 /// range so no unrelated key range is locked; a failed split is retried.
-fn split_regions_by_key_ranges(region_store: &dyn tidb_kv::region_map::RegionStore, key_ranges: &FlashbackRanges) {
+fn split_regions_by_key_ranges(ctx: &tidb_gocontext::Context, region_store: &dyn tidb_kv::region_map::RegionStore, key_ranges: &FlashbackRanges) {
     for (start_key, end_key) in key_ranges {
         // tableID is useless when scatter == false
         while region_store
-            .split_regions(vec![start_key.clone(), end_key.clone()], false, None)
+            .split_regions(ctx, vec![start_key.clone(), end_key.clone()], false, None)
             .1
             .is_some()
         {}

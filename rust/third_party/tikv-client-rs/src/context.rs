@@ -77,7 +77,7 @@ impl Context {
     }
 
     /// Runs an async path of the client under this context's scopes.
-    pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         match (&self.cancellation, &self.background) {
             (None, None) => future.await,
             (Some(own), None) => crate::async_util::with_rpc_cancellation(own.clone(), future).await,

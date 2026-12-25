@@ -1645,7 +1645,10 @@ mod mpp_read_batch_tests {
         security: &ClusterSecurity,
     ) -> (TikvStore<TestPd>, Arc<tidb_unistore::cluster::Cluster>) {
         let (_rpc, pd, cluster) = tidb_unistore::mock::new(Vec::new()).unwrap();
-        let config = tidb_kv::driver::tikv_store::cluster_security(security);
+        let mut config = tidb_kv::driver::tikv_store::cluster_security(security);
+        // A pool of one, whole once its first request dialed it: a further
+        // connection is one that MPP opened beside the store's.
+        config.tikv_client.grpc_connection_count = 1;
         let runtime = tidb_kv::driver::tikv_store::store_runtime().unwrap();
         let store = runtime
             .block_on(async {

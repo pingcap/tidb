@@ -718,6 +718,8 @@ pub struct DdlReorgVars {
     /// `tidb_scatter_region` (Go `getScatterScopeFromSessionctx`), as the
     /// job's session variable.
     pub scatter_region: String,
+    /// Go `GetSplitRegionTimeout` (`tidb_wait_split_region_timeout`).
+    pub split_region_timeout: std::time::Duration,
     /// Go `ddlutil.GetTimeZone`: the session zone's name and offset.
     pub time_zone_name: String,
     /// See [`Self::time_zone_name`].
@@ -759,6 +761,9 @@ impl Default for DdlReorgVars {
             analyze_version: "2".to_owned(),
             dist_sql_scan_concurrency: tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY,
             scatter_region: tidb_vardef::defaults::DEF_TIDB_SCATTER_REGION.to_owned(),
+            split_region_timeout: std::time::Duration::from_secs(
+                tidb_vardef::defaults::DEF_WAIT_SPLIT_REGION_TIMEOUT.unsigned_abs(),
+            ),
             time_zone_name: "UTC".to_owned(),
             time_zone_offset: 0,
             div_precision_increment: tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT,

@@ -858,6 +858,7 @@ pub(super) fn on_add_table_partition(
                     &adding_ids,
                     &scatter_scope,
                     &crate::pre_split::system_session_zone(),
+                    crate::pre_split::SPLIT_REGION_TIMEOUT,
                 );
             }
             {

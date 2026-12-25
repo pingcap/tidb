@@ -34,8 +34,6 @@ use crate::region_request::{
     backoff_error_with_rpc_context, backoff_error_with_rpc_context_and_advice, region_error_access_message, region_error_label,
     request_error_message, RpcContext,
 };
-use crate::request::shard::HasNextBatch;
-use crate::request::NextBatch;
 use crate::request::Shardable;
 use crate::request::{KvRequest, StoreRequest};
 use crate::resource_control::ResourceGroupControllerHandle;
@@ -58,7 +56,6 @@ use crate::transaction::HasLocks;
 use crate::transaction::ReadLockContext;
 use crate::transaction::ReadLockHintsInRequest;
 use crate::transaction::ResolveLocksContext;
-use crate::transaction::ResolveLocksOptions;
 use crate::transaction::ResolvingLocksGuard;
 use crate::transaction::SnapshotRuntimeStats;
 use crate::Error;
@@ -252,6 +249,18 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) env: Arc<DispatchEnv<Req>>,
 }
 
+/// The timeouts of a snapshot read (client-go `KVSnapshot.Get`,
+/// `batchGetSingleRegion`). One `SendReqCtx` keeps its timeout for every
+/// replica it tries; the caller's loop picks the next one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoundTimeouts {
+    /// The first round's (`useConfigurableKVTimeout`): `SetKVReadTimeout`'s,
+    /// if set.
+    pub(crate) first: Duration,
+    /// The rounds' after it: the operation's own.
+    pub(crate) later: Duration,
+}
+
 /// [`Dispatch::env`]: the handles one request's plan shares across its
 /// shards and attempts.
 pub(crate) struct DispatchEnv<Req: KvRequest> {
@@ -266,9 +275,8 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     /// Optional caller-specific physical RPC deadline. `None` retains the
     /// client-wide transport timeout.
     pub(crate) request_timeout: Option<Duration>,
-    /// Source snapshot reads use an operation-specific timeout after the
-    /// first retry, even when their initial send used `SetKVReadTimeout`.
-    pub(crate) retry_request_timeout: Option<Duration>,
+    /// The timeouts of a snapshot read's rounds ([`RoundTimeouts`]).
+    pub(crate) round_timeouts: Option<RoundTimeouts>,
     /// Optional client-go read-timestamp validation run before every physical
     /// dispatch, including sender retries.
     pub(crate) read_timestamp_validation: Option<ReadTimestampValidation>,
@@ -307,7 +315,7 @@ impl<Req: KvRequest> Clone for DispatchEnv<Req> {
             request_shard_decorator: self.request_shard_decorator.clone(),
             request_preparer: self.request_preparer.clone(),
             request_timeout: self.request_timeout.clone(),
-            retry_request_timeout: self.retry_request_timeout.clone(),
+            round_timeouts: self.round_timeouts,
             read_timestamp_validation: self.read_timestamp_validation.clone(),
             snapshot_replica_read_adjuster: self.snapshot_replica_read_adjuster.clone(),
             ru_details: self.ru_details.clone(),
@@ -331,7 +339,7 @@ impl<Req: KvRequest> Default for DispatchEnv<Req> {
             request_shard_decorator: Default::default(),
             request_preparer: Default::default(),
             request_timeout: Default::default(),
-            retry_request_timeout: Default::default(),
+            round_timeouts: Default::default(),
             read_timestamp_validation: Default::default(),
             snapshot_replica_read_adjuster: Default::default(),
             ru_details: Default::default(),
@@ -1704,6 +1712,13 @@ pub(crate) trait RegionRetryState: Clone + Send + Sync + 'static {
         true
     }
 
+    /// Whether the caller gets TiKV's answer as it came. client-go's
+    /// `SendReq` never looks at a response's own error (a key error, a
+    /// coprocessor's `other_error`): that is its caller's to handle.
+    fn answers_whole_response(&self) -> bool {
+        false
+    }
+
     /// Whether the source request context was cancelled. Implementations
     /// without a cancellable context retain the legacy `false` default.
     fn is_cancelled(&self) -> bool {
@@ -2138,6 +2153,10 @@ impl RegionRetryState for SenderBackoffer {
         false
     }
 
+    fn answers_whole_response(&self) -> bool {
+        true
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
     }
@@ -2533,6 +2552,11 @@ where
         if shards_len == 0 {
             return Ok(Vec::new());
         }
+        if relocated_from.is_some() {
+            // client-go `batchKeys.relocate`: a batch still in one region
+            // goes on in its loop, one that split starts over as new batches.
+            current_plan.start_round(shards_len > 1);
+        }
         if shards_len == 1 {
             let (shard, region) = shards
                 .pop()
@@ -2927,8 +2951,10 @@ where
             }
         };
         crate::stats::observe_send_req_ctx(1, stale_read);
-        if let Some(errors) = response.key_errors() {
-            return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
+        if !backoff.answers_whole_response() {
+            if let Some(errors) = response.key_errors() {
+                return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
+            }
         }
         // client-go `replicaSelector.onSendSuccess`.
         if let Some(leader) = region_store.successful_forced_leader_peer() {
@@ -3383,7 +3409,12 @@ where
         // its send error handled; a region error is the next pass's.
         drop(attempt_token);
 
-        if let Some(e) = resp.key_errors() {
+        let key_errors = if backoff.answers_whole_response() {
+            None
+        } else {
+            resp.key_errors()
+        };
+        if let Some(e) = key_errors {
             ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Err(
                 Error::MultipleKeyErrors(e),
             )])))
@@ -4460,6 +4491,44 @@ where
     }
 }
 
+impl<P: Plan + Shardable, PdC: PdClient> RetryableMultiRegion<P, PdC, SenderBackoffer>
+where
+    P::Result: HasKeyErrors + HasRegionError,
+{
+    /// client-go `RegionRequestSender.SendReq` to `region`, which the caller
+    /// located: the sender retries what it handles itself, and a region error
+    /// it leaves to its caller comes back as [`Error::RegionError`].
+    pub(crate) async fn send_req(mut self, region: RegionWithLeader) -> Result<P::Result> {
+        let slot = Self::bo_span_slot(&self.backoff, &self.inner).await;
+        let outcome = crate::trace::with_bo_span_slot(
+            slot.clone(),
+            crate::trace::send_req_ctx(
+                slot,
+                true,
+                Self::single_shard_handler(
+                    &self.pd_client,
+                    &mut self.inner,
+                    region,
+                    &mut self.backoff,
+                    None,
+                    false,
+                    None,
+                ),
+            ),
+        )
+        .await;
+        match outcome {
+            SendReqOutcome::Done(result) => crate::region_request::only_response(result?),
+            // The send failure left the region without a route: client-go's
+            // next pass finds no `RPCContext` and answers `EpochNotMatch`.
+            SendReqOutcome::Resplit { .. } => Err(Error::RegionError(Box::new(errorpb::Error {
+                epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                ..Default::default()
+            }))),
+        }
+    }
+}
+
 pub struct RetryableAllStores<P: Plan, PdC: PdClient> {
     pub(super) inner: P,
     pub pd_client: Arc<PdC>,
@@ -5517,6 +5586,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
         // A new client-go `SendReqCtx` on the caller loop's Backoffer.
         crate::trace::restart_send_req_span();
         self.inner.mark_retry_request();
+        self.inner.start_round(false);
         if let Some(region) = self.inner.lock_retry_region() {
             let ver_id = region.ver_id();
             let store = match self
@@ -5546,205 +5616,6 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
         }
         self.execute_inner().await
     }
-}
-
-#[derive(Debug, Default)]
-pub struct CleanupLocksResult {
-    pub region_error: Option<errorpb::Error>,
-    pub key_error: Option<Vec<Error>>,
-    pub resolved_locks: usize,
-}
-
-impl Clone for CleanupLocksResult {
-    fn clone(&self) -> Self {
-        Self {
-            resolved_locks: self.resolved_locks,
-            ..Default::default() // Ignore errors, which should be extracted by `extract_error()`.
-        }
-    }
-}
-
-impl HasRegionError for CleanupLocksResult {
-    fn region_error(&mut self) -> Option<errorpb::Error> {
-        self.region_error.take()
-    }
-
-    fn has_region_error(&self) -> bool {
-        self.region_error.is_some()
-    }
-}
-
-impl HasKeyErrors for CleanupLocksResult {
-    fn key_errors(&mut self) -> Option<Vec<Error>> {
-        self.key_error.take()
-    }
-}
-
-impl Merge<CleanupLocksResult> for Collect {
-    type Out = CleanupLocksResult;
-
-    fn merge(&self, input: Vec<Result<CleanupLocksResult>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .try_fold(CleanupLocksResult::default(), |acc, x| {
-                Ok(CleanupLocksResult {
-                    resolved_locks: acc.resolved_locks + x?.resolved_locks,
-                    ..Default::default()
-                })
-            })
-    }
-}
-
-pub struct CleanupLocks<P: Plan, PdC: PdClient> {
-    pub inner: P,
-    pub ctx: ResolveLocksContext,
-    pub options: ResolveLocksOptions,
-    pub store: Option<RegionStore>,
-    pub pd_client: Arc<PdC>,
-    pub keyspace: Keyspace,
-    pub keyspace_name: Option<String>,
-    pub rpc_interceptor: Option<RpcInterceptorChain>,
-    pub resource_control: Option<ResourceGroupControllerHandle>,
-    pub backoff: Backoff,
-}
-
-impl<P: Plan, PdC: PdClient> Clone for CleanupLocks<P, PdC> {
-    fn clone(&self) -> Self {
-        CleanupLocks {
-            inner: self.inner.clone(),
-            ctx: self.ctx.clone(),
-            options: self.options,
-            store: None,
-            pd_client: self.pd_client.clone(),
-            keyspace: self.keyspace,
-            keyspace_name: self.keyspace_name.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-            resource_control: self.resource_control.clone(),
-            backoff: self.backoff.clone(),
-        }
-    }
-}
-
-#[async_trait]
-impl<P: Plan + Shardable + NextBatch, PdC: PdClient> Plan for CleanupLocks<P, PdC>
-where
-    P::Result: HasLocks + HasNextBatch + HasKeyErrors + HasRegionError,
-{
-    type Result = CleanupLocksResult;
-
-    async fn execute(&self) -> Result<Self::Result> {
-        let mut result = CleanupLocksResult::default();
-        let mut inner = self.inner.clone();
-        let mut context = self.ctx.clone();
-        context.rpc_interceptor = self.rpc_interceptor.clone();
-        context.resource_control = self.resource_control.clone();
-        let mut lock_resolver = crate::transaction::LockResolver::new(context);
-        let region = &self.store.as_ref().unwrap().region_with_leader;
-        let mut has_more_batch = true;
-
-        while has_more_batch {
-            let mut scan_lock_resp = inner.execute().await?;
-
-            // Propagate errors to `retry_multi_region` for retry.
-            if let Some(e) = scan_lock_resp.key_errors() {
-                result.key_error = Some(e);
-                return Ok(result);
-            } else if let Some(e) = scan_lock_resp.region_error() {
-                result.region_error = Some(e);
-                return Ok(result);
-            }
-
-            // Iterate to next batch of inner.
-            match scan_lock_resp.has_next_batch() {
-                Some((start, end)) => {
-                    let start: Vec<u8> = crate::Key::from(start)
-                        .encode_keyspace(self.keyspace, KeyMode::Txn)
-                        .into();
-                    if region.contains(start.as_ref()) {
-                        inner.next_batch((start, end));
-                    } else {
-                        has_more_batch = false;
-                    }
-                }
-                _ => has_more_batch = false,
-            }
-
-            let mut locks = scan_lock_resp.take_locks();
-            if locks.is_empty() {
-                break;
-            }
-            if locks.len() < self.options.batch_size as usize {
-                has_more_batch = false;
-            }
-
-            // BEFORE any filter: a shared-lock wrapper's fields (including
-            // `use_async_commit`) must not be read — filtering on them would silently
-            // drop the real member locks. Refuse instead; see `reject_shared_locks`.
-            crate::transaction::reject_shared_locks(&locks)?;
-            if self.options.async_commit_only {
-                locks = locks
-                    .into_iter()
-                    .filter(|l| l.use_async_commit)
-                    .collect::<Vec<_>>();
-            }
-            locks = locks.encode_keyspace(self.keyspace, KeyMode::Txn);
-
-            let lock_size = locks.len();
-            match lock_resolver
-                .cleanup_locks(
-                    self.store.clone().unwrap(),
-                    locks,
-                    self.pd_client.clone(),
-                    self.keyspace,
-                    self.keyspace_name.as_deref(),
-                )
-                .await
-            {
-                Ok(()) => {
-                    result.resolved_locks += lock_size;
-                }
-                Err(error) => {
-                    propagate_cleanup_locks_error(&mut result, error)?;
-                    return Ok(result);
-                }
-            }
-
-            // TODO: improve backoff
-            // if self.backoff.is_none() {
-            //     return Err(Error::ResolveLockError);
-            // }
-        }
-
-        Ok(result)
-    }
-}
-
-fn propagate_cleanup_locks_error(result: &mut CleanupLocksResult, error: Error) -> Result<()> {
-    // BatchResolveLocks returns `false` for a region change in client-go, then
-    // the GC owner relocates the first lock and either retries this region or
-    // rescans. Preserve that owner boundary for direct and grouped nested
-    // resolver errors; non-region errors remain key/terminal errors.
-    let errors = match error {
-        Error::RegionError(error) => {
-            result.region_error = Some(*error);
-            return Ok(());
-        }
-        Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => errors,
-        error => return Err(error),
-    };
-    let mut key_errors = Vec::new();
-    for error in errors {
-        match error {
-            Error::RegionError(error) if result.region_error.is_none() => {
-                result.region_error = Some(*error);
-            }
-            error => key_errors.push(error),
-        }
-    }
-    if result.region_error.is_none() {
-        result.key_error = Some(key_errors);
-    }
-    Ok(())
 }
 
 /// When executed, the plan extracts errors from its inner plan, and returns an
@@ -6045,28 +5916,6 @@ mod test {
         assert!(retry.retries_terminal_region_errors());
         let (forked, _) = retry.fork();
         assert!(forked.retries_terminal_region_errors());
-    }
-
-    #[test]
-    fn source_cleanup_promotes_nested_region_errors_to_the_scan_owner() {
-        let epoch = errorpb::Error {
-            epoch_not_match: Some(Default::default()),
-            ..Default::default()
-        };
-        let mut direct = CleanupLocksResult::default();
-        propagate_cleanup_locks_error(&mut direct, Error::RegionError(Box::new(epoch.clone())))
-            .unwrap();
-        assert_eq!(direct.region_error, Some(epoch.clone()));
-        assert!(direct.key_error.is_none());
-
-        let mut grouped = CleanupLocksResult::default();
-        propagate_cleanup_locks_error(
-            &mut grouped,
-            Error::ExtractedErrors(vec![Error::RegionError(Box::new(epoch.clone()))]),
-        )
-        .unwrap();
-        assert_eq!(grouped.region_error, Some(epoch));
-        assert!(grouped.key_error.is_none());
     }
 
     #[test]

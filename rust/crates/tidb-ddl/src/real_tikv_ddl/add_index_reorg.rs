@@ -748,7 +748,7 @@ pub(crate) fn with_step_ctx<T>(
 }
 
 /// Go `context.Cause(jobCtx.stepCtx)` of a cancelled step.
-fn step_ctx_cause(ctx: &tidb_gocontext::Context) -> Option<tidb_terror::MysqlError> {
+pub(crate) fn step_ctx_cause(ctx: &tidb_gocontext::Context) -> Option<tidb_terror::MysqlError> {
     ctx.cause()?.downcast_ref::<tidb_terror::MysqlError>().cloned()
 }
 

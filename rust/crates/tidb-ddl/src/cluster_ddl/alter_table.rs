@@ -2437,6 +2437,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     &info,
                     &scatter_scope,
                     &crate::pre_split::system_session_zone(),
+                    crate::pre_split::SPLIT_REGION_TIMEOUT,
                 );
             }
         }

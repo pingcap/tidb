@@ -332,24 +332,23 @@ impl<PdC: tikv_client::PdClient> tikv_client::transaction::gc::RegionLockResolve
 
     async fn resolve_locks_in_one_region(
         &self,
-        backoff: &mut tikv_client::Backoff,
+        bo: &tikv_client::transaction::gc::SharedBackoffer,
         locks: Vec<tidb_proto::kvrpcpb::LockInfo>,
         location: Option<tikv_client::transaction::gc::KeyLocation>,
     ) -> tikv_client::Result<Option<tikv_client::transaction::gc::KeyLocation>> {
-        use tikv_client::TimestampExt as _;
-        self.base.store().resolve_locks(locks, tikv_client::Timestamp::from_version(0), backoff.clone()).await?;
+        self.base.store().resolve_locks(bo, 0, locks).await?;
         Ok(location)
     }
 
     async fn scan_locks_in_one_region(
         &self,
-        backoff: &mut tikv_client::Backoff,
+        bo: &tikv_client::transaction::gc::SharedBackoffer,
         key: &[u8],
         end_key: &[u8],
         max_version: u64,
         scan_limit: u32,
     ) -> tikv_client::Result<(Vec<tidb_proto::kvrpcpb::LockInfo>, Option<tikv_client::transaction::gc::KeyLocation>)> {
-        self.base.scan_locks_in_one_region(backoff, key, end_key, max_version, scan_limit).await
+        self.base.scan_locks_in_one_region(bo, key, end_key, max_version, scan_limit).await
     }
 }
 
@@ -394,7 +393,7 @@ impl<PdC: tikv_client::PdClient> tikv_client::transaction::range_task::RangeTask
                 max_version,
                 start.clone(),
                 end.clone(),
-                &tikv_client::transaction::gc::new_gc_resolve_lock_max_backoff,
+                &tikv_client::transaction::gc::new_gc_resolve_lock_max_backoffer,
                 tikv_client::tikv::GC_SCAN_LOCK_LIMIT,
             )
         })

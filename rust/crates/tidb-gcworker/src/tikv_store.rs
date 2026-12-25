@@ -27,7 +27,7 @@ use tikv_client::proto::keyspacepb::KeyspaceMeta;
 use tikv_client::proto::{kvrpcpb, metapb, pdpb};
 use tikv_client::tikv::KvStore;
 use tikv_client::transaction::gc::{
-    new_gc_resolve_lock_max_backoff, resolve_locks_for_range, BaseRegionLockResolver,
+    new_gc_resolve_lock_max_backoffer, resolve_locks_for_range, BaseRegionLockResolver,
     RegionLockResolver,
 };
 use tikv_client::transaction::range_task::{RangeTaskHandler, Runner, TaskStat};
@@ -214,7 +214,7 @@ impl RangeTaskHandler for ResolveLocksForRange {
             self.max_version,
             start,
             end,
-            &new_gc_resolve_lock_max_backoff,
+            &new_gc_resolve_lock_max_backoffer,
             self.scan_limit,
         )
         .await

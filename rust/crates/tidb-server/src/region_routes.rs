@@ -673,10 +673,10 @@ pub(crate) mod hot_scatter_tests {
     }
 
     impl RegionStore for Store {
-        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(&self, _: &tidb_gocontext::Context, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
             unreachable!()
         }
-        fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
+        fn wait_scatter_region_finish(&self, _: &tidb_gocontext::Context, _: u64, _: i64) -> Result<(), String> {
             unreachable!()
         }
         fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {

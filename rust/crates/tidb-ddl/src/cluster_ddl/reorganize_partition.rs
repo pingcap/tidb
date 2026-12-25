@@ -653,6 +653,7 @@ pub(super) fn on_reorganize_partition(
                     &adding_ids,
                     crate::pre_split::SCATTER_TABLE,
                     &crate::pre_split::system_session_zone(),
+                    crate::pre_split::SPLIT_REGION_TIMEOUT,
                 );
             }
             if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {

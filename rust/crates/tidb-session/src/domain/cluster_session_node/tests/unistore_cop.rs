@@ -65,6 +65,7 @@ mod dxf_framework;
 mod dxf_integrationtests;
 mod dxf_scheduler;
 mod dxf_taskexecutor;
+mod executor_failpoint;
 mod executor_joins_inserts;
 mod expression_answers;
 mod explain_explore;
