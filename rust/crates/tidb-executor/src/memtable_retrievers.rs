@@ -891,14 +891,33 @@ pub fn set_data_for_pseudo_profiling(profiling: bool) -> Vec<Vec<Datum>> {
     ]]
 }
 
-/// Go `setDataForKeyspaceMeta` for a store without keyspace meta: one row of
-/// an empty name and ID and Go's zero `BinaryJSON` config.
-pub fn set_data_for_keyspace_meta() -> Vec<Vec<Datum>> {
-    vec![vec![
-        text(""),
-        text(""),
-        Datum::Json(tidb_datatype::BinaryJSON::zero()),
-    ]]
+/// Go `setDataForKeyspaceMeta`: one row of the store's keyspace name, ID and
+/// config; an empty name and ID for a store without keyspace meta, and Go's
+/// zero `BinaryJSON` for an empty config.
+pub fn set_data_for_keyspace_meta(
+    meta: Option<&tikv_client::proto::keyspacepb::KeyspaceMeta>,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    use tikv_client::proto::keyspacepb::keyspace_meta::Keyspace;
+    let unknown = |error: String| DriverError::Mysql(crate::MysqlError::unknown(error));
+    let mut keyspace_name = "";
+    let mut keyspace_id = String::new();
+    let mut keyspace_cfg = tidb_datatype::BinaryJSON::zero();
+    if let Some(meta) = meta {
+        keyspace_name = &meta.name;
+        let id = match meta.keyspace {
+            Some(Keyspace::Id(id)) => id,
+            _ => 0,
+        };
+        keyspace_id = id.to_string();
+        if !meta.config.is_empty() {
+            // Go `json.Marshal` writes a map's keys in order.
+            let config: std::collections::BTreeMap<_, _> = meta.config.iter().collect();
+            let config = serde_json::to_string(&config).map_err(|error| unknown(error.to_string()))?;
+            keyspace_cfg =
+                tidb_datatype::BinaryJSON::parse(&config).map_err(|error| unknown(format!("{error:?}")))?;
+        }
+    }
+    Ok(vec![vec![text(keyspace_name), text(&keyspace_id), Datum::Json(keyspace_cfg)]])
 }
 
 /// Go `setDataFromPlacementPolicies`: every placement policy, a `FOLLOWERS`
@@ -941,6 +960,23 @@ pub fn set_data_from_placement_policies(catalog: &SessionExtendedInfoSchema) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `setDataForKeyspaceMeta`: the store codec's keyspace, blank for a
+    /// store without one.
+    #[test]
+    fn keyspace_meta_row_is_the_codecs_keyspace() {
+        let shown = |meta| -> Vec<String> {
+            set_data_for_keyspace_meta(meta).unwrap().remove(0).iter().map(|d| d.sql_string().unwrap().to_string()).collect()
+        };
+        let meta = tikv_client::proto::keyspacepb::KeyspaceMeta {
+            name: "ks1".to_owned(),
+            keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(7)),
+            config: [("b", "2"), ("a", "1")].map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+            ..Default::default()
+        };
+        assert_eq!(shown(Some(&meta)), ["ks1", "7", r#"{"a": "1", "b": "2"}"#]);
+        assert_eq!(shown(None)[..2], ["", ""]);
+    }
 
     fn pd_time(text: &str) -> pd_http::Time {
         serde_json::from_value(serde_json::Value::String(text.to_owned())).unwrap()
@@ -1321,7 +1357,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for InformationSchemaRetrieve
         } else {
             catalog
         };
-        Ok(crate::infoschema_reader::table_rows(&read.table_name, catalog, &self.visibility, ctx)
+        Ok(crate::infoschema_reader::table_rows(&read.table_name, catalog, &self.visibility, ctx)?
             .unwrap_or_default())
     }
 }
@@ -1386,7 +1422,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
             return Ok(set_data_from_placement_policies(catalog));
         }
         if table.go_lower_eq("KEYSPACE_META") {
-            return Ok(set_data_for_keyspace_meta());
+            return set_data_for_keyspace_meta(store.keyspace_meta());
         }
         if table.go_lower_eq("TIDB_HOT_REGIONS") {
             return set_data_for_tidb_hot_regions(catalog, store.as_ref());

@@ -332,8 +332,11 @@ pub(crate) fn run_multi_update(
                 }
                 let expression = expressions
                     .get(assign.expr)
-                    .and_then(Option::as_ref)
                     .ok_or_else(|| DriverError::unsupported("an UPDATE assignment was not planned"))?;
+                // A generated column's own DEFAULT writes nothing.
+                let Some(expression) = expression else {
+                    return Ok(None);
+                };
                 let value = expression
                     .eval(ctx, source_row)
                     .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;

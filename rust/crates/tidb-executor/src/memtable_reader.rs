@@ -287,8 +287,7 @@ impl ViewerState {
             },
             matches!(extractors, [extractor] if extractor.desc),
             concurrency,
-        )
-        .map_err(|error| DriverError::Mysql(crate::MysqlError::unknown(error)))?;
+        )?;
         Ok((read.rows, read.warnings, read.stats))
     }
 
@@ -472,6 +471,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 &jobs,
                 &self.viewer.visibility,
                 catalog,
+                &ctx.location(),
             ));
         }
         if table.go_lower_eq("ANALYZE_STATUS") {

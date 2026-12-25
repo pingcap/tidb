@@ -114,7 +114,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         )?;
         self.check_insert_select(
             target,
-            actual_col_len.unwrap_or_else(|| logical.schema().map_or(0, Schema::len)),
+            // Go's `SelectInto`, the plan of a SELECT ... INTO OUTFILE, has an
+            // empty schema.
+            match query {
+                tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some() => 0,
+                _ => actual_col_len.unwrap_or_else(|| logical.schema().map_or(0, Schema::len)),
+            },
         )?;
         let names = logical.output_names().to_vec();
         let physical = do_optimize(self, logical, self.get_opt_flag())?;

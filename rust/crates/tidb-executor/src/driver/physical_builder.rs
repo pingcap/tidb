@@ -5213,6 +5213,23 @@ pub(super) fn point_plan_prefetch_keys(
     Ok((idx_keys, row_keys))
 }
 
+/// The context a point read decodes its rows under. An error of a virtual
+/// generated column names the columns `schema.table.column`, as Go's
+/// `ColumnInfos2ColumnsAndNames` names them; a table without one reads no name.
+fn point_row_decode_context(
+    table: &crate::TableCommon,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> RowDecodeContext {
+    let decode = RowDecodeContext::for_query(ctx);
+    if table.columns().iter().any(|column| column.generated.as_ref().is_some_and(|generated| !generated.stored)) {
+        if let Some((database, name)) = catalog.table_names_by_id(table.meta().read().id) {
+            return decode.with_qualifier(&database, &name);
+        }
+    }
+    decode
+}
+
 fn build_point_get(
     plan: &PhysicalPlan,
     point: &PointGetPlan,
@@ -5267,7 +5284,7 @@ fn build_point_get(
                 index_id,
                 index_values.into_iter().next().expect("checked one key"),
                 output.clone(),
-                RowDecodeContext::for_query(ctx),
+                point_row_decode_context(&table, catalog, ctx),
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
@@ -5297,7 +5314,7 @@ fn build_point_get(
             point_store(&table, ctx),
             handles.into_iter().next().expect("checked one handle"),
             output.clone(),
-            RowDecodeContext::for_query(ctx),
+            point_row_decode_context(&table, catalog, ctx),
         )
         .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
             .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
@@ -5369,7 +5386,7 @@ fn build_batch_point_get(
                 index_id,
                 index_values,
                 output,
-                RowDecodeContext::for_query(ctx),
+                point_row_decode_context(&table, catalog, ctx),
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
@@ -5420,7 +5437,7 @@ fn build_batch_point_get(
             point_store(&table, ctx),
             handles,
             output,
-            RowDecodeContext::for_query(ctx),
+            point_row_decode_context(&table, catalog, ctx),
         )
         .with_partition_ids(partition_ids)
         .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
@@ -6158,12 +6175,44 @@ fn request_memory_table_rows(plan: &PhysicalPlan, catalog: &SessionExtendedInfoS
     ctx.mem_table_retrieval().request(read);
 }
 
+/// Go `executorBuilder.validCanReadTemporaryOrCacheTable`, for every node that
+/// reads a table: a stale read refuses a temporary and a cached table.
+fn valid_can_read_temporary_or_cache_table(
+    plan: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    if !ctx.is_staleness() {
+        return Ok(());
+    }
+    let table_id = match plan {
+        PhysicalPlan::TableScan(scan) => scan.physical_table_id,
+        PhysicalPlan::IndexScan(scan) => scan.physical_table_id,
+        PhysicalPlan::PointGet(point) => point.table_id,
+        PhysicalPlan::BatchPointGet(batch) => batch.table_id,
+        _ => return Ok(()),
+    };
+    let Some(table) = catalog.physical_kv_table_ref_by_id(table_id) else {
+        return Ok(());
+    };
+    // Go `validCanReadTemporaryTable`.
+    if table.temp_table_type() != tidb_model::TempTableType::NONE {
+        return Err(DriverError::unsupported("can not stale read temporary table"));
+    }
+    // Go `validCanReadCacheTable`.
+    if table.cache_status() != tidb_model::TableCacheStatusType::DISABLE {
+        return Err(DriverError::unsupported("can not stale read cache table"));
+    }
+    Ok(())
+}
+
 fn prepare_execution_plan_node(
     plan: &mut PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     retrieve: bool,
 ) -> Result<(), DriverError> {
+    valid_can_read_temporary_or_cache_table(plan, catalog, ctx)?;
     if retrieve {
         request_memory_table_rows(plan, catalog, ctx);
     }
@@ -6638,6 +6687,7 @@ fn build_reader_node(
                 )
                 .map_err(DriverError::from)?
             };
+            ctx.mark_physical_table_reader();
             let table = catalog
                 .physical_kv_table_by_id(scan.physical_table_id)
                 .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
@@ -8560,7 +8610,7 @@ fn build_kept_point_get(
         return Ok((build(plan, catalog, ctx)?, None));
     };
     if let Some(mut kept) = memo.take_executor() {
-        if recreate_point_get(kept.as_mut(), plan, point, &table, read)? {
+        if recreate_point_get(kept.as_mut(), plan, point, &table, catalog, read)? {
             #[cfg(any(test, feature = "test-util"))]
             POINT_GET_EXECUTORS_RECREATED.with(|count| count.set(count.get() + 1));
             return Ok((kept, Some(memo)));
@@ -8584,6 +8634,7 @@ fn recreate_point_get(
     plan: &PhysicalPlan,
     point: &PointGetPlan,
     table: &Arc<crate::TableCommon>,
+    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<bool, DriverError> {
     let source = ctx.executor_runtime_stats_source().cloned();
@@ -8634,7 +8685,7 @@ fn recreate_point_get(
             handle,
             idx,
             lock: point_lock(table, point.lock, point.select_lock, ctx),
-            decode_context: RowDecodeContext::for_query(ctx),
+            decode_context: point_row_decode_context(table, catalog, ctx),
             masking: point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())),
         }),
     };

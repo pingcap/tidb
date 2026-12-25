@@ -1,0 +1,262 @@
+## auto_id_overflow_of_a_selected_row_is_an_error
+create table t127(a tinyint auto_increment primary key, b int)
+insert into t127 values(127,1)
+insert ignore into t127(b) select 5
+=> ERR 1467 Failed to read auto-increment value from storage engine
+show warnings
+=> ROWS Warning|1690|constant 128 overflows tinyint;Error|1467|Failed to read auto-increment value from storage engine
+insert ignore into t127(b) values(5)
+show warnings
+=> ROWS Warning|1690|constant 129 overflows tinyint;Warning|1467|Failed to read auto-increment value from storage engine
+insert ignore into t127(b) select 5 on duplicate key update b=9
+show warnings
+=> ROWS Warning|1690|constant 130 overflows tinyint
+select * from t127
+=> ROWS 127|9
+## ignore_on_duplicate_returns_the_partition_error
+create table p(a int, b int) partition by range(a) (partition p0 values less than(10), partition p1 values less than(20))
+insert ignore into p values(1,1),(999,1) on duplicate key update b=2
+=> ERR 1526 Table has no partition for value 999
+show warnings
+=> ROWS Warning|1526|Table has no partition for value 999;Error|1526|Table has no partition for value 999
+insert ignore into p partition(p0) values(1,1),(12,1) on duplicate key update b=2
+=> ERR 1748 Found a row not matching the given partition set
+show warnings
+=> ROWS Warning|1748|Found a row not matching the given partition set;Error|1748|Found a row not matching the given partition set
+insert ignore into p values(1,1),(999,1)
+show warnings
+=> ROWS Warning|1526|Table has no partition for value 999
+select * from p
+=> ROWS 1|1
+create table pu(a int, b int, unique(a)) partition by range(a) (partition p0 values less than(10), partition p1 values less than(20))
+insert into pu values(1,1)
+insert ignore into pu values(1,1),(999,1),(2,1) on duplicate key update b=2
+=> ERR 1526 Table has no partition for value 999
+show warnings
+=> ROWS Warning|1526|Table has no partition for value 999;Error|1526|Table has no partition for value 999
+insert ignore into pu select 1,1 union all select 999,1 on duplicate key update b=3
+=> ERR 1526 Table has no partition for value 999
+show warnings
+=> ROWS Warning|1526|Table has no partition for value 999;Error|1526|Table has no partition for value 999
+select * from pu
+=> ROWS 1|1
+create table ck(a int primary key, b int, constraint c1 check (b<10))
+set global tidb_enable_check_constraint=on
+create table ck2(a int primary key, b int, constraint c2 check (b<10))
+insert ignore into ck2 values(1,1),(2,50) on duplicate key update b=3
+=> ERR 3819 Check constraint 'c2' is violated.
+show warnings
+=> ROWS Error|3819|Check constraint 'c2' is violated.
+insert ignore into ck2 values(1,1),(2,50)
+show warnings
+=> ROWS Warning|3819|Check constraint 'c2' is violated.
+select * from ck2
+=> ROWS 1|1
+set global tidb_enable_check_constraint=off
+## omitted_auto_increment_column_without_a_default
+create table ai(id int auto_increment primary key, b int)
+alter table ai alter column id drop default
+insert into ai(b) values(1)
+=> ERR 1364 Field 'id' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'id' doesn't have a default value
+insert into ai(b) select 1
+=> ERR 1364 Field 'id' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'id' doesn't have a default value
+insert into ai values(null,1)
+insert ignore into ai(b) values(1),(2)
+=> ERR 1364 Field 'id' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'id' doesn't have a default value
+insert ignore into ai(b) select 1
+=> ERR 1364 Field 'id' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'id' doesn't have a default value
+replace into ai(b) values(1)
+=> ERR 1364 Field 'id' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'id' doesn't have a default value
+set sql_mode=''
+insert into ai(b) values(1),(2)
+show warnings
+=> ROWS Warning|1364|Field 'id' doesn't have a default value;Warning|1364|Field 'id' doesn't have a default value
+insert into ai(b) select 1 union all select 2
+show warnings
+=> ROWS Warning|1364|Field 'id' doesn't have a default value;Warning|1364|Field 'id' doesn't have a default value
+select * from ai
+=> ROWS 1|1;2|1;3|2;4|1;5|2
+create table ai2(a int not null, id int auto_increment primary key, b int not null)
+alter table ai2 alter column id drop default
+insert into ai2() values()
+show warnings
+=> ROWS Warning|1364|Field 'a' doesn't have a default value;Warning|1364|Field 'id' doesn't have a default value;Warning|1364|Field 'b' doesn't have a default value
+insert ignore into ai2(b) values(1)
+show warnings
+=> ROWS Warning|1364|Field 'a' doesn't have a default value;Warning|1364|Field 'id' doesn't have a default value
+## update_a_generated_column_to_its_default
+create table ge(a int, b int as (a+1) virtual not null, c int as (a+2) stored not null, d int as (a) virtual)
+insert into ge(a) values(1)
+update ge set c=default
+=> ERR 1364 Field 'c' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'c' doesn't have a default value
+update ge set b=default
+=> ERR 1364 Field 'b' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'b' doesn't have a default value
+update ge set c=default(c)
+=> ERR 1364 Field 'c' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'c' doesn't have a default value
+update ge set d=default
+show warnings
+=> ROWS 
+update ge set a=5, c=default
+=> ERR 1364 Field 'c' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'c' doesn't have a default value
+update ge x join ge y set x.c=default
+=> ERR 1364 Field 'c' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'c' doesn't have a default value
+update ge x join ge y set x.d=default
+show warnings
+=> ROWS 
+update ge x join ge y set x.d=default, x.a=6
+show warnings
+=> ROWS 
+select * from ge
+=> ROWS 6|7|8|6
+create table gp(a int primary key, c int as (a+2) stored not null)
+insert into gp(a) values(1)
+update gp set c=default where a=1
+=> ERR 1364 Field 'c' doesn't have a default value
+show warnings
+=> ROWS Error|1364|Field 'c' doesn't have a default value
+update ignore ge set c=default
+show warnings
+=> ROWS Warning|1364|Field 'c' doesn't have a default value
+set sql_mode=''
+update ge set c=default
+show warnings
+=> ROWS Warning|1364|Field 'c' doesn't have a default value
+select * from ge
+=> ROWS 6|7|8|6
+## prepared_point_get_warns_of_its_keys_once
+create table t14(id int primary key, u int, b int, unique(u))
+insert into t14 values(1,1,1),(2,2,2)
+set @a='1x',@b='2y',@c=1
+prepare s from 'select * from t14 where id=?'
+execute s using @a
+=> ROWS 1|1|1
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x'
+execute s using @a
+=> ROWS 1|1|1
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x'
+execute s using @c
+=> ROWS 1|1|1
+show warnings
+=> ROWS 
+execute s using @a
+=> ROWS 1|1|1
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x'
+prepare s2 from 'select * from t14 where u=?'
+execute s2 using @a
+=> ROWS 1|1|1
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x'
+execute s2 using @a
+=> ROWS 1|1|1
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x'
+prepare s3 from 'select * from t14 where id in (?,?)'
+execute s3 using @a,@b
+=> ROWS 1|1|1;2|2|2
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '2y';Warning|1292|Truncated incorrect DOUBLE value: '2y'
+execute s3 using @a,@b
+=> ROWS 1|1|1;2|2|2
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '2y';Warning|1292|Truncated incorrect DOUBLE value: '2y'
+prepare s4 from 'select * from t14 where u in (?,?)'
+execute s4 using @a,@b
+=> ROWS 1|1|1;2|2|2
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '2y';Warning|1292|Truncated incorrect DOUBLE value: '2y'
+execute s4 using @a,@b
+=> ROWS 1|1|1;2|2|2
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '2y';Warning|1292|Truncated incorrect DOUBLE value: '2y'
+## a_stale_read_refuses_temporary_and_cached_tables
+create temporary table l(id int primary key, b int, key(b))
+insert into l values(1,1)
+create table ca(id int primary key, b int, c int, key(b))
+insert into ca values(1,1,1)
+alter table ca cache
+create global temporary table g(id int primary key, b int) on commit delete rows
+create table n(id int primary key)
+select sleep(1.2)
+=> ROWS 0
+set @@tidb_read_staleness=-1
+select * from l
+=> ERR 1105 can not stale read temporary table
+select * from l where id=1
+=> ERR 1105 can not stale read temporary table
+select * from l where id in (1,2)
+=> ERR 1105 can not stale read temporary table
+select b from l use index(b) where b=1
+=> ERR 1105 can not stale read temporary table
+select * from ca
+=> ERR 1105 can not stale read cache table
+select * from ca where id=1
+=> ERR 1105 can not stale read cache table
+select * from ca where id in (1,2)
+=> ERR 1105 can not stale read cache table
+select b from ca use index(b)
+=> ERR 1105 can not stale read cache table
+select * from ca use index(b) where b=1
+=> ERR 1105 can not stale read cache table
+select /*+ use_index_merge(ca) */ * from ca where id=1 or b=1
+=> ERR 1105 can not stale read cache table
+select * from g
+=> ERR 1105 can not stale read temporary table
+explain select * from ca
+=> ERR 1105 can not stale read cache table
+explain select * from ca where id=1
+=> ERR 1105 can not stale read cache table
+select * from n join ca on n.id=ca.id
+=> ERR 1105 can not stale read cache table
+prepare s from 'select * from ca where id=?'
+set @a=1
+execute s using @a
+=> ERR 1105 can not stale read cache table
+select * from n
+=> ROWS 
+set @@tidb_read_staleness=0
+select * from ca where id=1
+=> ROWS 1|1|1
+start transaction read only as of timestamp now()
+select * from l
+=> ERR 1105 can not stale read temporary table
+select * from ca where id=1
+=> ERR 1105 can not stale read cache table
+rollback
+select * from ca as of timestamp now() where id=1
+=> ERR 1105 can not stale read cache table
+## do_leaves_found_rows
+create table f(a int)
+insert into f values(1),(2),(3)
+select * from f
+=> ROWS 1;2;3
+do 1
+select found_rows()
+=> ROWS 3
+## tablesample_has_no_commit_ts
+create table s1(a int)
+insert into s1 values(1)
+select a,_tidb_commit_ts from s1 tablesample regions()
+=> ROWS 1|NULL

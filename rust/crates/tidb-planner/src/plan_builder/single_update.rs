@@ -179,6 +179,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             ]),
                     ));
                 }
+                // Go `buildUpdateLists` rewrites the DEFAULT, which reads the
+                // column's default value (1364 without one), before it drops
+                // the generated column's assignment.
+                if self.default_evaluator.is_some() {
+                    self.eval_default_expr(&assignment.col, &names)?;
+                }
                 resolved.push(SingleUpdateAssignment {
                     column: stored_offset(column),
                     value: None,

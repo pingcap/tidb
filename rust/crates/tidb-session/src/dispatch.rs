@@ -295,6 +295,13 @@ fn cached_dml_plan<'a>(
     let Some(plan) = plan else {
         return Ok(None);
     };
+    // Go `tryUpdatePointPlan` / `tryDeletePointPlan`: a predicate no row can
+    // satisfy plans the whole statement as a `PhysicalTableDual`.
+    if operator != "Insert"
+        && matches!(&**plan, tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_))
+    {
+        return Ok(Some(plan));
+    }
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(dml) = &**plan else {
         return Err(DriverError::unsupported(
             "prepared DML execution received a non-DML physical root",
@@ -665,17 +672,19 @@ fn different_as_of_time() -> DriverError {
 
 /// The `AS OF` of each table Go's `staleReadProcessor.OnSelectTable` sees,
 /// in the order the preprocessor visits them, taken off the statement: the
-/// tables reached once a SELECT was entered (`stmtTp == TypeSelect`). An
+/// tables reached once a SELECT was entered (`stmtTp == TypeSelect`), a
+/// visible CTE's name excepted (`handleTableName` returns for it). An
 /// UPDATE's or a DELETE's own tables come before any SELECT of theirs; an
 /// INSERT's target comes after the SELECT it inserts from.
 struct StripAsOf {
     taken: Vec<Option<tidb_ast::Expr>>,
     in_select: bool,
+    scope: tidb_planner::preprocess::CteScope,
 }
 
 impl StripAsOf {
     fn strip(stmt: &mut Stmt) -> Self {
-        let mut visitor = Self { taken: Vec::new(), in_select: false };
+        let mut visitor = Self { taken: Vec::new(), in_select: false, scope: Default::default() };
         tidb_ast::Visitable::accept(stmt, &mut visitor);
         visitor
     }
@@ -683,11 +692,12 @@ impl StripAsOf {
 
 impl tidb_ast::Visitor for StripAsOf {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        self.scope.enter(node);
         if node.is::<tidb_ast::SelectStmt>() {
             self.in_select = true;
         } else if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
             let as_of = table_ref.as_of.take().map(|expr| *expr);
-            if self.in_select {
+            if self.in_select && !self.scope.contains(&table_ref.name) {
                 self.taken.push(as_of);
                 // The tables an `AS OF` expression reads are the walk's too.
                 if let Some(Some(as_of)) = self.taken.last().cloned().as_mut() {
@@ -698,6 +708,7 @@ impl tidb_ast::Visitor for StripAsOf {
         false
     }
     fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
+        self.scope.leave(node);
         if node.downcast_ref::<tidb_ast::InsertStmt>().is_some_and(|insert| insert.source.is_some()) {
             self.taken.push(None);
         }
@@ -2026,7 +2037,7 @@ impl Session {
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
         // compiles (an EXECUTE's prepared statement).
         self.stmt_ctx_shared
-            .set_preserve_found_rows(preserve_found_rows(&stmt));
+            .set_preserve_found_rows(self.vars.stmt_type_is_do || preserve_found_rows(&stmt));
         self.check_sem_stmt(sql, &stmt)?;
         self.validate_statement_read_only_mode(&stmt)?;
         for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
@@ -2974,7 +2985,7 @@ impl Session {
                 // Go `buildSelectInto` wraps the target plan in a
                 // `SelectIntoExec`, which drains it into the file and answers
                 // no rows (the statement's affected rows are the rows written).
-                let finish_select = |mut record_set: tidb_executor::driver::RecordSet, ctx: tidb_sessionctx::StmtContext| {
+                let finish_select = |session: &mut Self, mut record_set: tidb_executor::driver::RecordSet, ctx: tidb_sessionctx::StmtContext| {
                     let into = match query.as_ref() {
                         tidb_ast::QueryStmt::Select(select) => select.into_outfile.as_ref(),
                         tidb_ast::QueryStmt::SetOpr(_) => None,
@@ -2986,7 +2997,9 @@ impl Session {
                     exec.open()?;
                     let drained = exec.next(&mut record_set, &ctx);
                     let closed = exec.close();
-                    record_set.finish()?;
+                    let finished = record_set.finish();
+                    session.drain_eval_warnings(&ctx);
+                    finished?;
                     drained?;
                     Ok(PendingExecution::Complete(tidb_executor::StmtOutput::Affected(closed?)))
                 };
@@ -3039,13 +3052,13 @@ impl Session {
                             self.vars.found_in_plan_cache = cache_hit;
                             // Go `adjustCachedPlan`: `len(bindSQL) > 0`.
                             self.vars.found_in_binding |= cache_hit && binding_sql.is_some();
-                            return finish_select(record_set, ctx);
+                            return finish_select(self, record_set, ctx);
                         }
                     }
                 }
                 let record_set =
                     self.compile_and_open_query(query, &mut select_plan, &current_db, &ctx)?;
-                return finish_select(record_set, ctx);
+                return finish_select(self, record_set, ctx);
             }
             Stmt::Dml(dml) => {
                 // Go parameterizes a non-prepared DML statement too (the
@@ -3849,7 +3862,9 @@ fn preserve_found_rows(stmt: &Stmt) -> bool {
             !matches!(explain.statement(), Some(Stmt::Admin(inner)) if matches!(inner.as_ref(), AdminStmt::Show(_)))
                 && !explain.analyze
         }
-        AdminStmt::ExplainFor(_) => true,
+        // DO answers no result set, and Go counts only a returned one
+        // (`recordSet.Close`).
+        AdminStmt::ExplainFor(_) | AdminStmt::Do(_) => true,
         AdminStmt::Show(show) => match show.tp {
             // SHOW COUNT(*) WARNINGS/ERRORS sets FOUND_ROWS() to 1.
             ShowStmtType::Warnings | ShowStmtType::Errors => !show.count_warnings_or_errors,

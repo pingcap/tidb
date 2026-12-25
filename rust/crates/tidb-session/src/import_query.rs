@@ -246,9 +246,23 @@ impl Session {
         stmt_ctx.statement_memory().session_tracker().set_bytes_limit(mem_quota);
         // Go passes the physical plan, whose `SCtx()` is this session.
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/afterImportQueryOptimize", self);
-        let sent = self.with_planning_catalog(|catalog| {
-            let mut source = tidb_executor::ImportSelectSource::open(&mut physical, catalog, &stmt_ctx)?;
-            send_query_chunks(ctx, &mut source, output)
+        // Some executors only stop on the kill signal of the session.
+        let killer = self.sql_killer();
+        let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
+        let sent = tidb_goruntime::thread::scope(|scope| {
+            let done = ctx.done();
+            scope.spawn(move || {
+                tidb_goruntime::select! {
+                    recv(done) -> _ => killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted),
+                    recv(stopped) -> _ => {}
+                }
+            });
+            // Dropped on every way out, a panic included, which ends the watch.
+            let _stop = stop;
+            self.with_planning_catalog(|catalog| {
+                let mut source = tidb_executor::ImportSelectSource::open(&mut physical, catalog, &stmt_ctx)?;
+                send_query_chunks(ctx, &mut source, output)
+            })
         });
         self.drain_eval_warnings(&stmt_ctx);
         sent

@@ -398,7 +398,6 @@ pub(crate) fn run_fk_cascade(
                 ctx,
                 root.select_plan.as_deref(),
                 Some(root.update_expressions.as_slice()),
-                root.fast_update_list,
                 root.fk_triggers.as_slice(),
                 (root.update_tables.as_slice(), root.update_assigns.as_slice()),
                 &dml,
@@ -698,7 +697,7 @@ pub(crate) fn validate_insert_for_explain(
         }
         return refuse_generated_insert_select_targets(&layout);
     }
-    let names_a_column = insert.set_syntax || insert.columns_specified;
+    let names_a_column = insert.set_syntax || !insert.columns.is_empty();
     let mut previous_width = target_width;
     for (index, values) in insert.rows.iter().enumerate() {
         let width = values.len();
@@ -1304,7 +1303,9 @@ fn run_insert_rows(
             // Go fills the auto-increment column before the default and NOT NULL
             // rules run, so an omitted auto column never looks like a missing
             // value (`adjustAutoIncrementDatum` runs inside the row build).
+            let mut auto_without_default = None;
             if let Some(offset) = auto_increment_offset.and_then(visible_position) {
+                auto_without_default = (!assigned[offset] && column_meta[offset].no_default_value).then_some(offset);
                 // An omitted or explicitly NULL auto column becomes the zero
                 // marker, which allocation replaces; Go does this before the
                 // NOT NULL check, so a NULL here is never a bad-null error.
@@ -1336,6 +1337,16 @@ fn run_insert_rows(
             // A default has its column's type already and is stored as it is:
             // a zero date an older sql_mode let in raises nothing here.
             for offset in 0..row.len() {
+                // Go `fillColValue`: an omitted auto-increment column whose
+                // default was dropped, which IGNORE does not forgive.
+                if auto_without_default == Some(offset) {
+                    let error = tidb_table::table_errors::ERR_NO_DEFAULT_VALUE
+                        .gen_with_stack_by_args(&[column_meta[offset].name.original().into()]);
+                    if ctx.session_sql_mode().has_strict_mode() {
+                        return Err(DriverError::from(error));
+                    }
+                    ctx.append_sql_warn(tidb_context::SqlWarn::raised(tidb_context::WarningLevel::Warning, error));
+                }
                 if auto_random_position == Some(offset) {
                     adjust_auto_random_datum(kv, &mut row[offset], assigned[offset], ctx, &mut first_allocated)?;
                     assigned[offset] = true;
@@ -1593,7 +1604,9 @@ fn run_insert_rows(
                                         ),
                                     ));
                                     if !has_on_duplicate {
-                                        if !insert.ignore {
+                                        // `insertRowsFromSelect` and LOAD DATA
+                                        // return it as it is.
+                                        if !(insert.ignore && batch_values) {
                                             return Err(DriverError::from(
                                                 tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED
                                                     .gen_with_stack_by_args(&[]),
@@ -1708,7 +1721,23 @@ fn run_insert_rows(
             };
         // Go's LOAD DATA sets `ErrGroupNoMatchedPartition` to a warning, which
         // its IGNORE and REPLACE batch check (`getKeysNeedCheck`) honours.
-        let partition_warns = insert.ignore || (load_restrictive.is_some() && insert.replace);
+        let partition_warns =
+            (insert.ignore && !has_on_duplicate) || (load_restrictive.is_some() && insert.replace);
+        // Go `batchUpdateDupRows`: `getKeysNeedCheck` warns of every row of the
+        // batch without a partition, and `addRecord` then fails on the first.
+        let warn_partition_errors = |catalog: &mut SessionExtendedInfoSchema, rows: &[Vec<Datum>]| {
+            let table = target(catalog, &database, &table_name);
+            for candidate in rows {
+                let row = extra_handle_offset.map_or(&candidate[..], |offset| &candidate[..offset]);
+                let checked = match &insert_partition_ids {
+                    Some(partitions) => table.validate_insert_partitions(row, partitions, ctx),
+                    None => table.locate_partition(row, ctx).map(|_| ()),
+                };
+                if let Err(error) = checked {
+                    let _ = handle_partition_write_error(kv_write_error(error), true, ctx);
+                }
+            }
+        };
         // Go `checkRows`' `ignored` marks of the batch's rows.
         let mut fk_ignored = vec![false; new_rows.len()];
         // Go `InsertExec.exec` / `ReplaceExec.exec` run once per batch.
@@ -1832,6 +1861,9 @@ fn run_insert_rows(
                 if let Err(error) = target(catalog, &database, &table_name)
                     .validate_insert_partitions(row, partitions, ctx)
                 {
+                    if insert.ignore && has_on_duplicate {
+                        warn_partition_errors(catalog, &new_rows[position..]);
+                    }
                     handle_partition_write_error(kv_write_error(error), partition_warns, ctx)?;
                     continue;
                 }
@@ -1846,6 +1878,9 @@ fn run_insert_rows(
                 }) {
                     Ok(conflicts) => conflicts,
                     Err(error) => {
+                        if insert.ignore && has_on_duplicate {
+                            warn_partition_errors(catalog, &new_rows[position..]);
+                        }
                         handle_partition_write_error(kv_write_error(error), partition_warns, ctx)?;
                         continue;
                     }
@@ -1873,7 +1908,7 @@ fn run_insert_rows(
                                 .conflicting_row(
                                     crate::statement_store_ref(ctx),
                                     conflict,
-                                    &tidb_table::tables::RowDecodeContext::for_write(ctx),
+                                    &old_row_decode_context(&table, &database, ctx),
                                 )
                                 .map_err(|e| kv_read_error("row read failed", e))?;
                             if update_record::equal_datums_as_binary(&existing, row)? {
@@ -2054,7 +2089,8 @@ fn run_insert_rows(
                     }
                     // Go's per-row skip writes nothing and rewinds nothing;
                     // earlier conforming rows of the same statement survive.
-                    handle_partition_write_error(rendered, insert.ignore, ctx)?;
+                    // `batchUpdateDupRows`' `addRecord` returns its error.
+                    handle_partition_write_error(rendered, insert.ignore && !has_on_duplicate, ctx)?;
                 }
             }
         }
@@ -2634,6 +2670,21 @@ struct PreparedOnDuplicate {
     row_types: Vec<FieldType>,
 }
 
+/// The context an old row is decoded under. An error of a virtual generated
+/// column names the columns `schema.table.column`, as Go's `ColumnInfos2ColumnsAndNames`
+/// names them; a table without one reads no name.
+fn old_row_decode_context(
+    table: &tidb_table::tables::TableCommon,
+    database: &str,
+    ctx: &crate::StmtContext,
+) -> tidb_table::tables::RowDecodeContext {
+    let decode = tidb_table::tables::RowDecodeContext::for_write(ctx);
+    if table.columns().iter().any(|column| column.generated.as_ref().is_some_and(|generated| !generated.stored)) {
+        return decode.with_qualifier(database, &table.name());
+    }
+    decode
+}
+
 /// Go `ON DUPLICATE KEY UPDATE`: applies the assignments to the row already
 /// stored, and reports what the statement counts as affected.
 ///
@@ -2667,7 +2718,7 @@ fn apply_on_duplicate(
         .conflicting_row(
             &*store,
             conflict,
-            &tidb_table::tables::RowDecodeContext::for_write(ctx),
+            &old_row_decode_context(table, database, ctx),
         )
         .map_err(|e| kv_read_error("row read failed", e))?;
     let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
@@ -2912,6 +2963,10 @@ pub fn run_update_stmt_with_physical(
         let mut plan = compile_update_plan(update, catalog, current_db, ctx)?;
         return run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(&mut plan));
     };
+    if is_table_dual(plan) {
+        crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
+        return Ok(0);
+    }
     prepare_update_plan(
         tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(plan),
         catalog,
@@ -2927,6 +2982,12 @@ pub fn run_update_stmt_with_physical(
     // Go reads `StmtCtx.AffectedRows` once the statement, its foreign-key
     // cascades included, has run.
     Ok(ctx.affected_rows())
+}
+
+/// Whether Go `tryUpdatePointPlan` / `tryDeletePointPlan` planned the whole
+/// statement as a `PhysicalTableDual`: it writes no row and sets no message.
+fn is_table_dual(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> bool {
+    matches!(plan, tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_))
 }
 
 /// Go `ExecStmt.buildExecutor`'s preparation of an UPDATE plan.
@@ -2973,7 +3034,6 @@ fn run_prepared_update(
         ctx,
         root.select_plan.as_deref(),
         Some(root.update_expressions.as_slice()),
-        root.fast_update_list,
         root.fk_triggers.as_slice(),
         (root.update_tables.as_slice(), root.update_assigns.as_slice()),
         &dml,
@@ -3124,7 +3184,6 @@ fn run_update_with_physical(
     ctx: &crate::StmtContext,
     physical_source: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     planned_update_expressions: Option<&[Option<Expression>]>,
-    fast_update_list: bool,
     fk_triggers: &[FkTriggerNode],
     multi_layout: (
         &[tidb_planner_core_operator_physicalop::UpdateTablePos],
@@ -3186,15 +3245,9 @@ fn run_update_with_physical(
         _ => {}
     }
     let table_meta = UpdateTableMeta::of(table, memo);
-    let UpdateTableMeta { stored_meta, visible_offsets, field_types, stored_handle_slot, handle_type, .. } =
+    let UpdateTableMeta { stored_meta, visible_offsets, field_types, stored_handle_slot, .. } =
         &*table_meta;
-    let (stored_handle_slot, handle_type) = (*stored_handle_slot, handle_type.clone());
-    let assignment_type = |offset: usize| -> FieldType {
-        match stored_meta.get(offset) {
-            Some(meta) => meta.field_type.clone(),
-            None => handle_type.clone().expect("only the extra handle follows the columns"),
-        }
-    };
+    let stored_handle_slot = *stored_handle_slot;
 
     // Go `buildUpdateLists` resolved every SET item at plan time: the planner's
     // assignments name the target column of each expression.
@@ -3215,28 +3268,6 @@ fn run_update_with_physical(
     // inner query needs an immutable view of the complete statement snapshot,
     // including the target table itself, and no write is applied until every
     // replacement has been staged.
-    // Go's fast plan (`tryUpdatePointPlan`) reads through a bare point plan,
-    // and its `buildOrderedList` casts every assignment to the target column.
-    if !fast_update_list
-        && try_update_point_plan(update)
-        && physical_source.as_deref().is_some_and(|plan| {
-            matches!(
-                plan,
-                tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(_)
-                    | tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(_)
-            )
-        })
-    {
-        for (offset, expression) in &mut set_exprs {
-            *expression = tidb_planner::plan_builder::ordered_list::cast_point_update_assignment(
-                expression.as_ref().clone(),
-                &assignment_type(*offset),
-                ctx,
-            )
-            .map(std::borrow::Cow::Owned)
-            .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
-        }
-    }
     let partition_ids = match catalog.get_in(&database, &name) {
         Some(TableEntry::Kv(kv)) if table_ref.partitions.is_empty() => None,
         Some(TableEntry::Kv(kv)) => {
@@ -3411,7 +3442,6 @@ struct UpdateTableMeta {
     /// The statement's columns' types, then the extra handle's.
     field_types: Vec<FieldType>,
     stored_handle_slot: Option<usize>,
-    handle_type: Option<FieldType>,
 }
 
 impl UpdateTableMeta {
@@ -3456,9 +3486,8 @@ impl UpdateTableMeta {
             TableEntry::Kv(kv) => kv.visible_offsets().to_vec(),
             _ => (0..column_metadata(table).len()).collect(),
         };
-        let handle_type = extra_handle_slot.map(|slot| column_list[slot].1.clone());
         let field_types = column_list.into_iter().map(|(_, field_type)| field_type).collect();
-        Self { table: kv, stored_meta, visible_offsets, field_types, stored_handle_slot, handle_type }
+        Self { table: kv, stored_meta, visible_offsets, field_types, stored_handle_slot }
     }
 }
 
@@ -3689,6 +3718,10 @@ pub fn run_delete_stmt_with_physical(
         let mut plan = compile_delete_plan(delete, catalog, current_db, ctx)?;
         return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut plan), batch);
     };
+    if is_table_dual(plan) {
+        crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
+        return Ok(0);
+    }
     let prepared = PhysicalPlan::make_unique(plan);
     mark_dml_point_source_lock(prepared, ctx.pessimistic_transaction());
     super::physical_builder::prepare_execution_plan(prepared, catalog, ctx)?;

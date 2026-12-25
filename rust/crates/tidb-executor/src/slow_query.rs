@@ -25,6 +25,7 @@
 //! so this reader parses the files once, front to back, and the cluster scan
 //! that pushes a descending Limit orders its rows itself.
 
+use crate::DriverError;
 use crate::slow_query_cache::{update_slow_query_key, SlowQueryKey};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::time::Duration;
@@ -590,6 +591,48 @@ fn column_kind(name: &str) -> Option<ColumnKind> {
     })
 }
 
+/// Go `slowQueryRetriever.memConsume`'s charge on the statement's tracker,
+/// from every parse worker. What is still charged when the read ends, however
+/// it ends, is released.
+struct SlowLogMemCharge<'a> {
+    tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>,
+    held: std::sync::atomic::AtomicI64,
+    /// The kill a consumption met, which Go raises as `Consume`'s panic.
+    stop: std::sync::OnceLock<tidb_memory::KillStop>,
+}
+
+impl<'a> SlowLogMemCharge<'a> {
+    fn new(tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>) -> Self {
+        Self {
+            tracker,
+            held: std::sync::atomic::AtomicI64::new(0),
+            stop: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Go `slowQueryRetriever.memConsume`.
+    fn mem_consume(&self, bytes: i64) {
+        let Some(tracker) = self.tracker else { return };
+        self.held.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+        if let Err(stop) = tracker.consume(bytes) {
+            let _ = self.stop.set(stop);
+        }
+    }
+
+    /// The kill or exceeded quota a consumption met.
+    fn stopped(&self) -> Result<(), DriverError> {
+        self.stop.get().map_or(Ok(()), |stop| Err(stop.clone().into()))
+    }
+}
+
+impl Drop for SlowLogMemCharge<'_> {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker {
+            let _ = tracker.consume(-self.held.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+}
+
 /// The rows of one SLOW_QUERY read, and the warnings Go appends to the
 /// statement while reading.
 pub struct SlowQueryRows {
@@ -787,9 +830,11 @@ impl Parser<'_> {
     /// another: `getBatchLog` reads up to [`PARSE_SLOW_LOG_BATCH_SIZE`] entries
     /// across the files, `parseLog` turns the batch into rows, and the reader's
     /// `memConsume` charges what Go's does -- the batch's log size while it is
-    /// parsed (`calculateLogSize`), each row's `EstimatedMemUsage`, and the
-    /// previous batch's rows released when the next is fetched
-    /// (`dataForSlowLog`'s `lastFetchSize`).
+    /// parsed (`calculateLogSize`) and each row's `EstimatedMemUsage`. Go
+    /// hands one batch out at a time and releases it when the next is fetched
+    /// (`dataForSlowLog`'s `lastFetchSize`); this read holds every batch until
+    /// it returns, so it holds their charge as long. The statement's kill or
+    /// memory quota ends the read after the batch that meets it.
     fn parse(
         &mut self,
         next_batch: &mut dyn FnMut(usize, &mut SlowQueryRuntimeStats) -> Result<Vec<(String, usize)>, String>,
@@ -797,14 +842,11 @@ impl Parser<'_> {
         stats: &mut SlowQueryRuntimeStats,
         limit: u64,
         concurrency: usize,
-    ) -> Result<Vec<Vec<Datum>>, String> {
-        let mem_consume = |bytes: i64| {
-            if let Some(tracker) = mem_tracker {
-                let _ = tracker.consume(bytes);
-            }
-        };
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let unknown = |error: String| DriverError::Mysql(crate::MysqlError::unknown(error));
+        let charge = SlowLogMemCharge::new(mem_tracker);
+        let mem_consume = |bytes: i64| charge.mem_consume(bytes);
         let mut data = Vec::new();
-        let mut last_fetch_size = 0;
         if limit > 0 {
             // Go `parseSlowLogByBatchGetterWithLimit`: serial, `batchSize =
             // min(ParseSlowLogBatchSize, limit)`, stopping once `limit` rows
@@ -813,7 +855,7 @@ impl Parser<'_> {
             while data.len() < limit {
                 let remaining = limit - data.len();
                 let started = std::time::Instant::now();
-                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE.min(remaining), stats)?;
+                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE.min(remaining), stats).map_err(unknown)?;
                 stats.read_file += started.elapsed();
                 if log.is_empty() {
                     break;
@@ -826,14 +868,13 @@ impl Parser<'_> {
                 stats.parse_log += started.elapsed();
                 self.warnings.extend(warnings);
                 mem_consume(-log_size);
-                let (mut rows, mut keys) = parsed?;
+                let (mut rows, mut keys) = parsed.map_err(unknown)?;
                 rows.truncate(remaining);
                 keys.truncate(remaining);
-                mem_consume(-last_fetch_size);
-                last_fetch_size = self.fill_in_memory_original_query(&mut rows, keys, &mem_consume);
+                self.fill_in_memory_original_query(&mut rows, keys, &mem_consume);
+                charge.stopped()?;
                 data.extend(rows);
             }
-            mem_consume(-last_fetch_size);
             return Ok(data);
         }
         // Go `parseSlowLogByBatchGetter`: the sender reads batches in order
@@ -845,7 +886,7 @@ impl Parser<'_> {
             let started = std::time::Instant::now();
             let mut batches = Vec::with_capacity(concurrency);
             while batches.len() < concurrency {
-                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE, stats)?;
+                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE, stats).map_err(unknown)?;
                 if log.is_empty() {
                     break;
                 }
@@ -884,13 +925,12 @@ impl Parser<'_> {
                 // Go adds each worker's `parseLog` time.
                 stats.parse_log += elapsed;
                 self.warnings.extend(warnings);
-                let (mut rows, keys) = parsed?;
-                mem_consume(-last_fetch_size);
-                last_fetch_size = self.fill_in_memory_original_query(&mut rows, keys, mem_consume);
+                let (mut rows, keys) = parsed.map_err(unknown)?;
+                self.fill_in_memory_original_query(&mut rows, keys, mem_consume);
+                charge.stopped()?;
                 data.extend(rows);
             }
         }
-        mem_consume(-last_fetch_size);
         Ok(data)
     }
 
@@ -898,7 +938,7 @@ impl Parser<'_> {
     /// from the plaintext cache, one value per row (`keys` stay aligned with
     /// `rows`); a cache without a worker leaves the parsed zero value. The
     /// rows were charged before the fill, so the growth is charged here, and
-    /// the returned size is what the next fetch releases. Lookups do not
+    /// the returned size is what the rows are charged for. Lookups do not
     /// consult `tidb_redact_log`.
     fn fill_in_memory_original_query(
         &self,
@@ -1336,10 +1376,11 @@ pub fn retrieve_slow_query_rows(
     limit: u64,
     desc: bool,
     concurrency: usize,
-) -> Result<SlowQueryRows, String> {
+) -> Result<SlowQueryRows, DriverError> {
     let mut warnings = Vec::new();
     let mut stats = SlowQueryRuntimeStats::default();
-    let mut files = get_all_files(checker, log_file_path, &mut warnings, &mut stats)?;
+    let mut files = get_all_files(checker, log_file_path, &mut warnings, &mut stats)
+        .map_err(|error| DriverError::Mysql(crate::MysqlError::unknown(error)))?;
     let mut parser = Parser {
         columns,
         kinds: columns.iter().map(|(name, _)| column_kind(name)).collect(),
@@ -1459,6 +1500,46 @@ mod tests {
             )),
             "{stats}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Go `slowQueryRetriever.memConsume` -> `Tracker.Consume`: the read holds
+    /// the charge of every batch it still holds, so a statement whose rows do
+    /// not fit `tidb_mem_quota_query` ends with 8175 (Go raises it as
+    /// `Consume`'s panic), and the charge is released.
+    #[test]
+    fn a_slow_log_read_stops_at_the_memory_quota() {
+        let dir = std::env::temp_dir().join(format!("slow-query-quota-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tidb-slow.log");
+        let entry = "# Time: 2026-11-05T10:00:00.000000+08:00\n# Query_time: 1.5\nselect 1;\n";
+        std::fs::write(&path, entry.repeat(20 * PARSE_SLOW_LOG_BATCH_SIZE)).unwrap();
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
+        let checker = SlowLogChecker {
+            has_process_priv: true,
+            ..Default::default()
+        };
+        let read = |tracker: &std::sync::Arc<tidb_memory::Tracker>, limit| {
+            retrieve_slow_query_rows(
+                &columns,
+                &checker,
+                SessionTimeZone::utc_ref(),
+                path.to_str().unwrap(),
+                Some(tracker),
+                limit,
+                false,
+                1,
+            )
+        };
+        let one_batch = tidb_memory::Tracker::new(1, -1);
+        assert_eq!(read(&one_batch, PARSE_SLOW_LOG_BATCH_SIZE as u64).unwrap().rows.len(), PARSE_SLOW_LOG_BATCH_SIZE);
+        for limit in [0, 20 * PARSE_SLOW_LOG_BATCH_SIZE as u64] {
+            let memory = crate::StatementMemory::new(4 * one_batch.max_consumed(), crate::OomAction::Cancel, 7);
+            let tracker = memory.operator_tracker(3);
+            let error = read(&tracker, limit).err().expect("the rows exceed the quota");
+            assert_eq!(error.to_mysql_error().code, 8175);
+            assert_eq!(tracker.bytes_consumed(), 0);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

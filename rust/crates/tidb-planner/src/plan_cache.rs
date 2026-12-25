@@ -1672,7 +1672,8 @@ impl PlanCacheStmt {
                 generation,
                 cache_hit: true,
                 schema_version,
-                planning_warnings: Vec::new(),
+                // The rebuild converted the parameters to the key types again.
+                planning_warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
                 reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
             }));
         }
@@ -1732,9 +1733,15 @@ fn new_plan_for_cache(
     let admit = admit.filter(|_| cacheable && !ctx.ignore_calc_found_rows());
     // Go `generateNewPlan` caches the tree it just optimized without
     // rebuilding it; a rebuild this tree cannot pass (a prefix column keeps
-    // its filter) fails on the next hit instead, which then replans.
+    // its filter) fails on the next hit instead, which then replans. What the
+    // rebuild warns repeats what planning reported.
     let generation = match admit {
-        Some(_) => plan.bind(values, Some(&ctx)).unwrap_or(0),
+        Some(_) => {
+            let planned = ctx.warning_count();
+            let generation = plan.bind(values, Some(&ctx)).unwrap_or(0);
+            ctx.truncate_warnings(planned);
+            generation
+        }
         None => 0,
     };
     let plan = Arc::new(Mutex::new(plan));

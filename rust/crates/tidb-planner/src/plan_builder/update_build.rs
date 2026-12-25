@@ -173,6 +173,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         return Err(PlanError::internal(WRITE_ROW_ID_REFUSED));
                     }
                     if assigned.own_default {
+                        // Go rewrites the DEFAULT, which reads the column's
+                        // default value (1364 without one), before it drops
+                        // the generated column's assignment.
+                        builder.eval_default_expr(&assignment.col, &frozen_names)?;
                         expressions.push(None);
                         continue;
                     }
@@ -205,11 +209,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     )?;
                     expressions.push(Some(rewritten));
                 }
-                let written: Vec<&ResolvedAssignment> = resolved
-                    .iter()
-                    .filter(|assigned| !assigned.own_default)
-                    .collect();
-
                 // The updated aliases, in the order the read lists them.
                 let alias_of = |position: usize| {
                     (
@@ -218,7 +217,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     )
                 };
                 let mut aliases: Vec<((tidb_ast::Name, tidb_ast::Name), &ResolvedAssignment)> = Vec::new();
-                for assigned in &written {
+                for assigned in &resolved {
                     let alias = alias_of(assigned.position);
                     if !aliases.iter().any(|(existing, _)| *existing == alias) {
                         aliases.push((alias, assigned));
@@ -338,8 +337,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             .unwrap_or_default(),
                     });
                 }
-                let mut assigns = Vec::with_capacity(written.len());
-                for assigned in &written {
+                let mut assigns = Vec::with_capacity(resolved.len());
+                for assigned in &resolved {
                     let alias = alias_of(assigned.position);
                     let table_index = aliases
                         .iter()

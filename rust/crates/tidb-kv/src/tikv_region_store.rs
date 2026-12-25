@@ -409,6 +409,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         self.store.store().keyspace()
     }
 
+    fn keyspace_meta(&self) -> Option<&tikv_client::proto::keyspacepb::KeyspaceMeta> {
+        self.store.store().keyspace_meta()
+    }
+
     fn gc_states_keyspace_id(&self) -> Option<u32> {
         Some(tidb_keyspace::KeyspaceCodec::keyspace_id(&self.store))
     }

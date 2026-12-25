@@ -289,7 +289,11 @@ impl ViewerState {
                     (now, String::new())
                 };
                 vec![
-                    text(&info.server_type),
+                    text(if info.server_type == "tiflash" && info.engine_role == "write" {
+                        "tiflash_write"
+                    } else {
+                        &info.server_type
+                    }),
                     if redact {
                         text(&info.server_id.to_string())
                     } else {
@@ -401,7 +405,7 @@ impl ViewerState {
         // Go's DDL owner reads `TIFLASH_REPLICA` with its memtable retriever
         // (`dataForTableTiFlashReplica`); it has no INSTANCE column.
         if table_name.eq_ignore_ascii_case("TIFLASH_REPLICA") {
-            return Ok(crate::infoschema_reader::tiflash_replica_rows(catalog, &self.visibility));
+            return crate::infoschema_reader::tiflash_replica_rows(catalog, &self.visibility);
         }
         let source = tidb_infoschema::infoschema_meta::cluster_table_source(table_name)
             .ok_or_else(|| DriverError::unsupported("unsupported TiDB cluster table"))?;
