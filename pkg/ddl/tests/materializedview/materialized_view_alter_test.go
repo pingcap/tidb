@@ -452,6 +452,18 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 	tk.MustQuery("select k, cnt from mv_out_alias order by k").Check(testkit.Rows("1 1", "2 1"))
 	tk.MustQuery("select a, s, cnt from mv_sum order by a").Check(testkit.Rows("1 10 1", "2 -1 1"))
 
+	// Case-only rename is allowed even when the column is referenced by materialized views.
+	tk.MustExec("alter table t rename column B to B")
+	showCreate = tk.MustQuery("show create table t").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`B` int(11)")
+
+	showCreate = tk.MustQuery("show create table `$mlog$t`").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`b` int(11)")
+
+	tk.MustExec("insert into t values (3, 30), (4, -5)")
+	tk.MustExec("refresh materialized view mv_where fast")
+	tk.MustQuery("select a, cnt from mv_where order by a").Check(testkit.Rows("1 1", "3 1"))
+
 	err = tk.ExecToErr("alter table t modify column b bigint not null")
 	require.ErrorContains(t, err, "materialized view result columns")
 	err = tk.ExecToErr("alter table t change column a a2 bigint")

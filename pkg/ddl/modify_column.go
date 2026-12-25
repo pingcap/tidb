@@ -71,6 +71,17 @@ func isColumnCommentOnlyChange(oldCol, newCol *model.ColumnInfo) bool {
 	return reflect.DeepEqual(oldClone, newClone)
 }
 
+func isCaseOnlyColumnRename(oldCol, newCol *model.ColumnInfo) bool {
+	if oldCol == nil || newCol == nil ||
+		oldCol.Name.L != newCol.Name.L || oldCol.Name.O == newCol.Name.O {
+		return false
+	}
+	oldClone := oldCol.Clone()
+	newClone := newCol.Clone()
+	newClone.Name = oldClone.Name
+	return reflect.DeepEqual(oldClone, newClone)
+}
+
 // clearModifyColumnTempFlags removes in-progress modify-column markers from col.
 func clearModifyColumnTempFlags(col *model.ColumnInfo) {
 	if !hasModifyFlag(col) {
@@ -303,6 +314,8 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	caseOnlyRename := isCaseOnlyColumnRename(oldCol, args.Column)
+
 	// Do some checks for all modify column types.
 	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
 	if err != nil {
@@ -328,9 +341,11 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+	if !caseOnlyRename {
+		if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
 	}
 
 	if args.ChangingColumn == nil {
@@ -631,7 +646,9 @@ func buildMaterializedViewRelatedTableInfoForModifyColumn(
 	oldCol *model.ColumnInfo,
 	newCol *model.ColumnInfo,
 ) ([]schemaIDAndTableInfo, error) {
-	if baseTblInfo.MaterializedViewBase == nil || isColumnCommentOnlyChange(oldCol, newCol) {
+	if baseTblInfo.MaterializedViewBase == nil ||
+		isColumnCommentOnlyChange(oldCol, newCol) ||
+		isCaseOnlyColumnRename(oldCol, newCol) {
 		return nil, nil
 	}
 
@@ -1272,7 +1289,7 @@ func adjustTableInfoAfterModifyColumn(
 }
 
 func updateFKInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.CIStr) {
-	if oldCol.L == newCol.L {
+	if oldCol.O == newCol.O {
 		return
 	}
 	for _, fk := range tblInfo.ForeignKeys {
@@ -1285,7 +1302,7 @@ func updateFKInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.C
 }
 
 func updateTTLInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.CIStr) {
-	if oldCol.L == newCol.L {
+	if oldCol.O == newCol.O {
 		return
 	}
 	if tblInfo.TTLInfo != nil {
@@ -1296,7 +1313,7 @@ func updateTTLInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.
 }
 
 func adjustForeignKeyChildTableInfoAfterModifyColumn(infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job, tblInfo *model.TableInfo, newCol, oldCol *model.ColumnInfo) ([]schemaIDAndTableInfo, error) {
-	if !vardef.EnableForeignKey.Load() || newCol.Name.L == oldCol.Name.L {
+	if !vardef.EnableForeignKey.Load() || newCol.Name.O == oldCol.Name.O {
 		return nil, nil
 	}
 	is := infoCache.GetLatest()

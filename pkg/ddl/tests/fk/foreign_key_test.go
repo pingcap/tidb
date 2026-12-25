@@ -1121,6 +1121,7 @@ func getTableInfoReferredForeignKeys(t *testing.T, dom *domain.Domain, db, tb st
 }
 
 func TestRenameColumnWithForeignKeyMetaInfo(t *testing.T) {
+	
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
@@ -1205,6 +1206,20 @@ func TestRenameColumnWithForeignKeyMetaInfo(t *testing.T) {
 			"  CONSTRAINT `fk_1` FOREIGN KEY (`aa`) REFERENCES `t1` (`bb`),\n" +
 			"  CONSTRAINT `fk_2` FOREIGN KEY (`bb`) REFERENCES `t1` (`bb`)\n" +
 			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
+	tk.MustExec("alter table t1 rename column bb to BB")
+	tbl1Info = getTableInfo(t, dom, "test", "t1")
+	tb1ReferredFKs = getTableInfoReferredForeignKeys(t, dom, "test", "t1")
+	require.Equal(t, 2, len(tb1ReferredFKs))
+	require.Equal(t, "BB", tb1ReferredFKs[0].Cols[0].O)
+	require.Equal(t, "BB", tb1ReferredFKs[1].Cols[0].O)
+
+	tbl2Info = getTableInfo(t, dom, "test", "t2")
+	require.Equal(t, "BB", tbl2Info.ForeignKeys[0].RefCols[0].O)
+	require.Equal(t, "BB", tbl2Info.ForeignKeys[1].RefCols[0].O)
+
+	tk.MustExec("alter table t2 rename column aa to AA")
+	tbl2Info = getTableInfo(t, dom, "test", "t2")
+	require.Equal(t, "AA", tbl2Info.ForeignKeys[0].Cols[0].O)
 }
 
 func TestAddForeignKey(t *testing.T) {

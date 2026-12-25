@@ -1934,6 +1934,13 @@ func checkAlterTableOnlyNonRenamingModifyOrChangeColumns(specs []*ast.AlterTable
 					"CHANGE COLUMN on base table with materialized view dependencies does not support renaming",
 				)
 			}
+		case ast.AlterTableRenameColumn:
+			if spec.OldColumnName == nil || spec.NewColumnName == nil ||
+				spec.OldColumnName.Name.L != spec.NewColumnName.Name.L {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+					"RENAME COLUMN on base table with materialized view dependencies does not support renaming",
+				)
+			}
 		default:
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 				fmt.Sprintf("%s on base table with materialized view dependencies only supports no-reorg compatible type changes", op),
@@ -2018,6 +2025,11 @@ func checkAlterTableBaseTableMLogColumnConstraints(
 			)
 		}
 		if spec.Tp == ast.AlterTableModifyColumn || spec.Tp == ast.AlterTableChangeColumn {
+			continue
+		}
+		if spec.Tp == ast.AlterTableRenameColumn &&
+			spec.OldColumnName != nil && spec.NewColumnName != nil &&
+			spec.OldColumnName.Name.L == spec.NewColumnName.Name.L {
 			continue
 		}
 		for _, colName := range collectAlterTableSpecAffectedColumns(spec) {
@@ -4072,13 +4084,15 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 	if oldCol == nil {
 		return infoschema.ErrColumnNotExists.GenWithStackByArgs(oldColName, ident.Name)
 	}
-	// check if column can rename with check constraint
-	err = IsColumnRenameableWithCheckConstraint(oldCol.Name, tbl.Meta())
-	if err != nil {
-		return err
+	// Check constraints only block actual column renames, not case-only renames.
+	if oldCol.Name.L != newColName.L {
+		err = IsColumnRenameableWithCheckConstraint(oldCol.Name, tbl.Meta())
+		if err != nil {
+			return err
+		}
 	}
 
-	if oldColName.L == newColName.L {
+	if oldCol.Name.O == newColName.O {
 		return nil
 	}
 	if newColName.L == model.ExtraHandleName.L {
@@ -4086,19 +4100,23 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 	}
 
 	allCols := tbl.Cols()
-	colWithNewNameAlreadyExist := table.FindCol(allCols, newColName.L) != nil
-	if colWithNewNameAlreadyExist {
-		return infoschema.ErrColumnExists.GenWithStackByArgs(newColName)
+	if oldColName.L != newColName.L {
+		colWithNewNameAlreadyExist := table.FindCol(allCols, newColName.L) != nil
+		if colWithNewNameAlreadyExist {
+			return infoschema.ErrColumnExists.GenWithStackByArgs(newColName)
+		}
 	}
 
-	// Check generated expression.
-	err = checkModifyColumnWithGeneratedColumnsConstraint(allCols, oldColName)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	err = checkDropColumnWithPartitionConstraint(tbl, oldColName)
-	if err != nil {
-		return errors.Trace(err)
+	// Check dependencies only when the column name changes beyond casing.
+	if oldCol.Name.L != newColName.L {
+		err = checkModifyColumnWithGeneratedColumnsConstraint(allCols, oldColName)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		err = checkDropColumnWithPartitionConstraint(tbl, oldColName)
+		if err != nil {
+			return errors.Trace(err)
+		}
 	}
 
 	newCol := oldCol.Clone()

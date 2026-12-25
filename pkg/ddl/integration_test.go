@@ -471,3 +471,17 @@ func TestJobVersionAndGlobalIndexV1SupportForNextGen(t *testing.T) {
 	require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
 	require.True(t, model.GetGlobalIndexV1Supported())
 }
+
+func TestPartialIndexCaseOnlyRename(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test;")
+
+	// Case-only column rename is allowed when the column is referenced by a partial index.
+	tk.MustExec("create table t5 (a int, b int, key(b) where a is not null);")
+	tk.MustExec("alter table t5 rename column a to A;")
+
+	// A real column modification must still be rejected.
+	tk.MustGetDBError("alter table t5 modify column A bigint;",
+		dbterror.ErrModifyColumnReferencedByPartialCondition)
+}
