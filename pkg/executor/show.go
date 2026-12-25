@@ -2190,34 +2190,41 @@ func (e *ShowExec) fetchShowGrants(ctx context.Context) error {
 	if checker == nil {
 		return errors.New("miss privilege checker")
 	}
-	if e.User == nil || e.User.CurrentUser {
+	user := e.User
+	currentUser := user == nil || user.CurrentUser
+	if currentUser {
 		// The input is a "SHOW GRANTS" statement with no users *or* SHOW GRANTS FOR CURRENT_USER()
 		// In these cases we include the active roles for showing privileges.
-		e.User = &auth.UserIdentity{Username: vars.User.AuthUsername, Hostname: vars.User.AuthHostname}
-		if len(e.Roles) == 0 {
-			e.Roles = vars.ActiveRoles
-		}
+		user = &auth.UserIdentity{Username: vars.User.AuthUsername, Hostname: vars.User.AuthHostname}
 	} else {
 		userName := vars.User.AuthUsername
 		hostName := vars.User.AuthHostname
 		// Show grant user requires the SELECT privilege on mysql schema.
 		// Ref https://dev.mysql.com/doc/refman/8.0/en/show-grants.html
-		if userName != e.User.Username || hostName != e.User.Hostname {
+		if userName != user.Username || hostName != user.Hostname {
 			if !checker.RequestVerification(vars.ActiveRoles, mysql.SystemDB, "", "", mysql.SelectPriv) {
 				return exeerrors.ErrDBaccessDenied.GenWithStackByArgs(userName, hostName, mysql.SystemDB)
 			}
 		}
 	}
-	// This is for the syntax SHOW GRANTS FOR x USING role
-	for _, r := range e.Roles {
-		if r.Hostname == "" {
-			r.Hostname = "%"
-		}
-		if !checker.FindEdge(ctx, r, e.User) {
-			return exeerrors.ErrRoleNotGranted.GenWithStackByArgs(r.String(), e.User.String())
+	var roles []*auth.RoleIdentity
+	if len(e.Roles) == 0 && currentUser {
+		roles = vars.ActiveRoles
+	} else if len(e.Roles) > 0 {
+		// This is for the syntax SHOW GRANTS FOR x USING role
+		roles = make([]*auth.RoleIdentity, len(e.Roles))
+		for i, r := range e.Roles {
+			role := *r
+			if role.Hostname == "" {
+				role.Hostname = "%"
+			}
+			if !checker.FindEdge(ctx, &role, user) {
+				return exeerrors.ErrRoleNotGranted.GenWithStackByArgs(role.String(), user.String())
+			}
+			roles[i] = &role
 		}
 	}
-	gs, err := checker.ShowGrants(ctx, e.Ctx(), e.User, e.Roles)
+	gs, err := checker.ShowGrants(ctx, e.Ctx(), user, roles)
 	if err != nil {
 		return errors.Trace(err)
 	}
