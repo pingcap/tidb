@@ -527,26 +527,26 @@ func loadBindings(ctx sessionctx.Context, f *zip.File, databaseSets map[string]s
 	return nil
 }
 
-func loadVariables(ctx sessionctx.Context, z *zip.Reader) error {
+func loadVariables(ctx sessionctx.Context, z *zip.Reader) (restrictedVars []string, err error) {
 	var unLoadVars []string
 	for _, zipFile := range z.File {
 		if strings.Compare(zipFile.Name, domain.PlanReplayerVariablesFile) == 0 {
 			v, err := zipFile.Open()
 			if err != nil {
-				return errors.AddStack(err)
+				return nil, errors.AddStack(err)
 			}
 			//nolint: errcheck,all_revive,revive
 			defer v.Close()
-			unLoadVars, err = config.LoadConfigForPlanReplayerLoad(ctx, v)
+			unLoadVars, restrictedVars, err = config.LoadConfigForPlanReplayerLoad(ctx, v)
 			if err != nil {
-				return errors.AddStack(err)
+				return nil, errors.AddStack(err)
 			}
 		}
 	}
 	if len(unLoadVars) > 0 {
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("variables set failed:%s", strings.Join(unLoadVars, ",")))
 	}
-	return nil
+	return restrictedVars, nil
 }
 
 // Plan replayer loads recorded statistics for troubleshooting/reproduction.
@@ -661,9 +661,18 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 	}
 
 	// load variable
-	err = loadVariables(e.Ctx, z)
+	restrictedVars, err := loadVariables(e.Ctx, z)
 	if err != nil {
 		return err
+	}
+	if len(restrictedVars) > 0 {
+		defer func() {
+			// Each SQL below resets the warnings, so append it at the end.
+			e.Ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
+				"plan replayer: skipped the variables %s, which require the RESTRICTED_VARIABLES_ADMIN privilege",
+				strings.Join(restrictedVars, ", "),
+			))
+		}()
 	}
 	// Explicitly disable auto-analyze after restore so imported stats stay stable.
 	// Users can re-enable it manually when they no longer need a frozen replay env.
