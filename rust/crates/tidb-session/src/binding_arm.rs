@@ -277,6 +277,7 @@ pub trait GlobalBindingWriter: Send + Sync {
         sql_or_digest: &str,
         analyze: bool,
         redact_log: &str,
+        check: tidb_bindinfo::binding_auto::ExplorePrivilegeChecker<'_>,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError>;
 }
 

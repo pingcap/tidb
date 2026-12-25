@@ -83,7 +83,7 @@ fn login_at(
 }
 
 /// A session of `user` with no current database.
-fn login_without_database(
+pub(super) fn login_without_database(
     stack: &UnistoreClusterStack,
     users: &ConfiguredUserStore,
     user: &str,

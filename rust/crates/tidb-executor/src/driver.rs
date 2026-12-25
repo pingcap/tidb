@@ -67,6 +67,7 @@ pub(crate) use multi_dml::{multi_dml_explain_plan, MultiDmlRef};
 pub use dml::dml_visit_info;
 /// Go `PlanBuilder.Build` for a query whose plan is discarded: the visit
 /// infos it collects ([`tidb_planner::statement_plan::query_visit_info`]).
+/// `no_execution` is Go `PlanBuilderOptNoExecution`.
 ///
 /// # Errors
 ///
@@ -76,8 +77,10 @@ pub fn query_visit_info(
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
+    no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
-    planner_bridge::query_visit_info(&planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+    let hooks = planner_bridge::driver_hooks(catalog).with_no_execution(no_execution);
+    planner_bridge::query_visit_info(&hooks, query, catalog, current_db, ctx)
 }
 mod record_set;
 pub use record_set::{RecordSet, ResultColumns};

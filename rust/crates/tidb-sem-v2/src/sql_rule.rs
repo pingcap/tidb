@@ -77,6 +77,11 @@ pub enum StmtKind {
         /// Whether Go's `SelectStmt.SelectIntoOpt` is non-nil.
         select_into: bool,
     },
+    /// Go `*ast.ExplainStmt`.
+    Explain {
+        /// Whether Go's `ExplainStmt.ReplayerFile` is non-empty.
+        replayer_file: bool,
+    },
     /// Go `*ast.ImportIntoStmt`.
     ImportInto {
         /// Whether Go's `ImportIntoStmt.Select` is non-nil.
@@ -187,10 +192,11 @@ pub fn select_into_file_rule(stmt: &StmtView) -> bool {
     matches!(stmt.kind, StmtKind::Select { select_into: true })
 }
 
-/// Go `ImportFromLocalRule`: true for `IMPORT INTO` or `LOAD DATA ... INFILE`
-/// reading a local file.
+/// Go `ImportFromLocalRule`: true for a statement that imports data or a plan
+/// replayer archive from the server's local filesystem.
 pub fn import_from_local_rule(stmt: &StmtView) -> bool {
     match &stmt.kind {
+        StmtKind::Explain { replayer_file } => *replayer_file,
         StmtKind::ImportInto { from_select, path } => {
             // Allow `IMPORT INTO ... FROM SELECT ...`, whose path is empty.
             if *from_select {

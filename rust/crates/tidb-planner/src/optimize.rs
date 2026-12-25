@@ -363,6 +363,9 @@ use crate::stmt_ctx::PlannerStmtCtx as _;
 
 /// What Go's executor gives the planner for one statement's planning.
 pub trait PlanningHooks {
+    /// Go `PlanBuilderOptNoExecution`: the plan is built for what it reads
+    /// alone, so its uncorrelated subqueries stay in it and none is run.
+    fn no_execution(&self) -> bool;
     /// Go's `EvalSubqueryFirstRow` function variable, which the executor
     /// sets: run a subquery's physical plan for its first row.
     fn eval_subquery_first_row(&self) -> EvalSubqueryFirstRow;
@@ -491,6 +494,7 @@ impl BuilderParts<'_> {
         }
         // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
         builder.init_session_vars();
+        builder.flags.disable_subquery_preprocessing = hooks.no_execution();
         builder.set_partition_processor_enabled(
             ctx.static_partition_prune()
                 && !query.is_some_and(|query| {
@@ -1110,6 +1114,7 @@ pub fn optimize_query_stmt(
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
+    crate::privilege_check::check_select_into(query)?;
     let (logical, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
         .map_err(planner_error_to_driver)?;
     // Go's collector frees the logical plan after the response is written.

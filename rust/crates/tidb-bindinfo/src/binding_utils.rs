@@ -367,8 +367,13 @@ pub fn read_bindings_sql(condition: &str) -> String {
 ///
 /// The builtin lock row is skipped, and so is a row whose `bind_sql` no
 /// longer parses, no longer plans or has no valid hint (`prepareHints`).
+///
+/// # Errors
+///
+/// The read's failure, or `check`'s of a binding that is not deleted.
 pub fn read_bindings_from_storage<R>(
     runner: &mut R,
+    mut check: Option<&mut dyn FnMut(&Binding) -> Result<(), DriverError>>,
     condition: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<Binding>, DriverError>
@@ -388,6 +393,10 @@ where
             let Some(mut binding) = new_binding_from_storage(row) else {
                 continue;
             };
+            // prepareHints may run an internal EXPLAIN on the stored SQL.
+            if let Some(check) = check.as_mut().filter(|_| binding.status != crate::binding::STATUS_DELETED) {
+                check(&binding)?;
+            }
             if let Err(error) = crate::binding_plan_generation::prepare_hints(runner, &mut binding) {
                 tidb_logutil::bg_logger().warn(
                     "failed to generate bind record from data row",
@@ -1020,7 +1029,7 @@ mod tests {
         };
 
         let bindings =
-            read_bindings_from_storage(&mut runner, "ORDER BY update_time, create_time", &[])
+            read_bindings_from_storage(&mut runner, None, "ORDER BY update_time, create_time", &[])
                 .unwrap();
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].original_sql, "select * from `test` . `t`");

@@ -15,6 +15,7 @@
 //! Go `pkg/bindinfo/binding_auto_test.go`: `EXPLAIN EXPLORE` and the planner
 //! hooks of its plan generation.
 
+use super::masking_policy_restrict::login_without_database;
 use super::sql_kit::{error, exec_all, q, session};
 use super::*;
 
@@ -140,6 +141,191 @@ fn explore_plans_have_indexes(tk: &mut Session, sql: &str) {
     let has_index_b = rows.iter().any(|row| row[2].contains("index:b"));
     assert!(has_index_a, "expected index a plan in explain explore output: {rows:?}");
     assert!(has_index_b, "expected index b plan in explain explore output: {rows:?}");
+}
+
+/// Go `TestExplainExplorePrivileges`.
+#[test]
+fn test_explain_explore_privileges() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = session(&stack, 1);
+    exec_all(
+        &mut root,
+        &[
+            "create table t (a int, b int, key(a))",
+            "create table t2 (a int)",
+            "insert into t2 values (1), (2)",
+            "create global binding using select a from t where b=1",
+            "create user explorer identified by 'pw'",
+        ],
+    );
+    let mut tk = login_without_database(&stack, &users, "explorer", 2);
+
+    let query = "select a from test.t where b=1";
+    let digest = q(&mut root, "show global bindings")[0][9].clone();
+    let prefixes = ["explain explore ", "explain explore analyze "];
+    let denied = |tk: &mut Session, target: &str| {
+        for prefix in prefixes {
+            let refusal = error(tk, &format!("{prefix}{target}"));
+            assert_eq!(refusal.code, 1142, "{prefix}{target}: {}", refusal.message);
+        }
+    };
+    assert_eq!(error(&mut tk, query).code, 1142);
+    denied(&mut tk, query);
+    denied(&mut tk, &format!("'{query}'"));
+    denied(&mut tk, &format!("'{digest}'"));
+    // An invalid view hint must be ignored even when the privilege check
+    // collects no warnings.
+    denied(&mut tk, "'select /*+ QB_NAME(vqb, v), LEADING(t@vqb, t2@other) */ * from test.t, test.t2'");
+
+    exec_all(&mut root, &["create user replayer identified by 'pw'"]);
+    let mut user = login_without_database(&stack, &users, "replayer", 3);
+    let replayer = "explain explore replayer 'replayer.zip'";
+    let needs = |tk: &mut Session, privilege: &str| {
+        let refusal = error(tk, replayer);
+        assert_eq!(
+            (refusal.code, refusal.message),
+            (1227, format!("Access denied; you need (at least one of) the {privilege} privilege(s) for this operation"))
+        );
+    };
+    // Both checks run while planning, before the archive is opened.
+    needs(&mut user, "FILE");
+    exec_all(&mut root, &["grant file on *.* to replayer"]);
+    needs(&mut user, "SUPER or SYSTEM_VARIABLES_ADMIN");
+    exec_all(&mut root, &["grant system_variables_admin on *.* to replayer"]);
+    // Admitted: only the archive is missing.
+    assert_ne!(error(&mut user, replayer).code, 1227);
+    exec_all(&mut root, &["revoke file on *.* from replayer"]);
+    needs(&mut user, "FILE");
+
+    exec_all(&mut root, &["create role reader", "grant select on test.t to reader", "grant reader to explorer"]);
+    exec_all(&mut tk, &["set role reader"]);
+    denied(&mut tk, "select t.a from test.t join test.t2 using (a)");
+    // A scalar subquery with two rows would error if run during the check.
+    denied(&mut tk, "select (select a from test.t2) from test.t");
+    let outfile = std::env::temp_dir().join(format!("explain-explore-{}", std::process::id()));
+    let into = format!(" into outfile '{}'", outfile.display());
+    denied(&mut tk, &format!("select (select a from test.t2){into}"));
+    for prefix in prefixes {
+        // The role grants SELECT on t, but not FILE. Checking the latter must
+        // not evaluate the subquery or change the caller's session.
+        exec_all(&mut tk, &["set @evaluated = 0"]);
+        let refusal = error(&mut tk, &format!("{prefix}select (select @evaluated := 1) from test.t{into}"));
+        assert_eq!(refusal.code, 1227, "{prefix}: {}", refusal.message);
+        assert_eq!(q(&mut tk, "select @evaluated"), [["0"]]);
+        assert!(!outfile.exists());
+
+        assert!(!q(&mut tk, &format!("{prefix}{query}")).is_empty());
+        assert!(!q(&mut tk, &format!("{prefix}'{digest}'")).is_empty());
+    }
+    exec_all(&mut tk, &["set role none"]);
+    denied(&mut tk, query);
+    exec_all(&mut root, &["grant select (a) on test.t to explorer"]);
+    denied(&mut tk, query);
+
+    exec_all(&mut root, &["grant create temporary tables on test.* to explorer"]);
+    exec_all(&mut tk, &["create temporary table test.t (a int, b int)"]);
+    assert!(q(&mut tk, query).is_empty());
+    denied(&mut tk, query);
+
+    exec_all(&mut root, &["grant select on mysql.tidb to explorer"]);
+    q(&mut tk, "select * from mysql.tidb limit 0");
+    tidb_sem::enable();
+    denied(&mut tk, "select * from mysql.tidb");
+    tidb_sem::disable();
+}
+
+/// The rest of Go `checkExplorePrivileges`: a DML target's subqueries do not
+/// run either, SEM v1 refuses SELECT ... INTO (`buildSelectInto`), and what
+/// is not a statement a binding may have is refused.
+#[test]
+fn explore_checks_dml_and_select_into_as_go() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = session(&stack, 1);
+    exec_all(
+        &mut root,
+        &[
+            "create table t (a int)",
+            "insert into t values (1), (2)",
+            "create user explorer identified by 'pw'",
+            "grant select on test.* to explorer",
+        ],
+    );
+    let mut tk = login_without_database(&stack, &users, "explorer", 2);
+    exec_all(&mut tk, &["set @evaluated = 0"]);
+    for target in [
+        "delete from test.t where a = (select @evaluated := 1)",
+        "delete from test.t where a = (select a from test.t)",
+    ] {
+        let refusal = error(&mut tk, &format!("explain explore '{target}'"));
+        assert_eq!(
+            (refusal.code, refusal.message.as_str()),
+            (1142, "DELETE command denied to user 'explorer'@'%' for table 't'"),
+            "{target}"
+        );
+    }
+    assert_eq!(q(&mut tk, "select @evaluated"), [["0"]]);
+    let refusal = error(&mut tk, "explain explore 'show tables'");
+    assert_eq!((refusal.code, refusal.message.as_str()), (1105, "unsupported EXPLAIN EXPLORE target"));
+
+    tidb_sem::enable();
+    let into = format!("select 1 into outfile '{}'", std::env::temp_dir().join("sem-into").display());
+    for sql in [into.clone(), format!("explain {into}"), format!("explain explore {into}")] {
+        let refusal = error(&mut root, &sql);
+        assert_eq!(
+            (refusal.code, refusal.message.as_str()),
+            (8132, "Feature 'SELECT INTO' is not supported when security enhanced mode is enabled"),
+            "{sql}"
+        );
+    }
+    tidb_sem::disable();
+}
+
+/// Go `TestSecurityEnhancedMode`'s `EXPLAIN EXPLORE REPLAYER`: SEM v1 and
+/// the SEM v2 `import_from_local` rule refuse it to every account, and a
+/// hidden or read-only `tidb_enable_auto_analyze` needs its own privilege.
+#[test]
+fn test_security_enhanced_mode_of_explore_replayer() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    let replayer = "EXPLAIN EXPLORE REPLAYER 'replayer.zip'";
+
+    tidb_sem::enable();
+    let refusal = error(&mut tk, replayer);
+    assert_eq!(
+        (refusal.code, refusal.message.as_str()),
+        (8132, "Feature 'EXPLAIN EXPLORE REPLAYER' is not supported when security enhanced mode is enabled")
+    );
+    tidb_sem::disable();
+
+    let policy = |config: tidb_sem_v2::Config| {
+        tidb_sem_v2::enable_by(&tidb_sem_v2::Config {
+            version: "1.0".into(),
+            tidb_version: tidb_sem_v2::tidb_release_version(),
+            ..config
+        })
+        .unwrap();
+    };
+    policy(tidb_sem_v2::Config {
+        restricted_sql: tidb_sem_v2::SQLRestriction { sql: Vec::new(), rule: vec!["import_from_local".into()] },
+        ..Default::default()
+    });
+    assert_eq!(error(&mut tk, replayer).code, 8132);
+    tidb_sem_v2::disable();
+
+    for hidden in [true, false] {
+        policy(tidb_sem_v2::Config {
+            restricted_variables: vec![tidb_sem_v2::VariableRestriction {
+                name: "tidb_enable_auto_analyze".into(),
+                hidden,
+                readonly: !hidden,
+                value: String::new(),
+            }],
+            ..Default::default()
+        });
+        let refusal = error(&mut tk, replayer);
+        assert!(refusal.message.contains("RESTRICTED_VARIABLES_ADMIN"), "{}", refusal.message);
+        tidb_sem_v2::disable();
+    }
 }
 
 #[test]

@@ -1969,9 +1969,11 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<Option<QueryResult<'s>>, SqlQueryError> {
+        let executed = self.run_statement(sql, stmt, true)?;
         // Go `Explain.renderResultForExplore`'s
-        // `LoadPlanReplayerForExplainExplore`: the replayer's environment is
-        // loaded here, then its target SQL is explored.
+        // `LoadPlanReplayerForExplainExplore`, which runs once `Compile` has
+        // checked the privileges: the replayer's environment is loaded, then
+        // its target SQL is explored.
         if let Some(path) = explore_replayer_file(stmt) {
             let target_sql = tidb_executor::plan_replayer::PlanReplayerLoad::load_plan_replayer_for_explain_explore(&mut self, path)?;
             let explore = Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::Explain(Box::new(
@@ -1983,7 +1985,7 @@ impl<'s> ClusterServerSession<'s> {
             ))));
             return self.execute_stmt(sql, &explore);
         }
-        match self.run_statement(sql, stmt, true)? {
+        match executed {
             Executed::Done(_) => Ok(None),
             Executed::Query(_execute_stmt) => self.open_query(sql, stmt).map(Some),
             Executed::Trace => self.execute_trace(sql, stmt).map(Some),

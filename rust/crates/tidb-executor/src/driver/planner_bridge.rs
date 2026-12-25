@@ -264,15 +264,29 @@ fn default_evaluator_using<'a>(
 /// variable `EvalSubqueryFirstRow` and the column default evaluators.
 pub struct DriverHooks<'a> {
     catalog: &'a SessionExtendedInfoSchema,
+    no_execution: bool,
 }
 
 /// The executor's [`tidb_planner::optimize::PlanningHooks`] over
 /// `catalog`.
 pub fn driver_hooks(catalog: &SessionExtendedInfoSchema) -> DriverHooks<'_> {
-    DriverHooks { catalog }
+    DriverHooks { catalog, no_execution: false }
+}
+
+impl DriverHooks<'_> {
+    /// These hooks with Go `PlanBuilderOptNoExecution` as given.
+    #[must_use]
+    pub fn with_no_execution(mut self, no_execution: bool) -> Self {
+        self.no_execution = no_execution;
+        self
+    }
 }
 
 impl tidb_planner::optimize::PlanningHooks for DriverHooks<'_> {
+    fn no_execution(&self) -> bool {
+        self.no_execution
+    }
+
     fn eval_subquery_first_row(&self) -> tidb_planner::optimize::EvalSubqueryFirstRow {
         crate::driver::physical_builder::eval_subquery_first_row
     }

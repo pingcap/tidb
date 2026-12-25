@@ -182,7 +182,7 @@ pub fn compile_insert_plan(
     let optimize = super::start_optimize_region();
     // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
     ctx.advise_txn_warmup();
-    let (physical, planned) = build_insert_plan(insert, catalog, current_db, ctx, false)?;
+    let (physical, planned) = build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     optimize.end();
@@ -266,6 +266,7 @@ fn execute_insert_plan(
 /// Go `PlanBuilder.buildInsert`: consume the planner's complete build,
 /// preserving its visit infos and scalar subquery registration for callers.
 pub(crate) fn build_insert_plan(
+    hooks: &super::planner_bridge::DriverHooks<'_>,
     insert: &tidb_ast::InsertStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
@@ -273,7 +274,7 @@ pub(crate) fn build_insert_plan(
     use_plan_cache: bool,
 ) -> Result<(tidb_planner_core_operator_physicalop::PhysicalPlan, PlannedInsert), DriverError> {
     let (built, visits, scalar_subqueries, table_mode_check_tables) =
-        super::planner_bridge::insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, use_plan_cache)
+        super::planner_bridge::insert_plan(hooks, insert, catalog, current_db, ctx, use_plan_cache)
             .map_err(super::planner_error_to_driver)?;
     let mut physical = built;
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = &mut physical else {
@@ -414,14 +415,16 @@ pub(crate) fn run_fk_cascade(
 /// `VisitInfos` its builder holds, which PREPARE (or a new non-prepared
 /// plan-cache entry) keeps for `checkPreparedPriv`. Its build errors surface
 /// ahead of that check, and its warnings are not the statement's.
+/// `no_execution` is Go `PlanBuilderOptNoExecution`.
 pub fn dml_visit_info(
     dml: &tidb_ast::DmlStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
+    no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
     let warning_bookmark = ctx.warning_count();
-    let visits = build_dml_visit_info(dml, catalog, current_db, ctx);
+    let visits = build_dml_visit_info(dml, catalog, current_db, ctx, no_execution);
     ctx.truncate_warnings(warning_bookmark);
     visits
 }
@@ -431,9 +434,11 @@ fn build_dml_visit_info(
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
+    no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
     use super::multi_dml::{multi_dml_physical_plan, MultiDmlRef};
     use super::planner_bridge::BuildVisits;
+    let hooks = &super::planner_bridge::driver_hooks(catalog).with_no_execution(no_execution);
     let mut visits = Vec::new();
     let (operator, write, source, fk_spec) = match dml {
         tidb_ast::DmlStmt::Update(update) => match update_source_query(update) {
@@ -445,7 +450,7 @@ fn build_dml_visit_info(
             ),
             None => {
                 let write = MultiDmlRef::Update(update);
-                multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
+                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
                 return Ok(visits);
             }
         },
@@ -458,19 +463,19 @@ fn build_dml_visit_info(
             ),
             None => {
                 let write = MultiDmlRef::Delete(delete);
-                multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
+                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
                 return Ok(visits);
             }
         },
         // Go `buildInsert`: the source, then the VALUES lists and the ON
         // DUPLICATE assignments.
         tidb_ast::DmlStmt::Insert(insert) => {
-            let (_, planned) = build_insert_plan(insert, catalog, current_db, ctx, false)?;
+            let (_, planned) = build_insert_plan(hooks, insert, catalog, current_db, ctx, false)?;
             return Ok(planned.visits);
         }
         _ => return Ok(visits),
     };
-    physical_dml_plan_with_cache_mode(&crate::driver::planner_bridge::driver_hooks(catalog), operator,
+    physical_dml_plan_with_cache_mode(hooks, operator,
         Some(&source),
         Some(write),
         catalog,

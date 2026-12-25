@@ -550,15 +550,74 @@ impl Session {
                         catalog,
                         &self.vars.current_db,
                         ctx,
+                        false,
                     )
                 })
             },
             |query| {
                 self.with_planning_catalog(|catalog| {
-                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, ctx)
+                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, ctx, false)
                 })
             },
             |stmt| self.statement_visit_infos(stmt, ctx),
+        )
+    }
+
+    /// Go `Explain.checkExplorePrivileges`: builds only the logical plan of
+    /// an explored statement in the caller's session and checks what it
+    /// reads. `db` is the database of its unqualified names.
+    pub(crate) fn check_explore_privileges(&mut self, stmt: &tidb_ast::Stmt, db: &str) -> Result<(), DriverError> {
+        // The pool cannot see the caller's local temporary tables, nor a
+        // historical schema. Resolve the same persistent objects that the
+        // pool will use, even for shadowed names.
+        let current_db = std::mem::replace(&mut self.vars.current_db, db.to_owned());
+        let local = std::mem::take(&mut self.local_temporary_tables);
+        let stale = self.txn_ctx.as_mut().and_then(|ctx| ctx.stale.take());
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_explore_target(stmt)));
+        self.vars.current_db = current_db;
+        self.local_temporary_tables = local;
+        if let Some(ctx) = self.txn_ctx.as_mut() {
+            ctx.stale = stale;
+        }
+        checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn check_explore_target(&mut self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
+        // A stored binding may contain parameter markers.
+        let in_prepare = std::mem::replace(&mut self.in_prepare, true);
+        let mut stmt = stmt.clone();
+        let preprocessed = tidb_planner::preprocess::preprocess(&mut stmt, self);
+        self.in_prepare = in_prepare;
+        preprocessed.map_err(tidb_executor::driver::planner_error_to_driver)?;
+        self.deny_missing_tables_without_privileges(&stmt, None)?;
+        // Do not evaluate uncorrelated subqueries while collecting privileges.
+        let ctx = Self::with_unbound_params(self.statement_context_for_stmt(&stmt, false), &stmt)
+            .without_optimize_engine_removal()
+            .with_in_explain_stmt(true);
+        let requests = self.with_planning_catalog(|catalog| {
+            let current_db = &self.vars.current_db;
+            Ok(match &stmt {
+                tidb_ast::Stmt::Query(query) => {
+                    let visits = tidb_executor::driver::query_visit_info(query, catalog, current_db, &ctx, true)?;
+                    tidb_executor::table_privilege::query_requests(query, &visits)
+                }
+                tidb_ast::Stmt::Dml(dml) => tidb_executor::driver::dml_visit_info(dml, catalog, current_db, &ctx, true)?
+                    .iter()
+                    .map(tidb_executor::table_privilege::request_of_visit)
+                    .collect(),
+                _ => return Err(DriverError::unsupported("EXPLAIN EXPLORE of this statement")),
+            })
+        })?;
+        let Some((_, user, host)) = self.privilege_context() else {
+            return Ok(());
+        };
+        check_privilege_requests(
+            &requests,
+            user,
+            host,
+            |name, with_grant| self.has_dynamic_privilege(name, with_grant),
+            |database, table, privilege| self.has_scoped_privilege(database, table, privilege),
+            |_, _| false,
         )
     }
 

@@ -77,7 +77,7 @@ impl tidb_bindinfo::cluster_binding_seam::BindingSessionPool for BindingSessions
             None => ("ORDER BY update_time, create_time", Vec::new()),
         };
         self.call_with_sctx(|runner| {
-            tidb_bindinfo::binding_utils::read_bindings_from_storage(runner, condition, &args).map_err(|e| e.to_string())
+            tidb_bindinfo::binding_utils::read_bindings_from_storage(runner, None, condition, &args).map_err(|e| e.to_string())
         })
     }
     fn gc(&self) -> Result<(), String> {

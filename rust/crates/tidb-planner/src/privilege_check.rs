@@ -176,14 +176,7 @@ pub fn required_table_privileges(
             // failure that depends on it (`get_lock(..), no_such_fn()` folds the
             // first call before the error), so a failed pass contributes no
             // visits and the statement's own planning raises the error.
-            for visit in resolve_read(query).unwrap_or_default() {
-                requests.push(request_of_visit(&visit));
-            }
-            // Go `buildSelectInto` appends FILE after planning the query.
-            if matches!(&**query, tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some())
-            {
-                requests.push(TablePrivilegeRequest::specific(tidb_mysql::FilePriv, "FILE"));
-            }
+            requests = query_requests(query, &resolve_read(query).unwrap_or_default());
         }
         Stmt::Dml(dml) => match &**dml {
             // `buildInsert` (`planbuilder.go` around line 4176): `InsertPriv`
@@ -473,6 +466,38 @@ pub fn check_fast_plan_privilege(
         })
         .collect();
     check_plan_privilege_requests(ctx, catalog, &requests).is_ok()
+}
+
+/// The requests of a query's visit infos. Go `buildSelectInto` appends FILE
+/// after planning the query.
+#[must_use]
+pub fn query_requests(
+    query: &tidb_ast::QueryStmt,
+    visits: &[crate::plan_builder::visit_info::VisitInfo],
+) -> Vec<TablePrivilegeRequest> {
+    let mut requests: Vec<_> = visits.iter().map(request_of_visit).collect();
+    if is_select_into(query) {
+        requests.push(select_into_file_request());
+    }
+    requests
+}
+
+fn is_select_into(query: &tidb_ast::QueryStmt) -> bool {
+    matches!(query, tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some())
+}
+
+/// Go `buildSelectInto`'s first step: SEM v1 admits no `SELECT ... INTO`.
+///
+/// # Errors
+///
+/// `ErrNotSupportedWithSem`.
+pub fn check_select_into(query: &tidb_ast::QueryStmt) -> Result<(), tidb_driver_error::DriverError> {
+    if is_select_into(query) && tidb_sem::is_enabled() {
+        return Err(tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
+            .gen_with_stack_by_args(&["SELECT INTO".into()])
+            .into());
+    }
+    Ok(())
 }
 
 /// Go `buildSelectInto`'s `appendVisitInfo(mysql.FilePriv, "", "", "",

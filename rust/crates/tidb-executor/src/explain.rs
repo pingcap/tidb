@@ -1147,7 +1147,7 @@ pub fn explain_insert_stmt(
     // width before it builds an INSERT ... SELECT's source.
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
     let (physical, planned) =
-        crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
+        crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     // The source's own width: Go appends ON DUPLICATE fields past it.
@@ -1242,7 +1242,7 @@ pub fn explain_analyze_insert_stmt(
         Some(physical) => (physical, None),
         None => {
             let (physical, planned) =
-                crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
+                crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
             (std::sync::Arc::new(physical), Some(planned))
         }
     };

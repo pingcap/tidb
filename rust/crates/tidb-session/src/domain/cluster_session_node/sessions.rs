@@ -1303,8 +1303,9 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
         sql_or_digest: &str,
         analyze: bool,
         redact_log: &str,
+        check: tidb_bindinfo::binding_auto::ExplorePrivilegeChecker<'_>,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError> {
-        tidb_bindinfo::binding_auto::explore_plans_for_sql(self, current_db, charset, collation, sql_or_digest, analyze, redact_log)
+        tidb_bindinfo::binding_auto::explore_plans_for_sql(self, current_db, charset, collation, sql_or_digest, analyze, redact_log, check)
     }
 
     fn reload(&self) -> Result<(), tidb_driver_error::DriverError> {

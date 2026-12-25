@@ -435,7 +435,10 @@ fn sql_rules() {
         path: "file:///bucket/path/to/file.csv".to_owned(),
     });
 
-    let cases: [(SQLRule, &StmtView, bool, &str); 11] = [
+    let explore_replayer = StmtView::new(StmtKind::Explain { replayer_file: true });
+    let explore = StmtView::new(StmtKind::Explain { replayer_file: false });
+
+    let cases: [(SQLRule, &StmtView, bool, &str); 13] = [
         (
             time_to_live_sql_rule,
             &ttl_create,
@@ -501,6 +504,18 @@ fn sql_rules() {
             &load_local,
             false,
             "LOAD DATA LOCAL INFILE 'file:///bucket/path/to/file.csv' INTO TABLE t1",
+        ),
+        (
+            import_from_local_rule,
+            &explore_replayer,
+            true,
+            "EXPLAIN EXPLORE REPLAYER 'replayer.zip'",
+        ),
+        (
+            import_from_local_rule,
+            &explore,
+            false,
+            "EXPLAIN EXPLORE 'SELECT 1'",
         ),
     ];
 

@@ -195,7 +195,9 @@ impl tidb_executor::compiler::CompilerSession for Session {
         let current_db = self.vars.current_db.clone();
         let (charset, collation) = (self.binding_charset(), self.binding_collation());
         let redact_log = self.vars.enable_redact_log().to_owned();
-        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log)
+        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log, &mut |stmt, db| {
+            self.check_explore_privileges(stmt, db)
+        })
     }
 
     fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {

@@ -212,6 +212,26 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
     }
 
+    /// Go `buildExplain`'s checks of `EXPLAIN EXPLORE REPLAYER 'file'`, which
+    /// reads a file of the server.
+    fn require_explore_replayer_priv(&mut self) -> Result<(), PlanError> {
+        if tidb_sem::is_enabled() {
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
+                    .gen_with_stack_by_args(&["EXPLAIN EXPLORE REPLAYER".into()]),
+            ));
+        }
+        self.visit_info.push(visit(tidb_mysql::FilePriv, "", "", specific("FILE")));
+        // Restoring the archive disables global auto-analyze, so require the
+        // same privileges as SET GLOBAL.
+        self.append_dynamic_visit(&["SYSTEM_VARIABLES_ADMIN"], false, specific("SUPER or SYSTEM_VARIABLES_ADMIN"));
+        let auto_analyze = tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE;
+        if tidb_sem_v2::is_invisible_sys_var(auto_analyze) || tidb_sem_v2::is_read_only_variable(auto_analyze) {
+            self.append_dynamic_visit(&["RESTRICTED_VARIABLES_ADMIN"], false, specific("RESTRICTED_VARIABLES_ADMIN"));
+        }
+        Ok(())
+    }
+
     /// The `AdminStmt` arm of Go's `Build`: the Rust AST groups under
     /// `AdminStmt` statements Go builds through several builders.
     fn build_admin_family(&mut self, stmt: &Stmt, admin: &AdminStmt) -> Result<Plan, PlanError> {
@@ -237,7 +257,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     value,
                 }))
             }
-            AdminStmt::Explain(explain) => Plan::Explain(explain.clone()),
+            AdminStmt::Explain(explain) => {
+                if let tidb_ast::ExplainTarget::ExploreReplayer(_) = &explain.target {
+                    self.require_explore_replayer_priv()?;
+                }
+                Plan::Explain(explain.clone())
+            }
             AdminStmt::ExplainFor(explain_for) => Plan::ExplainFor(explain_for.clone()),
             AdminStmt::Trace(trace) => Plan::Trace(trace.clone()),
             AdminStmt::LoadStats(load) => Plan::LoadStats(load.clone()),
