@@ -81,6 +81,11 @@ type bindingCacheUpdater struct {
 	// immediately re-triggering another full load on the next incremental tick.
 	lastFullLoadEnd time.Time
 
+	// pendingFullLoad records a lag-triggered full load that was deferred by the
+	// full-load cooldown so it still runs once the cooldown expires even if
+	// subsequent incremental polls keep advancing lastSyncStart.
+	pendingFullLoad bool
+
 	nowFunc func() time.Time
 }
 
@@ -104,16 +109,25 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 	}
 
 	syncStart := u.now()
-	if !fullLoad && Lease > 0 && !u.lastSyncStart.IsZero() {
+	if !fullLoad && Lease > 0 {
 		threshold := fullLoadLagLease * Lease
-		if elapsed := syncStart.Sub(u.lastSyncStart); elapsed >= threshold {
+		lagged := !u.lastSyncStart.IsZero() && syncStart.Sub(u.lastSyncStart) >= threshold
+		if lagged || u.pendingFullLoad {
 			if u.lastFullLoadEnd.IsZero() || syncStart.Sub(u.lastFullLoadEnd) >= threshold {
 				fullLoad = true
-				bindingLogger().Info("binding sync lagged beyond GC safety window, promoting to full load",
-					zap.Duration("elapsed", elapsed), zap.Duration("threshold", threshold))
-			} else {
-				bindingLogger().Warn("binding sync lagged after recent full load, skipping full-load promotion during cooldown",
-					zap.Duration("elapsed", elapsed),
+				if u.pendingFullLoad {
+					bindingLogger().Info("running deferred full binding load after cooldown",
+						zap.Duration("sinceLastFullLoad", syncStart.Sub(u.lastFullLoadEnd)),
+						zap.Duration("threshold", threshold))
+				} else {
+					bindingLogger().Info("binding sync lagged beyond GC safety window, promoting to full load",
+						zap.Duration("elapsed", syncStart.Sub(u.lastSyncStart)),
+						zap.Duration("threshold", threshold))
+				}
+			} else if !u.pendingFullLoad {
+				u.pendingFullLoad = true
+				bindingLogger().Warn("binding sync lagged after recent full load, deferring full-load promotion during cooldown",
+					zap.Duration("elapsed", syncStart.Sub(u.lastSyncStart)),
 					zap.Duration("sinceLastFullLoad", syncStart.Sub(u.lastFullLoadEnd)),
 					zap.Duration("threshold", threshold))
 			}
@@ -173,6 +187,7 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 	u.lastSyncStart = syncStart
 	if isFullLoad {
 		u.lastFullLoadEnd = u.now()
+		u.pendingFullLoad = false
 	}
 	metrics.BindingCacheMemUsage.Set(float64(u.GetMemUsage()))
 	metrics.BindingCacheMemLimit.Set(float64(u.GetMemCapacity()))

@@ -297,21 +297,30 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
 		require.Nil(t, nodeB.GetBinding(sqlDigest))
 
-		// Slow full load does not immediately self-trigger another full load on the next tick.
+		// Slow full load that outlives GC retention defers reconciliation during
+		// cooldown and still performs it once the cooldown expires, even under
+		// continuous 1*Lease incremental polls.
 		tk.MustExec(createSQL)
-		pool.onGet = func() { now = now.Add(5 * lease) }
+		pool.onGet = func() { now = now.Add(11 * lease) }
 		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
 		pool.onGet = nil
 		require.NotNil(t, nodeB.GetBinding(sqlDigest))
 		dropAndGC()
 
-		// 6*Lease since sync start, but only 1*Lease since full load completed -> stays incremental during cooldown.
-		now = now.Add(lease)
-		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
-		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+		// Continuous 1*Lease polls during cooldown (1..4 * Lease after full load) stay incremental.
+		for range 4 {
+			now = now.Add(lease)
+			require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+			require.NotNil(t, nodeB.GetBinding(sqlDigest))
+		}
 
-		// Subsequent outage past threshold after cooldown promotes to full load.
-		now = now.Add(5 * lease)
+		// Once cooldown expires (5 * Lease after full load), a failed deferred full load
+		// keeps the pending reconciliation and the next poll executes it.
+		pool.fail = true
+		now = now.Add(lease)
+		require.Error(t, nodeB.LoadFromStorageToCache(false, false))
+		pool.fail = false
+		now = now.Add(lease)
 		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
 		require.Nil(t, nodeB.GetBinding(sqlDigest))
 
