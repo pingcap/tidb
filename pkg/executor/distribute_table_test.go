@@ -223,6 +223,22 @@ func TestDistributeTable(t *testing.T) {
 	mockCreateSchedulerWithInput(table, config, []string{"p0", "p2"})
 	tk.MustQuery(fmt.Sprintf("distribute table %s partition(p0,p2) rule='leader-scatter' engine='tikv' timeout='30m'", table)).Check(testkit.Rows("5"))
 
+	// A comma in a quoted name must not turn one partition into two in the PD alias.
+	tk.MustExec("create table t2 (id int primary key) partition by range(id) (" +
+		"partition a values less than (1), partition b values less than (2), " +
+		"partition `a,b` values less than (3), partition `a``b` values less than (4))")
+	cli.On("CreateSchedulerWithInput", mock.Anything, schedulerName, mock.Anything).Return(nil)
+	for _, tc := range []struct{ selection, alias string }{
+		{"`a,b`", "partition(`a,b`)"},
+		{"b,a", "partition(a,b)"},
+		{"`a``b`", "partition(`a``b`)"},
+	} {
+		jobID := len(cli.jobs) + 1
+		tk.MustQuery("distribute table t2 partition(" + tc.selection + ") rule='leader-scatter' engine='tikv'").
+			Check(testkit.Rows(fmt.Sprint(jobID)))
+		require.Equal(t, aliasPrefix+"test.t2."+tc.alias, cli.jobs[len(cli.jobs)-1]["alias"])
+	}
+
 	// test for incorrect arguments
 	tk.MustGetErrMsg(fmt.Sprintf("distribute table %s rule='leader-scatter' engine='tiflash'", table),
 		"[planner:1210]Incorrect arguments to the rule of tiflash must be learner-scatter")
