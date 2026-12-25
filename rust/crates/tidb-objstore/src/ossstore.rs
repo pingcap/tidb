@@ -25,10 +25,12 @@ use std::time::Duration;
 
 use opendal::{HttpBody, HttpTransport};
 use tidb_gocontext::Context;
+use tidb_objstore_recording::AccessStats;
 use tidb_proto::backup::S3;
 
 use crate::cloud::{self, CloudClient, CloudStorage, Flavor, RUNTIME};
 use crate::error::{berrors, check_ctx, Error, Result};
+use crate::retry::{Retryer, SendError};
 use crate::storeapi::{BucketPrefix, Options, Permission};
 
 /// Go `defaultRegion`.
@@ -46,10 +48,20 @@ struct Transport {
     bucket: String,
     path_style: bool,
     class: String,
+    /// Go `opts.AccessRecording`.
+    access_rec: Option<Arc<AccessStats>>,
 }
 
 impl HttpTransport for Transport {
     async fn fetch(&self, mut req: http::Request<opendal::Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        crate::s3_transport::raw_key_uri(req.uri_mut())?;
+        Retryer::Oss.fetch(|| self.send(req.clone())).await
+    }
+}
+
+impl Transport {
+    /// One attempt, signed and counted.
+    async fn send(&self, mut req: http::Request<opendal::Buffer>) -> opendal::Result<http::Response<HttpBody>> {
         let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "OSS request signing failed");
         let mut url = url::Url::parse(&req.uri().to_string()).map_err(|_| error())?;
         let upload = req.method() == http::Method::POST && url.query_pairs().any(|(key, _)| key == "uploads");
@@ -82,7 +94,12 @@ impl HttpTransport for Transport {
         )
         .map_err(|_| error())?;
         *req.uri_mut() = url.as_str().parse().map_err(|_| error())?;
-        self.sender.fetch(req).await
+        let response = self.sender.fetch(req).await?;
+        // Go counts in a `ResponseHandlers` hook.
+        if let Some(rec) = &self.access_rec {
+            rec.rec_request(Some(&method));
+        }
+        Ok(response)
     }
 }
 
@@ -99,6 +116,8 @@ pub(crate) struct OssClient {
     /// The endpoint data requests go to.
     data_endpoint: String,
     path_style: bool,
+    /// Go `opts.AccessRecording`.
+    access_rec: Option<Arc<AccessStats>>,
 }
 
 impl OssClient {
@@ -146,21 +165,29 @@ impl OssClient {
 
     /// Go `client.CopyObject`: `SourceBucket` / `SourceKey` into this bucket.
     pub(crate) async fn copy_object(&self, from_bucket: &str, from_key: &str, bucket: &str, to_key: &str) -> Result<()> {
-        let mut target = self.object_url(&self.data_endpoint, bucket, to_key)?;
+        let target = self.object_url(&self.data_endpoint, bucket, to_key)?;
         let mut headers = http::HeaderMap::new();
         let source = format!("/{from_bucket}/{}", opendal::raw::percent_encode_path(from_key));
         headers.insert("x-oss-copy-source", source.parse().map_err(|_| Error::other("invalid OSS copy source"))?);
-        let cred = self.credential().await?;
-        tidb_oss_sdk::signer::sign("PUT", &mut target, &mut headers, bucket, to_key, &self.region, &cred, None, chrono::Utc::now())
-            .map_err(|()| Error::other("OSS signing failed"))?;
-        let response = self
-            .http
-            .put(target)
-            .headers(headers)
-            .header(http::header::CONTENT_LENGTH, "0")
-            .send()
-            .await
-            .map_err(|_| Error::other("OSS CopyObject request failed"))?;
+        let response = Retryer::Oss
+            .run(|| {
+                let (mut target, mut headers) = (target.clone(), headers.clone());
+                async move {
+                    let cred = self.credential().await?;
+                    tidb_oss_sdk::signer::sign("PUT", &mut target, &mut headers, bucket, to_key, &self.region, &cred, None, chrono::Utc::now())
+                        .map_err(|()| Error::other("OSS signing failed"))?;
+                    let request = self.http.put(target).headers(headers).header(http::header::CONTENT_LENGTH, "0");
+                    let response = request
+                        .send()
+                        .await
+                        .map_err(|cause| SendError { error: Error::other("OSS CopyObject request failed"), cause: Some(cause) })?;
+                    if let Some(rec) = &self.access_rec {
+                        rec.rec_request(Some("PUT"));
+                    }
+                    Ok::<_, SendError>(response)
+                }
+            })
+            .await?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -206,23 +233,33 @@ fn run_ctx<T>(ctx: &Context, future: impl std::future::Future<Output = Result<T>
 
 /// A signed GET of `target` (`key` names the object, empty for a bucket
 /// request): its status and body.
-async fn signed_get(
-    http: &reqwest::Client,
-    credentials: &tidb_oss_sdk::credentials::Credentials,
-    mut target: url::Url,
-    bucket: &str,
-    key: &str,
-    region: &str,
-) -> Result<(u16, Vec<u8>)> {
-    let cred = credentials
-        .load()
-        .await
-        .map_err(|()| Error::other("failed to get credentials from default provider"))?
-        .ok_or_else(|| Error::other("failed to get credentials from default provider"))?;
-    let mut headers = http::HeaderMap::new();
-    tidb_oss_sdk::signer::sign("GET", &mut target, &mut headers, bucket, key, region, &cred, None, chrono::Utc::now())
-        .map_err(|()| Error::other("OSS signing failed"))?;
-    let response = http.get(target).headers(headers).send().await.map_err(|_| Error::other("HTTP request failed"))?;
+async fn signed_get(client: &OssClient, target: url::Url, bucket: &str, key: &str) -> Result<(u16, Vec<u8>)> {
+    let attempt = || {
+        let mut target = target.clone();
+        async move {
+            let cred = client
+                .credentials
+                .load()
+                .await
+                .map_err(|()| Error::other("failed to get credentials from default provider"))?
+                .ok_or_else(|| Error::other("failed to get credentials from default provider"))?;
+            let mut headers = http::HeaderMap::new();
+            tidb_oss_sdk::signer::sign("GET", &mut target, &mut headers, bucket, key, &client.region, &cred, None, chrono::Utc::now())
+                .map_err(|()| Error::other("OSS signing failed"))?;
+            let response = client
+                .http
+                .get(target)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|cause| SendError { error: Error::other("HTTP request failed"), cause: Some(cause) })?;
+            if let Some(rec) = &client.access_rec {
+                rec.rec_request(Some("GET"));
+            }
+            Ok::<_, SendError>(response)
+        }
+    };
+    let response = Retryer::Oss.run(attempt).await?;
     let status = response.status().as_u16();
     let body = response.bytes().await.map_err(|_| Error::other("invalid OSS response"))?.to_vec();
     Ok((status, body))
@@ -237,7 +274,7 @@ fn check_permissions(ctx: &Context, client: &OssClient, storage: &CloudStorage, 
             Permission::AccessBuckets => run_ctx(ctx, async {
                 let mut target = client.object_url(&client.data_endpoint, bucket, "")?;
                 target.set_query(Some("acl"));
-                match signed_get(&client.http, &client.credentials, target, bucket, "", &client.region).await? {
+                match signed_get(client, target, bucket, "").await? {
                     (status, _) if (200..300).contains(&status) => Ok(()),
                     (status, _) => Err(Error::other(format!("HTTP {status}"))),
                 }
@@ -249,7 +286,7 @@ fn check_permissions(ctx: &Context, client: &OssClient, storage: &CloudStorage, 
                     .append_pair("list-type", "2")
                     .append_pair("max-keys", "1")
                     .append_pair("prefix", storage.bucket_prefix.prefix_str());
-                match signed_get(&client.http, &client.credentials, target, bucket, "", &client.region).await? {
+                match signed_get(client, target, bucket, "").await? {
                     (status, _) if (200..300).contains(&status) => Ok(()),
                     (status, _) => Err(Error::other(format!("HTTP {status}"))),
                 }
@@ -257,7 +294,7 @@ fn check_permissions(ctx: &Context, client: &OssClient, storage: &CloudStorage, 
             Permission::GetObject => run_ctx(ctx, async {
                 let key = storage.bucket_prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
                 let target = client.object_url(&client.data_endpoint, bucket, &key)?;
-                match signed_get(&client.http, &client.credentials, target, bucket, &key, &client.region).await? {
+                match signed_get(client, target, bucket, &key).await? {
                     (status, _) if (200..300).contains(&status) => Ok(()),
                     (status, body) => {
                         #[derive(serde::Deserialize)]
@@ -274,6 +311,7 @@ fn check_permissions(ctx: &Context, client: &OssClient, storage: &CloudStorage, 
             }),
             Permission::PutObject | Permission::PutAndDeleteObject => {
                 let key = storage.bucket_prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
+                let key = crate::s3_transport::protect_key(key);
                 let put = cloud::run(ctx, storage.op.write(&key, b"check".to_vec())).map(|_| ());
                 // Go deletes the probe object even when the put failed.
                 let delete = cloud::run(ctx, storage.op.delete(&key));
@@ -326,12 +364,13 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         endpoint: endpoint.clone(),
         data_endpoint: endpoint.clone(),
         path_style,
+        access_rec: opts.access_recording.clone(),
     };
     // Go `GetBucketLocation`, then the region check.
     let mut location = probe.object_url(&endpoint, bucket, "")?;
     location.set_query(Some("location"));
     let detected = run_ctx(ctx, async {
-        let (status, body) = signed_get(&http, &credentials, location, bucket, "", region).await?;
+        let (status, body) = signed_get(&probe, location, bucket, "").await?;
         if !(200..300).contains(&status) {
             return Err(Error::other(format!("HTTP {status}")));
         }
@@ -364,6 +403,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         bucket: bucket.to_owned(),
         path_style,
         class: s3.storage_class.clone(),
+        access_rec: opts.access_recording.clone(),
     };
     let op = {
         let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
@@ -439,6 +479,7 @@ mod tests {
                 endpoint: String::new(),
                 data_endpoint: String::new(),
                 path_style: false,
+                access_rec: None,
             }),
         }
     }

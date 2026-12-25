@@ -373,6 +373,8 @@ impl Executor {
         let _ = self.backoff_weight;
         let mut total = tipb::ChecksumResponse::default();
         for req in &self.reqs {
+            // Go sends each request with `ctx`, whose end aborts it.
+            let req = &TransportRequest::new(req.metadata().clone(), tidb_kv::CancelHandle::under(ctx));
             let mut resp = None;
             with_retry(
                 ctx,
@@ -400,5 +402,43 @@ impl Executor {
             ));
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client whose request blocks until its own context ends.
+    struct BlockedClient(Box<dyn Fn() + Send + Sync>);
+
+    impl std::fmt::Debug for BlockedClient {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BlockedClient")
+        }
+    }
+
+    impl tidb_kv::Client for BlockedClient {
+        fn send(&self, request: &TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
+            (self.0)();
+            let ended = request.execution_cancellation().is_cancelled();
+            tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(format!("request ended: {ended}")))
+        }
+
+        fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+            true
+        }
+    }
+
+    /// Go `Execute` sends every request with its `ctx`: a killed statement
+    /// ends the request that is on its way.
+    #[test]
+    fn a_cancelled_context_ends_the_request_in_flight() {
+        let table = TableInfo { id: 1, ..TableInfo::default() };
+        let executor = ExecutorBuilder::new(&table, 1).build().unwrap();
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let client = BlockedClient(Box::new(move || cancel.cancel()));
+        let err = executor.execute(&ctx, &client, || {}).unwrap_err();
+        assert!(err.to_string().contains("request ended: true"), "{err}");
     }
 }

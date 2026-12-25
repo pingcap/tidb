@@ -98,10 +98,6 @@ impl<T> SimpleDataChannel<T> {
     pub(crate) fn try_finish(&self) {
         self.channel.close_if_open();
     }
-
-    pub(crate) fn send_or_cancel(&self, value: T, cancelled: &Receiver<()>) -> bool {
-        self.channel.send_or_cancel(value, cancelled)
-    }
 }
 
 /// Go `Compose`.

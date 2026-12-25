@@ -62,6 +62,14 @@ const CSV_ONLY_OPTIONS: &[&str] = &[
 /// Go `allowedOptionsOfImportFromQuery`.
 const QUERY_ALLOWED_OPTIONS: &[&str] = &["disk_quota", "thread", "disable_precheck"];
 
+/// Go `disallowedOptionsOfNextGen`: a next-gen cluster under SEM only
+/// imports by global sort, through its own cloud storage URI.
+const DISALLOWED_OPTIONS_OF_NEXT_GEN: &[&str] =
+    &["disk_quota", "max_write_speed", "cloud_storage_uri", "thread", "checksum_table", "record_errors"];
+
+/// Go `disallowedOptionsForSEM`.
+const DISALLOWED_OPTIONS_FOR_SEM: &[&str] = &["__max_engine_size", "__force_merge_step", "__manual_recovery"];
+
 /// What the constant an option's literal folds to is, in the terms Go's
 /// `optAsString` / `optAsInt64` test.
 enum OptionValue {
@@ -142,20 +150,12 @@ pub(crate) fn as_int(option: &LoadDataOption) -> Result<i64, DriverError> {
 /// Go `units.RAMInBytes`.
 pub(crate) use tidb_config_configtypes::ram_in_bytes;
 
-/// `objstore.ParseBackend` + `isSupportedCloudStorageBackend`: only the S3,
-/// GCS and Azure families are cloud storage backends.
+/// Go `objstore.ParseBackendFromURL` + `isSupportedCloudStorageBackend`: only
+/// the S3, GCS and Azure families are cloud storage backends.
 fn is_supported_cloud_storage_uri(uri: &str) -> bool {
-    let Some((scheme, rest)) = uri.split_once("://") else {
-        return false;
-    };
-    if scheme.is_empty() || !scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'-' || byte == b'.') {
-        return false;
-    }
-    let bucket = rest.split(['/', '?']).next().unwrap_or_default();
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "s3" | "ks3" | "oss" | "tos" | "gcs" | "gs" | "azure" | "azblob"
-    ) && !bucket.is_empty()
+    tidb_objstore::parse_raw_url(uri)
+        .and_then(|mut u| tidb_objstore::parse_backend_from_url(&mut u, None))
+        .is_ok_and(|backend| super::import::is_supported_cloud_storage_backend(&backend))
 }
 
 /// Go `config.ParseCharset`.
@@ -217,6 +217,29 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
         specified.push(option);
     }
     let find = |name: &str| specified.iter().copied().find(|option| option.name == name);
+
+    if tidb_planner::import_into::sem_is_enabled() {
+        if tidb_config_kerneltype::is_next_gen() {
+            // Checked here, not in the planner, so the cloud storage URI
+            // cannot change in between.
+            if default_cloud_storage_uri.is_empty() {
+                return Err(DriverError::from(
+                    tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
+                        .gen_with_stack_by_args(&["IMPORT INTO with local sort".into()]),
+                ));
+            }
+            for name in DISALLOWED_OPTIONS_OF_NEXT_GEN {
+                if find(name).is_some() {
+                    return Err(unsupported_option(name, "nextgen kernel"));
+                }
+            }
+        }
+        for name in DISALLOWED_OPTIONS_FOR_SEM {
+            if find(name).is_some() {
+                return Err(unsupported_option(name, "SEM enabled"));
+            }
+        }
+    }
 
     if format != "csv" && format != "auto" {
         for name in CSV_ONLY_OPTIONS {

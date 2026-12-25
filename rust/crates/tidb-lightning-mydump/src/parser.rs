@@ -84,7 +84,16 @@ pub struct ChunkParser {
     columns: Vec<String>,
     last_row: Row,
     no_backslash_escapes: bool,
+    /// Go `maxRowSize`: the longest source text of a row.
+    max_row_size: usize,
+    /// Go `rowStartPos`, while a row is read (Go `checkRowLen`).
+    row_start_pos: Option<usize>,
 }
+
+/// Go `sqlRowTextLenRatio`: a binary value is usually written as a hex
+/// literal or an escaped string, so the source text of a row can be up to
+/// twice the size of its encoded values.
+const SQL_ROW_TEXT_LEN_RATIO: usize = 2;
 
 impl ChunkParser {
     /// Go `NewChunkParser` over a whole in-memory file with the default
@@ -110,6 +119,8 @@ impl ChunkParser {
             columns: Vec::new(),
             last_row: Row::default(),
             no_backslash_escapes,
+            max_row_size: crate::LARGEST_ENTRY_LIMIT as usize * SQL_ROW_TEXT_LEN_RATIO,
+            row_start_pos: None,
         }
     }
 
@@ -177,6 +188,10 @@ impl ChunkParser {
                         self.buf = block;
                     } else {
                         self.buf.extend_from_slice(&block);
+                    }
+                    // Go `rowLenExceedsLimit`.
+                    if self.row_start_pos.is_some_and(|start| self.pos - start + self.buf.len() > self.max_row_size) {
+                        return Err(CsvError::RowTooLarge);
                     }
                     scan = resume;
                 }
@@ -461,6 +476,15 @@ impl ChunkParser {
 
     /// Go `ChunkParser.ReadRow`.
     pub fn read_row(&mut self) -> Result<(), CsvError> {
+        // Go `beginRowLenCheck` and the deferred `endRowLenCheck`.
+        self.row_start_pos = Some(self.pos);
+        let result = self.read_values_row();
+        self.row_start_pos = None;
+        result
+    }
+
+    /// `ReadRow`'s state machine.
+    fn read_values_row(&mut self) -> Result<(), CsvError> {
         #[derive(Clone, Copy, PartialEq)]
         enum State {
             TableName,

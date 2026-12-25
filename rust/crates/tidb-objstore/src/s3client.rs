@@ -22,6 +22,7 @@ use std::sync::Arc;
 use tidb_proto::backup::S3;
 
 use crate::error::{Error, Result};
+use crate::retry::SendError;
 use crate::storeapi::Options;
 
 /// The AWS credentials an S3 storage signs with, one source shared by
@@ -90,7 +91,33 @@ pub(crate) fn credentials(s3: &S3, region: &str, opts: &Options, http: &reqwest:
     if !s3.external_id.is_empty() {
         assume_role = assume_role.with_external_id(s3.external_id.clone());
     }
-    Ok(Some(Arc::new(assume_role)))
+    Ok(Some(Arc::new(CredentialsCache { provider: Arc::new(assume_role), current: tokio::sync::Mutex::default() })))
+}
+
+/// Go `aws.CredentialsCache`: a provider's credentials until they expire,
+/// one retrieval at a time.
+#[derive(Debug)]
+pub(crate) struct CredentialsCache {
+    pub provider: tidb_aws_sdk::SharedAwsCredentials,
+    pub current: tokio::sync::Mutex<Option<tidb_aws_sdk::AwsCredential>>,
+}
+
+impl reqsign_core::ProvideCredential for CredentialsCache {
+    type Credential = tidb_aws_sdk::AwsCredential;
+
+    /// Go `CredentialsCache.Retrieve`.
+    async fn provide_credential(
+        &self,
+        ctx: &reqsign_core::Context,
+    ) -> reqsign_core::Result<Option<tidb_aws_sdk::AwsCredential>> {
+        let mut current = self.current.lock().await;
+        let now = reqsign_core::time::Timestamp::now();
+        if current.as_ref().is_some_and(|c| c.expires_in.as_ref().is_none_or(|expires| *expires > now)) {
+            return Ok(current.clone());
+        }
+        *current = self.provider.provide_credential(ctx).await?;
+        Ok(current.clone())
+    }
 }
 
 /// The storage's endpoint: the configured one, else (with credentials) the
@@ -146,6 +173,8 @@ pub(crate) struct S3Client {
     /// Go `KS3Storage`: V2-signed requests and ListObjects (V1).
     pub ks3: bool,
     pub path_style: bool,
+    /// Go `opts.AccessRecording`.
+    pub access_rec: Option<Arc<tidb_objstore_recording::AccessStats>>,
 }
 
 /// Go `noSuchKey`.
@@ -175,14 +204,9 @@ impl S3Client {
         Ok(request)
     }
 
-    /// One signed request of a permission check: its status and body.
-    async fn send_check(&self, method: reqwest::Method, url: reqwest::Url) -> Result<(u16, Vec<u8>)> {
+    /// One attempt of `request`, signed and counted.
+    async fn send_once(&self, mut request: http::Request<Vec<u8>>) -> std::result::Result<reqwest::Response, SendError> {
         use reqsign_core::ProvideCredential as _;
-        let mut request = http::Request::builder()
-            .method(method.as_str())
-            .uri(url.as_str())
-            .body(Vec::<u8>::new())
-            .map_err(|_| Error::other("invalid request"))?;
         if let Some(loader) = &self.credentials {
             let credential = loader
                 .provide_credential(&self.ctx)
@@ -195,7 +219,70 @@ impl S3Client {
                 .map_err(|()| Error::other("signing failed"))?;
         }
         let request = reqwest::Request::try_from(request).map_err(|_| Error::other("invalid request"))?;
-        let response = self.http.execute(request).await.map_err(|_| Error::other("HTTP request failed"))?;
+        if let Some(rec) = &self.access_rec {
+            rec.rec_request(Some(request.method().as_str()));
+        }
+        self.http
+            .execute(request)
+            .await
+            .map_err(|cause| SendError { error: Error::other("HTTP request failed"), cause: Some(cause) })
+    }
+
+    /// Sends `request` as the SDK does, with its retries.
+    async fn send(&self, request: http::Request<Vec<u8>>) -> Result<reqwest::Response> {
+        Ok(crate::retry::Retryer::S3.run(|| self.send_once(request.clone())).await?)
+    }
+
+    /// Go `manager.GetBucketRegion`: the `x-amz-bucket-region` of a HEAD of
+    /// the bucket, `us-east-1` when the response names none (Go's
+    /// normalization).
+    pub(crate) async fn get_bucket_region(&self) -> Result<String> {
+        let request =
+            http::Request::head(&self.endpoint).body(Vec::new()).map_err(|_| Error::other("invalid bucket request"))?;
+        let response = self.send(request).await.map_err(|e| e.annotate("HeadBucket"))?;
+        let header = response
+            .headers()
+            .get("x-amz-bucket-region")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty());
+        let status = response.status();
+        match header {
+            Some(detected) => Ok(detected.to_owned()),
+            None if status.is_success() => Ok("us-east-1".to_owned()),
+            // A HEAD has no body: the SDK names the error after its status.
+            None => Err(Error::other(format!(
+                "HeadBucket: api error {}: HTTP {}",
+                status.canonical_reason().unwrap_or_default().replace(' ', ""),
+                status.as_u16()
+            ))),
+        }
+    }
+
+    /// Go `IsObjectLockEnabled`: whether the bucket's Object Lock
+    /// configuration is `Enabled`; a refused question is `false`.
+    pub(crate) async fn is_object_lock_enabled(&self) -> bool {
+        let answer = async {
+            let url = reqwest::Url::parse(&format!("{}?object-lock=", self.endpoint)).ok()?;
+            let (status, body) = self.send_check(reqwest::Method::GET, url).await.ok()?;
+            #[derive(serde::Deserialize)]
+            struct ObjectLockConfiguration {
+                #[serde(rename = "ObjectLockEnabled", default)]
+                object_lock_enabled: String,
+            }
+            let config = quick_xml::de::from_reader::<_, ObjectLockConfiguration>(body.as_slice()).ok()?;
+            Some((200..300).contains(&status) && config.object_lock_enabled == "Enabled")
+        };
+        answer.await.unwrap_or(false)
+    }
+
+    /// One request of a permission check: its status and body.
+    async fn send_check(&self, method: reqwest::Method, url: reqwest::Url) -> Result<(u16, Vec<u8>)> {
+        let request = http::Request::builder()
+            .method(method.as_str())
+            .uri(url.as_str())
+            .body(Vec::<u8>::new())
+            .map_err(|_| Error::other("invalid request"))?;
+        let response = self.send(request).await?;
         let status = response.status().as_u16();
         let body = response.bytes().await.map_err(|_| Error::other("HTTP response failed"))?.to_vec();
         Ok((status, body))
@@ -214,7 +301,7 @@ impl S3Client {
     ) -> Result<()> {
         use crate::storeapi::Permission as P;
         if matches!(perm, P::PutObject | P::PutAndDeleteObject) {
-            let key = prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
+            let key = crate::s3_transport::protect_key(prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4())));
             let put = crate::cloud::run(ctx, op.write(&key, b"check".to_vec())).map(|_| ());
             // Go deletes the probe even when the put failed.
             let delete = crate::cloud::run(ctx, op.delete(&key));
@@ -290,26 +377,8 @@ impl S3Client {
                 req = req.header(name, value.as_str());
             }
         }
-        let mut req = req.body(Vec::new()).map_err(|_| invalid("request"))?;
-        if let Some(credentials) = &self.credentials {
-            use reqsign_core::ProvideCredential as _;
-            let credential = credentials
-                .provide_credential(&self.ctx)
-                .await
-                .map_err(|_| unsent(Error::other("cannot load the S3 credentials")))?;
-            if let Some(credential) = credential {
-                req = self
-                    .sign(req, &credential)
-                    .await
-                    .map_err(|()| unsent(Error::other("cannot sign the S3 request")))?;
-            }
-        }
-        let req = reqwest::Request::try_from(req).map_err(|_| invalid("request"))?;
-        let resp = self
-            .http
-            .execute(req)
-            .await
-            .map_err(|e| unsent(Error::other(format!("S3 CopyObject: {}", e.without_url()))))?;
+        let req = req.body(Vec::new()).map_err(|_| invalid("request"))?;
+        let resp = self.send(req).await.map_err(|e| unsent(e.annotate("S3 CopyObject")))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         // A 200 can still carry an `<Error>` document.

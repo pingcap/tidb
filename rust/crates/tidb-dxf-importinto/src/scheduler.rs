@@ -127,22 +127,26 @@ pub struct ImportScheduler {
 pub(crate) fn register() {
     tidb_dxf_scheduler::register_scheduler_factory(
         IMPORT_INTO,
-        Arc::new(|ctx, task, param| {
-            let scheduler = Arc::new(ImportScheduler {
-                base: BaseScheduler::new(ctx, task, param),
-                state: Mutex::new((false, IMPORT_STEP_IMPORT)),
-                mu: Mutex::new(()),
-                last_switch_time: Mutex::new(None),
-                task_infos: Mutex::new(HashMap::new()),
-                curr_task_id: AtomicI64::new(0),
-                disable_tikv_import_mode: AtomicBool::new(false),
-                task_ks_task_mgr: std::sync::OnceLock::new(),
-            });
-            let extension: Arc<dyn tidb_dxf_scheduler::Extension> = scheduler.clone();
-            scheduler.base.set_extension(Arc::downgrade(&extension));
-            scheduler
-        }),
+        Arc::new(|ctx, task, param| new_import_scheduler(ctx, task, param)),
     );
+}
+
+/// Go `NewImportScheduler`.
+#[must_use]
+pub fn new_import_scheduler(ctx: &Context, task: Task, param: tidb_dxf_scheduler::Param) -> Arc<ImportScheduler> {
+    let scheduler = Arc::new(ImportScheduler {
+        base: BaseScheduler::new(ctx, task, param),
+        state: Mutex::new((false, IMPORT_STEP_IMPORT)),
+        mu: Mutex::new(()),
+        last_switch_time: Mutex::new(None),
+        task_infos: Mutex::new(HashMap::new()),
+        curr_task_id: AtomicI64::new(0),
+        disable_tikv_import_mode: AtomicBool::new(false),
+        task_ks_task_mgr: std::sync::OnceLock::new(),
+    });
+    let extension: Arc<dyn tidb_dxf_scheduler::Extension> = scheduler.clone();
+    scheduler.base.set_extension(Arc::downgrade(&extension));
+    scheduler
 }
 
 fn storage_err(e: Error) -> tidb_dxf_storage::StorageError {
@@ -582,7 +586,12 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         match next_step {
             IMPORT_STEP_IMPORT | IMPORT_STEP_ENCODE_AND_SORT | IMPORT_STEP_QUERY => {
                 let step = if global_sort { importer_job::JOB_STEP_GLOBAL_SORTING } else { importer_job::JOB_STEP_IMPORTING };
-                self.start_job(ctx, &meta, step)?;
+                // `on_prepare` has already started the job.
+                if task.base.extra_params.prepare_mode == tidb_dxf::PREPARE_MODE_REQUIRED {
+                    self.job_2_step(ctx, &meta, step)?;
+                } else {
+                    self.start_job(ctx, &meta, step)?;
+                }
             }
             IMPORT_STEP_MERGE_SORT => {
                 let metas = h.get_previous_subtask_metas(task.base.id, source_step).map_err(|e| Arc::new(e) as Error)?;
@@ -634,7 +643,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
             global_sort,
             next_task_step: next_step,
             execute_nodes_cnt: node_cnt,
-            thread_cnt: task.base.required_slots,
+            thread_cnt: task.base.get_runtime_slots(),
             store: self.base.param.task_runtime.as_ref().map(|runtime| runtime.store()),
             ..Default::default()
         };

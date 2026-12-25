@@ -390,10 +390,12 @@ impl Client {
     pub fn set_storage(
         &mut self,
         ctx: &Context,
-        backend: StorageBackend,
+        mut backend: StorageBackend,
         opts: &tidb_objstore::storeapi::Options,
     ) -> Result<()> {
-        let storage = tidb_objstore::new(ctx, &backend, Some(opts))
+        // The storage fills in the bucket's region and Object Lock state,
+        // which every BackupRequest carries to TiKV.
+        let storage = tidb_objstore::new_with_backend(ctx, &mut backend, Some(opts))
             .map_err(|e| errors::errorf(e.to_string()))?;
         self.backend = Some(backend);
         self.storage = Some(storage);

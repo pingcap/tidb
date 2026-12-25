@@ -821,3 +821,32 @@ fn placement_rule_manager_online_no_stores() {
     m.set_placement_rule(&bg(), &tables).unwrap();
     m.reset_placement_rules(&bg()).unwrap();
 }
+
+/// Go `downloadSST`: the NextGen leader alone downloads a file; on the
+/// classic kernel every peer does.
+#[test]
+fn next_gen_downloads_to_the_leader_only() {
+    let import = Arc::new(FakeImporterClient::default());
+    let peer = |store_id| metapb::Peer { store_id, ..Default::default() };
+    let region = RegionInfo {
+        region: metapb::Region {
+            id: 1,
+            start_key: enc(&encode_table_prefix(1)),
+            end_key: enc(&encode_table_prefix(2)),
+            peers: vec![peer(1), peer(2), peer(3)],
+            ..Default::default()
+        },
+        leader: Some(peer(2)),
+        ..Default::default()
+    };
+    let split = Arc::new(FakeSplitClient { regions: vec![region], ..Default::default() });
+    let stores: Vec<_> = (1..=3)
+        .map(|id| metapb::Store { id, state: metapb::StoreState::Up as i32, ..Default::default() })
+        .collect();
+    let opt = options(split, Arc::clone(&import) as _, stores, RewriteMode::Keyspace, 1, 0);
+    let importer = SnapFileImporter::new(kvrpcpb::ApiVersion::V1, KvMode::TiDBFull, opt).unwrap();
+    importer.import(&bg(), &[one_write_file_set()]).unwrap();
+    importer.close().unwrap();
+    let want = if tidb_config_kerneltype::is_next_gen() { 1 } else { 3 };
+    assert_eq!(import.download_calls.load(Ordering::SeqCst), want);
+}

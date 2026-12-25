@@ -378,7 +378,7 @@ impl BaseScheduler {
             "on cancelling state",
             &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
         );
-        self.revert_task(plain(tidb_dxf_storage::TASK_CANCEL_MESSAGE))
+        self.revert_task(Some(plain(tidb_dxf_storage::TASK_CANCEL_MESSAGE)))
     }
 
     /// Go `onPausing`: the task is paused once its running subtasks are.
@@ -554,7 +554,7 @@ impl BaseScheduler {
                     cnt(&cnt_by_states, &SUBTASK_STATE_CANCELED)
                 ));
                 self.logger.warn("subtasks encounter failed/canceled states without error", &[str_field("error", task_err.to_string())]);
-                return self.revert_task_or_manual_recover(task_err);
+                return self.revert_task_or_manual_recover(Some(task_err));
             }
             self.logger.warn(
                 "subtasks encounter errors",
@@ -574,8 +574,7 @@ impl BaseScheduler {
                 return Ok(());
             }
             // we only store the first error as task error.
-            let first = sub_task_errs[0].clone().unwrap_or_else(|| plain("<nil>"));
-            return self.revert_task_or_manual_recover(first);
+            return self.revert_task_or_manual_recover(sub_task_errs[0].clone());
         } else if is_step_succeed(&cnt_by_states) {
             return self.switch2_next_step();
         }
@@ -841,29 +840,29 @@ impl BaseScheduler {
                 .inc();
             return Err(err);
         }
-        self.revert_task(err)
+        self.revert_task(Some(err))
     }
 
     /// Go `revertTask`.
-    fn revert_task(&self, task_err: Error) -> std::result::Result<(), Error> {
+    fn revert_task(&self, task_err: Option<Error>) -> std::result::Result<(), Error> {
         let mut task = self.get_task_clone();
-        self.task_mgr().revert_task(&self.ctx, task.base.id, &task.base.state, Some(as_dyn(task_err.as_ref()))).map_err(storage)?;
+        self.task_mgr().revert_task(&self.ctx, task.base.id, &task.base.state, task_err.as_deref().map(as_dyn)).map_err(storage)?;
         task.base.state = TASK_STATE_REVERTING;
-        task.error = Some(task_err);
+        task.error = task_err;
         self.store_task(task);
         Ok(())
     }
 
     /// Go `revertTaskOrManualRecover`: a task with manual recovery awaits
     /// resolution instead of reverting.
-    fn revert_task_or_manual_recover(&self, task_err: Error) -> std::result::Result<(), Error> {
+    fn revert_task_or_manual_recover(&self, task_err: Option<Error>) -> std::result::Result<(), Error> {
         let mut task = self.get_task_clone();
         if task.base.extra_params.manual_recovery {
             self.task_mgr()
-                .awaiting_resolve_task(&self.ctx, task.base.id, &task.base.state, Some(as_dyn(task_err.as_ref())))
+                .awaiting_resolve_task(&self.ctx, task.base.id, &task.base.state, task_err.as_deref().map(as_dyn))
                 .map_err(storage)?;
             task.base.state = TASK_STATE_AWAITING_RESOLUTION;
-            task.error = Some(task_err);
+            task.error = task_err;
             self.store_task(task);
             return Ok(());
         }

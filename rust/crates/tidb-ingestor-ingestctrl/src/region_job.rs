@@ -19,6 +19,90 @@ pub struct RegionInfo {
     /// Current leader.
     pub leader: Option<metapb::Peer>,
 }
+/// Go `sst.ImportSST_WriteClient`: the write stream to one store. Dropping it
+/// before it is closed gives up the write.
+pub trait WriteStream {
+    /// Go `SendMsg`.
+    fn send(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()>;
+    /// Go `CloseAndRecv`.
+    fn close_and_recv(self: Box<Self>, ctx: &Context) -> Result<sst::WriteResponse>;
+}
+
+/// The stream of a client that writes a store's requests at once.
+struct BufferedWriteStream<'a> {
+    requests: Vec<sst::WriteRequest>,
+    write: Box<dyn FnOnce(Vec<sst::WriteRequest>) -> Result<sst::WriteResponse> + 'a>,
+}
+impl WriteStream for BufferedWriteStream<'_> {
+    fn send(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
+        self.requests.push(request);
+        Ok(())
+    }
+    fn close_and_recv(self: Box<Self>, _: &Context) -> Result<sst::WriteResponse> {
+        (self.write)(self.requests)
+    }
+}
+
+/// A gRPC write stream, whose call runs on the store's runtime.
+struct RemoteWriteStream<'a, S: tikv_client::PdClient> {
+    store: &'a tidb_kv::driver::tikv_store::TikvStore<S>,
+    /// The request side; closing it ends the stream.
+    requests: Option<tokio::sync::mpsc::Sender<sst::WriteRequest>>,
+    call: tokio::task::JoinHandle<std::result::Result<sst::WriteResponse, tonic::Status>>,
+    /// The response of a store that answered before the stream was closed.
+    response: Option<sst::WriteResponse>,
+}
+impl<S: tikv_client::PdClient> RemoteWriteStream<'_, S> {
+    /// Go `RecvMsg`.
+    fn recv(&mut self, ctx: &Context) -> Result<sst::WriteResponse> {
+        let call = &mut self.call;
+        self.store.block_on(under_ctx(ctx, async move {
+            match call.await {
+                Ok(response) => response.map_err(|e| Error::Source(std::sync::Arc::new(e))),
+                Err(e) => Err(Error::Other(e.to_string())),
+            }
+        }))
+    }
+}
+impl<S: tikv_client::PdClient> WriteStream for RemoteWriteStream<'_, S> {
+    fn send(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()> {
+        if self.response.is_some() {
+            return Ok(());
+        }
+        let requests = self.requests.as_ref().expect("the write stream is open");
+        let sent = self.store.block_on(under_ctx(ctx, async move { Ok(requests.send(request).await.is_ok()) }))?;
+        if !sent {
+            // Go: if it's EOF, need RecvMsg to get the error.
+            self.response = Some(self.recv(ctx)?);
+        }
+        Ok(())
+    }
+    fn close_and_recv(mut self: Box<Self>, ctx: &Context) -> Result<sst::WriteResponse> {
+        self.requests = None;
+        match self.response.take() {
+            Some(response) => Ok(response),
+            None => self.recv(ctx),
+        }
+    }
+}
+impl<S: tikv_client::PdClient> Drop for RemoteWriteStream<'_, S> {
+    fn drop(&mut self) {
+        self.call.abort();
+    }
+}
+
+/// Runs an RPC under `ctx`: it is dropped, and answers `ctx.Err()`, when
+/// `ctx` ends first.
+async fn under_ctx<T>(ctx: &Context, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        biased;
+        result = call => result,
+        () = ctx.done_async() => {
+            Err(Error::Source(std::sync::Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled))))
+        }
+    }
+}
+
 /// Go `importClientFactory` and `split.SplitClient` operations used by jobs.
 /// The production implementation below uses PD and the generated ImportSST client.
 pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
@@ -28,28 +112,14 @@ pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
     fn invalidate_region(&self, region: &RegionInfo);
     /// Go `ImportSST.Write` to one peer, including the metadata first.
     fn write(&self, store_id: u64, requests: Vec<sst::WriteRequest>) -> Result<sst::WriteResponse>;
-    /// Go `Backend.doWrite`: throttle each batch before sending it to a peer.
-    fn write_limited(
-        &self,
-        ctx: &Context,
-        store_id: u64,
-        requests: Vec<sst::WriteRequest>,
-        limiter: &crate::localhelper::StoreWriteLimiter,
-    ) -> Result<sst::WriteResponse> {
-        for request in &requests {
-            if let Some(sst::write_request::Chunk::Batch(batch)) = &request.chunk {
-                limiter.wait_n(
-                    ctx,
-                    store_id,
-                    batch
-                        .pairs
-                        .iter()
-                        .map(|p| p.key.len() + p.value.len())
-                        .sum(),
-                )?;
-            }
-        }
-        self.write(store_id, requests)
+    /// Go `importClientFactory.create` and `ImportSST.Write`: the write stream
+    /// to the store of one peer. By default the requests go to [`Self::write`]
+    /// when the stream is closed.
+    fn open_write<'a>(&'a self, _: &Context, store_id: u64) -> Result<Box<dyn WriteStream + 'a>> {
+        Ok(Box::new(BufferedWriteStream {
+            requests: Vec::new(),
+            write: Box::new(move |requests| self.write(store_id, requests)),
+        }))
     }
     /// Go `checkMultiIngestSupport`, initialized by `NewBackend`.
     fn check_multi_ingest_support(&self, _: &Context) -> Result<bool> {
@@ -66,11 +136,12 @@ pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
     /// Go `ImportSST.MultiIngest`.
     fn multi_ingest(
         &self,
+        ctx: &Context,
         store_id: u64,
         request: sst::MultiIngestRequest,
     ) -> Result<sst::IngestResponse>;
     /// Go `ImportSST.Ingest` for older servers.
-    fn ingest(&self, store_id: u64, request: sst::IngestRequest) -> Result<sst::IngestResponse>;
+    fn ingest(&self, ctx: &Context, store_id: u64, request: sst::IngestRequest) -> Result<sst::IngestResponse>;
     /// Go `ImportSST.DuplicateDetect`, consuming the streamed responses.
     fn duplicate_detect(
         &self,
@@ -114,6 +185,10 @@ pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
     /// Go `pdHTTPCli.GetStores`: each store's address and Go `StoreState`
     /// value (Up 0, Offline 1, Tombstone 2).
     fn get_stores(&self) -> Result<Vec<(String, i64)>> {
+        Err(Error::Other("this import client has no PD HTTP client".into()))
+    }
+    /// Go `pdHTTPCli.GetStores`: each store with its version and capacity.
+    fn stores_info(&self) -> Result<Vec<tikv_client::pd_http::StoreInfo>> {
         Err(Error::Other("this import client has no PD HTTP client".into()))
     }
     /// Go `tikv.SwitchMode`: `ImportSST.SwitchMode` on the store at
@@ -176,7 +251,9 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
         let endpoint = tidb_pd_client::secure_endpoint(address, &self.security)
             .map_err(|e| Error::Source(std::sync::Arc::new(e)))?
             .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(600));
+            // Go `gRPCKeepAliveTime` and `gRPCKeepAliveTimeout`.
+            .http2_keep_alive_interval(Duration::from_secs(10 * 60))
+            .keep_alive_timeout(Duration::from_secs(5 * 60));
         let channel = self
             .store
             .block_on(endpoint.connect())
@@ -219,6 +296,10 @@ impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportC
 impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     /// Go `pdHTTPCli.GetStores`: each store's address and state.
     fn get_stores(&self) -> Result<Vec<(String, i64)>> {
+        Ok(self.stores_info()?.into_iter().map(|s| (s.store.address, s.store.state)).collect())
+    }
+    /// Go `pdHTTPCli.GetStores`.
+    fn stores_info(&self) -> Result<Vec<tikv_client::pd_http::StoreInfo>> {
         let pd = self
             .store
             .pd_http_client()
@@ -227,7 +308,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             .store
             .block_on(async move { pd.get_stores().await })
             .map_err(|e| Error::Other(e.to_string()))?;
-        Ok(stores.stores.into_iter().map(|s| (s.store.address, s.store.state)).collect())
+        Ok(stores.stores)
     }
     /// Go `tikv.SwitchMode` over a new connection to the store.
     fn switch_mode(&self, address: &str, request: sst::SwitchModeRequest) -> Result<()> {
@@ -362,62 +443,20 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             .map(|r| r.into_inner())
             .map_err(|e| Error::Source(std::sync::Arc::new(e)))
     }
-    /// Go `Backend.doWrite`: the bounded stream applies live rate changes
-    /// between network batches, rather than delaying and then bursting the file.
-    fn write_limited(
-        &self,
-        ctx: &Context,
-        id: u64,
-        requests: Vec<sst::WriteRequest>,
-        limiter: &crate::localhelper::StoreWriteLimiter,
-    ) -> Result<sst::WriteResponse> {
-        let mut client = self.client(id)?;
-        let (ctx, cancel) = Context::with_cancel(ctx);
-        tidb_goruntime::thread::scope(|scope| {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            let write_ctx = ctx.clone();
-            let (stop_watch, stopped) = tidb_goruntime::chan::bounded::<()>(0);
-            let (interrupt, interrupted) = tokio::sync::oneshot::channel();
-            let watch_ctx = ctx.clone();
-            scope.spawn(move || { tidb_goruntime::select! { recv(watch_ctx.done()) -> _ => { let _ = interrupt.send(()); },recv(stopped) -> _ => {} } });
-            let producer = scope.spawn(move || -> Result<()> {
-                for request in requests {
-                    if let Some(sst::write_request::Chunk::Batch(batch)) = &request.chunk {
-                        limiter.wait_n(
-                            &ctx,
-                            id,
-                            batch
-                                .pairs
-                                .iter()
-                                .map(|p| p.key.len() + p.value.len())
-                                .sum(),
-                        )?;
-                    }
-                    if tx.blocking_send(request).is_err() {
-                        break;
-                    }
-                }
-                Ok(())
-            });
-            let result = self.store.block_on(async move {
-                tokio::select! {
-                    result = client.write(tokio_stream::wrappers::ReceiverStream::new(rx)) => result.map(|r| r.into_inner()).map_err(|e| Error::Source(std::sync::Arc::new(e))),
-                    _ = interrupted => Err(Error::Source(std::sync::Arc::new(write_ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled)))),
-                }
-            });
-            drop(stop_watch);
-            cancel.cancel();
-            let produced = producer
-                .join()
-                .map_err(|_| Error::Other("write producer panicked".into()))?;
-            match result {
-                Err(error) => Err(error),
-                Ok(response) => {
-                    produced?;
-                    Ok(response)
-                }
-            }
-        })
+    /// Go `ImportSST.Write`: the call runs beside the sender, which it holds
+    /// back by one request.
+    fn open_write<'a>(&'a self, _: &Context, store_id: u64) -> Result<Box<dyn WriteStream + 'a>> {
+        let mut client = self.client(store_id)?;
+        let (requests, received) = tokio::sync::mpsc::channel(1);
+        let call = self.store.block_on(async move {
+            tokio::spawn(async move {
+                client
+                    .write(tokio_stream::wrappers::ReceiverStream::new(received))
+                    .await
+                    .map(tonic::Response::into_inner)
+            })
+        });
+        Ok(Box::new(RemoteWriteStream { store: &self.store, requests: Some(requests), call, response: None }))
     }
     /// Go `checkMultiIngestSupport`, retaining the result for all region workers.
     fn check_multi_ingest_support(&self, ctx: &Context) -> Result<bool> {
@@ -430,7 +469,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             .block_on(pd.get_all_stores())
             .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
         let supported = crate::local::check_multi_ingest_support(ctx, &stores, |id| {
-            self.multi_ingest(id, sst::MultiIngestRequest::default())
+            self.multi_ingest(ctx, id, sst::MultiIngestRequest::default())
                 .map(|_| ())
         })?;
         let _ = self.support_multi_ingest.set(supported);
@@ -443,22 +482,21 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     /// Go `ImportSST.MultiIngest`.
     fn multi_ingest(
         &self,
+        ctx: &Context,
         id: u64,
         request: sst::MultiIngestRequest,
     ) -> Result<sst::IngestResponse> {
         let mut client = self.client(id)?;
-        self.store
-            .block_on(async move { client.multi_ingest(request).await })
-            .map(|r| r.into_inner())
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))
+        self.store.block_on(under_ctx(ctx, async move {
+            client.multi_ingest(request).await.map(|r| r.into_inner()).map_err(|e| Error::Source(std::sync::Arc::new(e)))
+        }))
     }
     /// Go `ImportSST.Ingest`.
-    fn ingest(&self, id: u64, request: sst::IngestRequest) -> Result<sst::IngestResponse> {
+    fn ingest(&self, ctx: &Context, id: u64, request: sst::IngestRequest) -> Result<sst::IngestResponse> {
         let mut client = self.client(id)?;
-        self.store
-            .block_on(async move { client.ingest(request).await })
-            .map(|r| r.into_inner())
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))
+        self.store.block_on(under_ctx(ctx, async move {
+            client.ingest(request).await.map(|r| r.into_inner()).map_err(|e| Error::Source(std::sync::Arc::new(e)))
+        }))
     }
     /// Go `ImportSST.DuplicateDetect`.
     fn duplicate_detect(
@@ -552,6 +590,7 @@ pub fn do_import(
     split_keys: usize,
     write_limiter: &crate::localhelper::StoreWriteLimiter,
     collector: Option<&Collector>,
+    check_tikv_space: bool,
 ) -> Result<()> {
     let parent = ctx;
     let (ctx, cancel) = Context::with_cancel(ctx);
@@ -572,6 +611,10 @@ pub fn do_import(
     let (from_worker, done_jobs) = tidb_goruntime::chan::bounded(0);
     let retryer = RegionJobRetryer::new(&ctx, to_jobs.clone());
     let balancer = StoreBalancer::default();
+    // Go `doWrite`: if region-split-size <= 96MiB, we bump the threshold a bit
+    // to avoid too many retry split, because the range-properties is not 100%
+    // accurate.
+    let region_max_size = if split_size <= SPLIT_REGION_SIZE { split_size * 4 / 3 } else { split_size };
     let write = |ctx: &Context, job: &mut RegionJob<'_>| {
         let data = job.ingest_data.clone().expect("a region job has its ingest data");
         let mut iter = data.new_iter(&job.key_range.0, &job.key_range.1).map_err(engine_error)?;
@@ -579,7 +622,7 @@ pub fn do_import(
         let mut bytes = 0;
         let mut remaining = None;
         while let Some((key, value)) = iter.next_pair().map_err(engine_error)? {
-            if !pairs.is_empty() && (bytes >= split_size || pairs.len() >= split_keys) {
+            if !pairs.is_empty() && (bytes >= region_max_size || pairs.len() >= split_keys) {
                 remaining = Some(key);
                 break;
             }
@@ -602,7 +645,7 @@ pub fn do_import(
             client,
             cfg,
             region,
-            &pairs,
+            pairs,
             data.get_ts(),
             write_limiter,
             collector,
@@ -613,7 +656,7 @@ pub fn do_import(
     };
     let ingest = |ctx: &Context, job: &mut RegionJob<'_>| {
         let region = job.region.as_ref().unwrap();
-        do_ingest(
+        self::ingest(
             ctx,
             client,
             cfg,
@@ -627,13 +670,30 @@ pub fn do_import(
             }
         })
     };
-    let pre = |_: &Context, _: &mut RegionJob<'_>| {
+    // Go `blkStoreRegionJobWorker.preRunJob`.
+    let pre = |_: &Context, job: &mut RegionJob<'_>| {
         if tidb_failpoint::eval(
             "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/WriteToTiKVNotEnoughDiskSpace",
         )
         .is_some()
         {
             return Err(Error::Ingest(tidb_ingestor_errdef::ERR_KV_DISK_FULL.gen_with_stack("the remaining storage capacity of TiKV is less than 10%; please increase the storage capacity of TiKV and try again")));
+        }
+        if check_tikv_space {
+            let region = &job.region.as_ref().expect("a region job has its region").region;
+            match client.stores_info() {
+                Ok(stores) => {
+                    for peer in &region.peers {
+                        if let Some(store) = stores.iter().find(|store| store.store.id as u64 == peer.store_id) {
+                            crate::local::check_disk_avail(store)?;
+                        }
+                    }
+                }
+                Err(error) => tidb_log::warn(
+                    "failed to get StoreInfo from pd http api",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                ),
+            }
         }
         Ok(())
     };
@@ -829,13 +889,16 @@ fn generate_region_jobs<'a>(
     }
     Ok(jobs)
 }
-/// Go `Backend.doWrite`, writing all peers and retaining the leader SST metadata.
+/// Go `config.SplitRegionSize`.
+const SPLIT_REGION_SIZE: u64 = 96 << 20;
+
+/// Go `Backend.doWrite`, writing all peers at once and retaining the leader SST metadata.
 fn do_write(
     ctx: &Context,
     client: &dyn ImportClient,
     cfg: &BackendConfig,
     region: &RegionInfo,
-    pairs: &[sst::Pair],
+    pairs: Vec<sst::Pair>,
     ts: u64,
     write_limiter: &crate::localhelper::StoreWriteLimiter,
     collector: Option<&Collector>,
@@ -875,65 +938,71 @@ fn do_write(
             epoch.conf_ver = epoch.conf_ver.wrapping_sub(i.unsigned_abs());
         }
     });
-    let mut requests = vec![new_write_request(
-        meta,
-        &cfg.resource_group_name,
-        &cfg.task_type,
-    )];
+    // Annotates the error with peer/store/region info to help debug.
+    let annotate_err = |error: Error, peer: &metapb::Peer, msg: &str| {
+        let message = format!(
+            "peer {}, store {}, region {}, epoch {}, {msg}",
+            peer.id,
+            peer.store_id,
+            region.region.id,
+            region_epoch_text(region.region.region_epoch.as_ref()),
+        );
+        Error::Source(std::sync::Arc::new(tidb_terror::annotate(std::sync::Arc::new(error), message)))
+    };
+    let peers = &region.region.peers;
+    let request = new_write_request(meta, &cfg.resource_group_name, &cfg.task_type);
+    let mut clients = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let mut stream =
+            client.open_write(ctx, peer.store_id).map_err(|error| annotate_err(error, peer, "when create client"))?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr").is_some() {
+            return Err(annotate_err(Error::Other("mock write peer error".into()), peer, "when open write stream"));
+        }
+        stream.send(ctx, request.clone()).map_err(|error| annotate_err(error, peer, "when send meta"))?;
+        clients.push(stream);
+    }
+    let mut flush_kvs = |pairs: Vec<sst::Pair>, size: usize| -> Result<()> {
+        let count = pairs.len();
+        let batch = sst::WriteRequest {
+            context: request.context.clone(),
+            chunk: Some(sst::write_request::Chunk::Batch(sst::WriteBatch { commit_ts: ts, pairs })),
+        };
+        for (stream, peer) in clients.iter_mut().zip(peers) {
+            write_limiter.wait_n(ctx, peer.store_id, size)?;
+            stream.send(ctx, batch.clone()).map_err(|error| annotate_err(error, peer, "when send data"))?;
+        }
+        if let Some(collector) = collector {
+            collector(size as i64, count as i64);
+        }
+        Ok(())
+    };
+    let count = pairs.len() as u64;
+    let mut total_bytes = 0;
     let mut batch = Vec::new();
     let mut size = 0;
     for pair in pairs {
-        let pair = sst::Pair {
-            key: pair.key.clone(),
-            value: pair.value.clone(),
-            ..Default::default()
-        };
-        size += pair.key.len() + pair.value.len();
+        let kv_size = pair.key.len() + pair.value.len();
+        size += kv_size;
+        total_bytes += kv_size as u64;
         batch.push(pair);
         if size >= cfg.kv_write_batch_size {
-            requests.push(sst::WriteRequest {
-                context: requests[0].context.clone(),
-                chunk: Some(sst::write_request::Chunk::Batch(sst::WriteBatch {
-                    commit_ts: ts,
-                    pairs: std::mem::take(&mut batch),
-                })),
-            });
+            flush_kvs(std::mem::take(&mut batch), size)?;
             size = 0;
         }
     }
     if !batch.is_empty() {
-        requests.push(sst::WriteRequest {
-            context: requests[0].context.clone(),
-            chunk: Some(sst::write_request::Chunk::Batch(sst::WriteBatch {
-                commit_ts: ts,
-                pairs: batch,
-            })),
-        });
+        flush_kvs(batch, size)?;
     }
     let mut metas = Vec::new();
-    for peer in &region.region.peers {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr").is_some() {
-            let epoch = region.region.region_epoch.unwrap_or_default();
-            return Err(Error::Other(format!(
-                "peer {}, store {}, region {}, epoch conf_ver:{} version:{} , when open write stream: mock write peer error",
-                peer.id, peer.store_id, region.region.id, epoch.conf_ver, epoch.version
-            )));
-        }
-        let response = client.write_limited(ctx, peer.store_id, requests.clone(), write_limiter)?;
+    for (stream, peer) in clients.into_iter().zip(peers) {
+        let response =
+            stream.close_and_recv(ctx).map_err(|error| annotate_err(error, peer, "when close write stream"))?;
         if let Some(error) = response.error {
-            return Err(Error::Other(format!("resp error: {}", error.message)));
+            let error = Error::Other(format!("resp error: {}", error.message));
+            return Err(annotate_err(error, peer, "when close write stream"));
         }
         if peer.id == leader.id {
             metas = response.metas;
-        }
-    }
-    // Go `local.collector.Processed` after each batch reached every peer.
-    if let Some(collector) = collector {
-        for request in &requests {
-            if let Some(sst::write_request::Chunk::Batch(batch)) = &request.chunk {
-                let size: usize = batch.pairs.iter().map(|pair| pair.key.len() + pair.value.len()).sum();
-                collector(size as i64, batch.pairs.len() as i64);
-            }
         }
     }
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader", |_| {
@@ -958,17 +1027,27 @@ fn do_write(
         ))));
     }
     Ok(TiKVWriteResult {
-        count: pairs.len() as u64,
-        total_bytes: pairs
-            .iter()
-            .map(|pair| (pair.key.len() + pair.value.len()) as u64)
-            .sum(),
+        count,
+        total_bytes,
         sst_meta: metas,
         ..Default::default()
     })
 }
-/// Go `Backend.doIngest`: remove successfully imported SSTs before retrying.
-fn do_ingest(
+/// Go `metapb.RegionEpoch.String`, the compact protobuf text.
+fn region_epoch_text(epoch: Option<&metapb::RegionEpoch>) -> String {
+    let Some(epoch) = epoch else { return "<nil>".to_owned() };
+    let mut text = String::new();
+    for (name, value) in [("conf_ver", epoch.conf_ver), ("version", epoch.version)] {
+        if value != 0 {
+            text.push_str(&format!("{name}:{value} "));
+        }
+    }
+    text
+}
+
+/// Go `Ingestor.ingest`: ingests the written SSTs, again when a request
+/// itself failed. An error a store answered with is the caller's to handle.
+fn ingest(
     ctx: &Context,
     client: &dyn ImportClient,
     cfg: &BackendConfig,
@@ -976,10 +1055,63 @@ fn do_ingest(
     region: &RegionInfo,
     metas: &mut Vec<sst::SstMeta>,
 ) -> Result<()> {
+    if metas.is_empty() {
+        return Ok(());
+    }
+    let mut last_retried_err = None;
+    for retry in 0..crate::local::MAX_RETRY_TIMES {
+        match do_ingest(ctx, client, cfg, limiter, region, metas) {
+            Ok(None) => return Ok(()),
+            Ok(Some(error)) => return Err(new_ingest_api_error(error, region, metas)),
+            Err(error) => {
+                if ctx.err() == Some(tidb_gocontext::CtxError::Canceled) {
+                    return Err(error);
+                }
+                tidb_log::warn(
+                    "meet underlying error, will retry ingest",
+                    &[
+                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                        tidb_log::Field::new("region_id", tidb_log::Value::U64(region.region.id)),
+                        tidb_log::Field::new("retry", tidb_log::Value::U64(retry)),
+                    ],
+                );
+                last_retried_err = Some(error);
+            }
+        }
+    }
+    last_retried_err.map_or(Ok(()), Err)
+}
+
+/// Go `ingestcli.NewIngestAPIError` with `extractRegionFromErr`: the store's
+/// error, with the region that replaced the job's.
+fn new_ingest_api_error(error: errorpb::Error, region: &RegionInfo, metas: &[sst::SstMeta]) -> Error {
+    let leader = region.leader.as_ref();
+    let replacement = error.epoch_not_match.as_ref().and_then(|epoch| {
+        let candidate =
+            epoch.current_regions.iter().find(|candidate| crate::localhelper::inside_region(candidate, metas))?;
+        let peer = candidate.peers.iter().find(|peer| leader.is_some_and(|leader| peer.store_id == leader.store_id))?;
+        Some(RegionInfo { region: candidate.clone(), leader: Some(*peer) })
+    });
+    match (ingest_api_error(error), replacement) {
+        (Error::Ingest(error), Some(region)) => Error::IngestRegion { error, region },
+        (error, _) => error,
+    }
+}
+
+/// Go `Backend.doIngest`: remove successfully imported SSTs before retrying.
+/// Returns the error a store answered with.
+fn do_ingest(
+    ctx: &Context,
+    client: &dyn ImportClient,
+    cfg: &BackendConfig,
+    limiter: &IngestLimiter,
+    region: &RegionInfo,
+    metas: &mut Vec<sst::SstMeta>,
+) -> Result<Option<errorpb::Error>> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/diskFullOnIngest")
         .is_some()
     {
-        return Err(ingest_api_error(errorpb::Error {
+        return Ok(Some(errorpb::Error {
             message: "propose failed: tikv disk full, cmd diskFullOpt={:?}, leader diskUsage={:?}"
                 .into(),
             disk_full: Some(errorpb::DiskFull {
@@ -997,9 +1129,9 @@ fn do_ingest(
     if cfg.should_check_write_stall && limiter.no_limit() && client.supports_multi_ingest() {
         for peer in &region.region.peers {
             let response =
-                client.multi_ingest(peer.store_id, sst::MultiIngestRequest::default())?;
+                client.multi_ingest(ctx, peer.store_id, sst::MultiIngestRequest::default())?;
             if let Some(error) = response.error.filter(|e| e.server_is_busy.is_some()) {
-                return Err(ingest_api_error(error));
+                return Ok(Some(error));
             }
         }
     }
@@ -1022,7 +1154,7 @@ fn do_ingest(
     };
     while !metas.is_empty() {
         if let Some(e) = ctx.err() {
-            return Err(Error::Other(e.to_string()));
+            return Err(Error::Source(std::sync::Arc::new(e)));
         }
         let count = if client.supports_multi_ingest() {
             metas.len().min(limiter.burst().max(1))
@@ -1034,6 +1166,7 @@ fn do_ingest(
             .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
         let response = if client.supports_multi_ingest() {
             client.multi_ingest(
+                ctx,
                 leader.store_id,
                 sst::MultiIngestRequest {
                     context: Some(request_context.clone()),
@@ -1042,6 +1175,7 @@ fn do_ingest(
             )
         } else {
             client.ingest(
+                ctx,
                 leader.store_id,
                 sst::IngestRequest {
                     context: Some(request_context.clone()),
@@ -1051,31 +1185,11 @@ fn do_ingest(
         };
         limiter.release(leader.store_id, count);
         if let Some(error) = response?.error {
-            let replacement = error.epoch_not_match.as_ref().and_then(|epoch| {
-                epoch
-                    .current_regions
-                    .iter()
-                    .find(|candidate| crate::localhelper::inside_region(candidate, metas))
-                    .and_then(|candidate| {
-                        candidate
-                            .peers
-                            .iter()
-                            .find(|peer| peer.store_id == leader.store_id)
-                            .map(|peer| RegionInfo {
-                                region: candidate.clone(),
-                                leader: Some(*peer),
-                            })
-                    })
-            });
-            let error = ingest_api_error(error);
-            return Err(match (error, replacement) {
-                (Error::Ingest(error), Some(region)) => Error::IngestRegion { error, region },
-                (error, _) => error,
-            });
+            return Ok(Some(error));
         }
         metas.drain(..count);
     }
-    Ok(())
+    Ok(None)
 }
 /// Go `jobStageTp`, the retry boundary after an import failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1198,6 +1312,7 @@ mod tests {
             split_keys,
             &crate::localhelper::StoreWriteLimiter::new(0),
             None,
+            false,
         )
     }
     /// Go `region_job_test.go:TestNewWriteRequest`.
@@ -1313,6 +1428,31 @@ mod tests {
         write_errors: Mutex<HashMap<Vec<u8>, std::collections::VecDeque<Error>>>,
         ingest_errors: Mutex<HashMap<Vec<u8>, std::collections::VecDeque<errorpb::Error>>>,
         region_fail_after: Option<usize>,
+        /// How many ingest requests fail before a store sees one.
+        broken_ingests: std::sync::atomic::AtomicUsize,
+        stores: Vec<tikv_client::pd_http::StoreInfo>,
+        /// The messages of each store in the order of their sending, kept
+        /// when set.
+        sent: Option<Mutex<Vec<(u64, &'static str)>>>,
+    }
+    /// A stream that logs each message as it is sent.
+    struct LoggedStream<'a>(u64, &'a Mutex<Vec<(u64, &'static str)>>, Vec<sst::SstMeta>);
+    impl WriteStream for LoggedStream<'_> {
+        fn send(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
+            let message = match request.chunk {
+                Some(sst::write_request::Chunk::Meta(meta)) => {
+                    self.2.push(meta);
+                    "meta"
+                }
+                _ => "batch",
+            };
+            self.1.lock().unwrap().push((self.0, message));
+            Ok(())
+        }
+        fn close_and_recv(self: Box<Self>, _: &Context) -> Result<sst::WriteResponse> {
+            self.1.lock().unwrap().push((self.0, "close"));
+            Ok(sst::WriteResponse { metas: self.2, ..Default::default() })
+        }
     }
     impl crate::localhelper::SplitClient for MockImportClient {
         /// Go `split.SplitClient.SplitKeysAndScatter`.
@@ -1361,6 +1501,20 @@ mod tests {
         }
         /// Go `Backend.generateJobForRange region-cache invalidation`.
         fn invalidate_region(&self, _: &RegionInfo) {}
+        /// Go `GetStoresInfo`.
+        fn stores_info(&self) -> Result<Vec<tikv_client::pd_http::StoreInfo>> {
+            Ok(self.stores.clone())
+        }
+        /// Go `ImportSST.Write`'s stream.
+        fn open_write<'a>(&'a self, _: &Context, store_id: u64) -> Result<Box<dyn WriteStream + 'a>> {
+            Ok(match &self.sent {
+                Some(sent) => Box::new(LoggedStream(store_id, sent, Vec::new())),
+                None => Box::new(BufferedWriteStream {
+                    requests: Vec::new(),
+                    write: Box::new(move |requests| self.write(store_id, requests)),
+                }),
+            })
+        }
         /// Go `ImportSST.Write`.
         fn write(&self, id: u64, requests: Vec<sst::WriteRequest>) -> Result<sst::WriteResponse> {
             self.writes.lock().unwrap().push(id);
@@ -1393,11 +1547,15 @@ mod tests {
         /// Go `ImportSST.MultiIngest`.
         fn multi_ingest(
             &self,
+            _: &Context,
             id: u64,
             request: sst::MultiIngestRequest,
         ) -> Result<sst::IngestResponse> {
             assert!(!self.single_ingest);
             self.ingests.lock().unwrap().push(id);
+            if self.broken_ingests.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(Error::Source(std::sync::Arc::new(tonic::Status::unavailable("connection reset"))));
+            }
             if let Some(range) = request.ssts.first().and_then(|meta| meta.range.as_ref()) {
                 let (_, key) = tidb_codec::decode_bytes(&range.start).unwrap();
                 if let Some(error) = self
@@ -1439,7 +1597,7 @@ mod tests {
             })
         }
         /// Go `ImportSST.Ingest`.
-        fn ingest(&self, id: u64, request: sst::IngestRequest) -> Result<sst::IngestResponse> {
+        fn ingest(&self, _: &Context, id: u64, request: sst::IngestRequest) -> Result<sst::IngestResponse> {
             assert!(self.single_ingest);
             assert!(request.sst.is_some());
             self.ingests.lock().unwrap().push(id);
@@ -1502,6 +1660,101 @@ mod tests {
         do_import(&Context::background(), &engine, &client, &cfg, 1, 960000).unwrap();
         assert_eq!(*client.writes.lock().unwrap(), [1, 2, 3, 1, 2, 3]);
         assert_eq!(*client.ingests.lock().unwrap(), [1, 1, 1]);
+    }
+    /// An engine of the keys `rows` with values of `value_len` bytes.
+    fn engine_of(dir: &std::path::Path, rows: usize, value_len: usize) -> std::sync::Arc<Engine> {
+        let engine = std::sync::Arc::new(Engine::open(dir.join("engine"), 42, false, 1 << 20).unwrap());
+        for row in 0..rows {
+            engine.append_rows(0, &[(format!("k{row:04}").into_bytes(), vec![7; value_len], vec![])]).unwrap();
+        }
+        engine.flush().unwrap();
+        engine
+    }
+    /// Go `Ingestor.ingest`: an ingest request that itself failed is sent
+    /// again, up to `maxRetryTimes`, without writing the SSTs again.
+    #[test]
+    fn a_failed_ingest_request_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_of(dir.path(), 1, 1);
+        let client = MockImportClient { broken_ingests: 2.into(), ..Default::default() };
+        do_import(&Context::background(), &engine, &client, &import_test_config(dir.path()), 96 << 20, 960_000).unwrap();
+        assert_eq!(*client.writes.lock().unwrap(), [1, 2, 3]);
+        assert_eq!(*client.ingests.lock().unwrap(), [1, 1, 1]);
+    }
+    /// Go `doWrite`: every peer's stream gets its metadata first, then each
+    /// batch goes to all of them.
+    #[test]
+    fn each_batch_goes_to_every_peer_in_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_of(dir.path(), 2, 16);
+        let client = MockImportClient { sent: Some(Mutex::default()), ..Default::default() };
+        let mut cfg = import_test_config(dir.path());
+        cfg.kv_write_batch_size = 16;
+        do_import(&Context::background(), &engine, &client, &cfg, 96 << 20, 960_000).unwrap();
+        let sent = client.sent.as_ref().unwrap().lock().unwrap();
+        let want: Vec<_> = ["meta", "batch", "batch", "close"].into_iter().flat_map(|m| (1..=3).map(move |id| (id, m))).collect();
+        assert_eq!(*sent, want);
+    }
+    /// Go `doWrite`'s `regionMaxSize`: with a split size of at most 96 MiB a
+    /// region of up to 4/3 of it is written at once.
+    #[test]
+    fn a_region_of_100_mib_is_written_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_of(dir.path(), 100, 1 << 20);
+        let client = MockImportClient { sent: Some(Mutex::default()), ..Default::default() };
+        // The range holds more than the split size, as when the engine's
+        // range properties underestimate it.
+        assert_eq!(engine.get_region_split_keys(192 << 20, 960_000).unwrap().len(), 2);
+        let mut local = crate::local::LocalEngine::new(engine, 192 << 20, 960_000).unwrap();
+        super::do_import(
+            &Context::background(),
+            &mut local,
+            &client,
+            &import_test_config(dir.path()),
+            96 << 20,
+            960_000,
+            &crate::localhelper::StoreWriteLimiter::new(0),
+            None,
+            false,
+        )
+        .unwrap();
+        let closes = client.sent.as_ref().unwrap().lock().unwrap().iter().filter(|(_, m)| *m == "close").count();
+        assert_eq!(closes, 3, "one write to each peer");
+    }
+    /// Go `blkStoreRegionJobWorker.preRunJob`: the stores of a job's peers
+    /// are checked for free space, unless they do it themselves.
+    #[test]
+    fn a_full_store_fails_the_job_before_the_write() {
+        use tikv_client::pd_http::{MetaStore, StoreInfo, StoreStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_of(dir.path(), 1, 1);
+        let store = |id: u64, available: &str| StoreInfo {
+            store: MetaStore { id: id as _, address: format!("tikv{id}"), ..Default::default() },
+            status: StoreStatus { capacity: "100 GB".into(), available: available.into(), ..Default::default() },
+        };
+        let client = MockImportClient {
+            stores: vec![store(1, "50 GB"), store(2, "4 GB"), store(3, "50 GB")],
+            ..Default::default()
+        };
+        let import = |check_tikv_space| {
+            let mut local = crate::local::LocalEngine::new(std::sync::Arc::clone(&engine), 96 << 20, 960_000).unwrap();
+            super::do_import(
+                &Context::background(),
+                &mut local,
+                &client,
+                &import_test_config(dir.path()),
+                96 << 20,
+                960_000,
+                &crate::localhelper::StoreWriteLimiter::new(0),
+                None,
+                check_tikv_space,
+            )
+        };
+        let error = import(true).unwrap_err().to_string();
+        assert!(error.contains("the remaining storage capacity of TiKV(tikv2) is less than 10%"), "{error}");
+        assert!(client.writes.lock().unwrap().is_empty());
+        import(false).unwrap();
+        assert_eq!(*client.writes.lock().unwrap(), [1, 2, 3]);
     }
     /// Go `TestNotLeaderErrorNeedUpdatePeers` and partial-write test setup.
     fn import_test_config(path: &std::path::Path) -> BackendConfig {
@@ -1718,7 +1971,7 @@ mod tests {
             value: b"a".to_vec(),
             ..Default::default()
         }];
-        let write = || do_write(&ctx, &client, &cfg, &region, &pairs, 42, &write_limiter, None);
+        let write = || do_write(&ctx, &client, &cfg, &region, pairs.to_vec(), 42, &write_limiter, None);
         for (terms, epoch) in [("return(3)", (5, 12)), ("return(-2)", (3, 9))] {
             let _fp = tidb_failpoint::enable_for_test(
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion",
@@ -1774,7 +2027,7 @@ mod tests {
                 &client,
                 &cfg,
                 &region,
-                &[sst::Pair {
+                vec![sst::Pair {
                     key: vec![start],
                     value: vec![start],
                     ..Default::default()
@@ -1788,7 +2041,7 @@ mod tests {
             job.retry_count = 20;
             job.stage = JobStage::Wrote;
             if let Err(error) =
-                do_ingest(&ctx, &client, &cfg, &limiter, &region, &mut result.sst_meta)
+                ingest(&ctx, &client, &cfg, &limiter, &region, &mut result.sst_meta)
             {
                 job.last_retryable_error = Some(error);
                 retry = Some(job);
@@ -1889,7 +2142,10 @@ mod tests {
             .insert(b"a".to_vec(), [Error::Other("fatal error".into())].into());
         let error =
             do_import(&Context::background(), &engine, &client, &cfg, 1, 960_000).unwrap_err();
-        assert_eq!(error.to_string(), "fatal error");
+        assert_eq!(
+            error.to_string(),
+            "peer 1, store 1, region 1, epoch <nil>, when close write stream: fatal error"
+        );
         // Go `TestDoImport`'s "context canceled before import completes"
         // (955fd6550b6): a cancelled caller's import is never reported done.
         for mid_flight in [false, true] {

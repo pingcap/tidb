@@ -115,6 +115,7 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
                 table_importer: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
                 runtime: self.base.param.task_runtime.clone(),
+                mem_concurrency: std::sync::OnceLock::new(),
             })),
             IMPORT_STEP_MERGE_SORT => Ok(Arc::new(MergeSortStepExecutor {
                 info: FrameworkInfoSlot::default(),
@@ -171,7 +172,14 @@ struct ImportStepExecutor {
     /// The task's runtime: Go's `store`, and `queryRuntime`, whose system
     /// sessions run the SELECT of a query import.
     runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
+    /// Go `estimateConcOnce` and the concurrency it leaves: at most this many
+    /// chunks at once, set by the first subtask.
+    mem_concurrency: std::sync::OnceLock<usize>,
 }
+
+/// Go `readerMemBudgetRatio`: reserves total task memory for the Parquet
+/// reader and decode overhead when estimating concurrency.
+const READER_MEM_BUDGET_RATIO: f64 = 0.3;
 
 /// Go `queryMemBudgetRatio`: the share of subtask memory for the SELECT of
 /// a query import, leaving the rest to encoding and sort writers.
@@ -228,6 +236,8 @@ impl ImportStepExecutor {
         };
         let concurrency = (self.get_resource().cpu.capacity() as usize).max(1);
         let mut chunks = meta.chunks.clone().unwrap_or_default();
+        let concurrency = concurrency
+            .min(*self.mem_concurrency.get_or_init(|| self.estimate_and_set_concurrency(ctx, &ti, &chunks, concurrency)));
         // Go: a query import's encoders all read the query's chunks, one
         // task per worker, at the captured statement time.
         let query = self.meta.plan.query_source.as_ref();
@@ -240,7 +250,9 @@ impl ImportStepExecutor {
         let collector = SummaryCollector(self.summary.clone());
         let shared = Arc::new(Mutex::new(SortedMetas::default()));
         match &sort_store {
-            None => self.encode_local(ctx, &ti, &meta, &chunks, concurrency, &checksum, &collector)?,
+            None => self.encode_local(ctx, &ti, &meta, &chunks, concurrency, &checksum, &collector).inspect_err(|_| {
+                ti.backend.cleanup_all_local_engines();
+            })?,
             Some(store) => {
                 self.encode_and_sort(ctx, &ti, subtask.base.id, store, &chunks, concurrency, &checksum, &collector, &shared, query)?;
             }
@@ -259,6 +271,47 @@ impl ImportStepExecutor {
         }
         subtask.meta = meta.marshal();
         Ok(())
+    }
+
+    /// Go `estimateAndSetConcurrency`: the concurrency the memory allows when
+    /// every worker reads a Parquet file as large as the largest one's first
+    /// row group needs; `concurrency` for the other formats, and when the
+    /// memory cannot be estimated.
+    fn estimate_and_set_concurrency(
+        &self,
+        ctx: &Context,
+        ti: &TableImporter,
+        chunks: &[tidb_executor_importer::chunk_process::Chunk],
+        concurrency: usize,
+    ) -> usize {
+        if chunks.first().is_none_or(|chunk| chunk.r#type != tidb_lightning_mydump::SourceType::Parquet as i32) {
+            return concurrency;
+        }
+        // Go keeps the first of the largest chunks.
+        let target_chunk =
+            chunks[1..].iter().fold(&chunks[0], |target, chunk| if chunk.file_size > target.file_size { chunk } else { target });
+        let peak_mem = match ti.estimate_parquet_reader_memory(ctx, &target_chunk.path, target_chunk.file_size) {
+            Ok(peak_mem) => peak_mem,
+            Err(error) => {
+                tidb_log::warn(
+                    "failed to estimate parquet reader memory, using CPU-based concurrency",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                );
+                return concurrency;
+            }
+        };
+        let mem_concurrency = mem_based_concurrency(self.get_resource().mem.capacity(), peak_mem, concurrency);
+        if mem_concurrency < concurrency {
+            tidb_log::warn(
+                "adjusting concurrency based on parquet memory estimation; consider reducing parquet data page size or row group size to lower reader memory usage",
+                &[
+                    tidb_log::Field::new("cpu-concurrency", tidb_log::Value::U64(concurrency as u64)),
+                    tidb_log::Field::new("mem-concurrency", tidb_log::Value::U64(mem_concurrency as u64)),
+                    tidb_log::Field::new("peak-mem-per-reader", tidb_log::Value::I64(peak_mem)),
+                ],
+            );
+        }
+        mem_concurrency
     }
 
     /// Local sort: each subtask's chunks into a data and an index engine,
@@ -305,7 +358,7 @@ impl ImportStepExecutor {
         }
         for engine in [data_engine, index_engine] {
             let closed = engine.close(ctx).map_err(|e| plain(e.to_string()))?;
-            ti.import_and_cleanup(ctx, &closed).map_err(plain)?;
+            ti.import_and_cleanup(ctx, &closed).map_err(|e| e.0)?;
         }
         Ok(())
     }
@@ -511,6 +564,16 @@ fn sort_chunk_failpoint() -> Result<(), Error> {
     }
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforeSortChunk", &mut ());
     Ok(())
+}
+
+/// How many of `concurrency` Parquet readers of `peak_mem` bytes fit in their
+/// share of `total_mem`, at least one.
+fn mem_based_concurrency(total_mem: i64, peak_mem: i64, concurrency: usize) -> usize {
+    if peak_mem <= 0 {
+        return concurrency;
+    }
+    let reader_mem_budget = (total_mem as f64 * READER_MEM_BUDGET_RATIO) as i64;
+    concurrency.min(((reader_mem_budget / peak_mem) as usize).max(1))
 }
 
 /// Runs `f` on every chunk with up to `concurrency` workers; the first
@@ -1143,6 +1206,18 @@ pub fn post_process_with_new_session(
 #[cfg(test)]
 mod global_sort_tests {
     use super::*;
+
+    /// Go `estimateAndSetConcurrency`'s arithmetic: 0.3 of the memory, at
+    /// least one reader, never more than the CPU allows.
+    #[test]
+    fn parquet_reader_memory_lowers_the_concurrency() {
+        const MIB: i64 = 1 << 20;
+        assert_eq!(mem_based_concurrency(1000 * MIB, 100 * MIB, 8), 3);
+        assert_eq!(mem_based_concurrency(1000 * MIB, 400 * MIB, 8), 1);
+        assert_eq!(mem_based_concurrency(1000 * MIB, MIB, 8), 8);
+        assert_eq!(mem_based_concurrency(1000 * MIB, 0, 8), 8);
+    }
+
     use tidb_executor_importer::kv_encode::GenKVIndex;
 
     fn indices() -> std::collections::BTreeMap<i64, GenKVIndex> {

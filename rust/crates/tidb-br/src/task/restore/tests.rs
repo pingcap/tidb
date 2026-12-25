@@ -491,3 +491,67 @@ fn storage_locks_name_the_restore() {
     set_operation_context_restore_id(&mut op, 0);
     assert!(op.hint_fields().is_empty());
 }
+
+/// Go `CheckBackupMetaCompatibilityFromBytes`: a backupmeta with a field that
+/// this version does not know is refused, unless the check is off.
+#[test]
+fn backup_meta_of_a_newer_version_is_refused() {
+    use prost::Message as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mut meta = BackupMeta { cluster_version: "v99".into(), br_version: "br99".into(), ..Default::default() }.encode_to_vec();
+    let path = dir.path().join(metautil::META_FILE);
+    std::fs::write(&path, &meta).unwrap();
+    let mut cfg = super::super::common::default_config();
+    cfg.storage = format!("local://{}", dir.path().display());
+    cfg.check_requirements = true;
+    let ctx = Context::background();
+    read_backup_meta(&ctx, &cfg).map(drop).unwrap();
+    // Field 4000, a varint.
+    meta.extend([0x80, 0xfa, 0x01, 0x01]);
+    std::fs::write(&path, &meta).unwrap();
+    let err = read_backup_meta(&ctx, &cfg).map(drop).unwrap_err();
+    assert!(
+        err.to_string().contains(
+            "backupmeta contains unknown protobuf fields. restoring with an older BR may silently ignore newer backup metadata. backup cluster version: v99, backup BR version: br99."
+        ),
+        "{err}"
+    );
+    cfg.check_requirements = false;
+    read_backup_meta(&ctx, &cfg).map(drop).unwrap();
+}
+
+/// Go `ReadBackupMeta` with `gcsObjectNotFound`: a backup under `a/b` whose
+/// metadata was written as `a/bbackupmeta` is found.
+#[test]
+fn gcs_backup_meta_is_read_from_the_prefix_without_a_slash() {
+    use prost::Message as _;
+    use std::io::{BufRead, BufReader, Write};
+    let meta = BackupMeta { cluster_id: 7, ..Default::default() }.encode_to_vec();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let Some(Ok(request)) = lines.next() else { continue };
+            for line in lines {
+                if line.is_ok_and(|l| l.is_empty()) {
+                    break;
+                }
+            }
+            let path = request.replace("%2F", "/");
+            let (status, body) = if path.contains("a/bbackupmeta") { ("200 OK", meta.as_slice()) } else { ("404 Not Found", &b"{}"[..]) };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(body);
+        }
+    });
+    let mut cfg = super::super::common::default_config();
+    cfg.storage = "gcs://bucket/a/b".to_owned();
+    cfg.backend_options.gcs.endpoint = endpoint;
+    cfg.no_creds = true;
+    let (u, _, read) = read_backup_meta(&Context::background(), &cfg).unwrap();
+    assert_eq!(read.cluster_id, 7);
+    // TiKV still reads the files under the whole prefix.
+    let Some(tidb_proto::backup::storage_backend::Backend::Gcs(gcs)) = u.backend else { panic!("a GCS backend") };
+    assert_eq!(gcs.prefix.trim_end_matches('/'), "a/b");
+}

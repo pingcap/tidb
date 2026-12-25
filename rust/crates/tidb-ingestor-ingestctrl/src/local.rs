@@ -68,11 +68,15 @@ pub struct Backend {
     importer: Arc<dyn ImportClient>,
     write_limiter: crate::localhelper::StoreWriteLimiter,
     collector: Mutex<Option<crate::region_job::Collector>>,
+    /// Go `ShouldCheckTiKV`, which imports and ADD INDEX set, once
+    /// `tikvSideCheckFreeSpace` has looked at the stores' versions.
+    check_tikv_space: bool,
 }
 impl Backend {
     /// Go `NewBackend`.
     pub fn new(cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
         importer.check_multi_ingest_support(&Context::background())?;
+        let check_tikv_space = !tikv_side_check_free_space(importer.as_ref());
         let engine_mgr = crate::engine_mgr::EngineManager::new(cfg.clone(), Some(tikv_codec(&importer)))?;
         Ok(Self {
             cfg,
@@ -80,6 +84,23 @@ impl Backend {
             importer,
             write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
             collector: Mutex::new(None),
+            check_tikv_space,
+        })
+    }
+
+    /// Go `NewIngestor`: a backend that ingests external engines only, so it
+    /// needs no sort directory.
+    pub fn new_ingestor(cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
+        importer.check_multi_ingest_support(&Context::background())?;
+        let check_tikv_space = !tikv_side_check_free_space(importer.as_ref());
+        let engine_mgr = crate::engine_mgr::EngineManager::without_sort_dir(cfg.clone(), Some(tikv_codec(&importer)));
+        Ok(Self {
+            cfg,
+            engine_mgr,
+            importer,
+            write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
+            collector: Mutex::new(None),
+            check_tikv_space,
         })
     }
 
@@ -94,6 +115,7 @@ impl Backend {
             importer: store_helper,
             write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
             collector: Mutex::new(None),
+            check_tikv_space: false,
         })
     }
 
@@ -348,6 +370,7 @@ impl Backend {
             region_split_keys,
             &self.write_limiter,
             collector.as_ref(),
+            self.check_tikv_space,
         )
     }
 
@@ -743,6 +766,47 @@ mod key_tests {
     }
 }
 
+/// Go `Ingestor.tikvSideCheckFreeSpace`: whether every store checks its free
+/// space itself, as TiKV does since 8.0.0 (`tikvSideFreeSpaceCheck`).
+fn tikv_side_check_free_space(importer: &dyn ImportClient) -> bool {
+    // Go `ForTiKVVersions`: the stores that are up or offline.
+    let checked = importer.stores_info().and_then(|stores| {
+        for store in stores.iter().filter(|store| store.store.state <= 1) {
+            let (address, version) = (&store.store.address, &store.store.version);
+            if !is_version_since_8(version) {
+                return Err(Error::Other(format!(
+                    "TiKV (at {address}) has version {version}, it does not support server side free space check"
+                )));
+            }
+        }
+        Ok(())
+    });
+    match checked {
+        Ok(()) => {
+            tidb_log::info("TiKV server side free space check is enabled, so lightning will turn it off", &[]);
+            true
+        }
+        Err(error) => {
+            tidb_log::info("", &[str_field("error", &error.to_string())]);
+            false
+        }
+    }
+}
+
+/// Whether a store's semantic version is not less than 8.0.0; a pre-release
+/// of 8.0.0 is.
+fn is_version_since_8(version: &str) -> bool {
+    let version = version.trim_start_matches('v').split('+').next().unwrap_or_default();
+    let (core, pre_release) = version.split_once('-').map_or((version, false), |(core, _)| (core, true));
+    let mut parts = core.split('.').map(str::parse::<u64>);
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
+            major > 8 || major == 8 && (minor, patch, !pre_release) >= (0, 0, true)
+        }
+        _ => false,
+    }
+}
+
 /// Go `checkDiskAvail`; unknown heartbeat sizes are best-effort skips.
 pub fn check_disk_avail(store: &tikv_client::pd_http::StoreInfo) -> Result<()> {
     let Some(capacity) = tidb_config_configtypes::ram_in_bytes(&store.status.capacity).ok().filter(|n| *n > 0) else {
@@ -841,6 +905,22 @@ mod check_tests {
         let err = check_disk_avail(&store).unwrap_err();
         assert!(tidb_ingestor_errdef::ERR_KV_DISK_FULL.equal(Some(&err)));
         assert!(err.to_string().contains("TiFlash(127.0.0.1:3930)"));
+    }
+    /// Go `tikvSideFreeSpaceCheck` (8.0.0): the versions of the stores that
+    /// check their own free space.
+    #[test]
+    fn stores_since_8_check_their_own_space() {
+        for (version, own) in [
+            ("8.0.0", true),
+            ("v8.5.1", true),
+            ("9.0.0-beta.1", true),
+            ("8.0.0-alpha", false),
+            ("7.5.3", false),
+            ("", false),
+            ("8.0", false),
+        ] {
+            assert_eq!(is_version_since_8(version), own, "{version:?}");
+        }
     }
     /// Go `TestCheckRequirementsTiFlash`.
     #[test]
@@ -992,7 +1072,7 @@ mod multi_ingest_tests {
 }
 
 /// Go `maxRetryTimes`.
-const MAX_RETRY_TIMES: u64 = 20;
+pub(crate) const MAX_RETRY_TIMES: u64 = 20;
 
 /// Go `forceTableSplitRange`'s `resetter`: stops the refresh, then removes
 /// the partition range from every store.
@@ -1131,10 +1211,10 @@ mod external_tests {
             self.writes.lock().unwrap().push((metas[0].region_id, pairs));
             Ok(sst::WriteResponse { metas, ..Default::default() })
         }
-        fn multi_ingest(&self, _: u64, _: sst::MultiIngestRequest) -> Result<sst::IngestResponse> {
+        fn multi_ingest(&self, _: &Context, _: u64, _: sst::MultiIngestRequest) -> Result<sst::IngestResponse> {
             Ok(sst::IngestResponse::default())
         }
-        fn ingest(&self, _: u64, _: sst::IngestRequest) -> Result<sst::IngestResponse> {
+        fn ingest(&self, _: &Context, _: u64, _: sst::IngestRequest) -> Result<sst::IngestResponse> {
             unreachable!()
         }
         fn duplicate_detect(

@@ -20,6 +20,7 @@ use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use crate::retry::{Retryer, SendError};
 
 /// Go `storage.ScopeReadWrite`, the scope `opendal`'s GCS service asks for.
 const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
@@ -168,6 +169,43 @@ pub(crate) struct GcsClient {
     pub token: Option<GcsToken>,
     /// The JSON API's base, `opendal`'s endpoint.
     pub endpoint: String,
+    /// Go `opts.AccessRecording`.
+    pub access_rec: Option<Arc<tidb_objstore_recording::AccessStats>>,
+}
+
+/// Go `roundTripperWrapper` and the storage client's retries, under
+/// `opendal`'s GCS service.
+pub(crate) struct Transport {
+    pub sender: opendal_http_transport_reqwest::ReqwestTransport,
+    pub access_rec: Option<Arc<tidb_objstore_recording::AccessStats>>,
+}
+
+impl opendal::HttpTransport for Transport {
+    async fn fetch(
+        &self,
+        req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        let has = |name: &str| {
+            req.uri().query().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some(name)))
+        };
+        // Go `GCSWriter`'s XML multipart requests go around the storage
+        // client.
+        let retryer = if has("partNumber") {
+            Retryer::GcsPart
+        } else if has("uploads") || has("uploadId") {
+            Retryer::GcsOnce
+        } else {
+            Retryer::Gcs
+        };
+        retryer
+            .fetch(|| {
+                if let Some(rec) = &self.access_rec {
+                    rec.rec_request(Some(req.method().as_str()));
+                }
+                self.sender.fetch(req.clone())
+            })
+            .await
+    }
 }
 
 /// Go `url.PathEscape`, which the Go storage client applies to bucket and
@@ -195,6 +233,38 @@ mod tests {
 }
 
 impl GcsClient {
+    /// One attempt of a rewrite request, authorized and counted.
+    async fn send_rewrite(&self, url: &str) -> std::result::Result<reqwest::Response, SendError> {
+        let mut req = http::Request::post(url)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(b"{}".to_vec())
+            .map_err(|_| Error::other("invalid GCS rewrite request"))?;
+        if let Some(loader) = &self.token {
+            use reqsign_core::{ProvideCredential as _, SignRequest as _};
+            let token = loader
+                .provide_credential(&self.ctx)
+                .await
+                .map_err(|_| Error::other("cannot load the GCS token"))?;
+            if let Some(token) = token {
+                let (mut parts, body) = req.into_parts();
+                reqsign_google::RequestSigner::new("storage")
+                    .with_scope(GCS_SCOPE)
+                    .sign_request(&self.ctx, &mut parts, Some(&token), None)
+                    .await
+                    .map_err(|_| Error::other("cannot sign the GCS request"))?;
+                req = http::Request::from_parts(parts, body);
+            }
+        }
+        let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid GCS rewrite request"))?;
+        if let Some(rec) = &self.access_rec {
+            rec.rec_request(Some(req.method().as_str()));
+        }
+        self.http.execute(req).await.map_err(|cause| {
+            let cause = cause.without_url();
+            SendError { error: Error::other(format!("GCS rewrite: {cause}")), cause: Some(cause) }
+        })
+    }
+
     /// Go `ObjectHandle.CopierFrom(src).Run`: the rewrite of `src_bucket` /
     /// `src_name` to `dst_bucket` / `dst_name`, repeated with its rewrite
     /// token until the service reports it done.
@@ -213,28 +283,7 @@ impl GcsClient {
                 Some(token) => format!("{base}?rewriteToken={}", escape_segment(token)),
                 None => base.clone(),
             };
-            let mut req = http::Request::post(url)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(b"{}".to_vec())
-                .map_err(|_| Error::other("invalid GCS rewrite request"))?;
-            if let Some(loader) = &self.token {
-                use reqsign_core::{ProvideCredential as _, SignRequest as _};
-                let token = loader
-                    .provide_credential(&self.ctx)
-                    .await
-                    .map_err(|_| Error::other("cannot load the GCS token"))?;
-                if let Some(token) = token {
-                    let (mut parts, body) = req.into_parts();
-                    reqsign_google::RequestSigner::new("storage")
-                        .with_scope(GCS_SCOPE)
-                        .sign_request(&self.ctx, &mut parts, Some(&token), None)
-                        .await
-                        .map_err(|_| Error::other("cannot sign the GCS request"))?;
-                    req = http::Request::from_parts(parts, body);
-                }
-            }
-            let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid GCS rewrite request"))?;
-            let resp = self.http.execute(req).await.map_err(|e| Error::other(format!("GCS rewrite: {}", e.without_url())))?;
+            let resp = Retryer::Gcs.run(|| self.send_rewrite(&url)).await?;
             let status = resp.status();
             let body = resp.bytes().await.unwrap_or_default();
             if !status.is_success() {

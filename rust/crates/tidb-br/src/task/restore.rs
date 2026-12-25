@@ -359,12 +359,12 @@ fn log_err(msg: &str, err: &errors::Error) {
 }
 
 /// Go `ReadBackupMeta` (and `SnapshotStorageRef.LoadBackupMeta` for the
-/// legacy layout): the storage and the backup meta, its schema version
-/// checked. Go also refuses unknown protobuf fields, which this port's
-/// decoder drops unseen.
+/// legacy layout): the storage and the backup meta, its compatibility
+/// checked.
 ///
 /// # Errors
-/// The storage, read, decrypt or decode error, or a newer schema version.
+/// The storage, read, decrypt or decode error, or a backup that needs a
+/// newer version.
 pub fn read_backup_meta(
     ctx: &Context,
     cfg: &Config,
@@ -382,9 +382,8 @@ pub fn read_backup_meta(
         cfg.send_creds,
     )
     .map_err(errors::errorf)?;
-    let data = s
-        .read_file(ctx, metautil::META_FILE)
-        .map_err(|e| errors::annotate(errors::errorf(e.to_string()), "load backupmeta failed"))?;
+    let (data, s) = super::read_backup_meta_file(ctx, &u, s, cfg.no_creds, cfg.send_creds)
+        .map_err(errors::errorf)?;
     let data = super::decrypt_full_backup_meta_if_needed(&data, &cfg.cipher_info)
         .map_err(errors::errorf)?;
     let meta = BackupMeta::decode(data.as_slice()).map_err(|e| {
@@ -393,17 +392,7 @@ pub fn read_backup_meta(
             "parse backupmeta failed because of wrong aes cipher",
         )
     })?;
-    if meta.backup_schema_version > metautil::BACKUP_SCHEMA_VERSION {
-        let err = errors::annotatef(
-            &errors::ERR_VERSION_MISMATCH,
-            format!(
-                "backupmeta requires schema version {}, current BR supports up to {}. restoring with an older BR may silently ignore newer backup metadata semantics. backup cluster version: {}, backup BR version: {}. use --check-requirements=false to skip this check",
-                meta.backup_schema_version,
-                metautil::BACKUP_SCHEMA_VERSION,
-                meta.cluster_version,
-                meta.br_version
-            ),
-        );
+    if let Err(err) = metautil::check_backup_meta_compatibility_from_bytes(&data, &meta) {
         if cfg.check_requirements {
             return Err(err);
         }

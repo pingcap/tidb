@@ -658,7 +658,7 @@ pub fn new_load_data_parser(
             data_store.clone(),
             &file_meta.path,
             file_meta.file_size,
-            tidb_dumpformat_parquetfile::FileMeta { loc: Some(plan_location(plan)?) },
+            tidb_dumpformat_parquetfile::FileMeta { loc: Some(plan_location(plan)?), ..Default::default() },
         )
         .map(|p| Box::new(p) as Box<dyn tidb_lightning_mydump::Parser + Send>)
         .map_err(wrong_format),
@@ -1051,10 +1051,10 @@ fn init_external_store(
     u: &mut tidb_go_url::URL,
     target: &str,
 ) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, DriverError> {
-    let backend = tidb_objstore::parse_backend_from_url(u, None).map_err(|e| invalid_uri(target, &e))?;
+    let backend = tidb_objstore::parse_backend_from_url(u, None).map_err(|e| invalid_uri(target, &tidb_objstore::stack_msg(&e)))?;
     tidb_objstore::new_with_default_opt(ctx, &backend).map_err(|e| {
         DriverError::from(
-            tidb_exeerrors::ERR_LOAD_DATA_CANT_ACCESS.gen_with_stack_by_args(&[target.into(), e.to_string().into()]),
+            tidb_exeerrors::ERR_LOAD_DATA_CANT_ACCESS.gen_with_stack_by_args(&[target.into(), e.stack_msg().into()]),
         )
     })
 }
@@ -1212,7 +1212,7 @@ impl LoadDataController {
                     let _ = reader.close();
                     Ok(())
                 }
-                Err(e) => Err(cant_read(&e.to_string(), "Please check the file location is correct")),
+                Err(e) => Err(cant_read(&e.stack_msg(), "Please check the file location is correct")),
             },
             Some(idx) => {
                 let prefix = if tidb_objstore::is_local(&u) { String::new() } else { file_name_key[..idx].to_owned() };
@@ -1226,7 +1226,7 @@ impl LoadDataController {
                 });
                 walked
                     .and_then(|()| first.map_or(Ok(()), |p| store.open(ctx, &p, None).map(|mut r| { let _ = r.close(); })))
-                    .map_err(|e| cant_read(&e.to_string(), "failed to access data source"))
+                    .map_err(|e| cant_read(&e.stack_msg(), "failed to access data source"))
             }
         };
         store.close();
@@ -1270,7 +1270,7 @@ impl LoadDataController {
         match file_name_key.find(['*', '[']) {
             None => {
                 let mut reader = store.open(ctx, &file_name_key, None).map_err(|e| {
-                    cant_read(&e.to_string(), "Please check the file location is correct")
+                    cant_read(&e.stack_msg(), "Please check the file location is correct")
                 })?;
                 let size = std::io::Seek::seek(&mut reader, std::io::SeekFrom::End(0));
                 let _ = reader.close();
@@ -1300,7 +1300,7 @@ impl LoadDataController {
                         all_files.push(tidb_lightning_mydump::RawFile { path: path.to_owned(), size });
                         Ok(())
                     })
-                    .map_err(|e| cant_read(&e.to_string(), "failed to walk dir"))?;
+                    .map_err(|e| cant_read(&e.stack_msg(), "failed to walk dir"))?;
                 // Go's `sync.Once` detects the format and its expansion ratio
                 // from the first matched file.
                 let matched: Vec<_> = all_files

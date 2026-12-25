@@ -23,12 +23,17 @@ impl EngineManager {
     /// Go `newEngineManager`.
     pub fn new(cfg: BackendConfig, tikv_codec: Option<tidb_ingestor_simplesst::KeyCodec>) -> Result<Self> {
         prepare_sort_dir(&cfg)?;
-        Ok(Self {
+        Ok(Self::without_sort_dir(cfg, tikv_codec))
+    }
+    /// An engine manager of external engines alone: it has no local store
+    /// directory.
+    pub fn without_sort_dir(cfg: BackendConfig, tikv_codec: Option<tidb_ingestor_simplesst::KeyCodec>) -> Self {
+        Self {
             cfg,
             tikv_codec,
             engines: Mutex::new(HashMap::new()),
             external_engines: Mutex::new(HashMap::new()),
-        })
+        }
     }
     /// Go `engineManager.openEngine`.
     pub fn open_engine(&self, id: [u8; 16], ts: u64) -> Result<Arc<Engine>> {

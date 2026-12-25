@@ -172,6 +172,7 @@ impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
     }
     fn multi_ingest(
         &self,
+        _: &Context,
         _: u64,
         _: tidb_proto::import_sstpb::MultiIngestRequest,
     ) -> tidb_ingestor_ingestctrl::Result<tidb_proto::import_sstpb::IngestResponse> {
@@ -179,6 +180,7 @@ impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
     }
     fn ingest(
         &self,
+        _: &Context,
         _: u64,
         _: tidb_proto::import_sstpb::IngestRequest,
     ) -> tidb_ingestor_ingestctrl::Result<tidb_proto::import_sstpb::IngestResponse> {
@@ -217,6 +219,8 @@ impl TableImporter {
         let backend_config = controller.get_local_backend_cfg(dir.clone());
         let helper = Arc::new(StoreHelper { keyspace: keyspace.clone() });
         let backend = tidb_ingestor_ingestctrl::local::Backend::new_for_test(backend_config, helper).map_err(|e| e.to_string())?;
+        // Go `StoreWriteBWLimit`.
+        backend.update_write_speed_limit(controller.plan.max_write_speed);
         let disk_quota = adjust_disk_quota(controller.plan.disk_quota, &dir);
         Ok(Self {
             table_info: TableInfo { id: meta.id, name: meta.name.original().to_owned() },
@@ -240,11 +244,23 @@ impl TableImporter {
     ) -> Result<Self, String> {
         let meta = controller.table.read_meta().clone();
         let allocators = PanickingAllocators::new(meta.sep_auto_inc());
-        let cfg = tidb_config::config_tree::config::get_global_config();
-        let dir = prepare_sort_dir(id, &cfg)?;
-        let backend_config = controller.get_local_backend_cfg(dir.clone());
-        let backend = tidb_ingestor_ingestctrl::local::Backend::new(backend_config, import_client).map_err(|e| e.to_string())?;
-        let disk_quota = adjust_disk_quota(controller.plan.disk_quota, &dir);
+        // Classic FROM SELECT writes local engines even with an inherited cloud URI.
+        let plan = &controller.plan;
+        let local_sort = plan.is_local_sort() || plan.data_source_type == "query" && plan.query_source.is_none();
+        let (backend, disk_quota) = if local_sort {
+            let cfg = tidb_config::config_tree::config::get_global_config();
+            let dir = prepare_sort_dir(id, &cfg)?;
+            let backend_config = controller.get_local_backend_cfg(dir.clone());
+            let backend = tidb_ingestor_ingestctrl::local::Backend::new(backend_config, import_client).map_err(|e| e.to_string())?;
+            (backend, adjust_disk_quota(plan.disk_quota, &dir))
+        } else {
+            let backend_config = controller.get_local_backend_cfg(std::path::PathBuf::new());
+            let backend =
+                tidb_ingestor_ingestctrl::local::Backend::new_ingestor(backend_config, import_client).map_err(|e| e.to_string())?;
+            (backend, 0)
+        };
+        // Go `StoreWriteBWLimit`.
+        backend.update_write_speed_limit(plan.max_write_speed);
         Ok(Self {
             table_info: TableInfo { id: meta.id, name: meta.name.original().to_owned() },
             controller,
@@ -268,6 +284,22 @@ impl TableImporter {
             .map(|tp| (tp, self.allocators.get(tp).base()))
             .collect()
     }
+}
+
+/// A backend's error as Go's caller sees it.
+fn backend_error(error: tidb_lightning_backend::Error) -> super::chunk_process::ChunkError {
+    match error.cause.as_ref().and_then(|cause| cause.downcast_ref::<tidb_ingestor_ingestctrl::Error>()) {
+        Some(tidb_ingestor_ingestctrl::Error::Ingest(e) | tidb_ingestor_ingestctrl::Error::IngestRegion { error: e, .. }) => {
+            super::chunk_process::ChunkError(Arc::new(e.clone()))
+        }
+        Some(tidb_ingestor_ingestctrl::Error::Source(e)) => super::chunk_process::ChunkError(Arc::clone(e)),
+        _ => super::chunk_process::ChunkError(Arc::new(error)),
+    }
+}
+
+/// An ingest error as Go's caller sees it.
+fn raised_error(error: tidb_ingestor_ingestctrl::Error) -> super::chunk_process::ChunkError {
+    backend_error(tidb_lightning_backend::Error::from_cause(error))
 }
 
 /// Go `GetBackoffWeight`: the plan's `tidb_backoff_weight` when larger than
@@ -678,6 +710,13 @@ impl TableImporter {
         TableKVEncoder::new_for_dup_resolve(&cfg, &self.controller, self.allocators.clone()).map_err(|e| e.to_string())
     }
 
+    /// Go `EstimateParquetReaderMemory`: the memory of parsing the Parquet
+    /// file at `path`.
+    pub fn estimate_parquet_reader_memory(&self, ctx: &Context, path: &str, file_size: i64) -> Result<i64, String> {
+        let store = self.controller.data_store.clone().ok_or("the data store is not open")?;
+        tidb_dumpformat_parquetfile::estimate_parquet_reader_memory(ctx, store, path, file_size)
+    }
+
     /// Go `GetKeySpace`.
     #[must_use]
     pub fn key_space(&self) -> &[u8] {
@@ -708,12 +747,13 @@ impl TableImporter {
     /// Go `ImportAndCleanup`: imports and cleans the engine; returns the
     /// data engine's imported KV count. A duplicate key found by the import
     /// becomes the conflicting row's error
-    /// (`ingestctrl.ConvertToErrFoundConflictRecords`).
-    pub fn import_and_cleanup(&self, ctx: &Context, closed: &ClosedEngine<'_>) -> Result<i64, String> {
+    /// (`ingestctrl.ConvertToErrFoundConflictRecords`). Like Go, the error
+    /// is the one the backend raised, so its class and cause stay readable.
+    pub fn import_and_cleanup(&self, ctx: &Context, closed: &ClosedEngine<'_>) -> Result<i64, super::chunk_process::ChunkError> {
         let import_err = closed.import(ctx, self.region_split_size, self.region_split_keys).err().map(|error| {
             match tidb_ingestor_ingestctrl::duplicate::convert_to_err_found_conflict_records(&error, &self.controller.table) {
-                Some(converted) => converted.to_string(),
-                None => error.to_string(),
+                Some(converted) => raised_error(converted),
+                None => backend_error(error),
             }
         });
         let kv_count = if closed.id() == INDEX_ENGINE_ID {
@@ -721,11 +761,12 @@ impl TableImporter {
         } else {
             self.backend.get_imported_kv_count(*closed.uuid().as_bytes())
         };
-        let cleanup_err = closed.cleanup(ctx).err().map(|error| error.to_string());
+        let cleanup_err = closed.cleanup(ctx).err().map(backend_error);
         match (import_err, cleanup_err) {
             (None, None) => Ok(kv_count),
-            (Some(a), None) | (None, Some(a)) => Err(a.to_string()),
-            (Some(a), Some(b)) => Err(format!("{a}; {b}")),
+            (Some(error), None) | (None, Some(error)) => Err(error),
+            // Go `multierr.Combine`.
+            (Some(a), Some(b)) => Err(format!("{a}; {b}").into()),
         }
     }
 
@@ -798,7 +839,7 @@ impl TableImporter {
             Ok(count) => count,
             Err(e) => {
                 close_and_cleanup_engine(ctx, index_engine);
-                return Err(e.into());
+                return Err(e);
             }
         };
         let closed_index = index_engine.close(ctx).map_err(|e| e.to_string())?;

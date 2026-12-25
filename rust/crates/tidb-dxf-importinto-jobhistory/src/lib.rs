@@ -182,7 +182,7 @@ pub fn get_from_history(
     for (step, (start, end)) in step_durations {
         let duration = format_duration(end.wrapping_sub(start).max(0));
         match step {
-            IMPORT_STEP_ENCODE_AND_SORT => info.duration.encode = duration,
+            IMPORT_STEP_ENCODE_AND_SORT | IMPORT_STEP_QUERY => info.duration.encode = duration,
             IMPORT_STEP_MERGE_SORT => info.duration.merge_sort = duration,
             IMPORT_STEP_WRITE_AND_INGEST => info.duration.ingest = duration,
             IMPORT_STEP_COLLECT_CONFLICTS => info.duration.collect_conflicts = duration,

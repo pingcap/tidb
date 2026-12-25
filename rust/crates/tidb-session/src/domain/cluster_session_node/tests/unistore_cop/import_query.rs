@@ -623,3 +623,57 @@ fn test_import_query_routing() {
     // boot does), so that half is registered, not run.
 }
 
+/// Go `importScheduler.OnNextSubtasksBatch`: a job that `OnPrepare` has
+/// started only moves to its first step.
+#[test]
+fn a_prepared_import_job_moves_to_its_first_step() {
+    use tidb_dxf_scheduler::{Extension as _, Scheduler as _};
+    use tidb_executor_importer::job;
+    let (stack, _users) = cop_backed_stack();
+    let ctx = tidb_gocontext::Context::background();
+    let mut tk = session(&stack, 1);
+    exec_all(&mut tk, &["create table prep_src(v bigint)", "create table prep_dst(v bigint)"]);
+    let sql = "import into prep_dst from (select v from prep_src) with thread=2";
+    let mut plan = tk.new_import_plan_for_test(sql).unwrap();
+    let sort_dir = tempfile::tempdir().unwrap();
+    plan.cloud_storage_uri = sort_dir.path().to_str().unwrap().to_owned();
+    plan.query_source = Some(capture_import_query(&mut tk, sql));
+    let mgr = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
+    let mut job_id = 0;
+    mgr.with_new_session(&mut |se| {
+        let conn = se.sql_executor();
+        job_id = job::create_job(&ctx, conn.as_ref(), "test", "prep_dst", 1, "root@%", "", &Default::default(), 0).unwrap();
+        // What `OnPrepare` leaves.
+        job::start_job(&ctx, conn.as_ref(), job_id, "preparing").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let meta = tidb_dxf_importinto::proto::TaskMeta { plan, stmt: sql.to_owned(), job_id, ..Default::default() };
+    let mut task = tidb_dxf::Task {
+        base: tidb_dxf::TaskBase {
+            id: 1,
+            tp: tidb_dxf::IMPORT_INTO,
+            state: tidb_dxf::TASK_STATE_RUNNING,
+            step: tidb_dxf::STEP_PREPARED,
+            required_slots: 2,
+            extra_params: tidb_dxf::ExtraParams { prepare_mode: tidb_dxf::PREPARE_MODE_REQUIRED, ..Default::default() },
+            ..Default::default()
+        },
+        meta: meta.to_json(),
+        ..Default::default()
+    };
+    let runtime: tidb_dxf_dxfutil::TaskRuntime =
+        Arc::new(tidb_domain_core::domain::sqlsvr::DomainSqlServer(Arc::clone(&stack.factory)));
+    let param = tidb_dxf_scheduler::Param::new_for_test(Arc::clone(&mgr) as _, Some(runtime));
+    let handle = tidb_dxf_scheduler::BaseScheduler::new(&ctx, task.clone(), param.clone());
+    let scheduler = tidb_dxf_importinto::scheduler::new_import_scheduler(&ctx, task.clone(), param);
+    scheduler.init().unwrap();
+    let metas = scheduler.on_next_subtasks_batch(&ctx, &handle, &mut task, 1, tidb_dxf::IMPORT_STEP_QUERY).unwrap();
+    assert_eq!(metas.len(), 1);
+    mgr.with_new_session(&mut |se| {
+        let info = job::get_job(&ctx, se.sql_executor().as_ref(), job_id, "root@%", true).unwrap();
+        assert_eq!((info.status.as_str(), info.step.as_str()), ("running", "global-sorting"));
+        Ok(())
+    })
+    .unwrap();
+}

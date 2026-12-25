@@ -559,3 +559,31 @@ fn parquet_times_are_read_in_the_plans_location() {
     }
     assert!(zones_differ);
 }
+
+/// Go `initOptions`: SEM refuses the options that are for tests or support.
+#[test]
+fn sem_refuses_the_hidden_options() {
+    struct SemOff;
+    impl Drop for SemOff {
+        fn drop(&mut self) {
+            tidb_sem::disable();
+        }
+    }
+    let options = ["__max_engine_size='100G'", "__force_merge_step", "__manual_recovery"];
+    let check = |option: &str| {
+        crate::import_into_options::validate_import_into_options_with_cloud_storage(
+            &import(&format!("import into t from 's3://b/a.csv' with {option}")),
+            "s3://b/sort",
+        )
+    };
+    for option in options {
+        check(option).unwrap();
+    }
+    tidb_sem::enable();
+    let _off = SemOff;
+    for option in options {
+        let error = check(option).unwrap_err().to_mysql_error();
+        let name = option.split('=').next().unwrap();
+        assert_eq!((error.code, error.message), (8166, format!("Unsupported option {name} for SEM enabled")));
+    }
+}

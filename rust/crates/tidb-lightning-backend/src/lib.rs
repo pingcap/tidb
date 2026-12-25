@@ -343,10 +343,14 @@ impl ClosedEngine<'_> {
             }
         }
         let e = last.expect("a failed attempt");
-        Err(Error::other(format!(
-            "[{}] import reach max retry {IMPORT_MAX_RETRY_TIMES} and still failed: {e}",
-            self.engine.uuid
-        )))
+        Err(Error {
+            message: format!(
+                "[{}] import reach max retry {IMPORT_MAX_RETRY_TIMES} and still failed: {e}",
+                self.engine.uuid
+            ),
+            retryable: false,
+            cause: Some(std::sync::Arc::new(e)),
+        })
     }
 
     /// Go `ClosedEngine.Cleanup`.

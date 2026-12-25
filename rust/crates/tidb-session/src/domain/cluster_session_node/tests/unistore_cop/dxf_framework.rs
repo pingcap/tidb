@@ -2496,6 +2496,19 @@ fn test_get_from_history() {
     assert!(info.duration.collect_conflicts.is_empty());
     assert!(info.duration.resolve_conflicts.is_empty());
     assert!(info.duration.post_process.is_empty());
+    // An import from a query encodes in its query step.
+    let task_id = tm.create_task(&ctx,
+        &tidb_dxf_importinto_taskkey::for_job_in_keyspace("ks1", 9529),
+        &IMPORT_INTO, "ks1", 8, "", 4, &ExtraParams::default(), meta).unwrap();
+    let id = testutil::insert_subtask(&tm, task_id, IMPORT_STEP_QUERY, "tidb-1", Some(b"{}"),
+        &SUBTASK_STATE_SUCCEED, &IMPORT_INTO, 8);
+    tm.execute_sql_with_new_session(&ctx,
+        "update mysql.tidb_background_subtask set start_time = 100, state_update_time = 400 where id = %?",
+        &[SqlArg::Signed(id)]).unwrap();
+    let task = tm.get_task_by_id(&ctx, task_id).unwrap();
+    tm.transfer_tasks2_history(&ctx, &[task]).unwrap();
+    let info = tidb_dxf_importinto_jobhistory::get_from_history(&ctx, &tm, "ks1", 9529).unwrap();
+    assert_eq!(info.duration.encode, "5m0s");
     let error = tidb_dxf_importinto_jobhistory::get_from_history(&ctx, &tm, "ks1", 9528).unwrap_err();
     assert!(error.to_string().contains("not found in history"));
     assert!(error.is(&tidb_dxf_storage::StorageError::TaskNotFound));

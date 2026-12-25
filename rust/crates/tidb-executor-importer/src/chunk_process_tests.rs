@@ -179,6 +179,8 @@ fn delivery_panic_cancels_open_query_source() {
 struct RecordingImportClient {
     pairs: tidb_goruntime::sync::Mutex<Vec<[String; 2]>>,
     label_calls: Arc<tidb_goruntime::sync::Mutex<Vec<&'static str>>>,
+    /// What every ingest answers with.
+    ingest_error: Option<tidb_proto::errorpb::Error>,
 }
 
 impl tidb_ingestor_ingestctrl::region_job::ImportClient for RecordingImportClient {
@@ -212,17 +214,19 @@ impl tidb_ingestor_ingestctrl::region_job::ImportClient for RecordingImportClien
     }
     fn multi_ingest(
         &self,
+        _: &Context,
         _: u64,
         _: tidb_proto::import_sstpb::MultiIngestRequest,
     ) -> tidb_ingestor_ingestctrl::Result<tidb_proto::import_sstpb::IngestResponse> {
-        Ok(tidb_proto::import_sstpb::IngestResponse::default())
+        Ok(tidb_proto::import_sstpb::IngestResponse { error: self.ingest_error.clone() })
     }
     fn ingest(
         &self,
+        _: &Context,
         _: u64,
         _: tidb_proto::import_sstpb::IngestRequest,
     ) -> tidb_ingestor_ingestctrl::Result<tidb_proto::import_sstpb::IngestResponse> {
-        Ok(tidb_proto::import_sstpb::IngestResponse::default())
+        Ok(tidb_proto::import_sstpb::IngestResponse { error: self.ingest_error.clone() })
     }
     fn duplicate_detect(
         &self,
@@ -365,4 +369,72 @@ fn index_route_writer_takes_grouped_pairs() {
     let err = w.append_rows(&ctx, &[], tidb_lightning_backend::Rows::Grouped(grouped)).unwrap_err();
     assert_eq!(err.to_string(), "no writer for index 7");
     assert_eq!(*made.lock().unwrap(), [7]);
+}
+
+/// Go `NewTableImporter`: the write limiter starts at `max_write_speed`, and
+/// a global sort needs no local sort directory.
+#[test]
+fn a_global_sort_importer_limits_writes_and_has_no_sort_dir() {
+    let meta = {
+        let line = include_str!("../testdata/import_into_chunk_go.jsonl").lines().next().unwrap();
+        let rec: Value = serde_json::from_str(line).unwrap();
+        tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap()
+    };
+    let new_importer = |cloud_storage_uri: &str| {
+        let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
+        let mut plan = Plan::new_import_plan(&import("import into t from '/x.csv'"), 2, "").unwrap();
+        plan.cloud_storage_uri = cloud_storage_uri.to_owned();
+        plan.max_write_speed = 10 << 20;
+        plan.table_info = Some(meta.clone());
+        let args = ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
+        let ctrl = LoadDataController::new(plan, table, args).unwrap();
+        super::table_import::TableImporter::new(ctrl, "limit-test", Arc::new(RecordingImportClient::default()), Vec::new())
+    };
+    // A temp-dir below a file can not be created.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let temp_dir = file.path().join("tidb").to_str().unwrap().to_owned();
+    struct RestoreTempDir(String);
+    impl Drop for RestoreTempDir {
+        fn drop(&mut self) {
+            tidb_config::config_tree::config::update_global(|cfg| cfg.temp_dir = std::mem::take(&mut self.0));
+        }
+    }
+    let mut restore = RestoreTempDir(temp_dir);
+    tidb_config::config_tree::config::update_global(|cfg| std::mem::swap(&mut cfg.temp_dir, &mut restore.0));
+    assert!(new_importer("").is_err());
+    let ti = new_importer("s3://b/sort").unwrap();
+    assert_eq!(ti.backend.get_write_speed_limit(), 10 << 20);
+    ti.close();
+}
+
+/// Go `ImportAndCleanup` returns the backend's own error, which DXF pauses
+/// the task on when a store's disk is full.
+#[test]
+fn a_full_disk_keeps_its_class_through_the_import() {
+    use tidb_datatype::Datum;
+    let line = include_str!("../testdata/import_into_chunk_go.jsonl").lines().next().unwrap();
+    let rec: Value = serde_json::from_str(line).unwrap();
+    let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
+    let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
+    let mut plan = Plan::new_import_plan(&import("import into t from select * from s"), 2, "").unwrap();
+    plan.table_info = Some(meta.clone());
+    let args = ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
+    let ctrl = LoadDataController::new(plan, table, args).unwrap();
+    let client = Arc::new(RecordingImportClient {
+        ingest_error: Some(tidb_proto::errorpb::Error {
+            message: "tikv disk full".to_owned(),
+            disk_full: Some(tidb_proto::errorpb::DiskFull { store_id: vec![1], ..Default::default() }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let ti = super::table_import::TableImporter::new(ctrl, "disk-full-test", client, Vec::new()).unwrap();
+    let (tx, rx) = tidb_goruntime::chan::unbounded();
+    tx.send(super::chunk_process::QueryChunk { rows: vec![vec![Datum::Int(1), Datum::Int(2), Datum::Int(3)]], row_id_offset: 0 })
+        .unwrap();
+    drop(tx);
+    let error = ti.import_selected_rows(&Context::background(), &rx).err().expect("the ingest error");
+    ti.close();
+    let raised = error.0.downcast_ref::<tidb_terror::TerrorError>().unwrap_or_else(|| panic!("{error:?}"));
+    assert_eq!(raised.id(), "Ingest:StoreDiskFull");
 }

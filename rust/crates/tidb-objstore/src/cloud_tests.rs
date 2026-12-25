@@ -1,0 +1,325 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The requests an S3, GCS or Azure storage sends, seen by a local server.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
+
+use tidb_gocontext::Context;
+use tidb_proto::backup::{storage_backend::Backend, StorageBackend, S3};
+
+use crate::storeapi::{Options, Storage, WriterOption};
+
+/// One request: its first line, its headers (lower-case names) and body.
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    line: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+/// An answer: the status line, extra headers and the body; the content
+/// length is `len` when the body is meant to break off.
+struct Answer {
+    status: &'static str,
+    headers: String,
+    body: String,
+    len: Option<usize>,
+}
+
+fn answer(status: &'static str, headers: &str, body: &str) -> Answer {
+    Answer { status, headers: headers.to_owned(), body: body.to_owned(), len: None }
+}
+
+/// A server that answers `reply(number, request)` and keeps what it saw.
+fn serve(reply: impl Fn(usize, &Seen) -> Answer + Send + 'static) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = Seen::default();
+            if reader.read_line(&mut request.line).unwrap_or(0) == 0 {
+                continue;
+            }
+            request.line = request.line.trim().trim_end_matches(" HTTP/1.1").to_owned();
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let Some((k, v)) = header.trim().split_once(':') else { break };
+                request.headers.push((k.to_lowercase(), v.trim().to_owned()));
+            }
+            let len = request.header("content-length").map_or(0, |v| v.parse().unwrap());
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            request.body = String::from_utf8_lossy(&body).into_owned();
+            let number = {
+                let mut log = log.lock().unwrap();
+                log.push(request.clone());
+                log.len() - 1
+            };
+            let Answer { status, headers, body, len } = reply(number, &request);
+            let len = len.unwrap_or(body.len());
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// A path-style S3 backend of another provider than AWS, whose region is not
+/// detected.
+fn s3_backend(endpoint: &str) -> S3 {
+    S3 {
+        endpoint: endpoint.to_owned(),
+        bucket: "b".into(),
+        prefix: "p".into(),
+        provider: "minio".into(),
+        region: "us-east-1".into(),
+        access_key: "ak".into(),
+        secret_access_key: "sk".into(),
+        force_path_style: true,
+        ..S3::default()
+    }
+}
+
+fn open(s3: S3, opts: &Options) -> (crate::error::Result<Arc<dyn Storage>>, S3) {
+    let mut backend = StorageBackend { backend: Some(Backend::S3(s3)) };
+    let storage = crate::new_with_backend(&Context::background(), &mut backend, Some(opts));
+    match backend.backend {
+        Some(Backend::S3(s3)) => (storage, s3),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Go `s3store.newRetryer`: a 503 is asked again, each attempt counted
+/// (`RecordRequests` runs inside the SDK's attempts).
+#[test]
+fn s3_request_is_sent_again_after_503() {
+    let (endpoint, seen) = serve(|n, _| match n {
+        0 => answer("503 Service Unavailable", "", "<Error><Code>SlowDown</Code><Message>m</Message></Error>"),
+        1 => answer("200 OK", "ETag: \"e\"\r\n", ""),
+        _ => answer("200 OK", "", "data"),
+    });
+    let stats = Arc::new(tidb_objstore_recording::AccessStats::default());
+    let opts = Options { access_recording: Some(Arc::clone(&stats)), ..Options::default() };
+    let storage = open(s3_backend(&endpoint), &opts).0.unwrap();
+    let ctx = Context::background();
+    storage.write_file(&ctx, "f", b"data").unwrap();
+    let lines = || seen.lock().unwrap().iter().map(|s| s.line.clone()).collect::<Vec<_>>();
+    assert_eq!(lines(), ["PUT /b/p/f", "PUT /b/p/f"]);
+    assert_eq!(storage.read_file(&ctx, "f").unwrap(), b"data");
+    assert_eq!((stats.requests.get.load(SeqCst), stats.requests.put.load(SeqCst)), (1, 2));
+}
+
+/// Go `Storage.doReadFile` and `s3ObjectReader.Read`: a body that breaks off
+/// is read again, the reader's from its position.
+#[test]
+fn broken_s3_body_is_read_again() {
+    let (endpoint, seen) = serve(|n, request| {
+        if request.line.starts_with("HEAD") {
+            return Answer { len: Some(4), ..answer("200 OK", "", "") };
+        }
+        let headers = if request.header("range").is_some() { "Content-Range: bytes 1-3/4\r\n" } else { "" };
+        let (status, body) = if headers.is_empty() { ("200 OK", "data") } else { ("206 Partial Content", "ata") };
+        match n {
+            0 | 3 => Answer { len: Some(body.len()), ..answer(status, headers, "a") },
+            _ => answer(status, headers, body),
+        }
+    });
+    let ctx = Context::background();
+    let storage = open(s3_backend(&endpoint), &Options::default()).0.unwrap();
+    assert_eq!(storage.read_file(&ctx, "f").unwrap(), b"data");
+    let option = crate::storeapi::ReaderOption { start_offset: Some(1), ..Default::default() };
+    let mut reader = storage.open(&ctx, "f", Some(&option)).unwrap();
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"ata");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen[3].header("range"), seen[4].header("range"));
+}
+
+/// Go `s3Client.buildPutObjectInput` and `MultipartWriter`:
+/// `SSEKMSEncryptionContext` goes with the object, not with its parts.
+#[test]
+fn s3_writes_carry_the_sse_kms_context() {
+    let (endpoint, seen) = serve(|_, request| {
+        if request.line.ends_with("?uploads") || request.line.ends_with("?uploads=") {
+            return answer("200 OK", "", "<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>");
+        }
+        if request.line.starts_with("POST") {
+            return answer("200 OK", "", "<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>");
+        }
+        answer("200 OK", "ETag: \"e\"\r\n", "")
+    });
+    let s3 = S3 {
+        sse: "aws:kms".into(),
+        sse_kms_key_id: "k".into(),
+        sse_kms_encryption_context: "Y29udGV4dA==".into(),
+        ..s3_backend(&endpoint)
+    };
+    let ctx = Context::background();
+    let storage = open(s3, &Options::default()).0.unwrap();
+    storage.write_file(&ctx, "f", b"data").unwrap();
+    let part = 5 * 1024 * 1024;
+    let mut writer = storage.create(&ctx, "g", Some(&WriterOption { part_size: part, ..Default::default() })).unwrap();
+    writer.write(&ctx, &vec![b'x'; part as usize * 2 + 1]).unwrap();
+    writer.close(&ctx).unwrap();
+    for request in seen.lock().unwrap().iter() {
+        let context = request.header("x-amz-server-side-encryption-context");
+        let creates = request.line == "PUT /b/p/f" || request.line.starts_with("POST /b/p/g?uploads");
+        assert_eq!(context, creates.then_some("Y29udGV4dA=="), "{}", request.line);
+    }
+    assert!(seen.lock().unwrap().iter().any(|s| s.line.contains("partNumber=")));
+}
+
+/// Go `NewS3Storage`: the detected region and the bucket's Object Lock state
+/// (`IsObjectLockEnabled`) are in the backend that TiKV is sent.
+#[test]
+fn s3_backend_learns_region_and_object_lock() {
+    let lock = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
+    let (endpoint, seen) = serve(move |_, request| {
+        if request.line.starts_with("HEAD") {
+            answer("200 OK", "x-amz-bucket-region: eu-west-1\r\n", "")
+        } else {
+            answer("200 OK", "", lock)
+        }
+    });
+    let s3 = S3 { provider: String::new(), region: String::new(), ..s3_backend(&endpoint) };
+    let opts = Options { check_s3_object_lock_options: true, ..Options::default() };
+    let (storage, resolved) = open(s3.clone(), &opts);
+    storage.unwrap();
+    assert_eq!(resolved.region, "eu-west-1");
+    assert!(resolved.object_lock_enabled);
+    let lines: Vec<String> = seen.lock().unwrap().iter().map(|s| s.line.clone()).collect();
+    assert_eq!(lines, ["HEAD /b", "GET /b?object-lock="]);
+    assert!(seen.lock().unwrap()[1].header("authorization").unwrap().contains("/eu-west-1/s3/"));
+    // Not asked for, not checked.
+    let (_, resolved) = open(s3, &Options::default());
+    assert!(!resolved.object_lock_enabled);
+}
+
+/// Go `isGCSS3Compatible`: such a storage sends no HeadBucket.
+#[test]
+fn gcs_s3_compatible_endpoints_skip_region_detection() {
+    let (endpoint, seen) = serve(|_, _| answer("403 Forbidden", "", ""));
+    let s3 = S3 { provider: "GCS".into(), ..s3_backend(&endpoint) };
+    open(s3, &Options::default()).0.unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+    let of = |provider: &str, endpoint: &str| {
+        crate::cloud::is_gcs_s3_compatible(&S3 { provider: provider.into(), endpoint: endpoint.into(), ..S3::default() })
+    };
+    assert!(of("gcs", ""));
+    assert!(of("", "https://storage.googleapis.com"));
+    assert!(of("aws", "https://bucket.Storage.GoogleApis.com:443/"));
+    assert!(!of("", ""));
+    assert!(!of("", "https://notstorage.googleapis.com"));
+    assert!(!of("", "https://storage.googleapis.com.example.com"));
+}
+
+/// The SDK's error text names the service's code and message, never the
+/// request.
+#[test]
+fn s3_failure_names_the_services_code() {
+    let body = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message><Resource>/b/p/f</Resource></Error>";
+    let (endpoint, _) = serve(move |_, request| {
+        answer("403 Forbidden", "", if request.line.starts_with("HEAD") { "" } else { body })
+    });
+    let ctx = Context::background();
+    let storage = open(s3_backend(&endpoint), &Options::default()).0.unwrap();
+    let error = storage.read_file(&ctx, "f").unwrap_err().to_string();
+    assert!(error.ends_with("api error AccessDenied: Access Denied"), "{error}");
+    let s3 = S3 { provider: String::new(), ..s3_backend(&endpoint) };
+    let Err(error) = open(s3, &Options::default()).0 else { panic!("a refused HeadBucket") };
+    assert_eq!(error.to_string(), "failed to get region of bucket b: HeadBucket: api error Forbidden: HTTP 403");
+}
+
+/// Go sends `prefix + name` as it is (`storeapi.BucketPrefix.ObjectKey`).
+#[test]
+fn s3_keys_are_sent_as_they_are() {
+    let (endpoint, seen) = serve(|_, request| {
+        if request.line.starts_with("DELETE") {
+            answer("204 No Content", "", "")
+        } else {
+            answer("200 OK", "ETag: \"e\"\r\n", "x")
+        }
+    });
+    let ctx = Context::background();
+    let storage = open(s3_backend(&endpoint), &Options::default()).0.unwrap();
+    storage.read_file(&ctx, "a//b.csv").unwrap();
+    storage.read_file(&ctx, "/c.csv").unwrap();
+    storage.delete_files(&ctx, &["a//b.csv".to_owned()]).unwrap();
+    assert_eq!(
+        seen.lock().unwrap().iter().map(|s| s.line.clone()).collect::<Vec<_>>(),
+        ["GET /b/p/a//b.csv", "GET /b/p//c.csv", "DELETE /b/p/a//b.csv"]
+    );
+    // The HTTP client would resolve these to another object.
+    for name in ["a/./b.csv", "../b.csv"] {
+        let error = storage.read_file(&ctx, name).unwrap_err().to_string();
+        assert!(error.contains("path segment is not supported"), "{error}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+/// Go `aws.NewCredentialsCache(assumeRoleProvider)`: one role is assumed for
+/// many requests, and again once its credentials have expired.
+#[test]
+fn assumed_role_is_kept_until_it_expires() {
+    #[derive(Debug)]
+    struct Provider(std::sync::atomic::AtomicUsize, Option<std::time::Duration>);
+    impl reqsign_core::ProvideCredential for Provider {
+        type Credential = tidb_aws_sdk::AwsCredential;
+        async fn provide_credential(
+            &self,
+            _: &reqsign_core::Context,
+        ) -> reqsign_core::Result<Option<tidb_aws_sdk::AwsCredential>> {
+            self.0.fetch_add(1, SeqCst);
+            let now = reqsign_core::time::Timestamp::now();
+            Ok(Some(tidb_aws_sdk::AwsCredential {
+                access_key_id: "ak".into(),
+                secret_access_key: "sk".into(),
+                session_token: None,
+                expires_in: Some(self.1.map_or(now, |left| now + left)),
+            }))
+        }
+    }
+    for (left, calls) in [(Some(std::time::Duration::from_secs(900)), 1), (None, 2)] {
+        let provider = Arc::new(Provider(Default::default(), left));
+        let cache = crate::s3client::CredentialsCache {
+            provider: Arc::clone(&provider) as _,
+            current: Default::default(),
+        };
+        let ctx = tidb_aws_sdk::signing_context(crate::s3client::http_client().unwrap());
+        crate::cloud::RUNTIME.block_on(async {
+            use reqsign_core::ProvideCredential as _;
+            cache.provide_credential(&ctx).await.unwrap().unwrap();
+            cache.provide_credential(&ctx).await.unwrap().unwrap();
+        });
+        assert_eq!(provider.0.load(SeqCst), calls);
+    }
+}

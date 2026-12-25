@@ -129,6 +129,7 @@ impl Context {
         self.inner.cancel();
     }
 
+    #[cfg(test)]
     pub(crate) fn cancelled(&self) -> tidb_goruntime::chan::Receiver<()> {
         self.inner.cancelled()
     }

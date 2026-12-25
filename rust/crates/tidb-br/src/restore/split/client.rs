@@ -555,18 +555,19 @@ impl PdSplitClient {
         let Some(region_err) = &resp.region_error else {
             return (false, Ok(Some(resp)));
         };
+        let text = crate::utils::descriptor::compact_text_string(region_err.as_ref(), ".errorpb.Error");
         tidb_log::warn(
             "fail to split region",
             &[
                 info_fields(&region.region),
-                Field::new("regionErr", Value::Str(format!("{region_err:?}"))),
+                Field::new("regionErr", Value::Str(text.clone())),
             ],
         );
         *split_errors = Some(multierr_append(
             split_errors.take(),
             errors::annotatef(
                 &errors::ERR_RESTORE_SPLIT_FAILED,
-                format!("split region failed: err={region_err:?}"),
+                format!("split region failed: err={text}"),
             ),
         ));
         if let Some(nl) = &region_err.not_leader {

@@ -54,11 +54,36 @@ impl Error {
         Self { kind: self.kind, message: format!("{msg}: {}", self.message) }
     }
 
+    /// Go `errors.GetErrStackMsg(err)`: the text without the class codes.
+    #[must_use]
+    pub fn stack_msg(&self) -> String {
+        stack_msg(&self.message)
+    }
+
     /// The error's text.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
+}
+
+/// Go `errors.GetErrStackMsg` of a storage error's text: the messages of the
+/// chain, without the `[BR:...]` codes that `error.Error()` puts before a
+/// class's message.
+#[must_use]
+pub fn stack_msg(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find("[BR:") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match rest.find(']') {
+            Some(end) => rest = &rest[end + 1..],
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl fmt::Display for Error {
@@ -118,5 +143,23 @@ pub mod berrors {
     /// Go `errors.Annotate(class, msg)`.
     pub fn annotate(class: &str, msg: impl std::fmt::Display) -> super::Error {
         super::Error::other(format!("{msg}: {class}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::berrors;
+
+    /// Go `errors.GetErrStackMsg` of an annotated class: the class's message
+    /// without its code.
+    #[test]
+    fn stack_msg_leaves_out_the_class_code() {
+        let error = berrors::annotate(berrors::ERR_UNSUPPORTED_OPERATION, "currently HDFS backend only support rawkv backup");
+        assert_eq!(
+            error.message(),
+            "currently HDFS backend only support rawkv backup: [BR:Common:ErrUnsupportedOperation]the operation is not supported"
+        );
+        assert_eq!(error.stack_msg(), "currently HDFS backend only support rawkv backup: the operation is not supported");
+        assert_eq!(super::stack_msg("open /a[BR: no end"), "open /a[BR: no end");
     }
 }

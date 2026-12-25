@@ -18,7 +18,10 @@
 
 use std::time::Duration;
 
+use opendal::HttpTransport as _;
+
 use crate::error::{berrors, Error, Result};
+use crate::retry::SendError;
 
 /// Go `azblobPremisedCopySpeedPerSecond / 1000`: 100 MiB a second.
 const PREMISED_COPY_SPEED_PER_MILLISECOND: u64 = 100 * 1024 * 1024 / 1000;
@@ -65,6 +68,14 @@ impl opendal::HttpTransport for Transport {
         if upload && !self.scope.is_empty() {
             req.headers_mut().insert("x-ms-encryption-scope", self.scope.parse().map_err(|_| error())?);
         }
+        crate::retry::Retryer::Azure.fetch(|| self.send(req.clone())).await
+    }
+}
+
+impl Transport {
+    /// One attempt, authorized with the storage's credential.
+    async fn send(&self, mut req: http::Request<opendal::Buffer>) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "Azure request signing failed");
         let Some(credentials) = &self.credentials else {
             return self.sender.fetch(req).await;
         };
@@ -102,7 +113,12 @@ fn progress(text: &str) -> Result<(u64, u64)> {
 }
 
 impl AzureClient {
-    async fn send(&self, mut req: http::Request<Vec<u8>>) -> Result<reqwest::Response> {
+    /// Sends `req` as the SDK does, with its retries.
+    async fn send(&self, req: http::Request<Vec<u8>>) -> Result<reqwest::Response> {
+        Ok(crate::retry::Retryer::Azure.run(|| self.send_once(req.clone())).await?)
+    }
+
+    async fn send_once(&self, mut req: http::Request<Vec<u8>>) -> std::result::Result<reqwest::Response, SendError> {
         let now = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
         let headers = req.headers_mut();
         headers.insert("x-ms-version", http::HeaderValue::from_static(API_VERSION));
@@ -115,7 +131,10 @@ impl AzureClient {
                 .map_err(|()| Error::other("cannot sign the Azure request"))?;
         }
         let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid Azure request"))?;
-        self.http.execute(req).await.map_err(|e| Error::other(format!("Azure: {}", e.without_url())))
+        self.http.execute(req).await.map_err(|cause| {
+            let cause = cause.without_url();
+            SendError { error: Error::other(format!("Azure: {cause}")), cause: Some(cause) }
+        })
     }
 
     fn header(resp: &reqwest::Response, name: &str) -> String {

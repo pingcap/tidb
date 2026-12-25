@@ -14,8 +14,11 @@ impl std::fmt::Display for WriteTooSlow {
 impl Error for WriteTooSlow {}
 /// Go `IsRetryableError` / `isSingleRetryableError` for native errors.
 pub fn is_retryable_error(error: &(dyn Error + 'static)) -> bool {
+    // Go `errors.Cause`: a gRPC status is a cause itself, whatever transport
+    // error it was made from.
     let mut cause = error;
-    while let Some(source) = cause.source() {
+    while !cause.is::<tonic::Status>() {
+        let Some(source) = cause.source() else { break };
         cause = source;
     }
     if cause.is::<WriteTooSlow>() {
@@ -201,6 +204,27 @@ mod tests {
                 is_retryable_error(&tonic::Status::new(Code::Unknown, message)),
                 expected
             );
+        }
+    }
+
+    /// Go `errors.Cause` stops at a gRPC status: the transport error it was
+    /// made from does not decide, whatever it is.
+    #[test]
+    fn a_status_with_a_transport_error_is_judged_by_its_code() {
+        #[derive(Debug)]
+        struct Reset;
+        impl std::fmt::Display for Reset {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("stream closed because of a broken pipe")
+            }
+        }
+        impl Error for Reset {}
+        for (code, retryable) in [(tonic::Code::Unavailable, true), (tonic::Code::Cancelled, false)] {
+            let mut status = tonic::Status::new(code, "transport error");
+            status.set_source(std::sync::Arc::new(Reset));
+            assert_eq!(is_retryable_error(&status), retryable, "{code:?}");
+            let wrapped = tidb_terror::annotate(std::sync::Arc::new(status), "peer 1");
+            assert_eq!(is_retryable_error(&wrapped), retryable, "{code:?}");
         }
     }
 }

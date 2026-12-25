@@ -362,7 +362,7 @@ impl BaseTaskExecutor {
         // A step executor with a summary hands it out every time
         // (hasRealtimeSummary).
         let update_summary = || match step_exec.realtime_summary() {
-            Some(summary) => task_mgr.update_subtask_summary(&self.ctx, cur_subtask_id, &summary),
+            Some(summary) => task_mgr.update_subtask_summary(run_step_ctx, cur_subtask_id, &summary),
             None => Ok(()),
         };
         loop {

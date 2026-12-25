@@ -280,6 +280,22 @@ fn test_scheduler_auto_pause_on_kv_disk_full() {
     assert_eq!(missing_err_sch.get_task().base.state, TASK_STATE_REVERTING);
     assert!(missing_err_sch.get_task().error.as_ref().unwrap().to_string().contains("without error"));
     task_mgr.assert_satisfied();
+
+    // A failed subtask without a stored error: the task has none either.
+    for manual_recovery in [false, true] {
+        let mut task = task.clone();
+        task.base.extra_params = ExtraParams { manual_recovery, ..ExtraParams::default() };
+        let sch = create_scheduler(&task, true, Arc::clone(&task_mgr));
+        task_mgr.expect("GetSubtaskCntGroupByStates", cnt_answer(&[(SUBTASK_STATE_FAILED, 1)]));
+        task_mgr.expect::<tidb_dxf_storage::Result<Vec<Option<SubtaskError>>>>("GetSubtaskErrors", Ok(vec![None]));
+        let method = if manual_recovery { "AwaitingResolveTask" } else { "RevertTask" };
+        task_mgr.expect::<tidb_dxf_storage::Result<()>>(method, Ok(()));
+        sch.on_running().unwrap();
+        // The mock prints a nil error as Go does.
+        assert_eq!(task_mgr.take_calls(), [format!("{method}(1, running, <nil>)")]);
+        assert!(sch.get_task().error.is_none());
+        task_mgr.assert_satisfied();
+    }
 }
 
 /// Go `TestSchedulerNotAllocateSlots`. Go's mock changes the very task the
@@ -642,12 +658,12 @@ fn test_scheduler_maintain_task_fields() {
     // test revertTask
     scheduler.store_task(task.clone());
     task_mgr.expect("RevertTask", fail("revert err"));
-    assert!(scheduler.revert_task(err("task err")).unwrap_err().to_string().contains("revert err"));
+    assert!(scheduler.revert_task(Some(err("task err"))).unwrap_err().to_string().contains("revert err"));
     assert!(same(&scheduler.get_task_clone(), &task));
     task_mgr.assert_satisfied();
 
     task_mgr.expect("RevertTask", ok());
-    scheduler.revert_task(err("task err")).unwrap();
+    scheduler.revert_task(Some(err("task err"))).unwrap();
     let mut tmp_task = task.clone();
     tmp_task.base.state = TASK_STATE_REVERTING;
     tmp_task.error = Some(err("task err"));

@@ -24,6 +24,7 @@ pub mod locking;
 mod memstore;
 mod noop;
 mod ossstore;
+mod retry;
 mod s3_transport;
 mod azclient;
 mod gcsclient;
@@ -37,14 +38,16 @@ mod storage_tests;
 mod azblob_tests;
 #[cfg(test)]
 mod gcs_tests;
+#[cfg(test)]
+mod cloud_tests;
 
 pub use cloud::{new_azure_blob_storage, new_gcs_storage, new_s3_storage, CloudStorage};
-pub use error::{berrors, Error, ErrorKind};
+pub use error::{berrors, stack_msg, Error, ErrorKind};
 pub use hdfs::HdfsStorage;
 pub use local::{LocalStorage, LOCAL_URI_PREFIX, TOMBSTONE_SIZE};
 pub use memstore::MemStorage;
 pub use noop::{NoopStorage, NoopWriter};
-pub use storage::{create, new, new_from_url, new_with_default_opt, read_data_in_range, validate_cloud_storage_uri};
+pub use storage::{create, new, new_with_backend, new_from_url, new_with_default_opt, read_data_in_range, validate_cloud_storage_uri};
 
 pub use options::{AzblobBackendOptions, GCSBackendOptions, QueryParameters};
 

@@ -142,10 +142,10 @@ mod tests {
         fn write(&self, _: u64, _: Vec<sst::WriteRequest>) -> crate::Result<sst::WriteResponse> {
             unreachable!()
         }
-        fn multi_ingest(&self, _: u64, _: sst::MultiIngestRequest) -> crate::Result<sst::IngestResponse> {
+        fn multi_ingest(&self, _: &Context, _: u64, _: sst::MultiIngestRequest) -> crate::Result<sst::IngestResponse> {
             unreachable!()
         }
-        fn ingest(&self, _: u64, _: sst::IngestRequest) -> crate::Result<sst::IngestResponse> {
+        fn ingest(&self, _: &Context, _: u64, _: sst::IngestRequest) -> crate::Result<sst::IngestResponse> {
             unreachable!()
         }
         fn duplicate_detect(

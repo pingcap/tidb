@@ -120,3 +120,20 @@ fn pipeline_async_multi_operators_without_error() {
         }
     }
 }
+
+/// Go `SimpleDataSource.Open` waits on `s.ctx.Done()`, which ends with the
+/// parent context too: a source nobody reads from can still be closed.
+#[test]
+fn a_source_ends_with_the_parent_context() {
+    let (cancel, parent_done) = tidb_goruntime::chan::bounded::<()>(0);
+    let context = Arc::new(Context::with_parent(parent_done));
+    let source = crate::SimpleDataSource::new(Arc::clone(&context), vec![stringTask("a".to_owned())]);
+    crate::WithSink::set_sink(&source, crate::SimpleDataChannel::new());
+    source.open().unwrap();
+    drop(cancel);
+    let (done, closed) = tidb_goruntime::chan::bounded(1);
+    std::thread::spawn(move || {
+        let _ = done.send(source.close().is_err());
+    });
+    assert_eq!(closed.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+}

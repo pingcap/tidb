@@ -19,6 +19,7 @@
 use base64::Engine;
 use hmac::{KeyInit as _, Mac};
 use http::{HeaderMap, Request, Response};
+use opendal::HttpTransport as _;
 use reqsign_core::{ProvideCredential as _, SignRequest as _};
 
 pub(crate) struct Transport {
@@ -33,22 +34,111 @@ pub(crate) struct Transport {
     pub path_style: bool,
     pub ks3: bool,
     pub acl: String,
+    /// Go `SSEKMSEncryptionContext` of `PutObject` and
+    /// `CreateMultipartUpload`; empty sends none.
+    pub sse_kms_encryption_context: String,
+    /// Go `opts.AccessRecording`.
+    pub access_rec: Option<std::sync::Arc<tidb_objstore_recording::AccessStats>>,
+}
+
+/// The prefix of the texts of this crate's own transport errors, which
+/// [`crate::cloud::native_error`] shows (a service's are parsed there).
+pub(crate) const OWN_ERROR: &str = "objstore: ";
+
+/// Stands for "nothing" where `opendal` would drop a part of an object key;
+/// a noncharacter, so no key holds it.
+const KEEP: char = '\u{10FFFE}';
+/// [`KEEP`] in a request's URI.
+const KEEP_ENCODED: &str = "%F4%8F%BF%BE";
+
+/// `key` as `opendal` must be given it. Go sends an S3 or OSS key as it is;
+/// `opendal` drops its empty and `.` segments (`normalize_path`), so those
+/// are marked, and [`raw_key_uri`] takes the marks out of the request.
+pub(crate) fn protect_key(key: String) -> String {
+    let segments = key.split('/').count();
+    let dropped = |(i, segment): (usize, &str)| (segment.is_empty() && i + 1 < segments) || segment == "." || segment == "..";
+    if !key.split('/').enumerate().any(dropped) {
+        return key;
+    }
+    let mut protected = String::with_capacity(key.len() + KEEP.len_utf8());
+    for (i, segment) in key.split('/').enumerate() {
+        if i > 0 {
+            protected.push('/');
+        }
+        if dropped((i, segment)) {
+            protected.push(KEEP);
+        }
+        protected.push_str(segment);
+    }
+    protected
+}
+
+/// Whether `key` holds [`protect_key`]'s marks.
+pub(crate) fn is_protected(key: &str) -> bool {
+    key.contains(KEEP)
+}
+
+/// Takes [`protect_key`]'s marks out of a request's URI. The HTTP client
+/// resolves `.` and `..` segments, so a key with one is refused instead of
+/// naming another object.
+pub(crate) fn raw_key_uri(uri: &mut http::Uri) -> opendal::Result<()> {
+    let marked = uri.to_string();
+    if !marked.contains(KEEP_ENCODED) {
+        return Ok(());
+    }
+    let raw = marked.replace(KEEP_ENCODED, "");
+    let path = raw.split('?').next().unwrap_or_default();
+    if path.split('/').any(|segment| segment == "." || segment == "..") {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::Unsupported,
+            format!("{OWN_ERROR}an object key with a '.' or '..' path segment is not supported"),
+        ));
+    }
+    *uri = raw
+        .parse()
+        .map_err(|_| opendal::Error::new(opendal::ErrorKind::Unexpected, format!("{OWN_ERROR}invalid object key")))?;
+    Ok(())
 }
 
 impl opendal::HttpTransport for Transport {
-    /// Go `client.PutObject` / KS3 SDK `v2.Sign` before sending a request.
+    /// Go `client.PutObject` / `CreateMultipartUpload` and its SDK's
+    /// attempts.
     async fn fetch(&self, mut req: Request<opendal::Buffer>) -> opendal::Result<Response<opendal::HttpBody>> {
-        let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "object storage signing failed");
-        if !self.acl.is_empty()
-            && (req.method() == http::Method::PUT
-                || req.method() == http::Method::POST
-                    && req
-                        .uri()
-                        .query()
-                        .is_some_and(|q| q.split('&').any(|p| p == "uploads" || p == "uploads=")))
-        {
-            req.headers_mut()
-                .insert("x-amz-acl", self.acl.parse().map_err(|_| error())?);
+        raw_key_uri(req.uri_mut())?;
+        let has = |name: &str| {
+            req.uri().query().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some(name)))
+        };
+        let creates = req.method() == http::Method::PUT && !has("partNumber")
+            || req.method() == http::Method::POST && has("uploads");
+        if creates {
+            let mut headers = vec![("x-amz-acl", &self.acl)];
+            if !self.ks3 {
+                headers.push(("x-amz-server-side-encryption-context", &self.sse_kms_encryption_context));
+            }
+            for (name, value) in headers {
+                if !value.is_empty() {
+                    req.headers_mut().insert(name, value.parse().map_err(|_| signing_failed())?);
+                }
+            }
+        }
+        crate::retry::Retryer::S3.fetch(|| self.send(req.clone())).await
+    }
+}
+
+fn signing_failed() -> opendal::Error {
+    opendal::Error::new(opendal::ErrorKind::Unexpected, format!("{OWN_ERROR}object storage signing failed"))
+}
+
+fn no_credentials() -> opendal::Error {
+    opendal::Error::new(opendal::ErrorKind::Unexpected, format!("{OWN_ERROR}get identity: get credentials failed"))
+}
+
+impl Transport {
+    /// One attempt: signed with SigV4, or as the KS3 SDK's `v2.Sign`.
+    async fn send(&self, mut req: Request<opendal::Buffer>) -> opendal::Result<Response<opendal::HttpBody>> {
+        let error = signing_failed;
+        if let Some(rec) = &self.access_rec {
+            rec.rec_request(Some(req.method().as_str()));
         }
         let Some(credentials) = &self.credentials else {
             return self.sender.fetch(req).await;
@@ -56,8 +146,8 @@ impl opendal::HttpTransport for Transport {
         let cred = credentials
             .provide_credential(&self.ctx)
             .await
-            .map_err(|_| error())?
-            .ok_or_else(error)?;
+            .map_err(|_| no_credentials())?
+            .ok_or_else(no_credentials)?;
         req.headers_mut().remove(http::header::AUTHORIZATION);
         if self.ks3 {
             req.headers_mut().remove("x-amz-date");
