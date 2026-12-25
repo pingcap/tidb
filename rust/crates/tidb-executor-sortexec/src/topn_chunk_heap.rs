@@ -884,6 +884,7 @@ use tidb_goruntime::GoString;
         vec![ByItems {
             expr: col(idx, ft),
             desc: false,
+            nulls_high: false,
         }]
     }
 
@@ -923,6 +924,7 @@ use tidb_goruntime::GoString;
         let by = vec![ByItems {
             expr: col(0, long()),
             desc,
+            nulls_high: false,
         }];
         let mut heap = heap_of(limit, fields.clone(), by);
 
@@ -1030,6 +1032,7 @@ use tidb_goruntime::GoString;
         let by_desc = vec![ByItems {
             expr: col(0, long()),
             desc: true,
+            nulls_high: false,
         }];
         // The bound is wide enough to keep all three rows, so the whole order
         // is visible: NULL first ascending, NULL last descending.
@@ -1096,6 +1099,7 @@ use tidb_goruntime::GoString;
         let by = vec![ByItems {
             expr: col(0, long()),
             desc: true,
+            nulls_high: false,
         }];
         let mut heap = heap_of(2, fields.clone(), by);
         let mut chk = Chunk::new(&fields, 32, 32);

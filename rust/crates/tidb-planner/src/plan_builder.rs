@@ -346,7 +346,7 @@ pub struct OuterCte {
     /// `UpdateCTEConsumerCount` before this CTE is built.
     pub consumer_count: i32,
     /// Go `cteInfo.containRecursiveForbiddenOperator`.
-    pub contain_recursive_forbidden_operator: bool,
+    pub contain_recursive_forbidden_operator: std::cell::Cell<bool>,
 }
 
 impl Default for OuterCte {
@@ -378,7 +378,7 @@ impl Default for OuterCte {
             is_inline: false,
             force_inline_by_hint_or_var: false,
             consumer_count: 0,
-            contain_recursive_forbidden_operator: false,
+            contain_recursive_forbidden_operator: std::cell::Cell::new(false),
         }
     }
 }
@@ -2539,6 +2539,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             hints: self.hints,
             join_hints: std::sync::Arc::clone(&self.join_hints),
             opt_flags: &self.rewriter_opt_flags,
+            building_cte: if self.building_cte { self.outer_ctes.last() } else { None },
         }
     }
 
@@ -5852,7 +5853,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub(crate) fn mark_cte_recursive_forbidden_operator(&mut self) {
         if self.building_cte {
             if let Some(cte) = self.outer_ctes.last_mut() {
-                cte.contain_recursive_forbidden_operator = true;
+                cte.contain_recursive_forbidden_operator.set(true);
             }
         }
     }
@@ -5865,47 +5866,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<LogicalPlan, PlanError> {
         // Go `buildLimit`: "flag it if cte contain limit".
         self.mark_cte_recursive_forbidden_operator();
-        // go pushes the TopN down and the coprocessor sorts each by-item
-        // under the by-item's OWN RetType collation -- the explicit COLLATE
-        // rides. The in-process cop sort reads the scan column's collation
-        // instead, so an ORDER BY whose by-item collation differs from the
-        // scan column's keeps the sort at the root, whose comparator is
-        // collation-aware (oracle g-collation: ORDER BY a COLLATE
-        // utf8mb4_general_ci LIMIT 3 over a utf8mb4_bin column orders 'Ä'
-        // with the a-group weights, not the raw-byte order that puts it
-        // after 'b').
-        let collate_blocked = match &plan {
-            tidb_planner_core_operator_logicalop::LogicalPlan::Sort(sort) => {
-                let Some(child) = sort.base.children().first() else {
-                    return Err(PlanError::internal("a sort has no child"));
-                };
-                sort.by_items.iter().any(|item| match &item.expr {
-                    tidb_expr::expression::Expression::Column(column) => {
-                        let by_collation = column
-                            .ret_type
-                            .as_deref()
-                            .map(|ft| ft.collation_name().to_ascii_lowercase());
-                        let child_collation = child
-                            .schema()
-                            .and_then(|schema| {
-                                schema
-                                    .columns
-                                    .iter()
-                                    .find(|candidate| candidate.unique_id == column.unique_id)
-                                    .cloned()
-                            })
-                            .and_then(|candidate| candidate.ret_type)
-                            .map(|ft| ft.collation_name().to_ascii_lowercase());
-                        by_collation.is_some() && by_collation != child_collation
-                    }
-                    _ => false,
-                })
-            }
-            _ => false,
-        };
-        if !collate_blocked {
-            self.opt_flag |= flags::PUSH_DOWN_TOPN;
-        }
+        self.opt_flag |= flags::PUSH_DOWN_TOPN;
         let offset = match &limit.offset {
             Some(expr) => Self::limit_value(expr)?,
             None => 0,

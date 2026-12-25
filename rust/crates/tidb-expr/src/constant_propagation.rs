@@ -84,7 +84,10 @@ fn constant_truth(builder: &dyn FunctionBuilder, condition: &Expression) -> Opti
     Some(truth == Some(true))
 }
 
-fn equal_column_constant(expression: &Expression) -> Option<(&Column, &Constant)> {
+/// Go `ExtractColumnEqualConstant`: the column and constant of a matching
+/// equality, in either operand order.
+#[must_use]
+pub fn extract_column_equal_constant(expression: &Expression) -> Option<(&Column, &Constant)> {
     let Expression::ScalarFunction(function) = expression else {
         return None;
     };
@@ -236,7 +239,7 @@ fn propagate_constant_equalities(
                 *conditions = vec![false_constant()];
                 return skip_reason;
             }
-            let Some((column, constant)) = equal_column_constant(&conditions[offset]) else {
+            let Some((column, constant)) = extract_column_equal_constant(&conditions[offset]) else {
                 continue;
             };
             if column.get_static_type().is_some_and(FieldType::is_hybrid) {
@@ -611,7 +614,7 @@ fn pick_outer_constants(
                 None => return Ok(()),
             }
         }
-        let Some((column, constant)) = equal_column_constant(condition) else {
+        let Some((column, constant)) = extract_column_equal_constant(condition) else {
             continue;
         };
         if !outer.contains(column) || column.get_static_type().is_some_and(FieldType::is_hybrid) {
@@ -849,7 +852,7 @@ fn solve(
     if !keep_join_keys {
         let has_work = conditions.iter().any(|c| {
             matches!(c, Expression::Constant(_))
-                || equal_column_constant(c).is_some()
+                || extract_column_equal_constant(c).is_some()
                 || column_equality(c).is_some()
                 || matches!(
                     c,

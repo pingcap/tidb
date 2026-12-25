@@ -24,30 +24,9 @@
 
 use tidb_variable::set_hooks::NoopFuncsMode;
 
-use crate::{sysvar, DriverError, Session, WarningLevel};
+use crate::{DriverError, Session, WarningLevel};
 
 impl Session {
-    /// The value a `SET_VAR` hint actually installs for one of these
-    /// variables.
-    ///
-    /// Go applies the hint through `SetSystemVarWithRelaxedValidation`, which
-    /// runs the same `Validation` and then keeps the VALUE it returned while
-    /// discarding its error -- and `ValidateWithRelaxedValidation` restores
-    /// the warning list around the call, so a warning the hook appended does
-    /// not survive either. The refusal branch returns `vardef.Off`, so
-    /// `select /*+ set_var(sql_auto_is_null=1) */ @@sql_auto_is_null` answers
-    /// `0` while the hint is in force, rather than failing the statement or
-    /// taking the requested value.
-    pub(crate) fn relaxed_noop_gated_value(&self, name: &str, value: String) -> String {
-        if sysvar::noop_gated_clause(name).is_none() || !turns_on(name, &value) {
-            return value;
-        }
-        match self.vars.noop_funcs_mode(false) {
-            NoopFuncsMode::On | NoopFuncsMode::Warn => value,
-            NoopFuncsMode::Off => "OFF".to_owned(),
-        }
-    }
-
     /// The three-way `tidb_enable_noop_functions` decision, which every gated
     /// clause takes: `OFF` refuses with 1235, `WARN` warns with the same text
     /// and continues, `ON` says nothing.
@@ -88,14 +67,4 @@ impl Session {
             }
         }
     }
-
-}
-
-/// Whether this assignment is the ON that Go's `TiDBOptOn(normalizedValue)`
-/// tests, taken after the registry's own type normalization -- which Go also
-/// runs first, in `ValidateFromType`.
-fn turns_on(name: &str, value: &str) -> bool {
-    sysvar::get_sys_var(name)
-        .and_then(|def| def.validate(value).ok())
-        .is_some_and(|validated| validated.value == "ON")
 }

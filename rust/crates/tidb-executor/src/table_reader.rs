@@ -809,6 +809,7 @@ impl TableReaderExecutor {
                 Ok(tidb_expression_aggregation::ByItems {
                     expr: tidb_expr::expression::Expression::Column(column),
                     desc: item.desc,
+                    nulls_high: item.nulls_high,
                 })
             })
             .collect()
@@ -1113,10 +1114,9 @@ impl Executor for TableReaderExecutor {
         // `groupedRanges` with them when it was set.
         if let Some(rebuild) = &self.range_rebuild {
             let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
-            if !self.group_by_col_idxs.is_empty() {
-                self.grouped_ranges = tidb_planner::find_best_task::dispatch::group_ranges_by_cols(&ranges, &self.group_by_col_idxs)
+            self.grouped_ranges =
+                tidb_planner::find_best_task::match_property::group_ranges_by_cols(&ranges, &self.group_by_col_idxs, &[])
                     .map_err(|error| ExecError::Internal(error.into()))?;
-            }
             self.ranges = ranges.into();
         }
         // To make the code more clean, we use a unified `groupedRanges` to

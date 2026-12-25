@@ -105,7 +105,7 @@ fn test_statement_ru_expr_work() {
             base: func_desc("group_concat", vec![text_col()]),
             mode: AggFunctionMode::Complete,
             has_distinct: false,
-            order_by_items: vec![ByItems { expr: by, desc: false }],
+            order_by_items: vec![ByItems { expr: by, desc: false, nulls_high: false }],
             grouping_id: 0,
         };
         let mut work = StatementRuExprWork::default();

@@ -500,9 +500,7 @@ fn build_fast_point_physical_plan(
     let Some(entry @ TableEntry::Kv(table)) = catalog.get_in(database, name) else {
         return Ok(None);
     };
-    // A PARTITION clause survives only on a partitioned table's global-index
-    // pin below (Go `PointGetPlan.PartitionNames`); the ordinary planner
-    // answers every other shape, including the clause on a plain table.
+    // The ordinary planner refuses the clause on a plain table.
     if !table_ref.partitions.is_empty() && table.partition().is_none() {
         return Ok(None);
     }
@@ -578,7 +576,7 @@ fn build_fast_point_physical_plan(
             )
         });
     }
-    if let Some(mut batch) = batch {
+    if let Some(batch) = batch {
         // Go `tryWhereIn2BatchPointGet`: "Skip the optimization with
         // partition selection", global index or not.
         if !table_ref.partitions.is_empty() {
@@ -591,91 +589,21 @@ fn build_fast_point_physical_plan(
             .as_ref()
             .and_then(|(id, _)| table.plan_indexes().find(|index| index.read().id == *id))
             .is_some_and(|index| index.read().global);
-        let partition_ids = if global_index {
-            None
-        } else if let Some(partition) = table.partition() {
-            // The routed partitions follow this execution's keys; a cached
-            // plan rebuilding parameter keys could not route them again.
-            if batch.constants.is_some() {
-                return Ok(None);
-            }
-            // Go newBatchPointGetPlan requires a bare partition column
-            // (`PartitionExpr().Expr` is a `*expression.Column`), which the
-            // COLUMNS and KEY forms do not carry.
-            if !matches!(
-                partition.kind,
-                tidb_table::partition_routing::PartitionKind::Hash
-                    | tidb_table::partition_routing::PartitionKind::Range { .. }
-                    | tidb_table::partition_routing::PartitionKind::List { .. }
-            ) || !matches!(partition.expr, Expression::Column(_))
-            {
-                return Ok(None);
-            }
-            // Go `PrunePartitionsAndValues`: an integer handle routes as the
-            // handle column's value, a common handle or unique index by its
-            // `IndexValues` placed at their columns (`getPartitionIdxs`).
-            let routes = if batch.index.is_none() && !batch.common_handle {
-                if table.pk_handle_offset().is_none() {
-                    return Ok(None);
-                }
-                let handles = batch
-                    .key_values
-                    .iter()
-                    .map(|values| match values.as_slice() {
-                        [Datum::Int(value)] => Ok(TableHandle::Int(*value)),
-                        [Datum::UInt(value)] => Ok(TableHandle::Int(*value as i64)),
-                        _ => Err(DriverError::unsupported("invalid partition batch handle")),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                table
-                    .handle_partition_routes(&handles, &scope.zone, ctx)
-                    .map_err(tidb_driver_error::ExecError::from)?
-            } else {
-                let offsets = match &batch.index {
-                    Some((index_id, _)) => {
-                        let Some(index) = table.plan_indexes().find(|index| index.read().id == *index_id)
-                        else {
-                            return Ok(None);
-                        };
-                        index.column_offsets.clone()
-                    }
-                    None => table.common_handle_offsets().to_vec(),
-                };
-                batch
-                    .key_values
-                    .iter()
-                    .map(|values| {
-                        let mut row = vec![Datum::Null; table.columns().len()];
-                        for (offset, value) in offsets.iter().zip(values) {
-                            *row.get_mut(*offset)? = value.clone();
-                        }
-                        // Go `getPartitionIdxs` skips a key on any routing error.
-                        table.row_partition_route(&row, ctx).ok().flatten()
-                    })
-                    .collect()
-            };
-            let mut ids = Vec::with_capacity(routes.len());
-            let mut keys = Vec::with_capacity(routes.len());
-            for (key, route) in batch.key_values.into_iter().zip(routes) {
-                if let Some((_, id)) = route {
-                    keys.push(key);
-                    ids.push(id);
-                }
-            }
-            batch.key_values = keys;
-            Some(ids)
-        } else {
-            None
-        };
-        if batch.key_values.is_empty() {
-            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "TableDual", 0);
-            base.base
-                .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(0.0, [])));
-            base.base.set_schema(Some(schema));
-            base.base.set_output_names(names);
-            return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
-            )));
+        // Go newBatchPointGetPlan requires a bare partition column
+        // (`PartitionExpr().Expr` is a `*expression.Column`), which the
+        // COLUMNS and KEY forms do not carry. The partitions themselves are
+        // picked for each execution's keys (`PrunePartitionsAndValues`).
+        if !global_index
+            && table.partition().is_some_and(|partition| {
+                !matches!(
+                    partition.kind,
+                    tidb_table::partition_routing::PartitionKind::Hash
+                        | tidb_table::partition_routing::PartitionKind::Range { .. }
+                        | tidb_table::partition_routing::PartitionKind::List { .. }
+                ) || !matches!(partition.expr, Expression::Column(_))
+            })
+        {
+            return Ok(None);
         }
         let mut base =
             tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "Batch_Point_Get", 0);
@@ -697,7 +625,7 @@ fn build_fast_point_physical_plan(
                 access_cols: None,
                 unsigned_handle: table.unsigned_pk_handle(),
                 ranges,
-                partition_ids,
+                partition_ids: None,
                 partition_names: Vec::new(),
                 range_rebuild: batch
                     .constants
@@ -747,21 +675,6 @@ fn build_fast_point_physical_plan(
         }
         return Ok(None);
     };
-    // Go `tryPointGetPlan` plans partitioned tables too. This fast path
-    // keeps the global unique index, whose entry records the row's
-    // partition, and an integer handle pin, which the executor routes by the
-    // partition expression (`point_partition_id`); common-handle, local-index
-    // and PARTITION-clause pins take the ordinary planner.
-    let global_index = point
-        .index_id
-        .and_then(|index_id| table.plan_indexes().find(|index| index.read().id == index_id))
-        .is_some_and(|index| index.read().global);
-    let routed_int_handle = point.index_id.is_none()
-        && table.common_handle_offsets().is_empty()
-        && table_ref.partitions.is_empty();
-    if table.partition().is_some() && !global_index && !routed_int_handle {
-        return Ok(None);
-    }
     let index_name = point.index_id.and_then(|index_id| {
         table
             .plan_indexes()
@@ -810,11 +723,10 @@ fn build_fast_point_physical_plan(
             base,
             table_id: table.table_id(),
             tbl_info: Some(table.meta()),
-            // Go `PointGetPlan.PartitionNames`: a global index applies them
-            // to the partition its entry records.
-            partition: ((global_index && !table_ref.partitions.is_empty())
-                || (routed_int_handle && table.partition().is_some()))
-            .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
+            // Go `PointGetPlan.PartitionNames`: the key's partition is picked
+            // at execution; a global index applies the names to the partition
+            // its entry records.
+            partition: table.partition().is_some().then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
                 names: table_ref.partitions.clone(),
                 partition_idx: None,
             }),
@@ -1883,7 +1795,10 @@ pub fn try_point_get(
                     .iter()
                     .find(|(name, _)| name.go_lower_eq(&pair.column))
                 else {
-                    return true;
+                    // "Partition table can't use `_tidb_rowid` to generate
+                    // PointGet Plan", not even with one partition named.
+                    return table.partition().is_none()
+                        || !pair.column.go_lower_eq(tidb_model::column::EXTRA_HANDLE_NAME);
                 };
                 match crate::point_get_value::name_value_pair_value(
                     ctx,

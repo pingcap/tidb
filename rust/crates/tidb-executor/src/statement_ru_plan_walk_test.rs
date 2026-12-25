@@ -643,7 +643,7 @@ fn test_cop_topn_ordering_expressions() {
     let mut plan = reader(1, 2);
     let PhysicalPlan::TableReader(table_reader) = &mut plan else { unreachable!() };
     let scan = *table_reader.table_plan.take().unwrap();
-    let by = |expr| tidb_expression_aggregation::ByItems { expr, desc: false };
+    let by = |expr| tidb_expression_aggregation::ByItems { expr, desc: false, nulls_high: false };
     table_reader.table_plan = Some(Box::new(PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN {
         base: node(3, "TopN", vec![scan]),
         by_items: vec![by(md5()), by(Expression::Column(text_column()))],

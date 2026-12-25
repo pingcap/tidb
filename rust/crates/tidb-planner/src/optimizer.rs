@@ -88,6 +88,9 @@ pub trait OptimizeContext:
     fn tiflash_engine_removed_due_to_strict_sql_mode(&self) -> bool;
     /// Go `SessionVars`' inputs to `handleFineGrainedShuffle`.
     fn tiflash_fine_grained_shuffle(&self) -> tidb_sessionctx::TiFlashFineGrainedShuffleSession;
+    /// Go `SessionVars.GetRuntimeFilterTypes()`, empty while
+    /// `IsRuntimeFilterEnabled()` is false.
+    fn runtime_filter_types(&self) -> &[tidb_variable::session_vars::RuntimeFilterType];
     /// Go `GetMPPClient().GetMPPStoreCount()`.
     fn get_mpp_store_count(&self) -> Result<usize, String>;
     /// The TiFlash cluster `handleFineGrainedShuffle` sizes streams from.
@@ -390,6 +393,7 @@ pub fn optimize_logical<C: OptimizeContext>(
     // Go `VolcanoOptimize` / `CascadesOptimize`: `recordMaskingPolicyReads`
     // right after the logical optimization.
     (services.masking_reads)(&optimized)?;
+    check_cartesian_product(&optimized)?;
     // SyncWaitStatsLoadPoint has initialized ordinary and statically pruned
     // sources from the loaded snapshot before join reorder.
     optimized = check_partial_index_paths(optimized, ctx, use_plan_cache);
@@ -419,6 +423,35 @@ pub fn optimize_logical<C: OptimizeContext>(
     ctx.finish_stats_derive(begin_physical_opt);
     let logical = prepare_possible_properties_for(ctx, optimized);
     Ok(logical)
+}
+
+/// Go `AllowCartesianProduct`: whether a join without an equal condition may
+/// run (`performance.cross-join`).
+pub static ALLOW_CARTESIAN_PRODUCT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Go `AllowCartesianProduct.Load()`.
+pub(crate) fn allow_cartesian_product() -> bool {
+    ALLOW_CARTESIAN_PRODUCT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Go `VolcanoOptimize` / `CascadesOptimize`'s refusal of a Cartesian product.
+fn check_cartesian_product(plan: &LogicalPlan) -> Result<(), PlanError> {
+    if !allow_cartesian_product() && exists_cartesian_product(plan) {
+        return Err(PlanError::from(tidb_plannererrors::ERR_CARTESIAN_PRODUCT_UNSUPPORTED.gen_with_stack_by_args(&[])));
+    }
+    Ok(())
+}
+
+/// Go `existsCartesianProduct`.
+fn exists_cartesian_product(plan: &LogicalPlan) -> bool {
+    use tidb_planner_core_base::LogicalJoinType;
+    match plan {
+        LogicalPlan::Join(join) if join.equal_conditions.is_empty() => matches!(
+            join.join_type,
+            LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter
+        ),
+        _ => plan.children().iter().any(exists_cartesian_product),
+    }
 }
 
 /// Go `preparePossibleProperties` with the session's reads: TiFlash in
@@ -765,6 +798,8 @@ pub fn physical_optimize<C: OptimizeContext>(
     {
         ctx.set_alloc(false);
     }
+    // Go postOptimize: generateRuntimeFilter.
+    crate::runtime_filter_generator::generate_runtime_filter(ctx, &mut physical);
     physical
         .base_mut()
         .base
@@ -964,7 +999,7 @@ impl InitStats<'_> {
             path.table_filters.clear();
             path.count_after_index = None;
             path.correlated_access_count = 0;
-            path.const_col_ids.clear();
+            path.const_cols.clear();
             path.is_single_scan = None;
         }
         source.access_path_min_selectivity = 1.0;
@@ -1330,6 +1365,7 @@ impl StatementCteOptimizer<'_> {
             &self.session_zone,
             &optimized,
         )?;
+        crate::optimizer::check_cartesian_product(&optimized)?;
         let mut optimized = crate::optimizer::check_partial_index_paths(
             optimized,
             ctx,

@@ -166,6 +166,10 @@ pub struct SortItem {
     pub col: tidb_expr::column::Column,
     /// Whether the order is descending.
     pub desc: bool,
+    /// NULLs sort as if they were greater than any other value (last when
+    /// ascending, first when descending); by default NULL is the smallest.
+    /// Few operators understand it: see [`PhysicalProperty::has_nulls_high`].
+    pub nulls_high: bool,
 }
 
 /// Go `MPPPartitionColumn`: one hash-exchange key and its collation id.
@@ -524,7 +528,7 @@ impl PartialEq for IndexJoinRuntimeProp {
 
 impl PartialEq for SortItem {
     fn eq(&self, other: &Self) -> bool {
-        self.col.equals(&other.col) && self.desc == other.desc
+        self.col.equals(&other.col) && self.desc == other.desc && self.nulls_high == other.nulls_high
     }
 }
 
@@ -534,6 +538,7 @@ impl std::hash::Hash for SortItem {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write_u64(self.col.hash64());
         state.write_u8(u8::from(self.desc));
+        state.write_u8(u8::from(self.nulls_high));
     }
 }
 
@@ -550,7 +555,7 @@ impl SortItem {
     /// ascending when `desc` is false.
     #[must_use]
     pub const fn new(col: tidb_expr::column::Column, desc: bool) -> Self {
-        Self { col, desc }
+        Self { col, desc, nulls_high: false }
     }
 
     /// A sort item naming its column by `UniqueID` alone, for the merge-join
@@ -560,7 +565,7 @@ impl SortItem {
     pub fn from_unique_id(col: i64, desc: bool) -> Self {
         let mut column = tidb_expr::column::Column::default();
         column.unique_id = col;
-        Self { col: column, desc }
+        Self { col: column, desc, nulls_high: false }
     }
 
     /// Source-shaped owned memory accounting.
@@ -583,10 +588,12 @@ impl SortItem {
 }
 
 impl std::fmt::Display for SortItem {
-    /// `SortItem.String()`: `{col asc}` or `{col desc}`.
+    /// `SortItem.String()`: `{col asc}` or `{col desc}`, with ` nulls high`
+    /// after the direction of such an order.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let direction = if self.desc { "desc" } else { "asc" };
-        write!(f, "{{{} {direction}}}", column_string(&self.col))
+        let nulls = if self.nulls_high { " nulls high" } else { "" };
+        write!(f, "{{{} {direction}{nulls}}}", column_string(&self.col))
     }
 }
 
@@ -881,7 +888,9 @@ impl PhysicalProperty {
                 .iter()
                 .zip(&self.sort_items)
                 .all(|(partition, order)| {
-                    partition.col.unique_id == order.col.unique_id && partition.desc == order.desc
+                    partition.col.unique_id == order.col.unique_id
+                        && partition.desc == order.desc
+                        && partition.nulls_high == order.nulls_high
                 })
     }
 
@@ -908,8 +917,16 @@ impl PhysicalProperty {
             .iter()
             .zip(&other.sort_items)
             .all(|(mine, theirs)| {
-                mine.col.unique_id == theirs.col.unique_id && mine.desc == theirs.desc
+                mine.col.unique_id == theirs.col.unique_id
+                    && mine.desc == theirs.desc
+                    && mine.nulls_high == theirs.nulls_high
             })
+    }
+
+    /// Go `HasNullsHigh`: whether any sort item requires NULLs to sort high.
+    #[must_use]
+    pub fn has_nulls_high(&self) -> bool {
+        self.sort_items.iter().any(|item| item.nulls_high)
     }
 
     /// `GetSortDescForKeepOrder`: the direction a keep-order scan must run.
@@ -1077,9 +1094,12 @@ fn encode_column_id(code: &mut Vec<u8>, unique_id: i64) {
 fn encode_sort_items(code: &mut Vec<u8>, items: &[SortItem]) {
     for item in items {
         encode_column_id(code, item.col.unique_id);
-        encode_bool(code, item.desc);
+        tidb_codec::encode_int(code, i64::from(item.desc) | i64::from(item.nulls_high) << 1);
     }
 }
+
+/// Go `funcdep.FDSet`, which [`need_enforce_exchanger`] reads.
+pub use tidb_funcdep::FdSet;
 
 /// Go `NeedEnforceExchanger`.
 pub fn need_enforce_exchanger(

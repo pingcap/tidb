@@ -48,9 +48,8 @@ pub(super) fn build_prepared_index_merge_task(
             partial,
             rows,
             rows,
+            &super::match_property::OrderMatch::NOT_MATCHED,
             false,
-            false,
-            &[],
             &[],
             &mut partial_plans_raw,
         )?);
@@ -67,6 +66,7 @@ pub(super) fn build_prepared_index_merge_task(
         .set_stats(Some(merge_scan_stats(ds, output_rows, ctx)));
     table_scan_base.base.set_schema(Some(schema.clone()));
     let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+        runtime_filter_list: Vec::new(),
         // Go `BuildIndexMergeTableScan`: `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         handle_idx: Vec::new(),
@@ -145,7 +145,7 @@ pub(super) fn build_prepared_index_merge_task(
         PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base: selection_base,
             conditions: table_filters.into(),
-            from_data_source: true,
+            from_data_source: false,
         }))
     };
 

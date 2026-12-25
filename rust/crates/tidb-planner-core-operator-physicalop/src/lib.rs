@@ -44,6 +44,8 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+#[cfg(test)]
+mod physical_sort_tests;
 
 pub mod task;
 pub mod to_pb;
@@ -57,6 +59,7 @@ pub mod pushdown;
 
 mod memory;
 pub mod part_info;
+pub mod runtime_filter;
 pub mod range_rebuild;
 pub mod tiflash_predicate_push_down;
 pub use part_info::PhysPlanPartInfo;
@@ -616,6 +619,8 @@ pub struct PhysicalHashJoin {
     /// Go `MppShuffleJoin`: an MPP join whose sides are hash-exchanged
     /// rather than one side broadcast.
     pub mpp_shuffle_join: bool,
+    /// Go `runtimeFilterList`: the filters built from this join's build side.
+    pub runtime_filter_list: Vec<runtime_filter::RuntimeFilter>,
 }
 
 /// Go `emptyBasePhysicalJoinSize` (`base_physical_join.go:143`):
@@ -660,6 +665,12 @@ fn base_physical_join_memory_usage(
 }
 
 impl PhysicalHashJoin {
+    /// Go `PhysicalHashJoin.RightIsBuildSide`.
+    #[must_use]
+    pub const fn right_is_build_side(&self) -> bool {
+        if self.use_outer_to_build { self.inner_child_idx == 0 } else { self.inner_child_idx != 0 }
+    }
+
     /// Go `PhysicalHashJoin.MemoryUsage` (`physical_hash_join.go:354-368`):
     /// the join base, the node's own scalars, and every `EqualConditions` /
     /// `NAEqualConditions` function.
@@ -1077,6 +1088,7 @@ impl Default for PhysicalHashJoin {
             default_values: Vec::new(),
             store_tp: tidb_kv::store_type::StoreType::TiKv,
             mpp_shuffle_join: false,
+            runtime_filter_list: Vec::new(),
         }
     }
 }
@@ -1236,7 +1248,14 @@ pub fn get_prop_by_order_by_items_contain_scalar_func(
 ) -> Option<(Vec<tidb_planner_property::SortItem>, bool)> {
     let mut prop_items = Vec::with_capacity(items.len());
     let mut only_column = true;
-    for item in items {
+    let mut rest = items;
+    while let Some((item, tail)) = rest.split_first() {
+        if let Some((pair, tail)) = match_is_null_pair(rest) {
+            prop_items.push(pair);
+            rest = tail;
+            continue;
+        }
+        rest = tail;
         match &item.expr {
             tidb_expr::expression::Expression::Column(column) => {
                 prop_items.push(tidb_planner_property::SortItem::new(column.clone(), item.desc));
@@ -1582,6 +1601,8 @@ pub struct PhysicalTableScan {
     pub late_materialization_selectivity: f64,
     /// Go `UsedColumnarIndexes`: the columnar indexes the scan uses.
     pub used_columnar_indexes: Vec<ColumnarIndexExtra>,
+    /// Go `runtimeFilterList`: the filters this TiFlash scan applies.
+    pub runtime_filter_list: Vec<runtime_filter::RuntimeFilter>,
     /// Go `UsedStatsInfo`: the statement's used-statistics entry for this
     /// physical table, kept by pointer (a cached plan's copy shares it).
     pub used_stats_info: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
@@ -2164,7 +2185,7 @@ pub fn find_best_task_4_logical_cte(
         Task::Root(root)
     };
     if prop.can_add_enforcer {
-        crate::enforce::enforce_property_in(prop, task, allocator, evaluate, mpp_warning_sink, attacher)
+        crate::enforce::enforce_property_in(prop, task, allocator, evaluate, mpp_warning_sink, attacher, None)
     } else {
         Ok(task)
     }
@@ -3048,6 +3069,9 @@ pub struct PhysicalIndexScan {
     pub ranges: tidb_ranger::types::SharedRanges,
     /// Go `GroupByColIdxs`; see [`PhysicalTableScan::group_by_col_idxs`].
     pub group_by_col_idxs: Vec<usize>,
+    /// Go `NullsHighColIdxs`: the index columns whose NULL ranges are split
+    /// into groups of their own, so that the merge sort returns NULLs last.
+    pub nulls_high_col_idxs: Vec<usize>,
     /// Go `GroupedRanges`; see [`PhysicalTableScan::grouped_ranges`].
     pub grouped_ranges: Vec<tidb_ranger::types::Ranges>,
     /// Go `ByItems`: the sort items a keep-order read merge-sorts its range
@@ -3470,6 +3494,17 @@ pub fn flatten_tree_push_down_plan(
     (plans, un_natural_orders)
 }
 
+/// Go `PointGetPlan.accessCols`: the columns a point read fetches, which its
+/// row size counts. Go sizes them as an index row whenever the plan has an
+/// `IndexInfo`, a clustered primary key's lookup included.
+#[derive(Clone, Debug)]
+pub enum PointAccessCols {
+    /// A lookup by integer handle.
+    Row(std::sync::Arc<Vec<tidb_expr::column::Column>>),
+    /// A lookup by unique index or by clustered primary key.
+    Index(std::sync::Arc<Vec<tidb_expr::column::Column>>),
+}
+
 /// Go `physicalop.PointGetPlan`: one table-handle or unique-index key read.
 /// The runtime-specific decoder and lock state stay outside the reusable plan;
 /// this node retains the chosen key shape and its execute-time range source.
@@ -3488,7 +3523,7 @@ pub struct PointGetPlan {
     /// Go `PointGetPlan.accessCols`: `None` identifies the statement-level
     /// fast-plan path, while `Some` identifies an optimizer-created point
     /// plan whose lookup contributes network cost.
-    pub access_cols: Option<std::sync::Arc<Vec<tidb_expr::column::Column>>>,
+    pub access_cols: Option<PointAccessCols>,
     /// The single point range represented by this plan.
     pub ranges: tidb_ranger::types::Ranges,
     /// Parameter-dependent range metadata retained for cache rebuilding.
@@ -3533,14 +3568,16 @@ pub struct BatchPointGetPlan {
     /// The selected index, or `None` for table handles.
     pub index_id: Option<i64>,
     /// Go `BatchPointGetPlan.accessCols`; see [`PointGetPlan::access_cols`].
-    pub access_cols: Option<std::sync::Arc<Vec<tidb_expr::column::Column>>>,
+    pub access_cols: Option<PointAccessCols>,
     /// Go `UnsignedHandle` (`physical_batch_point_get.go`): the table handle
     /// column is unsigned, so `handle:` values print as their uint64 reading
     /// (`strconv.FormatUint`), never the signed reinterpretation.
     pub unsigned_handle: bool,
     /// One range per retained point key.
     pub ranges: tidb_ranger::types::Ranges,
-    /// Physical partition ID per retained range, for a routed fast batch.
+    /// Go `PartitionIdxs`, set by `PrunePartitionsAndValues` at execution:
+    /// the partition each retained range reads, as its physical id. Empty
+    /// when no key has a partition: the read answers nothing.
     pub partition_ids: Option<Vec<i64>>,
     /// Go `BatchPointGetPlan.PartitionNames`: the PARTITION clause, which a
     /// global index applies to the partition each entry records.
@@ -3981,39 +4018,165 @@ pub struct PushedDownLimit {
     pub count: u64,
 }
 
-/// Go `GetPropByOrderByItems` (`physical_sort.go:268`): the sort property a
+/// The sort item the front of a by-item list asks for, with the items after
+/// it: an `ISNULL(col), col` pair is one item ([`match_is_null_pair`]), a bare
+/// column is another, and anything else none.
+fn next_sort_item(
+    items: &[tidb_expression_aggregation::ByItems],
+) -> Option<(tidb_planner_property::SortItem, &[tidb_expression_aggregation::ByItems])> {
+    match_is_null_pair(items).or_else(|| {
+        let (item, rest) = items.split_first()?;
+        Some((tidb_planner_property::SortItem::new(item.expr.as_column()?.clone(), item.desc), rest))
+    })
+}
+
+/// Go `GetPropByOrderByItems` (`physical_sort.go`): the sort property a
 /// by-item list implies — every item must be a bare column ("In order to
 /// simplify the problem, we only consider the case that all expression are
-/// columns"), else no property can be derived.
+/// columns") or the NULL indicator before one, else no property can be
+/// derived.
 #[must_use]
 pub fn get_prop_by_order_by_items(
     items: &[tidb_expression_aggregation::ByItems],
 ) -> Option<Vec<tidb_planner_property::SortItem>> {
     let mut prop_items = Vec::with_capacity(items.len());
-    for item in items {
-        let tidb_expr::expression::Expression::Column(col) = &item.expr else {
-            return None;
-        };
-        prop_items.push(tidb_planner_property::SortItem::new(col.clone(), item.desc));
+    let mut rest = items;
+    while !rest.is_empty() {
+        let (item, tail) = next_sort_item(rest)?;
+        prop_items.push(item);
+        rest = tail;
     }
     Some(prop_items)
 }
 
-/// Go `MatchItems` (`physical_sort.go:253`): whether the required order is a
-/// PREFIX of the by-item list — same column (`EqualColumn` is unique-id
-/// equality), same direction, non-columns never match.
+/// Go `MatchItems` (`physical_sort.go`): whether the required order is a
+/// PREFIX of the by-item list. The items are converted as
+/// [`get_prop_by_order_by_items`] does, so an `ISNULL(col), col` pair matches a
+/// single NULLs-high (or plain) sort item on `col`. Only the prefix the
+/// property requires is converted, so later items that are not columns do not
+/// prevent a match.
 #[must_use]
 pub fn match_items(prop: &PhysicalProperty, items: &[tidb_expression_aggregation::ByItems]) -> bool {
-    if items.len() < prop.sort_items.len() {
-        return false;
-    }
-    prop.sort_items.iter().zip(items).all(|(col, item)| {
-        if item.desc != col.desc {
+    let mut rest = items;
+    prop.sort_items.iter().all(|required| {
+        let Some((item, tail)) = next_sort_item(rest) else {
             return false;
-        }
-        matches!(&item.expr,
-            tidb_expr::expression::Expression::Column(c) if c.unique_id == col.col.unique_id)
+        };
+        rest = tail;
+        item.desc == required.desc
+            && item.nulls_high == required.nulls_high
+            && item.col.unique_id == required.col.unique_id
     })
+}
+
+/// Go `matchIsNullPair`: whether the first two items are a NULL indicator of
+/// `col` followed by `col`, such as `ISNULL(col), col` or
+/// `CASE WHEN col IS NULL THEN 1 ELSE 0 END, col`, the usual ways to write
+/// NULLS LAST in MySQL (see [`null_indicator`]). The pair orders exactly like
+/// `col` alone, except that NULLs sort high when the indicator puts NULLs in
+/// the same place as a NULLs-high order of `col` would.
+fn match_is_null_pair(
+    items: &[tidb_expression_aggregation::ByItems],
+) -> Option<(tidb_planner_property::SortItem, &[tidb_expression_aggregation::ByItems])> {
+    let [indicator, value, rest @ ..] = items else {
+        return None;
+    };
+    let (col, high_for_null) = null_indicator(&indicator.expr)?;
+    if value.expr.as_column()?.unique_id != col.unique_id {
+        return None;
+    }
+    // NULLs come last iff the indicator gives them the higher key in an ASC
+    // item, or the lower key in a DESC item. A NULLs-high order of col puts
+    // NULLs last iff col is ASC.
+    let nulls_last = high_for_null != indicator.desc;
+    let item = tidb_planner_property::SortItem {
+        col: col.clone(),
+        desc: value.desc,
+        nulls_high: nulls_last != value.desc,
+    };
+    Some((item, rest))
+}
+
+/// Go `nullIndicator`: the column of an expression that takes exactly two
+/// distinct values, one for the rows where the column is NULL and another for
+/// the rest, and whether the value for NULL rows is the higher one in sort
+/// order. It accepts:
+///   - `ISNULL(col)` and `NOT(ISNULL(col))`, that is `col IS [NOT] NULL`;
+///   - `CASE WHEN c THEN x [ELSE y] END` and `IF(c, x, y)`, where `c` is one of
+///     the above and `x`, `y` are distinct literals. A missing ELSE is NULL,
+///     which sorts lowest.
+fn null_indicator(expr: &tidb_expr::expression::Expression) -> Option<(&tidb_expr::column::Column, bool)> {
+    if let Some(test) = null_test(expr) {
+        // TRUE (1) sorts higher than FALSE (0).
+        return Some(test);
+    }
+    let tidb_expr::expression::Expression::ScalarFunction(function) = expr else {
+        return None;
+    };
+    let ret_type = function.ret_type.as_deref()?;
+    let (test, then_value, else_value) = match (function.func_name.lowercase(), function.args.as_slice()) {
+        ("case" | "if", [test, then_value, else_value]) => (test, then_value, literal_for_order(else_value, ret_type)?),
+        ("case", [test, then_value]) => (test, then_value, tidb_datatype::Datum::Null),
+        _ => return None,
+    };
+    let (col, true_for_null) = null_test(test)?;
+    let order = literal_for_order(then_value, ret_type)?.compare(&else_value, ret_type.collation()).ok()?;
+    // The NULL rows get the THEN value when the condition is true for them.
+    order.is_ne().then_some((col, order.is_gt() == true_for_null))
+}
+
+/// Go `nullTest`: the column of `col IS NULL` or `col IS NOT NULL`, and
+/// whether the test is true for the rows where it is NULL.
+fn null_test(expr: &tidb_expr::expression::Expression) -> Option<(&tidb_expr::column::Column, bool)> {
+    let tidb_expr::expression::Expression::ScalarFunction(function) = expr else {
+        return None;
+    };
+    match (function.func_name.lowercase(), function.args.as_slice()) {
+        ("isnull", [argument]) => Some((argument.as_column()?, true)),
+        ("not", [tidb_expr::expression::Expression::ScalarFunction(inner)]) if inner.func_name.lowercase() == "isnull" => {
+            Some((inner.args.first()?.as_column()?, false))
+        }
+        _ => None,
+    }
+}
+
+/// Go `literalForOrder`: the value of an expression that is a literal of the
+/// same evaluation type as the CASE/IF result, so that comparing the two branch
+/// values gives the order the result is sorted in. Parameters of prepared
+/// statements are rejected, so a cached plan does not depend on their values.
+fn literal_for_order(
+    expr: &tidb_expr::expression::Expression,
+    ret_type: &tidb_datatype::FieldType,
+) -> Option<tidb_datatype::Datum> {
+    use tidb_datatype::{Datum, EvalType};
+    let tidb_expr::expression::Expression::Constant(constant) = expr else {
+        return None;
+    };
+    if constant.param_marker.is_some() || constant.deferred_expr.is_some() {
+        return None;
+    }
+    if matches!(constant.value, Datum::Null) {
+        return Some(Datum::Null);
+    }
+    let eval_type = ret_type.eval_type();
+    if constant.ret_type.as_deref()?.eval_type() != eval_type {
+        return None;
+    }
+    match (eval_type, &constant.value) {
+        // Hex and bit literals compare as numbers, ignoring leading zero bytes,
+        // but CASE/IF evaluates them as strings that keep those bytes.
+        (EvalType::String, Datum::BinaryLiteral(literal) | Datum::Bit(literal)) => {
+            Some(Datum::Bytes(literal.as_bytes().to_vec()))
+        }
+        // A FLOAT result is materialized as float32, which can make distinct
+        // float64 literals equal. Rounding preserves order, so comparing the
+        // rounded values is conservative.
+        (EvalType::Real, Datum::Real(value)) if ret_type.code() == tidb_datatype::FieldTypeCode::Float => {
+            Some(Datum::Real(f64::from(*value as f32)))
+        }
+        (EvalType::Int | EvalType::Decimal | EvalType::String | EvalType::Real, value) => Some(value.clone()),
+        _ => None,
+    }
 }
 
 /// Go `getPhysLimits` (`physical_limit.go:198`): TopN's LIMIT half — when
@@ -4445,7 +4608,7 @@ pub fn get_hash_aggs_with_mpp(
         tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE,
         &Default::default(),
         true,
-        &|_| {},
+        None,
     )
 }
 
@@ -4464,19 +4627,35 @@ pub fn get_hash_aggs_with_mpp_options(
     tiflash_pre_agg_mode: &str,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     tiflash_in_isolation_read: bool,
-    report: &dyn Fn(String),
+    session: Option<&dyn enforce::MppWarningSink>,
 ) -> Vec<PhysicalPlan> {
     if !prop.is_sort_item_empty() {
         return Vec::new();
     }
+    let report = enforce::push_down_reporter(session);
     // Go `ShouldCheckTiFlashPushDown`: a TiFlash replica the session may read.
     let can_push_down_to_mpp =
-        agg.base.has_tiflash() && tiflash_in_isolation_read && check_agg_can_push_mpp(agg, blacklist, report);
+        agg.base.has_tiflash() && tiflash_in_isolation_read && check_agg_can_push_mpp(agg, blacklist, &report);
     if prop.task_tp == TaskType::Mpp && !can_push_down_to_mpp {
         return Vec::new();
     }
     // lift the recursive check of canPushToCop(tiFlash)
     let can_push_mpp = can_push_down_to_mpp && mpp_allowed;
+    if !can_push_mpp {
+        // Go keeps the message of the last hint.
+        let hint = if agg.prefer_agg_type & tidb_hint::PREFER_MPP_2_PHASE_AGG != 0 {
+            Some("MPP_2PHASE_AGG")
+        } else if agg.prefer_agg_type & tidb_hint::PREFER_MPP_1_PHASE_AGG != 0 {
+            Some("MPP_1PHASE_AGG")
+        } else {
+            None
+        };
+        if let (Some(hint), Some(session)) = (hint, session) {
+            session.set_hint_warning(&format!(
+                "The agg can not push down to the MPP side, the {hint}() hint is invalid"
+            ));
+        }
+    }
     let task_types: &[TaskType] = if prop.is_flash_prop() {
         &[TaskType::Mpp]
     } else if prop.no_cop_push_down {
@@ -4572,6 +4751,7 @@ fn get_mpp_hash_aggs(
         .agg_funcs
         .first()
         .is_some_and(|function| function.mode == tidb_expression_aggregation::AggFunctionMode::Final);
+    let contains_max_min_count = final_mode_agg::contains_max_min_count_agg(&agg.agg_funcs);
     let stats = agg
         .base
         .base
@@ -4652,7 +4832,9 @@ fn get_mpp_hash_aggs(
             };
             push_candidate(child_prop, AggMppRunMode::Mpp1Phase, Vec::new());
         }
-        if has_final_agg {
+        // "Final agg and max_count/min_count can't be split into multi-stage
+        // aggregate, so exit early."
+        if has_final_agg || contains_max_min_count {
             return result;
         }
 
@@ -4677,7 +4859,7 @@ fn get_mpp_hash_aggs(
             no_cop_push_down: prop.no_cop_push_down,
             ..PhysicalProperty::default()
         };
-        let mode = if agg.has_distinct() || agg.has_order_by() {
+        let mode = if agg.has_distinct() || agg.has_order_by() || contains_max_min_count {
             AggMppRunMode::MppScalar
         } else {
             AggMppRunMode::MppTiDB
@@ -4693,34 +4875,7 @@ fn get_mpp_hash_aggs(
         None
     };
     if let Some(preferred_mode) = preferred_mode {
-        // go warns the invalid MPP pushdown and IGNORES the hint: the query
-        // plans normally (oracle g-hint: MPP_1PHASE_AGG over a tier without
-        // the MPP engine answers (3,) with `The agg can not push down to the
-        // MPP side, the MPP_1PHASE_AGG() hint is invalid`). When the window
-        // is empty the removed candidates are restored.
-        let mut preferred = Vec::new();
-        let mut removed = Vec::new();
-        for plan in result.drain(..) {
-            if matches!(
-                &plan,
-                PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode == preferred_mode
-            ) {
-                preferred.push(plan);
-            } else {
-                removed.push(plan);
-            }
-        }
-        if preferred.is_empty() {
-            tidb_context::fold_warnings::record_fold_warning(
-                1815,
-                "The agg can not push down to the MPP side, the MPP_1PHASE_AGG() hint is invalid",
-            );
-            result.clear();
-            result.extend(removed);
-        } else {
-            result.clear();
-            result.extend(preferred);
-        }
+        result.retain(|plan| matches!(plan, PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode == preferred_mode));
     }
     result
 }
@@ -4812,28 +4967,6 @@ pub fn get_stream_aggs(
         .any(|func| func.mode == tidb_expression_aggregation::AggFunctionMode::Final)
     {
         return None;
-    }
-    // go warns the MPP agg hint over a non-MPP task and ignores the hint
-    // (oracle g-hint: MPP_1PHASE_AGG over a Root-task aggregate answers the
-    // query with `The agg can not push down to the MPP side, the
-    // MPP_1PHASE_AGG() hint is invalid`). The MPP-task context keeps its
-    // candidates without the warning.
-    let mpp_agg_bits = agg.prefer_agg_type
-        & (tidb_hint::PREFER_MPP_1_PHASE_AGG | tidb_hint::PREFER_MPP_2_PHASE_AGG);
-    if mpp_agg_bits != 0 && prop.task_tp != TaskType::Mpp {
-        for (bit, name) in [
-            (tidb_hint::PREFER_MPP_1_PHASE_AGG, "MPP_1PHASE_AGG"),
-            (tidb_hint::PREFER_MPP_2_PHASE_AGG, "MPP_2PHASE_AGG"),
-        ] {
-            if agg.prefer_agg_type & bit != 0 {
-                tidb_context::fold_warnings::record_fold_warning(
-                    1815,
-                    &format!(
-                        "The agg can not push down to the MPP side, the {name}() hint is invalid"
-                    ),
-                );
-            }
-        }
     }
     let group_by_cols = agg.get_group_by_cols();
     // Go's column pruning removes constant group-by items WITHOUT a
@@ -5755,13 +5888,15 @@ impl PhysicalPlan {
         use tidb_planner_cardinality::row_size::{
             get_index_avg_row_size, get_table_avg_row_size, RowSizeColumn, RowSizeStore,
         };
-        let (columns, index) = match self {
-            Self::PointGet(point) => (&point.access_cols, point.index_id),
-            Self::BatchPointGet(point) => (&point.access_cols, point.index_id),
+        let access_cols = match self {
+            Self::PointGet(point) => &point.access_cols,
+            Self::BatchPointGet(point) => &point.access_cols,
             _ => return 0.0,
         };
-        let Some(columns) = columns else {
-            return 0.0;
+        let (columns, by_index) = match access_cols {
+            None => return 0.0,
+            Some(PointAccessCols::Row(columns)) => (columns, false),
+            Some(PointAccessCols::Index(columns)) => (columns, true),
         };
         let hist = self.stats_info().and_then(StatsInfo::hist_coll);
         let columns: Vec<_> = columns
@@ -5773,7 +5908,7 @@ impl PhysicalPlan {
             .collect();
         let pseudo = hist.is_none_or(|hist| hist.pseudo());
         let count = hist.map_or(0, |hist| hist.realtime_count());
-        if index.is_some() {
+        if by_index {
             get_index_avg_row_size(&columns, pseudo, count, true, enable_chunk_rpc)
         } else {
             get_table_avg_row_size(
@@ -6224,6 +6359,7 @@ impl PhysicalPlan {
                 default_values: op.default_values.clone(),
                 store_tp: op.store_tp,
                 mpp_shuffle_join: op.mpp_shuffle_join,
+                runtime_filter_list: op.runtime_filter_list.clone(),
             })),
             Self::MergeJoin(op) => Self::MergeJoin(own(|| PhysicalMergeJoin {
                 base: base_of(&op.base),
@@ -6288,6 +6424,7 @@ impl PhysicalPlan {
                 late_materialization_filter_condition: op.late_materialization_filter_condition.clone(),
                 late_materialization_selectivity: op.late_materialization_selectivity,
                 used_columnar_indexes: op.used_columnar_indexes.clone(),
+                runtime_filter_list: op.runtime_filter_list.clone(),
                 // Go `plan-cache-clone:"shallow"`.
                 used_stats_info: op.used_stats_info.clone(),
                 db_name: op.db_name.clone(),
@@ -6404,6 +6541,7 @@ impl PhysicalPlan {
                     default_values: op.hash_join.default_values.clone(),
                     store_tp: Default::default(),
                     mpp_shuffle_join: false,
+                    runtime_filter_list: Vec::new(),
                 },
                 can_use_cache: op.can_use_cache,
                 concurrency: op.concurrency,
@@ -6443,6 +6581,7 @@ impl PhysicalPlan {
                 table: op.table.clone(),
                 index: op.index.clone(),
                 group_by_col_idxs: op.group_by_col_idxs.clone(),
+                nulls_high_col_idxs: op.nulls_high_col_idxs.clone(),
                 grouped_ranges: op.grouped_ranges.clone(),
                 by_items: op.by_items.clone(),
                 data_source_schema: op.data_source_schema.clone(),

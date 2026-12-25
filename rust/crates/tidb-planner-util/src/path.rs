@@ -81,14 +81,10 @@ pub struct AccessPath {
     /// moved from the filters: `index_col = correlated_col` equalities, at
     /// most one closing range, whose ranges are rebuilt per execution.
     pub correlated_access_count: usize,
-    /// Go `ConstCols` entries `markConstCol` sets: the full-length index
-    /// columns an `index_col = correlated_col` access equality restricts to
-    /// a single value at execution time, so the columns after them stay
-    /// sorted. (Plan-time constants come from the pushed conditions.)
-    pub const_col_ids: Vec<i64>,
-    /// Go `ConstCols` as `detachCondAndBuildRangeForPath` fills it: per
-    /// `IdxCols` entry, whether the ranger's `ColumnValues` pins it to one
-    /// value. The `markConstCol` half is [`Self::const_col_ids`].
+    /// Go `ConstCols`: per `IdxCols` entry, whether it holds one value -- the
+    /// ranger's `ColumnValues` pins it (`detachCondAndBuildRangeForPath`), or a
+    /// full-length `index_col = correlated_col` access equality does at
+    /// execution time (`markConstCol`) -- so the columns after it stay sorted.
     pub const_cols: Vec<bool>,
     /// Go `Forced`: a USE/FORCE INDEX hint names this path.
     pub forced: bool,

@@ -426,12 +426,16 @@ fn a_partitioned_common_handle_batch_routes_each_key() {
             ["4", "4", "4"]
         ]
     );
-    // A key no partition holds drops out; none left is a TableDual.
+    // The fast plan keeps its keys although no partition holds one; the read
+    // finds nothing.
     session
         .run("create table r(a int primary key) partition by range (a) (partition p0 values less than (10))")
         .unwrap();
-    let plan = row_text(session.run("explain format='brief' select * from r where a in (20, 30)"));
-    assert_eq!(plan[0][0], "TableDual");
+    let sql = "select * from r where a in (20, 30)";
+    let plan = row_text(session.run(&format!("explain format='brief' {sql}")));
+    assert_eq!(plan[0][0], "Batch_Point_Get");
+    assert_eq!(plan[0][3], "table:r");
+    assert!(row_text(session.run(sql)).is_empty());
 }
 
 /// `planner/core/casetest/rule/rule_result_reorder.test`: with

@@ -4428,3 +4428,250 @@ explain delete /*+ skip_scan(pt, nosuch) */ from pt where a=1 and b=1;
 => NEXTGEN RS Delete_4|N/A|root||N/A;└─Point_Get_8|1.00|root|table:pt, clustered index:PRIMARY(a, b)|lock
 show warnings;
 => RS Warning|1815|skip_scan(test.pt, nosuch) is inapplicable because the named index is unavailable
+## an_impossible_filter_in_a_dirty_transaction
+create table nh(a int, b int, key(a))
+insert into nh values (1,1),(2,2)
+begin
+insert into nh values (3,3)
+explain select * from nh where a=1 and a=2 limit 1
+=> ROWS TableDual_9|0.00|root||rows:0
+explain select * from nh where a=1 and a=2
+=> ROWS TableDual_7|0.00|root||rows:0
+explain select * from nh where a=1 and a=2 order by b limit 1
+=> ROWS TableDual_10|0.00|root||rows:0
+explain select * from nh where false limit 1
+=> ROWS TableDual_9|0.00|root||rows:0
+explain select * from nh where a<null limit 1
+=> ROWS TableDual_9|0.00|root||rows:0
+explain select count(*) from nh where a=1 and a=2
+=> ROWS StreamAgg_12|1.00|root||funcs:count(1)->Column#5;└─TableDual_17|0.00|root||rows:0
+select count(*) from nh where a=1 and a=2
+=> ROWS 0
+select count(*) from nh where a<null
+=> ROWS 0
+explain select * from nh where a=1 limit 1
+=> ROWS Limit_11|1.00|root||offset:0, count:1;└─UnionScan_12|1.00|root||eq(test.nh.a, 1);  └─IndexLookUp_15|1.00|root||;    ├─IndexRangeScan_13(Build)|1.00|cop[tikv]|table:nh, index:a(a)|range:[1,1], keep order:false, stats:pseudo;    └─TableRowIDScan_14(Probe)|1.00|cop[tikv]|table:nh|keep order:false, stats:pseudo
+rollback
+explain select * from nh where a=1 and a=2 limit 1
+=> ROWS TableDual_8|0.00|root||rows:0
+## set_var_hint_with_a_bad_value
+select /*+ set_var(max_execution_time='abc') */ @@max_execution_time
+=> ROWS 0
+show warnings
+=> ROWS Warning|1232|Incorrect argument type to variable 'max_execution_time';Warning|1232|Incorrect argument type to variable 'max_execution_time'
+select /*+ set_var(max_execution_time=100) */ @@max_execution_time
+=> ROWS 100
+show warnings
+=> ROWS 
+select /*+ set_var(max_execution_time='100') */ @@max_execution_time
+=> ROWS 100
+show warnings
+=> ROWS 
+select /*+ set_var(tidb_mem_quota_query='abc') */ 1
+=> ROWS 1
+show warnings
+=> ROWS Warning|3637|Variable 'tidb_mem_quota_query' might not be affected by SET_VAR hint.;Warning|1232|Incorrect argument type to variable 'tidb_mem_quota_query';Warning|1232|Incorrect argument type to variable 'tidb_mem_quota_query'
+select /*+ set_var(tidb_mem_quota_query=-5) */ @@tidb_mem_quota_query
+=> ROWS -1
+show warnings
+=> ROWS Warning|3637|Variable 'tidb_mem_quota_query' might not be affected by SET_VAR hint.;Warning|1292|Truncated incorrect tidb_mem_quota_query value: '-5';Warning|1292|Truncated incorrect tidb_mem_quota_query value: '-5'
+select /*+ set_var(sql_mode='nosuch') */ @@sql_mode
+=> ROWS ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION
+show warnings
+=> ROWS Warning|1105|ERROR 1231 (42000): Variable 'sql_mode' can't be set to the value of 'NOSUCH';Warning|1105|ERROR 1231 (42000): Variable 'sql_mode' can't be set to the value of 'NOSUCH'
+select /*+ set_var(tidb_opt_agg_push_down='maybe') */ 1
+=> ROWS 1
+show warnings
+=> ROWS Warning|1231|Variable 'tidb_opt_agg_push_down' can't be set to the value of 'maybe';Warning|1231|Variable 'tidb_opt_agg_push_down' can't be set to the value of 'maybe'
+select /*+ set_var(time_zone='nosuch') */ 1
+=> ROWS 1
+show warnings
+=> ROWS Warning|1298|Unknown or incorrect time zone: 'nosuch';Warning|1298|Unknown or incorrect time zone: 'nosuch'
+select /*+ set_var(tidb_executor_concurrency=0) */ @@tidb_executor_concurrency
+=> ROWS 1
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_executor_concurrency value: '0';Warning|1292|Truncated incorrect tidb_executor_concurrency value: '0'
+select /*+ set_var(nosuchvar=1) */ 1
+=> ROWS 1
+show warnings
+=> ROWS Warning|3128|Unresolved name 'nosuchvar' for set_var hint
+select /*+ set_var(tidb_gc_enable=1) */ 1
+=> ROWS 1
+show warnings
+=> ROWS Warning|3637|Variable 'tidb_gc_enable' might not be affected by SET_VAR hint.;Warning|1229|Variable 'tidb_gc_enable' is a GLOBAL variable and should be set with SET GLOBAL;Warning|1229|Variable 'tidb_gc_enable' is a GLOBAL variable and should be set with SET GLOBAL
+select /*+ max_execution_time(100) set_var(max_execution_time=200) */ @@max_execution_time
+=> ROWS 200
+show warnings
+=> ROWS 
+prepare p from 'select /*+ set_var(tidb_mem_quota_query=-5) */ @@tidb_mem_quota_query'
+execute p
+=> ROWS -1
+show warnings
+=> ROWS Warning|1105|skip prepared plan-cache: query has user-defined variables is un-cacheable;Warning|3637|Variable 'tidb_mem_quota_query' might not be affected by SET_VAR hint.;Warning|1292|Truncated incorrect tidb_mem_quota_query value: '-5';Warning|1292|Truncated incorrect tidb_mem_quota_query value: '-5'
+execute p
+=> ROWS -1
+show warnings
+=> ROWS Warning|1105|skip prepared plan-cache: query has user-defined variables is un-cacheable;Warning|3637|Variable 'tidb_mem_quota_query' might not be affected by SET_VAR hint.;Warning|1292|Truncated incorrect tidb_mem_quota_query value: '-5';Warning|1292|Truncated incorrect tidb_mem_quota_query value: '-5'
+create table t(a int primary key, b int)
+prepare q from 'select /*+ set_var(max_execution_time="abc") */ * from t where b=1'
+execute q
+=> ROWS 
+show warnings
+=> ROWS Warning|1232|Incorrect argument type to variable 'max_execution_time';Warning|1232|Incorrect argument type to variable 'max_execution_time'
+execute q
+=> ROWS 
+show warnings
+=> ROWS Warning|1232|Incorrect argument type to variable 'max_execution_time'
+select @@last_plan_from_cache
+=> ROWS 0
+select /*+ set_var(tidb_opt_fix_control='44262') */ * from t where a=1
+=> ROWS 
+show warnings
+=> ROWS Warning|1105|invalid fix control: expected colon not found;Warning|1105|invalid fix control: expected colon not found
+update /*+ set_var(tidb_opt_fix_control='44262') */ t set b=1 where b=1
+show warnings
+=> ROWS Warning|1105|invalid fix control: expected colon not found;Warning|1105|invalid fix control: expected colon not found
+select /*+ set_var(sql_auto_is_null=1) */ @@sql_auto_is_null
+=> ROWS 0
+show warnings
+=> ROWS Warning|1235|function sql_auto_is_null has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions;Warning|1235|function sql_auto_is_null has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+select /*+ set_var(tx_read_only=1) */ @@tx_read_only
+=> ROWS 0
+show warnings
+=> ROWS Warning|3637|Variable 'tx_read_only' might not be affected by SET_VAR hint.;Warning|1235|function READ ONLY has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions;Warning|1235|function READ ONLY has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+select @@sql_auto_is_null, @@max_execution_time, @@tidb_executor_concurrency
+=> ROWS 0|0|5
+## in_subqueries_over_binary_and_gbk_keys
+create table i1(id binary(16) primary key, j int)
+create table m1(k binary(16) not null, a int, p json)
+create table g1(id varchar(16) character set gbk collate gbk_bin primary key)
+create table g2(k varchar(16) character set gbk collate gbk_bin not null, a int)
+insert into i1 values ('a',1),('b',2),('c',3)
+insert into m1 values ('a',1,null),('a',1,'1'),('b',2,'2')
+insert into g1 values ('a'),('b')
+insert into g2 values ('a',1),('a',1),('b',2)
+explain format='plan_tree' select id from i1 where id in (select k from m1 where a=1)
+=> ROWS IndexJoin|root||inner join, inner:TableReader, outer key:test.m1.k, inner key:test.i1.id, equal cond:eq(test.m1.k, test.i1.id);├─HashAgg(Build)|root||group by:test.m1.k, funcs:firstrow(test.m1.k)->test.m1.k;│ └─TableReader|root||data:HashAgg;│   └─HashAgg|cop[tikv]||group by:test.m1.k, ;│     └─Selection|cop[tikv]||eq(test.m1.a, 1);│       └─TableFullScan|cop[tikv]|table:m1|keep order:false, stats:pseudo;└─TableReader(Probe)|root||data:TableRangeScan;  └─TableRangeScan|cop[tikv]|table:i1|range: decided by [eq(test.i1.id, test.m1.k)], keep order:false, stats:pseudo
+explain format='plan_tree' select id from i1 where id in (select k from m1 where p is not null)
+=> ROWS HashJoin|root||inner join, equal:[eq(test.i1.id, test.m1.k)];├─HashAgg(Build)|root||group by:test.m1.k, funcs:firstrow(test.m1.k)->test.m1.k;│ └─TableReader|root||data:HashAgg;│   └─HashAgg|cop[tikv]||group by:test.m1.k, ;│     └─Selection|cop[tikv]||not(isnull(cast(test.m1.p, var_string(4294967295))));│       └─TableFullScan|cop[tikv]|table:m1|keep order:false, stats:pseudo;└─TableReader(Probe)|root||data:TableFullScan;  └─TableFullScan|cop[tikv]|table:i1|keep order:false, stats:pseudo
+explain format='plan_tree' select id from g1 where id in (select k from g2 where a=1)
+=> ROWS HashJoin|root||semi join, left side:TableReader, equal:[eq(test.g1.id, test.g2.k)];├─TableReader(Build)|root||data:Selection;│ └─Selection|cop[tikv]||eq(test.g2.a, 1);│   └─TableFullScan|cop[tikv]|table:g2|keep order:false, stats:pseudo;└─TableReader(Probe)|root||data:TableFullScan;  └─TableFullScan|cop[tikv]|table:g1|keep order:false, stats:pseudo
+select j from i1 where id in (select k from m1 where a=1)
+=> ROWS 1
+select id from g1 where id in (select k from g2 where a=1)
+=> ROWS a
+## concurrency_variables_are_deprecated
+set tidb_index_lookup_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_index_lookup_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_index_lookup_join_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_index_lookup_join_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_hash_join_concurrency=99999
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_hash_join_concurrency value: '99999';Warning|1287|'tidb_hash_join_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_projection_concurrency=0
+show warnings
+=> ROWS Warning|1287|'tidb_projection_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_hashagg_partial_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_hashagg_partial_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_hashagg_final_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_hashagg_final_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_window_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_window_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_merge_join_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_merge_join_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_streamagg_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_streamagg_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_index_merge_intersection_concurrency=5
+show warnings
+=> ROWS Warning|1287|'tidb_index_merge_intersection_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+set tidb_plan_replayer_file_retention_time='1h'
+=> ERR 1229 Variable 'tidb_plan_replayer_file_retention_time' is a GLOBAL variable and should be set with SET GLOBAL
+set global tidb_plan_replayer_file_retention_time='2hours'
+=> ERR 1232 Incorrect argument type to variable 'tidb_plan_replayer_file_retention_time'
+set global tidb_plan_replayer_file_retention_time='2h'
+select @@global.tidb_plan_replayer_file_retention_time
+=> ROWS 2h0m0s
+set global tidb_plan_replayer_file_retention_time='0s'
+select @@global.tidb_plan_replayer_file_retention_time
+=> ROWS 0s
+set global tidb_plan_replayer_file_retention_time='9000h'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_plan_replayer_file_retention_time value: '9000h'
+select @@global.tidb_plan_replayer_file_retention_time
+=> ROWS 8760h0m0s
+set global tidb_plan_replayer_file_retention_time=default
+select @@global.tidb_plan_replayer_file_retention_time
+=> ROWS 168h0m0s
+## a_clamped_value_is_warned_about_before_the_variables_own_check
+set session tidb_analyze_version=0
+=> ERR 1105 tidb_analyze_version=1 is no longer supported, please set tidb_analyze_version to 2
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_analyze_version value: '0';Error|1105|tidb_analyze_version=1 is no longer supported, please set tidb_analyze_version to 2
+set global tidb_auto_analyze_partition_batch_size=0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_auto_analyze_partition_batch_size value: '0';Warning|1681|Updating 'tidb_auto_analyze_partition_batch_size' is deprecated. It will be made read-only in a future release.
+set global tidb_auto_analyze_ratio=-1
+=> ERR 1105 the value of tidb_auto_analyze_ratio should be greater than or equal to 0.000010
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_auto_analyze_ratio value: '-1';Error|1105|the value of tidb_auto_analyze_ratio should be greater than or equal to 0.000010
+set global tidb_gogc_tuner_max_value=0
+=> ERR 1105 tidb_gogc_tuner_max_value should be more than tidb_gogc_tuner_min_value
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_gogc_tuner_max_value value: '0';Error|1105|tidb_gogc_tuner_max_value should be more than tidb_gogc_tuner_min_value
+set session tidb_index_serial_scan_concurrency=0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_index_serial_scan_concurrency value: '0';Warning|1287|The 'tidb_index_serial_scan_concurrency' variable is deprecated. Sequential scans follow 'tidb_executor_concurrency', and index statistics collection uses 'tidb_analyze_distsql_scan_concurrency'.
+set session tidb_merge_partition_stats_concurrency=99999999
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_merge_partition_stats_concurrency value: '99999999';Warning|1287|tidb_merge_partition_stats_concurrency is deprecated: the merge no longer runs concurrently, so this setting has no effect. Kept for backward compatibility.
+set session tidb_mlog_purge_min_rate=-1
+=> ERR 1231 Variable 'tidb_mlog_purge_min_rate' can't be set to the value of '-1'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_mlog_purge_min_rate value: '-1';Error|1231|Variable 'tidb_mlog_purge_min_rate' can't be set to the value of '-1'
+set session tidb_prepared_plan_cache_size=0
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_prepared_plan_cache_size value: '0';Warning|1287|'tidb_prepared_plan_cache_size' is deprecated and will be removed in a future release. Please use tidb_session_plan_cache_size instead
+set session tiflash_query_spill_ratio=9
+=> ERR 1105 The valid value of tidb_tiflash_auto_spill_ratio is between 0 and 0.85
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tiflash_query_spill_ratio value: '9';Error|1105|The valid value of tidb_tiflash_auto_spill_ratio is between 0 and 0.85
+set session timestamp=99999999999999
+=> ERR 1231 Variable 'timestamp' can't be set to the value of '99999999999999'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect timestamp value: '99999999999999';Error|1231|Variable 'timestamp' can't be set to the value of '99999999999999'
+set session tidb_mem_quota_query=100
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_mem_quota_query value: '100'
+select @@tidb_mem_quota_query
+=> ROWS 128
+set session tidb_mem_quota_query=default
+set session tidb_session_alias='abc  '
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_session_alias value: 'abc  '
+set session max_allowed_packet=1
+=> ERR 1621 SESSION variable 'max_allowed_packet' is read-only. Use SET GLOBAL to assign the value
+show warnings
+=> ROWS Warning|1292|Truncated incorrect max_allowed_packet value: '1';Error|1621|SESSION variable 'max_allowed_packet' is read-only. Use SET GLOBAL to assign the value
+set global tidb_mem_arbitrator_mode='abc'
+=> ERR 1105 tidb_mem_arbitrator_mode: disable; standard; priority;
+show warnings
+=> ROWS Error|1105|tidb_mem_arbitrator_mode: disable; standard; priority;
+set global tidb_server_memory_limit_sess_min_size=-1
+=> ERR 1105 strconv.ParseUint: parsing "-1": invalid syntax
+show warnings
+=> ROWS Error|1105|strconv.ParseUint: parsing "-1": invalid syntax
+set global tidb_server_memory_limit_sess_min_size='100'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_server_memory_limit_sess_min_size value: '100'
+set global tidb_server_memory_limit_sess_min_size=default
+set global tidb_schema_cache_size='1MB'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect tidb_schema_cache_size value: '1MB'
+set global tidb_schema_cache_size=default

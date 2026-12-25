@@ -41,6 +41,7 @@ use super::node_fixture::{rows, session_context, ABC_HASH};
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
 
+mod access_path_answers;
 mod admin_alter_ddl_job;
 mod affinity_tests;
 mod aggregates;
@@ -112,6 +113,7 @@ mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
 mod plan_answers;
+mod planner_core_tests;
 mod query_answers;
 mod select_answers;
 mod server_answers;
@@ -7049,7 +7051,6 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     let values = (1..=100).map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ");
     rows(&mut session, &format!("INSERT INTO t VALUES {values}"));
     rows(&mut session, "SPLIT TABLE t BY (25), (50), (75)");
-    session.commit_wait_group().wait();
     rows(&mut session, "ANALYZE TABLE t");
     let concurrency = |session: &mut Session, sql: &str| {
         let explained = displayed(rows(session, &format!("EXPLAIN ANALYZE {sql}")));

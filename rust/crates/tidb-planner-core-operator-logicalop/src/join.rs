@@ -1231,10 +1231,10 @@ impl LogicalJoin {
         reloads: &[bool],
     ) -> Option<(StatsInfo, bool)> {
         let reload = reloads.iter().any(|one| *one);
-        if !reload {
-            if let Some(existing) = self.base.base.stats_info() {
-                return Some((existing.clone(), false));
-            }
+        if !reload && self.base.base.stats_info().is_some() {
+            // Reload GroupNDVs since colGroups may have changed.
+            let group_ndvs = self.get_group_ndvs(child_stats).to_vec();
+            return crate::reload_group_ndvs(&mut self.base.base, group_ndvs).map(|stats| (stats, false));
         }
         let left = &child_stats[0];
         let right = &child_stats[1];
@@ -1248,7 +1248,7 @@ impl LogicalJoin {
         //   join's cached stats and displays the preserved side verbatim
         //   (MergeJoin 71637785.35 = the left's row count). The conversion
         //   rule stamps `preserved_side_unscaled` for this branch.
-        let stats = match self.join_type {
+        let mut stats = match self.join_type {
             LogicalJoinType::AntiSemi if self.preserved_side_unscaled => {
                 // The cached estimate is the LEFT-OUTER one: the full-join
                 // count floored at the preserved side, NDVs capped at it.
@@ -1298,8 +1298,20 @@ impl LogicalJoin {
                 StatsInfo::new(count, ndvs)
             }
         };
+        stats.set_group_ndvs(self.get_group_ndvs(child_stats).to_vec());
         self.base.base.set_stats(Some(stats.clone()));
         Some((stats, true))
+    }
+
+    /// Go `LogicalJoin.getGroupNDVs`: only the outer side's groups are kept.
+    fn get_group_ndvs<'s>(&self, child_stats: &'s [StatsInfo]) -> &'s [tidb_planner_property::stats_info::GroupNdv] {
+        match self.join_type {
+            LogicalJoinType::LeftOuter | LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+                child_stats[0].group_ndvs()
+            }
+            LogicalJoinType::RightOuter => child_stats[1].group_ndvs(),
+            _ => &[],
+        }
     }
 
     /// Go `LogicalJoin.ResolveRedundantColumn(col)`

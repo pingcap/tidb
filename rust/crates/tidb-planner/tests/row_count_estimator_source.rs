@@ -740,7 +740,9 @@ fn source_index_exp_backoff_estimates() {
         (
             "bo_composite_range2",
             vec![index_range(&[2, 4], &[2, 30], false, false)],
-            (11.687769168869503, 6.9915406530791131, 19.538461538461533),
+            // The TopN alone counts the 18 rows of (2, 4) in the range, more
+            // than the backoff estimates (11.69): Go 1b97e6d563e's floor.
+            (19.538461538461533, 6.9915406530791131, 19.538461538461533),
         ),
         (
             "bo_out_high",

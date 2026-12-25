@@ -98,15 +98,15 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
         for requested in needed.all_items() {
             let item = requested.table_item_id;
-            let valid_metadata = if item.is_index {
-                self.kv_table_by_id(item.table_id)
-                    .is_some_and(|table| table.indexes().iter().any(|index| index.read().id == item.id))
-            } else {
-                item.id > 0
-                    && self.kv_table_by_id(item.table_id).is_some_and(|table| {
-                        table.columns().iter().any(|column| column.read().id == item.id)
-                    })
-            };
+            // Go `TableInfoGetter.TableInfoByID`: a partition's statistics have
+            // its table's columns and indexes.
+            let valid_metadata = self.table_by_id(item.table_id).is_some_and(|(_, table)| {
+                if item.is_index {
+                    table.indexes().iter().any(|index| index.read().id == item.id)
+                } else {
+                    item.id > 0 && table.columns().iter().any(|column| column.read().id == item.id)
+                }
+            });
             let load_needed = handle
                 .table_statistics(item.table_id, || self.statistics_schema(item.table_id))
                 .is_some_and(|statistics| {

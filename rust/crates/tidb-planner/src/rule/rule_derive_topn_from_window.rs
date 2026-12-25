@@ -180,6 +180,7 @@ impl OwnedRewrite for DeriveTopN<'_, '_> {
             .map(|item| ByItems {
                 expr: Expression::Column(item.col.clone()),
                 desc: item.desc,
+                nulls_high: false,
             })
             .collect();
         let partition_by = window.get_partition_by().to_vec();
@@ -204,11 +205,8 @@ impl OwnedRewrite for DeriveTopN<'_, '_> {
         let mut derived = LogicalTopN::new(base, by_items, 0, count);
         derived.partition_by = partition_by
             .iter()
-            .map(|item| tidb_planner_property::SortItem {
-                // Go keeps the window's own column object, so EXPLAIN names it.
-                col: item.col.clone(),
-                desc: item.desc,
-            })
+            // Go keeps the window's own column object, so EXPLAIN names it.
+            .map(|item| tidb_planner_property::SortItem::new(item.col.clone(), item.desc))
             .collect();
         let mut topn = LogicalPlan::TopN(Box::new(derived));
         topn.set_children(vec![grand_child]);

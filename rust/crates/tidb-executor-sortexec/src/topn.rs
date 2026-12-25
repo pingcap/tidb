@@ -1307,6 +1307,7 @@ mod tests {
             .map(|&(idx, desc)| ByItems {
                 expr: col_expr(idx),
                 desc,
+                nulls_high: false,
             })
             .collect()
     }
@@ -1453,6 +1454,7 @@ mod tests {
                 ByItems {
                     expr: Expression::Column(column),
                     desc: *desc,
+                    nulls_high: false,
                 }
             })
             .collect()
@@ -1871,6 +1873,7 @@ mod tests {
             vec![ByItems {
                 expr: scalar_plus_col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
             source(&[vec![Some(2)]], 1, 1),
             NoColumns,

@@ -1068,6 +1068,14 @@ impl DataSource {
         })
     }
 
+    /// `TableInfo.TiFlashReplica != nil || UsedHypoTiFlashReplicas(..)`: a
+    /// replica that may not be available yet counts.
+    #[must_use]
+    pub fn has_tiflash_replica_info(&self) -> bool {
+        self.used_hypo_tiflash_replica
+            || self.table_info.as_ref().is_some_and(|info| info.read().tiflash_replica.is_some())
+    }
+
     /// Sets `TableInfo.TiFlashReplica` on a copy.
     pub fn set_tiflash_replica(&mut self, replica: Option<tidb_model::TiFlashReplicaInfo>) {
         self.update_table_info(|info| info.tiflash_replica = replica.map(tidb_model::GoShared::new));

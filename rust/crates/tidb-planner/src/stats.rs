@@ -58,7 +58,7 @@ pub(crate) fn analyzed_filter_selectivity_with_options(
 }
 
 pub(crate) fn analyzed_filter_selectivity_in(
-    table_stats: &StatsInfo,
+    hist_coll: Option<&tidb_planner_property::stats_info::HistColl>,
     conditions: &[Expression],
     context: &crate::access_path::AccessPathDerivationContext<'_>,
     filled_paths: Option<&tidb_planner_cardinality::selectivity::FilledPaths>,
@@ -73,7 +73,7 @@ pub(crate) fn analyzed_filter_selectivity_in(
         ..context.estimator_options.clone()
     };
     filter_selectivity(
-        table_stats,
+        hist_coll,
         conditions,
         &tidb_planner_cardinality::selectivity::SelectivityContext {
             range_fallback_handler: context.range_fallback_handler,
@@ -99,7 +99,7 @@ pub fn analyzed_filter_selectivity_with_evaluator(
     evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
 ) -> Option<f64> {
     filter_selectivity(
-        table_stats,
+        table_stats.hist_coll().map(std::convert::AsRef::as_ref),
         conditions,
         &tidb_planner_cardinality::selectivity::SelectivityContext::new(
             options,
@@ -111,16 +111,16 @@ pub fn analyzed_filter_selectivity_with_evaluator(
 }
 
 /// Go `deriveStatsByFilter`'s `cardinality.Selectivity` over the source's
-/// `HistColl`; an estimation error falls back to `cost.SelectionFactor`.
+/// statistics; an estimation error falls back to `cost.SelectionFactor`.
 /// `None` only for a profile without a collection, which Go never builds
 /// for a table.
 pub fn filter_selectivity(
-    table_stats: &StatsInfo,
+    hist_coll: Option<&tidb_planner_property::stats_info::HistColl>,
     conditions: &[Expression],
     ctx: &tidb_planner_cardinality::selectivity::SelectivityContext<'_>,
     filled_paths: Option<&tidb_planner_cardinality::selectivity::FilledPaths>,
 ) -> Option<f64> {
-    let hist_coll = table_stats.hist_coll()?;
+    let hist_coll = hist_coll?;
     Some(
         tidb_planner_cardinality::selectivity::selectivity(
             ctx,
@@ -244,7 +244,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         None => (std::borrow::Cow::Borrowed(op.pushed_down_conds.as_slice()), 1.0),
                     };
                     let selectivity = analyzed_filter_selectivity_in(
-                        &table_stats,
+                        table_stats.hist_coll().map(std::convert::AsRef::as_ref),
                         &selectivity_conds,
                         &derivation,
                         Some(&filled_paths),

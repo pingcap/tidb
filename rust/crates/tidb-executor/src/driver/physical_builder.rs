@@ -4452,6 +4452,47 @@ fn point_handles(
         .collect()
 }
 
+/// The casts of Go `EncodeUniqueIndexValuesForKey`: each key value in its
+/// column's type. `false` is Go's `kv.ErrNotExist`: a value its column cannot
+/// hold is in no index entry, as a NULL is in none.
+fn cast_index_values_for_key(
+    table: &crate::TableCommon,
+    offsets: &[usize],
+    values: &mut [tidb_datatype::Datum],
+    ctx: &crate::StmtContext,
+) -> Result<bool, DriverError> {
+    use tidb_datatype::{Datum, FieldTypeCode};
+    for (&offset, value) in offsets.iter().zip(values) {
+        let column = table.columns()[offset].read();
+        let code = column.field_type.code();
+        if matches!(code, FieldTypeCode::String | FieldTypeCode::VarString | FieldTypeCode::Varchar) {
+            // `table.CastValue` pads a short BINARY value, which the index
+            // entry's own value already is.
+            continue;
+        }
+        let names_enum = code == FieldTypeCode::Enum
+            && matches!(value, Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_));
+        match tidb_table::column::cast_value(value.clone(), &column.field_type, column.name.original(), ctx, false) {
+            Ok(cast) => *value = cast,
+            Err(_) if names_enum => return Ok(false),
+            Err(error) => {
+                let error = error.to_mysql_error();
+                if matches!(
+                    error.code,
+                    tidb_errno::errcode::ErrDataOutOfRange
+                        | tidb_errno::errcode::ErrDataTooLong
+                        | tidb_errno::errcode::WarnDataTruncated
+                        | tidb_errno::errcode::ErrTruncatedWrongValue
+                ) {
+                    return Ok(false);
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn unique_index_point_values(
     table: &crate::TableCommon,
     index_id: i64,
@@ -4474,26 +4515,28 @@ fn unique_index_point_values(
     let mut seen = std::collections::HashSet::with_capacity(ranges.len());
     let mut kept_null = false;
     for range in ranges {
-        let values = point_range_values(range)?;
+        let mut values = point_range_values(range)?.to_vec();
         if values.len() != index.column_offsets.len() {
             return Err(DriverError::unsupported(
                 "a retained point-get key has the wrong unique-index width",
             ));
         }
-        if values.iter().any(tidb_datatype::Datum::is_null) {
+        if values.iter().any(tidb_datatype::Datum::is_null)
+            || !cast_index_values_for_key(table, &index.column_offsets, &mut values, ctx)?
+        {
             if !skip_null && !kept_null {
                 kept_null = true;
-                encoded_values.push((None, values.to_vec()));
+                encoded_values.push((None, vec![tidb_datatype::Datum::Null; values.len()]));
             }
             continue;
         }
         let encoded = tidb_codec::Encoder::new(table.use_new_collation())
-            .encode_key_in_timezone(&ctx.session_zone(), values)
+            .encode_key_in_timezone(&ctx.session_zone(), &values)
             .map_err(|_| {
                 DriverError::unsupported("a retained unique point-get key cannot be encoded")
             })?;
         if seen.insert(encoded.clone()) {
-            encoded_values.push((Some(encoded), values.to_vec()));
+            encoded_values.push((Some(encoded), values));
         }
     }
     if keep_order {
@@ -4729,6 +4772,83 @@ fn point_prune_partitions(
         Some(ordinal) => (false, isize::try_from(ordinal).ok()),
         None => (true, Some(-1)),
     })
+}
+
+/// The routing half of Go `BatchPointGetPlan.PrunePartitionsAndValues`: the
+/// partition each range's key reads (`None`: it has none), or `None` for a
+/// batch that is not routed: an ordinary table, one partition of a statically
+/// pruned read, or a global index, whose entries name their rows' partitions.
+fn batch_partition_routes(
+    batch: &BatchPointGetPlan,
+    table: &crate::TableCommon,
+    ctx: &crate::StmtContext,
+) -> Result<Option<Vec<Option<i64>>>, DriverError> {
+    if table.partition().is_none() || table.read_meta().id != batch.table_id {
+        return Ok(None);
+    }
+    let offsets = match batch.index_id {
+        Some(index_id) => {
+            let index = table
+                .plan_indexes()
+                .find(|index| index.read().id == index_id)
+                .ok_or_else(|| DriverError::unsupported("batch point partition index is absent"))?;
+            if index.read().global {
+                return Ok(None);
+            }
+            index.column_offsets.as_slice()
+        }
+        None if table.common_handle_offsets().is_empty() => {
+            // An integer handle routes as the handle column's value.
+            let handles = point_handles(table, &batch.ranges, ctx)?;
+            let routes = table
+                .handle_partition_routes(&handles, &ctx.session_zone(), ctx)
+                .map_err(tidb_driver_error::ExecError::from)?;
+            return Ok(Some(routes.into_iter().map(|route| route.map(|(_, id)| id)).collect()));
+        }
+        None => table.common_handle_offsets(),
+    };
+    // Go `getPartitionIdxs`.
+    batch
+        .ranges
+        .iter()
+        .map(|range| {
+            let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
+            for (&offset, value) in offsets.iter().zip(point_range_values(range)?) {
+                row[offset] = value.clone();
+            }
+            // "Skip on any error, like: No matching partition, overflow etc."
+            Ok(table.row_partition_route(&row, ctx).ok().flatten().map(|(_, id)| id))
+        })
+        .collect::<Result<Vec<_>, DriverError>>()
+        .map(Some)
+}
+
+/// Go `BatchPointGetPlan.PrunePartitionsAndValues`: keeps the keys that have
+/// a partition beside the partitions they read. When none has one the keys
+/// stay and the partitions are empty (Go's TableDual answer).
+fn prune_batch_partitions(
+    batch: &mut BatchPointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    let table = catalog
+        .physical_kv_table_ref_by_id(batch.table_id)
+        .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
+    if table.partition().is_none() {
+        return Ok(());
+    }
+    let table = table_with_plan_index(table, batch.index_id, ctx)?;
+    let Some(routes) = batch_partition_routes(batch, &table, ctx)? else {
+        batch.partition_ids = None;
+        return Ok(());
+    };
+    let ids: Vec<i64> = routes.iter().flatten().copied().collect();
+    if !ids.is_empty() && ids.len() != routes.len() {
+        let mut routes = routes.iter();
+        batch.ranges.retain(|_| routes.next().is_some_and(Option::is_some));
+    }
+    batch.partition_ids = Some(ids);
+    Ok(())
 }
 
 /// Go `matchPartitionNames`' id set: the physical ids the PARTITION clause
@@ -5075,18 +5195,16 @@ pub(super) fn point_plan_prefetch_keys(
             if let Some(index_id) = batch.index_id {
                 let values = unique_index_point_values(&table, index_id, &batch.ranges, ctx, true, false, false)?;
                 let keys = table
-                    .unique_batch_index_keys(index_id, &values, &ctx.session_zone(), None)
+                    .unique_batch_index_keys(index_id, &values, &ctx.session_zone(), Some(ctx))
                     .map_err(key_error)?;
                 idx_keys.extend(keys.into_iter().flatten().map(|(key, _)| key.as_bytes().to_vec()));
             } else {
                 let handles = point_handles(&table, &batch.ranges, ctx)?;
+                let routes = batch_partition_routes(batch, &table, ctx)?;
                 for (i, handle) in handles.iter().enumerate() {
-                    let physical_id = batch
-                        .partition_ids
-                        .as_ref()
-                        .and_then(|ids| ids.get(i).copied())
-                        .unwrap_or(batch.table_id);
-                    row_keys.push(row_key(physical_id, handle));
+                    if let Some(physical_id) = routes.as_ref().map_or(Some(batch.table_id), |routes| routes[i]) {
+                        row_keys.push(row_key(physical_id, handle));
+                    }
                 }
             }
         }
@@ -5202,6 +5320,12 @@ fn build_batch_point_get(
     ctx: &crate::StmtContext,
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Result<Box<dyn Executor>, DriverError> {
+    if batch.partition_ids.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Box::new(TableDualExec::new(
+            meta(ctx, plan, plan_schema(plan)?),
+            0,
+        )));
+    }
     let table = catalog
         .physical_kv_table_ref_by_id(batch.table_id)
         .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
@@ -5408,7 +5532,7 @@ fn build_partial_index_worker(
         key.index = by_items.len() as i64;
         ret_types.push(FieldType::clone(&field_type));
         key.ret_type = Some(field_type);
-        by_items.push(ByItems { expr: Expression::Column(key), desc: item.desc });
+        by_items.push(ByItems { expr: Expression::Column(key), desc: item.desc, nulls_high: item.nulls_high });
     }
     let index_columns = index.columns.len();
     let handle_len = handle_cols.num_cols();
@@ -6048,6 +6172,9 @@ fn prepare_execution_plan_node(
         if let Some(partition) = &mut point.partition {
             partition.partition_idx = partition_idx;
         }
+    }
+    if let PhysicalPlan::BatchPointGet(batch) = plan {
+        prune_batch_partitions(batch, catalog, ctx)?;
     }
     if let PhysicalPlan::Apply(apply) = plan {
         let inner_index = apply.hash_join.inner_child_idx;
@@ -6967,6 +7094,7 @@ fn build_with_state(
                             expr
                         },
                         desc: item.desc,
+                        nulls_high: item.nulls_high,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -6993,6 +7121,7 @@ fn build_with_state(
                     Ok::<_, DriverError>(ByItems {
                         expr,
                         desc: item.desc,
+                        nulls_high: item.nulls_high,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;

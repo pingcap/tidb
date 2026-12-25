@@ -40,6 +40,11 @@ pub struct ByItems {
     pub expr: Expression,
     /// Go `Desc`: sort descending.
     pub desc: bool,
+    /// Go `NullsHigh`: NULLs sort as if they were greater than any other
+    /// value. It is only set on the merge-sort items of a keep-order scan;
+    /// Sort and TopN express NULLS FIRST/LAST with an extra ISNULL(expr) item
+    /// instead.
+    pub nulls_high: bool,
 }
 
 impl ByItems {
@@ -47,6 +52,7 @@ impl ByItems {
     pub fn hash64(&self, h: &mut dyn tidb_planner_cascades_base::Hasher) {
         h.hash_uint64(self.expr.hash64());
         h.hash_bool(self.desc);
+        h.hash_bool(self.nulls_high);
     }
 
     /// Go `ByItems.MemoryUsage`.
@@ -59,14 +65,14 @@ impl ByItems {
     /// thing here because [`Expression`] owns its subtree.
     #[must_use]
     pub fn new(expr: Expression, desc: bool) -> Self {
-        ByItems { expr, desc }
+        ByItems { expr, desc, nulls_high: false }
     }
 
     /// Go `ByItems.Equal(ctx, other)` / `Equals(other)`, both of which reduce
-    /// to the descending bit plus expression equality.
+    /// to the two order bits plus expression equality.
     #[must_use]
     pub fn equal(&self, other: &ByItems) -> bool {
-        self.desc == other.desc && self.expr.equal(&other.expr)
+        self.desc == other.desc && self.nulls_high == other.nulls_high && self.expr.equal(&other.expr)
     }
 }
 

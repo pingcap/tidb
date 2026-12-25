@@ -154,11 +154,11 @@ fn statement_set_var_is_first_wins_warns_on_invalid_and_covers_dml() {
     );
     assert_eq!(
         row_text(session.run("SHOW WARNINGS")),
-        [[
-            "Warning",
-            "1105",
-            "invalid fix control: expected colon not found"
-        ]]
+        [
+            ["Warning", "1105", "invalid fix control: expected colon not found"],
+            ["Warning", "1105", "invalid fix control: expected colon not found"]
+        ],
+        "Go applies the hint before planning and again after it"
     );
     assert_eq!(
         row_text(session.run(
@@ -199,11 +199,8 @@ fn statement_set_var_is_first_wins_warns_on_invalid_and_covers_dml() {
                 "3126",
                 "Hint SET_VAR(tidb_opt_fix_control=52592:ON) is ignored as conflicting/duplicated."
             ],
-            [
-                "Warning",
-                "1105",
-                "invalid fix control: expected colon not found"
-            ]
+            ["Warning", "1105", "invalid fix control: expected colon not found"],
+            ["Warning", "1105", "invalid fix control: expected colon not found"]
         ],
         "Go parses duplicate hints before it validates and applies the first value"
     );

@@ -297,6 +297,7 @@ impl<'a> PBPlanBuilder<'a> {
                 Ok(tidb_expression_aggregation::ByItems {
                     expr: self.pb_to_exprs(std::slice::from_ref(expr))?.remove(0),
                     desc: item.desc.unwrap_or(false),
+                    nulls_high: false,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;

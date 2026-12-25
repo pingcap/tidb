@@ -386,7 +386,7 @@ impl fmt::Display for PlanCacheRebuildError {
             Self::DeferredEvaluation(error) => {
                 write!(formatter, "deferred expression evaluation failed: {error}")
             }
-            Self::RangeBuild(error) => write!(formatter, "range build failed: {error}"),
+            Self::RangeBuild(error) => write!(formatter, "{error}"),
             Self::SkipPlanCache(reason) => write!(formatter, "{reason}"),
             Self::SkippedThenFailed { error, .. } => write!(formatter, "{error}"),
             Self::Conversion(error) => formatter.write_str(error),
@@ -703,7 +703,7 @@ fn rebuild_table_scan(
                 &|expr: &Expression| context.evaluate(expr),
                 context.ranger_options,
             )
-            .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+            .map_err(|error| PlanCacheRebuildError::RangeBuild(error.to_string()))?;
             note_skipped(context, &result.skip_plan_cache_reason);
             if !range_is_safe(
                 &scan.ranges,
@@ -740,7 +740,7 @@ fn rebuild_table_scan(
                 0,
                 &|expr: &Expression| context.evaluate(expr),
             )
-            .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+            .map_err(|error| PlanCacheRebuildError::RangeBuild(error.to_string()))?;
             note_skipped(context, &result.skip_plan_cache_reason);
             // Go hands `isSafeRange` the scan's OLD ranges as the rebuilt
             // result here, so an integer handle only refuses when the
@@ -769,7 +769,7 @@ fn rebuild_table_scan(
     }
     // Rebuild GroupedRanges if GroupByColIdxs is set
     scan.grouped_ranges =
-        crate::find_best_task::dispatch::grouped_ranges(&scan.ranges, &scan.group_by_col_idxs)
+        crate::find_best_task::match_property::group_ranges_by_cols(&scan.ranges, &scan.group_by_col_idxs, &[])
             .map_err(PlanCacheRebuildError::RangeBuild)?;
     Ok(())
 }
@@ -797,7 +797,7 @@ fn rebuild_index_scan(
         &|expr: &Expression| context.evaluate(expr),
         context.ranger_options,
     )
-    .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+    .map_err(|error| PlanCacheRebuildError::RangeBuild(error.to_string()))?;
     note_skipped(context, &result.skip_plan_cache_reason);
     if !range_is_safe(
         &scan.ranges,
@@ -814,7 +814,7 @@ fn rebuild_index_scan(
     scan.ranges = result.ranges.into();
     // Rebuild GroupedRanges if GroupByColIdxs is set
     scan.grouped_ranges =
-        crate::find_best_task::dispatch::grouped_ranges(&scan.ranges, &scan.group_by_col_idxs)
+        crate::find_best_task::match_property::group_ranges_by_cols(&scan.ranges, &scan.group_by_col_idxs, &scan.nulls_high_col_idxs)
             .map_err(PlanCacheRebuildError::RangeBuild)?;
     Ok(())
 }
@@ -843,7 +843,7 @@ fn rebuild_point_ranges(
                     0,
                     &|expr: &Expression| context.evaluate(expr),
                 )
-                .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+                .map_err(|error| PlanCacheRebuildError::RangeBuild(error.to_string()))?;
                 note_skipped(context, &result.skip_plan_cache_reason);
                 if !range_is_safe(
                     &original,
@@ -875,7 +875,7 @@ fn rebuild_point_ranges(
                     &|expr: &Expression| context.evaluate(expr),
                     context.ranger_options,
                 )
-                .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+                .map_err(|error| PlanCacheRebuildError::RangeBuild(error.to_string()))?;
                 note_skipped(context, &result.skip_plan_cache_reason);
                 if !range_is_safe(
                     &original,
@@ -901,7 +901,7 @@ fn rebuild_point_ranges(
                     rebuild,
                     &|expr: &Expression| context.evaluate(expr),
                 )
-                .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+                .map_err(|error| PlanCacheRebuildError::RangeBuild(error.to_string()))?;
             note_skipped(context, &skip_plan_cache);
             let (rebuilt, range_info) =
                 rebuilt.ok_or(PlanCacheRebuildError::UnsafeRange { plan_id })?;
@@ -933,7 +933,7 @@ fn rebuild_point_ranges(
                 &|expr: &Expression| context.evaluate(expr),
                 context.ranger_options,
             )
-            .map_err(|error| PlanCacheRebuildError::RangeBuild(format!("{error:?}")))?;
+            .map_err(|error| PlanCacheRebuildError::RangeBuild(error.to_string()))?;
             note_skipped(context, &result.skip_plan_cache_reason);
             if !range_is_safe(
                 &original,

@@ -45,12 +45,13 @@ impl MppTask {
         required: &PhysicalProperty,
         allocator: &PlanIdAllocator,
         session: Option<&dyn MppWarningSink>,
+        fd: Option<&tidb_planner_property::FdSet>,
     ) -> Result<Box<MppTask>, PlanError> {
         if !tidb_planner_property::need_enforce_exchanger(
             self.partition_type(),
             self.hash_cols(),
             required,
-            None,
+            fd,
         ) {
             return Ok(Box::new(self.copy()));
         }
@@ -171,6 +172,7 @@ pub fn enforce_property(
         &tidb_ranger::points::evaluate_static,
         None,
         attacher,
+        None,
     )
 }
 
@@ -187,6 +189,7 @@ pub fn enforce_property_in(
     evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
     mpp_warning_sink: Option<&dyn MppWarningSink>,
     attacher: &dyn crate::task::TaskAttacher,
+    fd: Option<&tidb_planner_property::FdSet>,
 ) -> Result<Task, PlanError> {
     if prop.task_tp == TaskType::Mpp {
         let Task::Mpp(mpp) = &task else {
@@ -203,7 +206,7 @@ pub fn enforce_property_in(
             }
             return Ok(Task::invalid_task());
         }
-        task = Task::Mpp(mpp.enforce_exchanger(prop, allocator, mpp_warning_sink)?);
+        task = Task::Mpp(mpp.enforce_exchanger(prop, allocator, mpp_warning_sink, fd)?);
     }
     if prop.is_sort_item_empty() || task.invalid() {
         return Ok(task);
@@ -242,16 +245,28 @@ pub fn enforce_property_in(
     let by_items = prop
         .sort_items
         .iter()
-        .map(|item| {
+        .flat_map(|item| {
             let column = child
                 .schema()
                 .and_then(|schema| schema.retrieve_column(&item.col))
                 .cloned()
                 .unwrap_or_else(|| item.col.clone());
-            tidb_expression_aggregation::ByItems::new(
-                tidb_expr::expression::Expression::Column(column),
-                item.desc,
-            )
+            let column = tidb_expr::expression::Expression::Column(column);
+            // A Sort knows only the default NULL order: a NULLs-high item is
+            // written as `ISNULL(col), col`.
+            let is_null = item.nulls_high.then(|| {
+                tidb_expr::new_function_internal(
+                    &tidb_exprctx::NoColumns,
+                    "isnull",
+                    tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny),
+                    vec![column.clone()],
+                )
+            });
+            is_null
+                .flatten()
+                .into_iter()
+                .chain([column])
+                .map(|expr| tidb_expression_aggregation::ByItems::new(expr, item.desc))
         })
         .collect();
     let sort = PhysicalPlan::Sort(crate::PlanBox::new(PhysicalSort {
@@ -359,9 +374,9 @@ mod tests {
     #[test]
     fn mpp_enforcer_builds_the_source_exchange_pair() {
         let allocator = PlanIdAllocator::new();
-        let source_stats = std::sync::Arc::new(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []));
+        let source_stats = std::sync::Arc::new(tidb_planner_property::stats_info::TableColHists::from(tidb_planner_property::stats_info::HistColl::default()));
         let task = mpp_task(&allocator).with_stats_context(crate::task::TaskStatsContext {
-            root_filter_stats: Some(source_stats.clone()),
+            tbl_col_hists: Some(source_stats.clone()),
             scale_ndv_skew_ratio: 0.25,
             ..Default::default()
         });
@@ -371,10 +386,10 @@ mod tests {
         required.mpp_partition_cols = vec![MppPartitionColumn::new(1, 0)];
 
         let enforced = task
-            .enforce_exchanger(&required, &allocator, None)
+            .enforce_exchanger(&required, &allocator, None, None)
             .expect("hash partitioning inserts an exchange");
         assert!(std::sync::Arc::ptr_eq(
-            enforced.stats_context.root_filter_stats.as_ref().unwrap(), &source_stats,
+            enforced.stats_context.tbl_col_hists.as_ref().unwrap(), &source_stats,
         ));
         assert_eq!(enforced.stats_context.scale_ndv_skew_ratio, 0.25);
         assert_eq!(enforced.partition_type(), MppPartitionType::Hash);
@@ -440,7 +455,7 @@ mod tests {
                 warnings: std::cell::RefCell::default(),
             };
             let enforced = mpp_task(&allocator)
-                .enforce_exchanger(&required, &allocator, Some(&session))
+                .enforce_exchanger(&required, &allocator, Some(&session), None)
                 .expect("enforce");
             assert_eq!(enforced.plan().is_none(), !allowed, "allowed = {allowed}");
             assert_eq!(
@@ -472,7 +487,7 @@ mod tests {
         required.mpp_partition_tp = MppPartitionType::Hash;
         required.mpp_partition_cols = hash_cols;
         let enforced = task
-            .enforce_exchanger(&required, &allocator, None)
+            .enforce_exchanger(&required, &allocator, None, None)
             .expect("matching hash partitioning needs no exchange");
         assert!(matches!(enforced.plan(), Some(PhysicalPlan::TableDual(_))));
     }

@@ -84,6 +84,7 @@ impl Fixture {
             hints: RewriterHints::default(),
             join_hints: std::sync::Arc::new(tidb_planner_util::misc::JoinHints::default()),
             opt_flags: &self.opt_flags,
+            building_cte: None,
         })
     }
 
@@ -273,6 +274,8 @@ fn no_decorrelate_adds_a_limit_one_under_exists() {
     assert!(apply.no_decorrelate);
     // Early exit: the inner side stops at the first row.
     assert!(has_limit(&plan.children()[1]));
+    // Go adds it through `buildLimit`, which also turns the TopN rule on.
+    assert_ne!(f.opt_flags.get() & tidb_planner_core_rule::flags::PUSH_DOWN_TOPN, 0);
 }
 
 #[test]

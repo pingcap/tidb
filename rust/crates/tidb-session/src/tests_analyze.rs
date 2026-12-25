@@ -2018,3 +2018,47 @@ fn test_generated_columns() {
         assert!(indexes.contains(id), "{name} (index {id}) analyzed: {indexes:?}");
     }
 }
+
+/// `(partition, name, load status)` of `l2`'s columns `a` and `d`.
+fn partition_load_status(session: &mut Session) -> Vec<String> {
+    let rows = row_text(session.run("SHOW STATS_HISTOGRAMS WHERE table_name = 'l2' AND column_name IN ('a', 'd')"));
+    let mut status: Vec<String> = rows.iter().map(|row| [2, 3, 10].map(|cell| row[cell].as_str()).join(" ")).collect();
+    status.sort();
+    status
+}
+
+/// Under static pruning Go loads each read partition's own statistics
+/// (`expandStatsNeededColumnsForStaticPruning`), whose table both loaders find
+/// by the partition's id (`TableInfoGetter.TableInfoByID`). Go's answers for
+/// these statements, `tidb_stats_load_sync_wait` at its default and at 0.
+#[test]
+fn static_pruning_loads_the_partitions_statistics() {
+    let evicted = ["p0 a allEvicted", "p0 d allEvicted", "p1 a allEvicted", "p1 d allEvicted"];
+    let loaded = ["p0 a allLoaded", "p0 d allLoaded", "p1 a allLoaded", "p1 d allLoaded"];
+    for sync in [true, false] {
+        crate::domain::mock_store::set_stats_lease_for_test(Some(std::time::Duration::from_secs(3)));
+        let mut session = Session::new();
+        crate::domain::mock_store::set_stats_lease_for_test(None);
+        for sql in [
+            "CREATE TABLE l2 (a INT, b INT, c INT, d INT, KEY ib(b)) PARTITION BY HASH(b) PARTITIONS 2",
+            "INSERT INTO l2 VALUES (1,1,1,1),(2,2,2,2),(3,3,3,3)",
+            "FLUSH STATS_DELTA *.*",
+            "SET tidb_partition_prune_mode = 'static'",
+            "ANALYZE TABLE l2 ALL COLUMNS",
+            // Long enough for a busy machine; Go's own test waits as long.
+            if sync { "SET tidb_stats_load_sync_wait = 60000" } else { "SET tidb_stats_load_sync_wait = 0" },
+        ] {
+            session.run(sql).unwrap();
+        }
+        assert_eq!(partition_load_status(&mut session), evicted, "sync: {sync}");
+        assert_eq!(row_text(session.run("SELECT * FROM l2 WHERE d = 1 AND a > 0")), [["1", "1", "1", "1"]]);
+        if !sync {
+            assert_eq!(partition_load_status(&mut session), evicted, "not loaded before the node's loader runs");
+            use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
+            let shared = session.shared_catalog();
+            let catalog = shared.lock().unwrap();
+            catalog.load_needed_histograms(&shared.stats_handle()).unwrap();
+        }
+        assert_eq!(partition_load_status(&mut session), loaded, "sync: {sync}");
+    }
+}

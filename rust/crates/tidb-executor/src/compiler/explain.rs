@@ -267,18 +267,46 @@ pub trait ExplainCompile: super::CompilerSession {
             ),
             None => (target, ctx, None),
         };
+        let explained = self.explain_target(explain, target, &ctx, planned, &current_db, format);
+        if explained.is_ok() {
+            note_binding(&ctx);
+        }
+        // Planning an `EXPLAIN` raises the same plan-time warnings planning
+        // the statement itself does -- an inapplicable optimizer hint is 1815
+        // under `EXPLAIN` too -- and they stay when it fails afterwards.
+        self.drain_eval_warnings(&ctx);
+        let (columns, rows) = explained?;
         if explain.analyze {
-            let (columns, rows) = match target {
-                Stmt::Query(_) if planned.is_some() => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_analyze_physical_plan(planned.expect("matched"), catalog, &ctx, format)
+            // The analyzed write ran its executor's `Close` (Go `setMessage`)
+            // and `AddAffectedRows`; the result set's OK packet reports both.
+            self.set_statement_result(ctx.message(), ctx.affected_rows());
+        }
+        Ok(Some(StmtOutput::Rows { columns, rows }))
+    }
+
+    /// The rows of an EXPLAIN whose target -- or its cached plan, `planned` --
+    /// runs or is only planned under `ctx`.
+    fn explain_target(
+        &mut self,
+        explain: &tidb_ast::ExplainStmt,
+        target: &Stmt,
+        ctx: &crate::StmtContext,
+        planned: Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        current_db: &str,
+        format: crate::ExplainFormat,
+    ) -> Result<crate::SelectMeta, DriverError> {
+        if explain.analyze {
+            return Ok(match target {
+                Stmt::Query(_) if planned.is_some() => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_analyze_physical_plan(planned.expect("matched"), catalog, ctx, format)
                 })?,
-                Stmt::Query(query) => self.with_catalog_retrieving(&ctx, |catalog| match &**query {
+                Stmt::Query(query) => self.with_catalog_retrieving(ctx, |catalog| match &**query {
                     tidb_ast::QueryStmt::Select(select) => {
                         crate::explain_analyze_select_stmt(
                             select,
                             catalog,
-                            &current_db,
-                            &ctx,
+                            current_db,
+                            ctx,
                             format,
                         )
                     }
@@ -286,46 +314,46 @@ pub trait ExplainCompile: super::CompilerSession {
                         crate::explain_analyze_set_opr_stmt(
                             set_opr,
                             catalog,
-                            &current_db,
-                            &ctx,
+                            current_db,
+                            ctx,
                             format,
                         )
                     }
                 })?,
                 Stmt::Dml(dml) => {
                     let analyzed = match &**dml {
-                    tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(&ctx, |session| {
+                    tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(ctx, |session| {
                         session.with_batch_dml_catalog(|catalog, batch| {
                             crate::explain_analyze_insert_stmt(
                                 insert,
                                 catalog,
-                                &current_db,
-                                &ctx,
+                                current_db,
+                                ctx,
                                 format,
                                 planned.cloned(),
                                 batch,
                             )
                         })
                     })?,
-                    tidb_ast::DmlStmt::Update(update) => self.retrieving_memory_tables(&ctx, |session| {
+                    tidb_ast::DmlStmt::Update(update) => self.retrieving_memory_tables(ctx, |session| {
                         session.with_staged_catalog(|catalog| {
                             crate::explain_analyze_update_stmt(
                                 update,
                                 catalog,
-                                &current_db,
-                                &ctx,
+                                current_db,
+                                ctx,
                                 format,
                                 planned.cloned(),
                             )
                         })
                     })?,
-                    tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(&ctx, |session| {
+                    tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(ctx, |session| {
                         session.with_batch_dml_catalog(|catalog, batch| {
                             crate::explain_analyze_delete_stmt(
                                 delete,
                                 catalog,
-                                &current_db,
-                                &ctx,
+                                current_db,
+                                ctx,
                                 format,
                                 planned.cloned(),
                                 batch,
@@ -352,28 +380,19 @@ pub trait ExplainCompile: super::CompilerSession {
                 }
                 // Go's `DDLExec` ran in `handleNoDelay` before the EXPLAIN
                 // renders (the server node runs the target first).
-                Stmt::Ddl(_) => crate::explain::explain_ddl_plan(&ctx, format, true)?,
+                Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, true)?,
                 other => {
                     return Err(DriverError::unsupported(format!(
                         "EXPLAIN ANALYZE of {} is not supported yet",
                         stmt_kind_name(other)
                     )));
                 }
-            };
-            note_binding(&ctx);
-            self.drain_eval_warnings(&ctx);
-            // The analyzed write ran its executor's `Close` (Go `setMessage`)
-            // and `AddAffectedRows`; the result set's OK packet reports both.
-            self.set_statement_result(ctx.message(), ctx.affected_rows());
-            return Ok(Some(StmtOutput::Rows { columns, rows }));
+            });
         }
         if let Some(physical) = planned {
-            let (columns, rows) = self.with_catalog_retrieving(&ctx, |catalog| {
-                crate::explain_physical_plan(physical, catalog, &ctx, format)
-            })?;
-            note_binding(&ctx);
-            self.drain_eval_warnings(&ctx);
-            return Ok(Some(StmtOutput::Rows { columns, rows }));
+            return self.with_catalog_retrieving(ctx, |catalog| {
+                crate::explain_physical_plan(physical, catalog, ctx, format)
+            });
         }
         // Go `buildExplain`: "Ask the optimizer to record every optimizer
         // variable and fix control it consults."
@@ -381,29 +400,29 @@ pub trait ExplainCompile: super::CompilerSession {
         let explain_query =
             |query: &tidb_ast::QueryStmt, catalog: &crate::SessionExtendedInfoSchema| match query {
                 tidb_ast::QueryStmt::Select(select) => {
-                    crate::explain_select_stmt(select, catalog, &current_db, &ctx, format)
+                    crate::explain_select_stmt(select, catalog, current_db, ctx, format)
                 }
                 tidb_ast::QueryStmt::SetOpr(set_opr) => {
-                    crate::explain_set_opr_stmt(set_opr, catalog, &current_db, &ctx, format)
+                    crate::explain_set_opr_stmt(set_opr, catalog, current_db, ctx, format)
                 }
             };
         let (columns, rows) = match target {
             Stmt::Query(query) => {
-                self.with_catalog_retrieving(&ctx, |catalog| explain_query(query, catalog))?
+                self.with_catalog_retrieving(ctx, |catalog| explain_query(query, catalog))?
             }
             // A write's plan is the same plan recorder run over the read path
             // the driver's write executes; nothing is executed -- no row is
             // read or written -- which is also what Go does (`EXPLAIN
             // INSERT` inserts no row, captured).
             Stmt::Dml(dml) => match &**dml {
-                tidb_ast::DmlStmt::Insert(insert) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_insert_stmt(insert, catalog, &current_db, &ctx, format)
+                tidb_ast::DmlStmt::Insert(insert) => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_insert_stmt(insert, catalog, current_db, ctx, format)
                 })?,
-                tidb_ast::DmlStmt::Update(update) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_update_stmt(update, catalog, &current_db, &ctx, format)
+                tidb_ast::DmlStmt::Update(update) => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_update_stmt(update, catalog, current_db, ctx, format)
                 })?,
-                tidb_ast::DmlStmt::Delete(delete) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_delete_stmt(delete, catalog, &current_db, &ctx, format)
+                tidb_ast::DmlStmt::Delete(delete) => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_delete_stmt(delete, catalog, current_db, ctx, format)
                 })?,
                 other => {
                     return Err(DriverError::unsupported(format!(
@@ -412,7 +431,7 @@ pub trait ExplainCompile: super::CompilerSession {
                     )));
                 }
             },
-            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(&ctx, format, false)?,
+            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, false)?,
             other => {
                 return Err(DriverError::unsupported(format!(
                     "EXPLAIN of {} is not supported yet",
@@ -420,19 +439,10 @@ pub trait ExplainCompile: super::CompilerSession {
                 )));
             }
         };
-        let (columns, rows) = match relevant.map(|scope| scope.recorded()) {
-            Some(relevant) => self.render_result_for_vars(&relevant)?,
-            None => (columns, rows),
-        };
-        // Planning an `EXPLAIN` raises the same plan-time warnings planning
-        // the statement itself does -- an inapplicable optimizer hint is 1815
-        // under `EXPLAIN` too, captured -- so the buffer is drained here for
-        // the same reason the `EXPLAIN ANALYZE` arm above drains it. Nothing
-        // is executed on this path, so no evaluation warning can arrive that
-        // Go, which also executes nothing, would not have raised.
-        note_binding(&ctx);
-        self.drain_eval_warnings(&ctx);
-        Ok(Some(StmtOutput::Rows { columns, rows }))
+        match relevant.map(|scope| scope.recorded()) {
+            Some(relevant) => self.render_result_for_vars(&relevant),
+            None => Ok((columns, rows)),
+        }
     }
 
     /// Go `Explain.renderResultForVars`: "lists the optimizer variables and

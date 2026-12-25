@@ -266,6 +266,8 @@ pub struct IndexLookUpExecutor {
     /// Go `is.GroupByColIdxs`: the columns whose values group `ranges` into
     /// `groupedRanges`.
     group_by_col_idxs: Vec<usize>,
+    /// Go `NullsHighColIdxs`; see [`PhysicalIndexScan::nulls_high_col_idxs`](tidb_planner_core_operator_physicalop::PhysicalIndexScan::nulls_high_col_idxs).
+    nulls_high_col_idxs: Vec<usize>,
     /// Go `groupedRanges`: the scan's `GroupedRanges`.
     grouped_ranges: Vec<Vec<tidb_ranger::types::Range>>,
     /// Go `corColInAccess`'s `rebuildIndexRanges`.
@@ -493,6 +495,7 @@ impl IndexLookUpExecutor {
             by_items.push(tidb_expression_aggregation::ByItems {
                 expr: tidb_expr::expression::Expression::Column(key),
                 desc: item.desc,
+                nulls_high: item.nulls_high,
             });
         }
         // Go `len(columns)+i`: the handle columns after the index columns,
@@ -586,6 +589,7 @@ impl IndexLookUpExecutor {
             partition_range_map: None,
             ranges: scan.ranges.to_vec(),
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
+            nulls_high_col_idxs: scan.nulls_high_col_idxs.clone(),
             grouped_ranges: scan.grouped_ranges.clone(),
             range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(scan, ctx),
             desc: scan.desc,
@@ -769,12 +773,12 @@ impl IndexLookUpExecutor {
         let (ranges, grouped_ranges) = match &self.range_rebuild {
             Some(rebuild) => {
                 let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
-                let grouped_ranges = if self.group_by_col_idxs.is_empty() {
-                    Vec::new()
-                } else {
-                    tidb_planner::find_best_task::dispatch::group_ranges_by_cols(&ranges, &self.group_by_col_idxs)
-                        .map_err(|error| ExecError::Internal(error.into()))?
-                };
+                let grouped_ranges = tidb_planner::find_best_task::match_property::group_ranges_by_cols(
+                    &ranges,
+                    &self.group_by_col_idxs,
+                    &self.nulls_high_col_idxs,
+                )
+                .map_err(|error| ExecError::Internal(error.into()))?;
                 (ranges, grouped_ranges)
             }
             None => (self.ranges.clone(), self.grouped_ranges.clone()),
@@ -1022,9 +1026,11 @@ impl IndexLookUpExecutor {
         if self.index_plans.is_empty() {
             return true;
         }
-        // Correlated access can rebuild groupedRanges from GroupByColIdxs in
-        // Open.
-        !matches!(self.index_plans[0], PhysicalPlan::IndexScan(_)) || !self.group_by_col_idxs.is_empty()
+        // Correlated access can rebuild groupedRanges from GroupByColIdxs and
+        // NullsHighColIdxs in Open.
+        !matches!(self.index_plans[0], PhysicalPlan::IndexScan(_))
+            || !self.group_by_col_idxs.is_empty()
+            || !self.nulls_high_col_idxs.is_empty()
     }
 
     /// Go `indexPaging`.

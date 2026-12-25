@@ -19,7 +19,7 @@
 use super::*;
 
 /// Go `UpdateTableReplicaInfo(sctx, tableID, true)` for `table`.
-fn replica_available(stack: &UnistoreClusterStack, session: &mut Session, table: &str) {
+pub(super) fn replica_available(stack: &UnistoreClusterStack, session: &mut Session, table: &str) {
     let table_id: i64 = displayed(rows(
         session,
         &format!("select tidb_table_id from information_schema.tables where table_schema = database() and table_name = '{table}'"),
@@ -173,7 +173,7 @@ fn test_mpp_execution() {
 }
 
 /// A session over `nodes` mock TiFlash stores in the `test` database.
-fn tiflash_session(nodes: usize, connection_id: u64) -> (UnistoreClusterStack, Session) {
+pub(super) fn tiflash_session(nodes: usize, connection_id: u64) -> (UnistoreClusterStack, Session) {
     let stack = super::tiflash_partition::tiflash_stack(nodes);
     let mut session = stack.factory.open_session(session_context(connection_id)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");

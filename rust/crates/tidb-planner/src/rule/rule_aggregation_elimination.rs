@@ -27,8 +27,10 @@ use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
 use tidb_datatype::{Datum, FieldType, FieldTypeFlags};
 use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
+use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::builder::tiny_int_type;
+use tidb_expr::expr_util::extract::extract_columns_map_from_expressions;
 use tidb_expr::expression::Expression;
 use tidb_expr::simple_expr::compose_dnf_condition;
 
@@ -37,7 +39,7 @@ use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalPlan};
 
-fn covers_key(columns: &[tidb_expr::column::Column], key: &[tidb_expr::column::Column]) -> bool {
+fn covers_key(columns: &[Column], key: &[Column]) -> bool {
     key.iter().all(|key_column| {
         columns
             .iter()
@@ -156,7 +158,8 @@ fn is_binary_literal(expression: &Expression) -> bool {
     matches!(expression, Expression::Constant(constant) if matches!(constant.value, Datum::BinaryLiteral(_)))
 }
 
-pub(crate) fn rewrite_aggregate(
+/// Go `rewriteExpr`.
+fn rewrite_expr(
     ctx: &RuleContext<'_>,
     function: &AggFuncDesc,
 ) -> Result<Option<Expression>, PlanError> {
@@ -196,35 +199,71 @@ pub(crate) fn rewrite_aggregate(
     Ok(Some(expression))
 }
 
-fn aggregation_projection(
+/// Go `CheckCanConvertAggToProj`: refuse when an aggregate argument can be
+/// NULL-filled by the outer join's inner side — the projection rewrite would
+/// mis-count those NULL rows.
+fn check_can_convert_agg_to_proj(agg: &LogicalAggregation, child: &LogicalPlan) -> bool {
+    let LogicalPlan::Join(join) = child else {
+        return true;
+    };
+    let may_null_child = match join.join_type {
+        LogicalJoinType::LeftOuter => &join.base.children()[1],
+        LogicalJoinType::RightOuter => &join.base.children()[0],
+        _ => return true,
+    };
+    let may_null_schema = may_null_child.schema_or_empty();
+    agg.agg_funcs.iter().all(|func| {
+        extract_columns_map_from_expressions(Some(&|column: &Column| may_null_schema.contains(column)), func.args())
+            .is_empty()
+    })
+}
+
+/// Go `ConvertAggToProj`: the projection that answers `agg` when each of its
+/// groups is one row, without its child. `None` when a function has no
+/// one-row form; the projection's plan id is spent either way, as in Go.
+pub(super) fn convert_agg_to_proj(
     ctx: &RuleContext<'_>,
-    aggregation: &LogicalAggregation,
-) -> Result<Option<Vec<Expression>>, PlanError> {
-    if aggregation
-        .agg_funcs
-        .iter()
-        .any(|function| function.name() == names::GROUP_CONCAT)
-    {
+    agg: &LogicalAggregation,
+) -> Result<Option<Box<LogicalProjection>>, PlanError> {
+    let mut base = BaseLogicalPlan::new(ctx.allocator, LogicalProjection::TYPE, agg.base.base.query_block_offset());
+    let expressions = agg.agg_funcs.iter().map(|func| rewrite_expr(ctx, func)).collect::<Result<Option<Vec<_>>, _>>()?;
+    let Some(expressions) = expressions else {
+        return Ok(None);
+    };
+    base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
+    Ok(Some(Box::new(LogicalProjection::new(base, expressions))))
+}
+
+/// Go `aggregationEliminateChecker.tryToEliminateAggregation`, with the
+/// checker's `oldAggEliminationCheck`: the projection to put over `child` in
+/// place of `agg`. `child` is the aggregation's current child, which Go reads
+/// through the plan pointer.
+pub(super) fn try_to_eliminate_aggregation(
+    ctx: &RuleContext<'_>,
+    agg: &LogicalAggregation,
+    child: &LogicalPlan,
+    old_agg_elimination_check: bool,
+) -> Result<Option<Box<LogicalProjection>>, PlanError> {
+    // TODO(issue #9968): Actually, we can rewrite GROUP_CONCAT when all the
+    // arguments it accepts are promised to be NOT-NULL. BUT, GROUP_CONCAT
+    // should truncate the final result according to `group_concat_max_len`. To
+    // ensure the correctness of the result, we close its elimination here.
+    if agg.agg_funcs.iter().any(|func| func.name() == names::GROUP_CONCAT) {
         return Ok(None);
     }
-    let group_by_columns = aggregation.get_group_by_cols();
-    // Go indexes `agg.Children()[0].Schema()` and derefs `PKOrUK`
-    // (`rule_aggregation_elimination.go:69`).
-    let child_schema = aggregation.base.children()[0]
-        .schema()
-        .expect("aggregation elimination nil-derefs the child schema");
-    let covered = child_schema
-        .pk_or_uk
-        .iter()
-        .any(|key| covers_key(&group_by_columns, key));
-    if !covered {
+    let group_by_cols = agg.get_group_by_cols();
+    // GroupByCols has unique key, so this aggregation can be removed.
+    let covered_by_unique_key = child.schema_or_empty().pk_or_uk.iter().any(|key| covers_key(&group_by_cols, key));
+    if !covered_by_unique_key || (old_agg_elimination_check && !check_can_convert_agg_to_proj(agg, child)) {
         return Ok(None);
     }
-    aggregation
-        .agg_funcs
-        .iter()
-        .map(|function| rewrite_aggregate(ctx, function))
-        .collect()
+    convert_agg_to_proj(ctx, agg)
+}
+
+/// `proj` over `child`.
+pub(super) fn projection_over(mut proj: Box<LogicalProjection>, child: LogicalPlan) -> LogicalPlan {
+    proj.base.set_children(vec![child]);
+    LogicalPlan::Projection(proj)
 }
 
 fn is_distinct_only_aggregation(aggregation: &LogicalAggregation) -> bool {
@@ -320,36 +359,19 @@ impl OwnedRewrite for AggregationEliminate<'_, '_> {
             return (node, child_changed);
         };
         eliminate_distinct(&mut aggregation);
-        let expressions = match aggregation_projection(self.ctx, &aggregation) {
-            Ok(Some(expressions)) => expressions,
-            Ok(None) => return (LogicalPlan::Aggregation(aggregation), child_changed),
+        match try_to_eliminate_aggregation(self.ctx, &aggregation, &aggregation.base.children()[0], false) {
+            Ok(Some(proj)) => {
+                let child = aggregation.base.take_children().remove(0);
+                // Go returns the children's `planChanged` value here; replacing
+                // the aggregation itself does not set it.
+                (projection_over(proj, child), child_changed)
+            }
+            Ok(None) => (LogicalPlan::Aggregation(aggregation), child_changed),
             Err(error) => {
                 self.failure.record(error);
-                return (LogicalPlan::Aggregation(aggregation), child_changed);
+                (LogicalPlan::Aggregation(aggregation), child_changed)
             }
-        };
-
-        let query_block_offset = aggregation.base.base.query_block_offset();
-        let schema = aggregation.base.base.schema().cloned();
-        let output_names = aggregation.base.base.output_names().to_vec();
-        let children = aggregation.base.take_children();
-        if children.len() != 1 {
-            return (LogicalPlan::Aggregation(aggregation), child_changed);
         }
-        let mut base = BaseLogicalPlan::new(
-            self.ctx.allocator,
-            LogicalProjection::TYPE,
-            query_block_offset,
-        );
-        base.base.set_schema(schema);
-        base.base.set_output_names(output_names);
-        base.set_children(children);
-        (
-            LogicalPlan::Projection(Box::new(LogicalProjection::new(base, expressions))),
-            // Go returns the children's `planChanged` value here; replacing
-            // the aggregation itself does not set it.
-            child_changed,
-        )
     }
 }
 

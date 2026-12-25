@@ -148,6 +148,20 @@ use tidb_planner_property::stats_info::StatsInfo;
 /// Go `logicalop.ApplyGenFromXFDeCorrelateRuleFlag` (`base_logical_plan.go:38`).
 pub const APPLY_GEN_FROM_XF_DECORRELATE_RULE_FLAG: u64 = 1 << 0;
 
+/// The reload arm Go's `DeriveStats` overrides share: a plan that keeps its
+/// statistics still takes its children's current group NDVs.
+pub(crate) fn reload_group_ndvs(
+    base: &mut BasePlan,
+    group_ndvs: Vec<tidb_planner_property::stats_info::GroupNdv>,
+) -> Option<StatsInfo> {
+    let mut stats = base.stats_info()?.clone();
+    if stats.group_ndvs() != group_ndvs {
+        stats.set_group_ndvs(group_ndvs);
+        base.set_stats(Some(stats.clone()));
+    }
+    Some(stats)
+}
+
 /// Go `logicalop.BaseLogicalPlan` (`base_logical_plan.go:42`).
 ///
 /// # Narrowings, by name

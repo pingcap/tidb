@@ -2380,9 +2380,12 @@ impl Session {
         let Stmt::Query(query) = &stmt else {
             unreachable!("a locking SELECT")
         };
-        let physical = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::driver::compile_query_plan(query, catalog, &current_db, &ctx)
-        })?;
+        let physical = self
+            .with_catalog_retrieving(&ctx, |catalog| {
+                tidb_executor::driver::compile_query_plan(query, catalog, &current_db, &ctx)
+            })
+            // The warnings planning raised stay when it fails afterwards.
+            .inspect_err(|_| self.drain_eval_warnings(&ctx))?;
         let stmt_hints = self.stmt_hints.clone();
         Ok((
             CompiledQuery {
@@ -2511,10 +2514,13 @@ impl Session {
         current_db: &str,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<tidb_executor::driver::RecordSet, DriverError> {
-        // Go `ExecuteStmt`: the compile's and the run's errors are
-        // `StmtCtx.RedactExecError(err)`.
-        self.compile_and_open_query_inner(query, select_plan, current_db, ctx)
-            .map_err(|error| tidb_executor::adapter::redact_exec_error(ctx, error))
+        self.compile_and_open_query_inner(query, select_plan, current_db, ctx).map_err(|error| {
+            // No record set takes the warnings raised before the failure.
+            self.drain_eval_warnings(ctx);
+            // Go `ExecuteStmt`: the compile's and the run's errors are
+            // `StmtCtx.RedactExecError(err)`.
+            tidb_executor::adapter::redact_exec_error(ctx, error)
+        })
     }
 
     fn compile_and_open_query_inner(

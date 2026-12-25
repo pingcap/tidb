@@ -408,12 +408,12 @@ fn attach_hash_agg_to_mpp(
                         mpp_partition_cols: split.partition_cols,
                         ..tidb_planner_property::PhysicalProperty::default()
                     };
-                    let mpp = mpp.enforce_exchanger(&hash_required, allocator, session)?;
+                    let mpp = mpp.enforce_exchanger(&hash_required, allocator, session, None)?;
                     let task = attach_plan_2_task(split.middle, Task::Mpp(mpp));
                     let Task::Mpp(mpp) = task else {
                         unreachable!("multi-distinct middle HashAgg must retain MPP task");
                     };
-                    let mpp = mpp.enforce_exchanger(&required, allocator, session)?;
+                    let mpp = mpp.enforce_exchanger(&required, allocator, session, None)?;
                     let task = attach_plan_2_task(split.final_agg, Task::Mpp(mpp));
                     return finish_scalar_aggregate_output(
                         task,
@@ -439,12 +439,12 @@ fn attach_hash_agg_to_mpp(
                     mpp_partition_cols: split.partition_cols,
                     ..tidb_planner_property::PhysicalProperty::default()
                 };
-                let mpp = mpp.enforce_exchanger(&hash_required, allocator, session)?;
+                let mpp = mpp.enforce_exchanger(&hash_required, allocator, session, None)?;
                 let task = attach_plan_2_task(split.middle, Task::Mpp(mpp));
                 let Task::Mpp(mpp) = task else {
                     unreachable!("three-stage middle HashAgg must retain MPP task");
                 };
-                let mpp = mpp.enforce_exchanger(&required, allocator, session)?;
+                let mpp = mpp.enforce_exchanger(&required, allocator, session, None)?;
                 let task = attach_plan_2_task(split.final_agg, Task::Mpp(mpp));
                 return finish_scalar_aggregate_output(
                     task,
@@ -462,7 +462,7 @@ fn attach_hash_agg_to_mpp(
             } else {
                 mpp
             };
-            let mpp = mpp.enforce_exchanger(&required, allocator, session)?;
+            let mpp = mpp.enforce_exchanger(&required, allocator, session, None)?;
             let task = attach_plan_2_task(final_agg, Task::Mpp(mpp));
             finish_scalar_aggregate_output(
                 task,
@@ -919,7 +919,7 @@ fn push_limit_down_to_tidb_cop(
         let [item] = sort_items.as_slice() else {
             return Ok(Err(cop));
         };
-        if item.col.unique_id != handle {
+        if item.nulls_high || item.col.unique_id != handle {
             return Ok(Err(cop));
         }
         let scan_rows = node.stats_info().map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
@@ -4037,6 +4037,7 @@ mod task_tests {
                     &evaluate,
                     None,
                     &CoreTaskAttacher,
+                    None,
                 )
                     .unwrap();
             let filter = &enforced.plan().unwrap().children()[0];
@@ -4919,7 +4920,7 @@ mod task_tests {
                 table_plan: Some(Box::new(scan)),
                 root_task_conds: conditions.clone(),
                 stats_context: TaskStatsContext {
-                    root_filter_stats: Some(Arc::new(table_stats.clone())),
+                    tbl_col_hists: Some(Arc::new(tidb_planner_property::stats_info::TableColHists::from(table_stats.hist_coll().unwrap().as_ref().clone()))),
                     estimator_options,
                     ..Default::default()
                 },
@@ -5321,6 +5322,7 @@ fn convert_mpp_join_partition_keys_if_need(
             },
             allocator,
             session,
+            None,
         )
     };
     let left = if left_changed { convert_side(left, 0)? } else { left };

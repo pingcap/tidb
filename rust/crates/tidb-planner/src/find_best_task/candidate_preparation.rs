@@ -12,10 +12,8 @@
 //! Ordinary candidate admission and skyline comparison before physical allocation.
 
 use super::candidate::CandidateMetrics;
-use super::dispatch::{
-    index_path_matches_order, match_partial_order_property, table_path_matches_order,
-    DispatchContext,
-};
+use super::dispatch::{match_partial_order_property, DispatchContext};
+use super::match_property::match_property;
 use tidb_planner_util::path::AccessPath;
 use tidb_planner_core_operator_logicalop::{data_source::index_path_is_single_scan, DataSource};
 use tidb_planner_property::{PhysicalProperty, TaskType};
@@ -85,8 +83,7 @@ pub(super) fn prepare_ordinary_paths<'a>(
                     table_path: true,
                     single_scan: true,
                     pseudo: table_pseudo,
-                    matches_property: table_path_matches_order(ds, prop, Some(&table.ranges))
-                        .matched(),
+                    matches_property: match_property(ds, path, prop).matched(),
                     eq_or_in_count: super::candidate::equality_facts(
                         &table.access_conds,
                         table.eq_or_in_cond_count,
@@ -148,7 +145,7 @@ pub(super) fn prepare_ordinary_paths<'a>(
                     index,
                     state,
                     single_scan,
-                    index_path_matches_order(ds, index, prop, Some(&state.ranges)).matched(),
+                    match_property(ds, state, prop).matched(),
                 )
             }
             None => None,

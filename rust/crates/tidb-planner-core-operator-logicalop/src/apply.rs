@@ -201,8 +201,6 @@ impl LogicalApply {
     /// `None` selects Go's keyless product branch, `leftProfile.RowCount *
     /// rightProfile.RowCount`. The keyed estimate is computed by the caller,
     /// which owns the session's NDV skew ratio.
-    ///
-    /// `getGroupNDVs` is vacuous: [`StatsInfo`] has no `GroupNDVs` field.
     pub fn derive_stats(
         &mut self,
         child_stats: &[StatsInfo],
@@ -212,10 +210,10 @@ impl LogicalApply {
         reloads: &[bool],
     ) -> Option<(StatsInfo, bool)> {
         let reload = reloads.iter().any(|one| *one);
-        if !reload {
-            if let Some(existing) = self.join.base.base.stats_info() {
-                return Some((existing.clone(), false));
-            }
+        if !reload && self.join.base.base.stats_info().is_some() {
+            // Reload GroupNDVs since colGroups may have changed.
+            let group_ndvs = self.get_group_ndvs(child_stats).to_vec();
+            return crate::reload_group_ndvs(&mut self.join.base.base, group_ndvs).map(|stats| (stats, false));
         }
         let left = &child_stats[0];
         let right = &child_stats[1];
@@ -262,9 +260,20 @@ impl LogicalApply {
                 ndvs.push((column.unique_id, row_count));
             }
         }
-        let stats = StatsInfo::new(row_count, ndvs);
+        let mut stats = StatsInfo::new(row_count, ndvs);
+        stats.set_group_ndvs(self.get_group_ndvs(child_stats).to_vec());
         self.join.base.base.set_stats(Some(stats.clone()));
         Some((stats, true))
+    }
+
+    /// Go `LogicalApply.getGroupNDVs`.
+    fn get_group_ndvs<'s>(&self, child_stats: &'s [StatsInfo]) -> &'s [tidb_planner_property::stats_info::GroupNdv] {
+        match self.join.join_type {
+            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi | LogicalJoinType::LeftOuter => {
+                child_stats[0].group_ndvs()
+            }
+            _ => &[],
+        }
     }
 
     /// Whether [`Self::derive_stats`] MUST be given a `lateral_row_count`.

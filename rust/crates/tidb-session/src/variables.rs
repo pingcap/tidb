@@ -896,113 +896,31 @@ impl Session {
         }
         for (name, value) in set_vars {
             let name = name.to_ascii_lowercase();
-            let is_fix_control = name == tidb_vardef::tidb_vars::TIDB_OPT_FIX_CONTROL;
-            if is_fix_control {
-                match tidb_fixcontrol::OptimizerFixControl::parse(&value) {
-                    Ok((_parsed, warnings)) => {
-                        for warning in warnings {
-                            self.append_warning(
-                                tidb_context::WarningLevel::Warning,
-                                1105,
-                                warning,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            1105,
-                            error.to_string(),
-                        );
-                        continue;
-                    }
+            let snapshot = self.vars.snapshot_system(&name);
+            self.vars.note_set_var_hint(&name);
+            // Go `Optimize` applies the hint before planning and again in its
+            // deferred tail, which alone runs for a cached plan; each pass
+            // warns about a value the variable clamps or refuses.
+            let mut applied = false;
+            for _ in 0..if from_cached_plan { 1 } else { 2 } {
+                let result = self.vars.set_system_var_with_old_state_as_ret(&name, value.clone());
+                self.take_var_warnings();
+                match result {
+                    Ok(_) => applied = true,
+                    Err(error) => self.append_driver_error(tidb_context::WarningLevel::Warning, &var_error(error)),
                 }
             }
-            // Go's `SetSystemVarWithRelaxedValidation`: the hook still
-            // runs and still decides the value, but its error and its
-            // warnings are dropped.
-            let value = self.relaxed_noop_gated_value(&name, value);
-            let snapshot = self.vars.snapshot_system(&name);
-            let original_value = value.clone();
-            self.vars.note_set_var_hint(&name);
-            match self.vars.set_system(&name, value) {
-                Ok(_) => {
-                    // Go `StatementContext.AddSetVarHintRestore` stores the value that
-                    // preceded the FIRST overlay for a name. This matters when
-                    // the query and its matched binding both carry SET_VAR for
-                    // the same variable: restoring the binding-time snapshot
-                    // would leave the query-time overlay installed.
-                    for (key, previous) in snapshot {
-                        if !self
-                            .set_var_hint_restore
-                            .iter()
-                            .any(|(saved, _)| saved == &key)
-                        {
-                            self.set_var_hint_restore.push((key, previous));
-                        }
+            if applied {
+                // Go `StatementContext.AddSetVarHintRestore` stores the value that
+                // preceded the FIRST overlay for a name. This matters when
+                // the query and its matched binding both carry SET_VAR for
+                // the same variable: restoring the binding-time snapshot
+                // would leave the query-time overlay installed.
+                for (key, previous) in snapshot {
+                    if !self.set_var_hint_restore.iter().any(|(saved, _)| saved == &key) {
+                        self.set_var_hint_restore.push((key, previous));
                     }
                 }
-                Err(error)
-                    if !is_fix_control
-                        && error.equal(&tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR) =>
-                {
-                    // go's SET_VAR application validates the hint's variables
-                    // TWICE (the plan build and the execute pass), and each
-                    // pass's refusal lands in the warning buffer through the
-                    // statement error door (oracle m21/g-hint:
-                    // SET_VAR(sql_mode=STRICT) carries the 1231 row twice).
-                    // Go `mysql.SQLError.Error()`: `ERROR %d (%s): %s`.
-                    let message = format!(
-                        "ERROR {} ({}): {}",
-                        error.code,
-                        String::from_utf8_lossy(&error.state),
-                        error.message
-                    );
-                    for _ in 0..2 {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            1105,
-                            message.clone(),
-                        );
-                    }
-                }
-                Err(_) if !is_fix_control && name == "sql_mode" => {
-                    // go's SET_VAR application validates the hint's variables
-                    // TWICE (the plan build and the execute pass), and each
-                    // pass's refusal lands in the warning buffer through the
-                    // statement error door (oracle m21/g-hint:
-                    // SET_VAR(sql_mode=STRICT) carries the 1231 row twice;
-                    // the sql_mode parse refuses through the validation-refused
-                    // arm, so key this arm on the variable name).
-                    let message = format!(
-                        "ERROR 1231 (42000): Variable 'sql_mode' can't be set to the value of '{original_value}'"
-                    );
-                    for _ in 0..2 {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            1105,
-                            message.clone(),
-                        );
-                    }
-                }
-                Err(_) if is_fix_control => {
-                    unreachable!("the source-shaped fix-control pre-validation just succeeded");
-                }
-                // Go `optimize`: `SetSystemVarWithOldStateAsRet` refuses a
-                // GLOBAL-only variable's session overlay, and
-                // `StmtCtx.AppendWarning(err)` keeps the refusal; the hint is
-                // applied on both of the statement's passes, so the warning
-                // appears twice (Go master's sessionctx/setvar recording).
-                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE) => {
-                    for _ in 0..2 {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            error.code,
-                            error.message.clone(),
-                        );
-                    }
-                }
-                Err(_) => {}
             }
         }
         Ok(())

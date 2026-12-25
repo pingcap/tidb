@@ -254,11 +254,7 @@ pub(super) fn matches_skip_scan(ds: &DataSource, path: &AccessPath, prop: &Physi
         reordered_prop = essential;
         &reordered_prop
     };
-    let order = if path.is_table_path() {
-        super::dispatch::table_path_matches_order(ds, sort_prop, Some(&path.ranges))
-    } else {
-        super::dispatch::index_path_matches_order(ds, index_handle, sort_prop, Some(&path.ranges))
-    };
+    let order = super::match_property::match_property(ds, path, sort_prop);
     // The normal sort matcher can skip constant columns or use implicit handles.
     // A skip scan requires the matched columns to be the declared leftmost prefix.
     if order.result != tidb_planner_property::PhysicalPropMatchResult::Matched
@@ -364,7 +360,12 @@ mod tests {
             tp: tidb_ast::IndexType::BTREE,
             columns: keys[..keys.len() - implicit]
                 .iter()
-                .map(|id| tidb_model::IndexColumn { offset: id - 1, length: -1, ..tidb_model::IndexColumn::default() })
+                .map(|id| tidb_model::IndexColumn {
+                    name: tidb_ast::CiString::new(&id.to_string()),
+                    offset: id - 1,
+                    length: -1,
+                    ..tidb_model::IndexColumn::default()
+                })
                 .collect::<Vec<_>>()
                 .into(),
             ..tidb_model::IndexInfo::default()
@@ -385,11 +386,21 @@ mod tests {
             skip_scan_info: Some(Box::new(SkipScanInfo { target_col: target.map(column) })),
             ..PhysicalProperty::default()
         };
-        let ds = DataSource {
+        let mut ds = DataSource {
             common_handle_cols: [1, 2, 3].map(column).into(),
             common_handle_lens: vec![-1; 3],
+            columns: (1..=4)
+                .map(|id: i64| {
+                    tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                        id,
+                        name: tidb_ast::CiString::new(&id.to_string()),
+                        ..tidb_model::ColumnInfo::default()
+                    })
+                })
+                .collect(),
             ..DataSource::default()
         };
+        ds.base.base.set_schema(Some(tidb_expr::schema::Schema::new((1..=4).map(column).collect())));
         let index = index_path(&[1, 2, 3], 0);
         let mut clustered = index_path(&[1, 2, 3], 0);
         clustered.is_common_handle_path = true;

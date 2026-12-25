@@ -306,6 +306,9 @@ pub struct RewriterEnv<'a, C: Columns> {
     /// Go `b.optFlag`, for the bits these builders set
     /// ([`crate::plan_builder::PlanBuilder::rewriter_opt_flags`]).
     pub opt_flags: &'a std::cell::Cell<u64>,
+    /// Go `if b.buildingCTE { b.outerCTEs[len(b.outerCTEs)-1] }`, the CTE whose
+    /// body is being built.
+    pub building_cte: Option<&'a crate::plan_builder::OuterCte>,
 }
 
 impl<C: Columns> RewriterEnv<'_, C> {
@@ -1697,9 +1700,21 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                     signals.prefer_correlate.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
-            if !self.env.flags.enable_correlate_subquery {
+            // When Cartesian joins are disabled, the inner join needs a
+            // cross-table equality.
+            let allow_cartesian = crate::optimizer::allow_cartesian_product();
+            let is_cross_table_eq = |cond: &Expression| {
+                let Expression::ScalarFunction(eq) = cond else {
+                    return false;
+                };
+                let references = |arg: &Expression, schema: &Schema| column_refs(arg).into_iter().any(|column| schema.contains(column));
+                eq.func_name.lowercase() == "eq"
+                    && references(&eq.args[0], outer.schema_or_empty())
+                    && references(&eq.args[1], np.schema_or_empty())
+            };
+            if !self.env.flags.enable_correlate_subquery && (allow_cartesian || on_conds.iter().any(is_cross_table_eq)) {
                 dedup = in_subquery_distinct_keys(&lexpr, &on_conds, &np).map(InSubqueryDedup::InnerKeys);
-                if dedup.is_none() && !self.plan_ctx.building_cte && inner_predicates_are_immutable {
+                if dedup.is_none() && allow_cartesian && !self.plan_ctx.building_cte && inner_predicates_are_immutable {
                     // Deduplicating after the join lets reorder introduce a
                     // Cartesian join between the outer table and a table from
                     // the subquery.
@@ -2142,10 +2157,15 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     /// one shape `handleExistSubquery` needs.
     fn build_limit_one(&self, child: LogicalPlan) -> LogicalPlan {
         let offset = child.base().base.query_block_offset();
+        self.env.opt_flags.set(self.env.opt_flags.get() | tidb_planner_core_rule::flags::PUSH_DOWN_TOPN);
+        if let Some(cte) = self.env.building_cte {
+            cte.contain_recursive_forbidden_operator.set(true);
+        }
         let base = BaseLogicalPlan::new(self.env.plan_ids, LogicalLimit::TYPE, offset);
-        let mut plan = LogicalPlan::Limit(Box::new(LogicalLimit::new(base, 0, 1)));
-        plan.set_children(vec![child]);
-        plan
+        let mut limit = LogicalLimit::new(base, 0, 1);
+        limit.prefer_limit_to_cop = self.env.hints.prefer_limit_to_cop;
+        limit.base.set_children(vec![child]);
+        LogicalPlan::Limit(Box::new(limit))
     }
 }
 
@@ -2367,7 +2387,7 @@ fn in_subquery_distinct_keys(
                 // different sort keys.
                 if !tidb_datatype::compatible_collate(key_type.collation_name(), comparison)
                     || (tidb_datatype::new_collation_enabled()
-                        && !tidb_expr::expr_collation::is_bin_collation(comparison))
+                        && !tidb_datatype::is_bin_collation(comparison))
                 {
                     return None;
                 }

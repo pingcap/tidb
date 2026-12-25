@@ -868,7 +868,7 @@ fn can_expr_push_down_reported(
                 function.func_name.lowercase(),
                 signature.as_str_name(),
                 expr.static_type().map_or_else(String::new, |field_type| {
-                    field_type.compact_str(tidb_datatype::STRICT_INTEGER_DISPLAY_WIDTH)
+                    field_type.compact_str(tidb_datatype::strict_integer_display_width())
                 }),
             ));
         }

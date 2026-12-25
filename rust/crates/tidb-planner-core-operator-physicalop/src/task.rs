@@ -73,8 +73,9 @@ pub trait TaskAttacher {
 /// candidate dispatch and task composition until root conversion.
 #[derive(Clone)]
 pub struct TaskStatsContext {
-    /// Go CopTask.TblColHists: the source population, before access/filter scaling.
-    pub root_filter_stats: Option<Arc<tidb_planner_property::stats_info::StatsInfo>>,
+    /// Go `CopTask.TblColHists`: the table's column statistics, without its
+    /// index statistics, before access and filter scaling.
+    pub tbl_col_hists: Option<Arc<tidb_planner_property::stats_info::TableColHists>>,
     /// The session's estimator switches.
     pub estimator_options: tidb_planner_cardinality::row_count_estimator::EstimatorOptions,
     /// Go `SessionVars.RiskScaleNDVSkewRatio`.
@@ -93,7 +94,7 @@ pub struct TaskStatsContext {
 impl std::fmt::Debug for TaskStatsContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskStatsContext")
-            .field("root_filter_stats", &self.root_filter_stats)
+            .field("tbl_col_hists", &self.tbl_col_hists)
             .field("estimator_options", &self.estimator_options)
             .field("scale_ndv_skew_ratio", &self.scale_ndv_skew_ratio)
             .field("mv_index_filters", &self.mv_index_filters.is_some())
@@ -105,7 +106,7 @@ impl std::fmt::Debug for TaskStatsContext {
 impl Default for TaskStatsContext {
     fn default() -> Self {
         Self {
-            root_filter_stats: None,
+            tbl_col_hists: None,
             estimator_options: Default::default(),
             scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
             mv_index_filters: None,
@@ -682,10 +683,11 @@ impl CopTask {
             return root;
         };
         let selectivity = stats_context
-            .root_filter_stats
+            .tbl_col_hists
             .as_deref()
-            .or_else(|| plan.stats_info())
-            .and_then(|stats| {
+            .map(tidb_planner_property::stats_info::TableColHists::get)
+            .or_else(|| plan.stats_info()?.hist_coll().map(std::convert::AsRef::as_ref))
+            .map(|hist_coll| {
                 // Go `cardinality.Selectivity`; an estimation error is
                 // `cost.SelectionFactor`.
                 let mv_index: &dyn tidb_planner_cardinality::selectivity::MvIndexFilters =
@@ -693,8 +695,6 @@ impl CopTask {
                         Some(filters) => filters,
                         None => &tidb_planner_cardinality::selectivity::NoMvIndexFilters,
                     };
-                let hist_coll = stats.hist_coll()?;
-                Some(
                     tidb_planner_cardinality::selectivity::selectivity(
                         &tidb_planner_cardinality::selectivity::SelectivityContext::new(
                             &stats_context.estimator_options,
@@ -705,8 +705,7 @@ impl CopTask {
                         &conds,
                         None,
                     )
-                    .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR),
-                )
+                    .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
             })
             .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR);
         let mut base = crate::BasePhysicalPlan::new(

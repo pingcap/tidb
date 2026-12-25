@@ -826,7 +826,7 @@ impl Ver2Coster {
                         row_size: Self::row_size(plan),
                         child_cost: self.price_with_scan_context(
                             plan,
-                            TaskType::CopMultiRead,
+                            task_type,
                             Some(is_child_of_inl),
                         ),
                     }
@@ -1024,7 +1024,7 @@ impl Ver2Coster {
                     (
                         self.factors.task_cpu(task_type),
                         self.factors.task_mem(task_type),
-                        1.0,
+                        self.session_factors.hash_agg,
                     ),
                     // Go reads `HashAggFinalConcurrency()`, which is the
                     // session's resolved `tidb_hashagg_final_concurrency` (the
@@ -1355,7 +1355,7 @@ mod tests {
             tbl_info: None,
             partition: None,
             index_id: None,
-            access_cols: access_cols.then_some(std::sync::Arc::new(vec![column])),
+            access_cols: access_cols.then_some(tidb_planner_core_operator_physicalop::PointAccessCols::Row(std::sync::Arc::new(vec![column]))),
             ranges: Vec::new(),
             range_rebuild: None,
             select_lock: None,

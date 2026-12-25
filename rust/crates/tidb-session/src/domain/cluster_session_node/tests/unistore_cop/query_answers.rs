@@ -150,4 +150,9 @@ go_answers! { "query_answers_go.txt":
     statements_without_a_result,
     create_table_checks_the_name_before_the_types,
     skh,
+    an_impossible_filter_in_a_dirty_transaction,
+    set_var_hint_with_a_bad_value,
+    in_subqueries_over_binary_and_gbk_keys,
+    concurrency_variables_are_deprecated,
+    a_clamped_value_is_warned_about_before_the_variables_own_check,
 }

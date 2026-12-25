@@ -33,7 +33,7 @@ pub(crate) fn filter_selectivity(
         source.record_used_item(context.used_stats_recorder, item_id, is_index);
     };
     crate::stats::analyzed_filter_selectivity_in(
-        stats,
+        stats.hist_coll().map(std::convert::AsRef::as_ref),
         conditions,
         context,
         None,
@@ -104,7 +104,6 @@ pub(crate) fn fill_index_path(
     path.table_filters = detached.remained_conds.into();
     path.count_after_index = None;
     path.correlated_access_count = 0;
-    path.const_col_ids = Vec::new();
     // Go `detachCondAndBuildRangeForPath`: `ConstCols[i] = ColumnValues[i]
     // != nil`.
     path.const_cols = (0..path.idx_cols.len())
@@ -184,25 +183,34 @@ pub(crate) fn split_index_filter_conditions(
 /// extends the access prefix with `index_col = correlated_col` filters (and
 /// at most one closing correlated range) whose ranges the executor rebuilds
 /// for every outer row. Returns the conditions that move, the `remained` ones
-/// left when any does, and the ids of the full-length columns the equalities
-/// pin (Go `markConstCol`).
+/// left when any does, and the positions of the full-length columns the
+/// equalities pin, for [`mark_const_cols`].
 fn split_correlated_access(
     access_count: usize,
     remained: &[Expression],
     eq_or_in_count: usize,
     columns: &[(Column, i64)],
-) -> (Vec<Expression>, Vec<Expression>, Vec<i64>) {
+) -> (Vec<Expression>, Vec<Expression>, Vec<usize>) {
     if columns.is_empty() || eq_or_in_count != access_count {
         return Default::default();
     }
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
-    let (moved, remained, const_cols) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
+    tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
         remained,
         &cols,
         &lengths,
         eq_or_in_count,
-    );
-    (moved, remained, const_cols.into_iter().map(|i| columns[i].0.unique_id).collect())
+    )
+}
+
+/// Go `markConstCol`: the columns at `positions` hold one value.
+fn mark_const_cols(path: &mut AccessPath, positions: Vec<usize>) {
+    for position in positions {
+        if path.const_cols.is_empty() {
+            path.const_cols = vec![false; path.idx_cols.len()];
+        }
+        path.const_cols[position] = true;
+    }
 }
 
 /// Go's CountAfterAccess for an access prefix extended by correlated
@@ -252,13 +260,14 @@ pub(crate) fn derive_index_path_stats(
     // `deriveStatsByFilter` (`fill_index_paths`).
     // Go `deriveIndexPathStats`: with every access condition an equality or
     // IN, `SplitCorColAccessCondFromFilters` extends the access prefix.
-    let (moved, remained, const_col_ids) = split_correlated_access(
+    let (moved, remained, pinned) = split_correlated_access(
         path.access_conds.len(),
         &path.table_filters,
         path.eq_or_in_cond_count,
         &path.idx_cols,
     );
-    (path.correlated_access_count, path.const_col_ids) = (moved.len(), const_col_ids);
+    path.correlated_access_count = moved.len();
+    mark_const_cols(path, pinned);
     if !moved.is_empty() {
         path.access_conds.extend(moved);
         path.table_filters = remained.into();
@@ -417,7 +426,7 @@ pub(crate) fn detach_table_path(
         ),
     };
     let mut correlated_access_count = 0;
-    let mut const_col_ids = Vec::new();
+    let mut pinned_cols = Vec::new();
     let detached = if common_index.is_some() {
         if conditions.is_empty() || common_columns.is_empty() {
             tidb_ranger::detacher::DetachRangeResult {
@@ -437,7 +446,7 @@ pub(crate) fn detach_table_path(
                     detached.eq_or_in_count,
                     &common_columns,
                 );
-                (correlated_access_count, const_col_ids) = (moved.len(), pinned);
+                (correlated_access_count, pinned_cols) = (moved.len(), pinned);
                 if !moved.is_empty() {
                     detached.access_conds.extend(moved);
                     detached.remained_conds = remained;
@@ -507,6 +516,7 @@ pub(crate) fn detach_table_path(
         Vec::new()
     };
     path.idx_cols = common_columns;
+    mark_const_cols(path, pinned_cols);
     path.ranges = detached.ranges.into();
     path.access_conds = detached.access_conds.into();
     path.eq_cond_count = detached.eq_cond_count;
@@ -515,7 +525,6 @@ pub(crate) fn detach_table_path(
     path.min_access_conds_for_dnf_cond = detached.min_access_conds_for_dnf_cond;
     path.table_filters = detached.remained_conds.into();
     path.correlated_access_count = correlated_access_count;
-    path.const_col_ids = const_col_ids;
     path.row_estimate = None;
     Ok(())
 }

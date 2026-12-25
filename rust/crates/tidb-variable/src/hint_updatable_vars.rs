@@ -21,7 +21,8 @@
 //! planner consumption, and session lifecycle remain external.
 
 /// Source-owned system-variable names verified as SET_VAR-hint updatable.
-pub const HINT_UPDATABLE_VARIABLES: [&str; 133] = [
+pub const HINT_UPDATABLE_VARIABLES: [&str; 134] = [
+    "tidb_query_cop_store_limit",
     "tidb_opt_agg_push_down",
     "tidb_opt_derive_topn",
     "tidb_opt_broadcast_cartesian_join",
@@ -161,10 +162,10 @@ pub const HINT_UPDATABLE_VARIABLES: [&str; 133] = [
 /// Go `SysVar`, rather than in `setvar_affect.go`'s source registry.
 ///
 /// These are every `SysVar` literal in `pkg/sessionctx/variable/sysvar.go`
-/// that sets `IsHintUpdatableVerified: true`. Keep this separate from
+/// and `noop.go` that sets `IsHintUpdatableVerified: true`. Keep this separate from
 /// [`HINT_UPDATABLE_VARIABLES`] so the source-backed registry remains an
 /// exact port while the runtime predicate matches Go's effective flag.
-pub const SYSVAR_DECLARED_HINT_UPDATABLE_VARIABLES: [&str; 15] = [
+pub const SYSVAR_DECLARED_HINT_UPDATABLE_VARIABLES: [&str; 41] = [
     "group_concat_max_len",
     "max_execution_time",
     "sql_mode",
@@ -180,6 +181,33 @@ pub const SYSVAR_DECLARED_HINT_UPDATABLE_VARIABLES: [&str; 15] = [
     "tikv_client_read_timeout",
     "time_zone",
     "windowing_use_high_precision",
+    // `noop.go`.
+    "bulk_insert_buffer_size",
+    "default_tmp_storage_engine",
+    "end_markers_in_json",
+    "eq_range_index_dive_limit",
+    "join_buffer_size",
+    "max_error_count",
+    "max_heap_table_size",
+    "max_join_size",
+    "max_length_for_sort_data",
+    "max_points_in_geometry",
+    "max_seeks_for_key",
+    "max_sort_length",
+    "optimizer_prune_level",
+    "optimizer_search_depth",
+    "optimizer_switch",
+    "range_alloc_block_size",
+    "read_buffer_size",
+    "read_rnd_buffer_size",
+    "sort_buffer_size",
+    "sql_auto_is_null",
+    "sql_big_selects",
+    "sql_buffer_result",
+    "sql_safe_updates",
+    "tmp_table_size",
+    "unique_checks",
+    "updatable_views_with_limit",
 ];
 
 /// Returns whether Go's effective `SysVar` flag allows `name` in SET_VAR.

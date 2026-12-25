@@ -1380,7 +1380,7 @@ fn mpp_hash_agg_enumeration_matches_go_run_modes() {
         )]);
         let candidates = tidb_planner_core_operator_physicalop::get_hash_aggs_with_mpp_options(
             &aggregation, &root, &allocator, 1.0, true, false, true, false,
-            tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE, &blacklist, true, &|_| {},
+            tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE, &blacklist, true, None,
         );
         assert_eq!(candidates.iter().any(|candidate| matches!(candidate,
             PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode != AggMppRunMode::NoMpp
@@ -2614,14 +2614,14 @@ fn snapshot_read_policy_point_sizes_follow_go_fast_and_optimizer_plans() {
                 let plan = if batch {
                     PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(BatchPointGetPlan {
                         masking_exprs: None,
-                        access_cols: access.map(std::sync::Arc::new),
+                        access_cols: access.map(|columns| if index.is_some() { tidb_planner_core_operator_physicalop::PointAccessCols::Index(columns.into()) } else { tidb_planner_core_operator_physicalop::PointAccessCols::Row(columns.into()) }),
                         index_id: index,
                         ..Default::default()
                     }))
                 } else {
                     PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(PointGetPlan {
                         masking_exprs: None,
-                        access_cols: access.map(std::sync::Arc::new),
+                        access_cols: access.map(|columns| if index.is_some() { tidb_planner_core_operator_physicalop::PointAccessCols::Index(columns.into()) } else { tidb_planner_core_operator_physicalop::PointAccessCols::Row(columns.into()) }),
                         index_id: index,
                         ..Default::default()
                     }))

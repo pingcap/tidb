@@ -70,7 +70,7 @@ fn cannot_be_pushed_down(ctx: &BuildPbContext<'_>, expr: &Expression) -> PlanErr
 }
 
 /// Go `expr.StringWithCtx(evalCtx, errors.RedactLogDisable)`.
-fn expression_string(ctx: &BuildPbContext<'_>, expr: &Expression) -> String {
+pub(crate) fn expression_string(ctx: &BuildPbContext<'_>, expr: &Expression) -> String {
     tidb_expr::explain::physical_expression_text_with_columns(
         ctx.expr_ctx,
         expr,
@@ -440,8 +440,8 @@ impl PhysicalTableScan {
         }
         ts_exec.used_columnar_indexes =
             self.used_columnar_indexes.iter().map(|idx| idx.query_info.clone()).collect();
-        // Go `int32(p.maxWaitTimeMs)`, zero without runtime filters.
-        ts_exec.max_wait_time_ms = Some(0);
+        ts_exec.runtime_filter_list = crate::runtime_filter::runtime_filter_list_to_pb(ctx, &self.runtime_filter_list)?;
+        ts_exec.max_wait_time_ms = Some(crate::runtime_filter::max_wait_time_ms(&self.runtime_filter_list));
         if self.is_partition {
             ts_exec.table_id = Some(self.physical_table_id);
         }
@@ -547,8 +547,8 @@ impl PhysicalTableScan {
         }
         pts_exec.used_columnar_indexes =
             self.used_columnar_indexes.iter().map(|idx| idx.query_info.clone()).collect();
-        // Go `int32(p.maxWaitTimeMs)`, zero without runtime filters.
-        pts_exec.max_wait_time_ms = Some(0);
+        pts_exec.runtime_filter_list = crate::runtime_filter::runtime_filter_list_to_pb(ctx, &self.runtime_filter_list)?;
+        pts_exec.max_wait_time_ms = Some(crate::runtime_filter::max_wait_time_ms(&self.runtime_filter_list));
         pts_exec.desc = Some(self.desc);
 
         let executor_id = executor_id(plan);
@@ -868,7 +868,6 @@ impl PhysicalHashJoin {
             build_filed_types.push(ty);
         }
 
-        // runtime filter: this port plans none (Go's empty list).
         let join = tipb::Join {
             join_type: Some(pb_join_type as i32),
             join_exec_type: Some(tipb::JoinExecType::TypeHashJoin as i32),
@@ -884,6 +883,7 @@ impl PhysicalHashJoin {
             children: vec![l_children, r_children],
             is_null_aware_semi_join: Some(is_null_aware_semi_join),
             is_null_eq: self.is_null_eq.clone(),
+            runtime_filter_list: crate::runtime_filter::runtime_filter_list_to_pb(ctx, &self.runtime_filter_list)?,
             ..tipb::Join::default()
         };
 

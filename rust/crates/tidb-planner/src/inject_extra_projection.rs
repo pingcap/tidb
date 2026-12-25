@@ -358,6 +358,12 @@ fn inject_proj_below_sort(ctx: &InjectContext<'_>, p: PhysicalPlan) -> PhysicalP
     let block_offset = p.base().base.query_block_offset();
     let p_schema = p.schema().cloned().unwrap_or_default();
 
+    // Go makes the top projection first, which takes the smaller plan id.
+    let mut top_base = BasePhysicalPlan::new(
+        ctx.plan_ids,
+        tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
+        block_offset,
+    );
     // Go: childPlan := p.Children()[0].
     let child_plan = p
         .base_mut()
@@ -452,11 +458,6 @@ fn inject_proj_below_sort(ctx: &InjectContext<'_>, p: PhysicalPlan) -> PhysicalP
         })
         .collect();
     let top_stats = p.stats_info().cloned();
-    let mut top_base = BasePhysicalPlan::new(
-        ctx.plan_ids,
-        tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
-        block_offset,
-    );
     top_base.base.set_stats(top_stats);
     top_base.base.set_schema(Some(p_schema));
     top_base.set_children(vec![p]);
@@ -895,7 +896,7 @@ mod tests {
         )]);
         let plan = PhysicalPlan::NominalSort(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::NominalSort {
             base,
-            by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false }],
+            by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false, nulls_high: false }],
             only_column: true,
         }));
 
@@ -918,7 +919,7 @@ mod tests {
         )]);
         let plan = PhysicalPlan::NominalSort(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::NominalSort {
             base,
-            by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false }],
+            by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false, nulls_high: false }],
             only_column: false,
         }));
 

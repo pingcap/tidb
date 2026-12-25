@@ -1337,7 +1337,31 @@ fn physical_operator_info(
     {
         info.push_str(&format!(", stream_count: {stream_count}"));
     }
+    if let PhysicalPlan::HashJoin(join) = plan {
+        info.push_str(&runtime_filters_text(eval_ctx, &join.runtime_filter_list, true));
+    }
     info
+}
+
+/// Go's `, runtime filter:` part of a hash join's or a table scan's
+/// `ExplainInfo`; empty without filters.
+fn runtime_filters_text(
+    eval_ctx: &dyn tidb_exprctx::Columns,
+    filters: &[tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter],
+    is_build_node: bool,
+) -> String {
+    if filters.is_empty() {
+        return String::new();
+    }
+    let filters: Vec<_> = filters
+        .iter()
+        .map(|filter| {
+            filter.explain_info(is_build_node, |column| {
+                expression_text(eval_ctx, &tidb_expr::expression::Expression::Column(column.clone()))
+            })
+        })
+        .collect();
+    format!(", runtime filter:{}", filters.join(", "))
 }
 
 fn physical_operator_own_info(
@@ -1580,8 +1604,13 @@ fn physical_operator_own_info(
             {
                 parts.push("PartitionTableScan:true".to_owned());
             }
-            parts.extend(explain_columnar_indexes(eval_ctx, scan, false));
-            parts.join(", ")
+            let mut text = parts.join(", ");
+            text.push_str(&runtime_filters_text(eval_ctx, &scan.runtime_filter_list, false));
+            if let Some(indexes) = explain_columnar_indexes(eval_ctx, scan, false) {
+                text.push_str(", ");
+                text.push_str(&indexes);
+            }
+            text
         }
         PhysicalPlan::TableDual(dual) => dual.explain_info(),
         PhysicalPlan::TableSample(_) => String::new(),
@@ -3296,7 +3325,11 @@ fn physical_normalized_info(
             &aggregation.group_by_items,
             aggregation.base.base.schema(),
         ),
-        PhysicalPlan::HashJoin(join) => hash_join_normalized_info(statement_context, join),
+        PhysicalPlan::HashJoin(join) => {
+            let mut text = hash_join_normalized_info(statement_context, join);
+            text.push_str(&runtime_filters_text(eval_ctx, &join.runtime_filter_list, true));
+            text
+        }
         // `PhysicalApply` embeds `PhysicalHashJoin`, so it inherits the method.
         PhysicalPlan::Apply(apply) => {
             hash_join_normalized_info(statement_context, &apply.hash_join)
@@ -3332,6 +3365,7 @@ fn physical_normalized_info(
             text.push_str(&ranges);
             text.push_str(&pushed_down_filter);
             push_scan_keep_order(&mut text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
+            text.push_str(&runtime_filters_text(eval_ctx, &scan.runtime_filter_list, false));
             text.push_str(&columnar_indexes);
             text
         }

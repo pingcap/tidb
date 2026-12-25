@@ -1005,9 +1005,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // 'containRecursiveForbiddenOperator' is true, current CTE
             // 'containRecursiveForbiddenOperator' will be true."
             if self.building_cte {
-                let inherited = self.outer_ctes[index].contain_recursive_forbidden_operator;
+                let inherited = self.outer_ctes[index].contain_recursive_forbidden_operator.get();
                 if let Some(last) = self.outer_ctes.last_mut() {
-                    last.contain_recursive_forbidden_operator |= inherited;
+                    last.contain_recursive_forbidden_operator.set(last.contain_recursive_forbidden_operator.get() | inherited);
                 }
             }
             self.compute_cte_inline_flag(index);
@@ -1187,7 +1187,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 );
             }
             cte.is_inline = false;
-        } else if cte.contain_recursive_forbidden_operator && building_recursive {
+        } else if cte.contain_recursive_forbidden_operator.get() && building_recursive {
             if cte.force_inline_by_hint_or_var {
                 self.ctx.append_go_warning(
                     &tidb_plannererrors::ERR_CTERECURSIVE_FORBIDS_AGGREGATION,

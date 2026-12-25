@@ -205,6 +205,9 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     fn tiflash_fine_grained_shuffle(&self) -> tidb_sessionctx::TiFlashFineGrainedShuffleSession {
         StmtContext::tiflash_fine_grained_shuffle(self)
     }
+    fn runtime_filter_types(&self) -> &[tidb_variable::session_vars::RuntimeFilterType] {
+        StmtContext::runtime_filter_types(self)
+    }
     fn get_mpp_store_count(&self) -> Result<usize, String> {
         self.txn_store()
             .and_then(|store| store.mpp_client())

@@ -642,6 +642,7 @@ fn a_sort_absorbs_the_output_columns_it_does_not_already_order_by() {
         vec![ByItems {
             expr: Expression::Column(column(1)),
             desc: true,
+            nulls_high: false,
         }],
         // A projection under the sort keeps `extractHandleCol` from finding a
         // handle, so Go orders by every output column.
