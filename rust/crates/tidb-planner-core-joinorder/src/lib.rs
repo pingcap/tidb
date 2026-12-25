@@ -2643,6 +2643,7 @@ mod tests {
             disabled_rules: tidb_planner_core_operator_logicalop::plan_context::DisabledLogicalRules::default(),
             statistics_load: None,
             opt_index_prune_threshold: 20,
+            skip_scan_enabled: &|| false,
             opt_prefix_index_single_scan: true,
             index_merge_enabled: true,
             no_index_merge_hint: false,

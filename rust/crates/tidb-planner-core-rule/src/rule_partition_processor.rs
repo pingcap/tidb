@@ -141,6 +141,9 @@ pub fn resolve_index_hints_for_partition(
     )?;
     source.possible_access_paths = None;
     source.all_possible_access_paths = paths;
+    if !source.skip_scan_hint.is_empty() && !source.mark_skip_scan_hint_path() {
+        source.skip_scan_hint.clear();
+    }
     Ok(())
 }
 
@@ -226,13 +229,14 @@ fn unknown_hint_partitions(
 
 fn make_children(
     ctx: &RuleContext<'_>,
-    source: DataSource,
+    mut source: DataSource,
     indices: Vec<usize>,
 ) -> Result<LogicalPlan, PlanError> {
     let schema = source.base.base.schema().cloned();
     let query_block_offset = source.base.base.query_block_offset();
     let mut children = Vec::with_capacity(indices.len());
     let mut used_partition_names = std::collections::BTreeSet::new();
+    let mut skip_scan_hint_unavailable = false;
     for index in indices {
         let Some(physical_id) = source.partition_definition_ids().get(index).copied() else {
             continue;
@@ -255,7 +259,15 @@ fn make_children(
             resolve_storage_hints_for_partition(ctx, &mut child, partition_name);
             used_partition_names.insert(tidb_mysql::to_lowercase(partition_name));
         }
+        skip_scan_hint_unavailable |= child.skip_scan_hint != source.skip_scan_hint;
         children.push(LogicalPlan::DataSource(Box::new(child)));
+    }
+    // Report once per table reference after each child has resolved its own paths.
+    if skip_scan_hint_unavailable {
+        let warning = source.unavailable_skip_scan_hint();
+        if let Some(sink) = ctx.hint_warning_sink {
+            sink.set_hint_warning(&warning);
+        }
     }
     warn_for_unknown_index_partitions(ctx, &source, &used_partition_names);
     warn_for_unknown_index_merge_partitions(ctx, &source, &used_partition_names);

@@ -78,6 +78,8 @@ pub trait OptimizeContext:
     fn allow_prefer_range_scan(&self) -> bool;
     /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
     fn only_full_group_by(&self) -> bool;
+    /// Go `StmtCtx.DisableSkipScan`.
+    fn disable_skip_scan(&self) -> bool;
     /// Go `SessionVars`' inputs to the index-lookup-pushdown support check.
     fn index_lookup_push_down_session(&self) -> tidb_sessionctx::IndexLookupPushDownSession;
     /// Go `SessionVars.IsolationReadEngines`.
@@ -272,6 +274,13 @@ pub fn optimize_logical<C: OptimizeContext>(
     let flags = adjust_optimization_flags(flags, ctx);
     let function_builder = tidb_expr::expr_util::RealFunctionBuilder::new(ctx);
     let optimizer_cost_env = ctx.optimizer_cost_env();
+    let skip_scan_enabled = || {
+        if ctx.disable_skip_scan() {
+            return false;
+        }
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
+        optimizer_cost_env.session.enable_skip_scan
+    };
     let rule_context = RuleContext {
         estimator_options: optimizer_cost_env.session.estimator_options.clone(),
         allocator: plan_ids,
@@ -290,6 +299,7 @@ pub fn optimize_logical<C: OptimizeContext>(
         ),
         statistics_load: Some(services.statistics_load),
         opt_index_prune_threshold: ctx.opt_index_prune_threshold(),
+        skip_scan_enabled: &skip_scan_enabled,
         opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan(),
         index_merge_enabled: ctx.get_enable_index_merge(),
         no_index_merge_hint: ctx.no_index_merge_hint(),
@@ -587,7 +597,11 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_tiflash_pre_agg_mode(ctx.tiflash_pre_agg_mode())
     .with_partial_ordered_index_for_topn(ctx.is_partial_ordered_index_for_top_n_enabled())
     .with_opt_prefix_index_single_scan(ctx.opt_prefix_index_single_scan())
-    .with_skip_scan_session(optimizer_cost_env.session.enable_skip_scan, ctx.only_full_group_by())
+    .with_skip_scan_session(
+        optimizer_cost_env.session.enable_skip_scan,
+        ctx.only_full_group_by(),
+        ctx.disable_skip_scan(),
+    )
     .with_allow_prefer_range_scan(ctx.allow_prefer_range_scan())
     .with_range_max_count(ctx.range_max_count())
     // Go `compareCandidates`: `fixcontrol.GetIntWithDefault(..., Fix45132, 1000)`.

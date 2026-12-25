@@ -1658,6 +1658,21 @@ fn field_name_lookup_hook_for_test(path: &[tidb_ast::Name], indexed: bool) {
     });
 }
 
+/// Go `getDataSourceHintTable`: the data source as a hint names it, by its
+/// alias when it has one.
+fn data_source_hint_table(data_source: &DataSource) -> tidb_hint::HintedTable {
+    let table_name = data_source
+        .table_as_name
+        .clone()
+        .unwrap_or_else(|| data_source.table_name());
+    tidb_hint::HintedTable {
+        database_name: data_source.db_name.to_string(),
+        table_name: table_name.to_string(),
+        select_offset: data_source.base.base.query_block_offset(),
+        ..tidb_hint::HintedTable::default()
+    }
+}
+
 /// Whether a written identifier names `lower`, a stored `CIStr.L`: Go
 /// compares the two `L`s, so the written side goes through `strings.ToLower`
 /// as well -- a non-ASCII letter folds (`Σ` names `σ`) and each byte that is
@@ -2426,6 +2441,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             warning.message.clone(),
             warning.identity,
         ));
+        }
+        if parsed_plan_hints.disable_skip_scan {
+            self.ctx.set_disable_skip_scan();
         }
         self.sub_query_hint_flags |= subquery_hint_flags;
         // Go resolves conflicting aggregation hints only when the aggregate
@@ -4572,6 +4590,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         data_source.public_enumerated_paths = public_paths;
         data_source.all_possible_access_paths = paths;
+        self.bind_skip_scan_hints(&mut data_source, table.is_partitioned());
+        self.set_tiflash_lm_filter_columns(&mut data_source);
         self.set_preferred_store_type(&mut data_source);
         if data_source.prefer_store_type != 0 {
             if let Some(signals) = self.ctx.alternative_logical_plan_signals() {
@@ -4625,6 +4645,121 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(LogicalPlan::UnionScan(Box::new(union_scan)))
     }
 
+    /// Go `bindSkipScanHints`: binds the query block's skip-scan hints to
+    /// the data source. `NO_SKIP_SCAN` excludes the table or the named
+    /// indexes; the last valid `SKIP_SCAN` names the index to prefer, and a
+    /// name no path has is reported and dropped unless partition pruning may
+    /// rebuild the paths with it.
+    fn bind_skip_scan_hints(&self, data_source: &mut DataSource, partitioned: bool) {
+        let Some(plan_hints) = &self.plan_hints else {
+            return;
+        };
+        {
+            let hints = plan_hints.read().unwrap();
+            if hints.skip_scan.is_empty() && hints.no_skip_scan.is_empty() {
+                return;
+            }
+        }
+        let mut hints = plan_hints.write().unwrap();
+        let hints = &mut *hints;
+        let table = data_source_hint_table(data_source);
+        let warn = |message: String| self.ctx.append_warning(1815, &message);
+        for hint in &mut hints.no_skip_scan {
+            if !hint.matches(&table.database_name, &table.table_name) {
+                continue;
+            }
+            hint.matched = true;
+            if !hint.partitions.is_empty() {
+                warn(format!("no_skip_scan({}) is inapplicable with a partition-qualified hint", hint.index_string()));
+                continue;
+            }
+            data_source.no_skip_scan |= hint.index_names.is_empty();
+            data_source.no_skip_scan_indexes.extend(hint.index_names.iter().map(|name| tidb_mysql::to_lowercase(name)));
+        }
+        let mut forced = None;
+        for hint in &mut hints.skip_scan {
+            if !hint.matches(&table.database_name, &table.table_name) {
+                continue;
+            }
+            hint.matched = true;
+            let [name] = hint.index_names.as_slice() else {
+                warn(format!("skip_scan({}) is inapplicable, specify exactly one index", hint.index_string()));
+                continue;
+            };
+            if !hint.partitions.is_empty() {
+                warn(format!("skip_scan({}) is inapplicable with a partition-qualified hint", hint.index_string()));
+                continue;
+            }
+            forced = Some(tidb_mysql::to_lowercase(name));
+        }
+        let Some(forced) = forced else {
+            return;
+        };
+        data_source.skip_scan_hint = forced;
+        if data_source.mark_skip_scan_hint_path() {
+            return;
+        }
+        // Static pruning can rebuild the paths with different index hints per partition.
+        // An index excluded by visibility or schema state cannot appear in those paths.
+        let rebuilds_partition_paths = partitioned && self.opt_flag & flags::PARTITION_PROCESSOR != 0;
+        let index = data_source
+            .table_info
+            .as_ref()
+            .and_then(|table| table.read().find_index_by_name(&data_source.skip_scan_hint));
+        let usable = index.is_some_and(|index| {
+            let index = index.read();
+            index.is_public() && (!index.invisible || self.ctx.optimizer_use_invisible_indexes())
+        });
+        if !rebuilds_partition_paths || !usable {
+            warn(data_source.unavailable_skip_scan_hint());
+        }
+    }
+
+    /// Go `setTiFlashLMFilterColumns(ds, b.TableHints())`.
+    fn set_tiflash_lm_filter_columns(&self, data_source: &mut DataSource) {
+        let Some(plan_hints) = &self.plan_hints else {
+            return;
+        };
+        if plan_hints.read().unwrap().tiflash_lm_filters.is_empty() {
+            return;
+        }
+        let table = data_source_hint_table(data_source);
+        let mut column_ids = std::collections::BTreeSet::new();
+        for hint in &mut plan_hints.write().unwrap().tiflash_lm_filters {
+            if !hint.matches(&table) {
+                continue;
+            }
+            hint.matched = true;
+            let mut ids = Vec::with_capacity(hint.columns.len());
+            let mut invalid = Vec::new();
+            for name in &hint.columns {
+                let position = data_source
+                    .columns
+                    .iter()
+                    .position(|column| lower_name_matches(column.read().name.original(), name));
+                match position {
+                    Some(position) => ids.push(data_source.table_columns[position].unique_id),
+                    None => invalid.push(name.as_str()),
+                }
+            }
+            if !invalid.is_empty() {
+                self.ctx.append_warning(
+                    1815,
+                    &format!(
+                        "tiflash_lm_filter({}) is inapplicable, check whether the columns ({}) exist in table {}.{}",
+                        hint.column_string(),
+                        invalid.join(", "),
+                        table.database_name,
+                        table.table_name
+                    ),
+                );
+                continue;
+            }
+            column_ids.extend(ids);
+        }
+        data_source.tiflash_lm_filter_column_ids = column_ids.into_iter().collect();
+    }
+
     /// Go `setPreferredStoreType(ds, b.TableHints())`.
     fn set_preferred_store_type(&self, data_source: &mut DataSource) {
         let Some(plan_hints) = &self.plan_hints else {
@@ -4637,16 +4772,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 return;
             }
         }
-        let visible_table = data_source
-            .table_as_name
-            .clone()
-            .unwrap_or_else(|| data_source.table_name());
-        let table = tidb_hint::HintedTable {
-            database_name: data_source.db_name.to_string(),
-            table_name: visible_table.to_string(),
-            select_offset: data_source.base.base.query_block_offset(),
-            ..tidb_hint::HintedTable::default()
-        };
+        let table = data_source_hint_table(data_source);
         let isolation_engines = self.isolation_read_engines_display();
         let mut plan_hints = plan_hints.write().unwrap();
 

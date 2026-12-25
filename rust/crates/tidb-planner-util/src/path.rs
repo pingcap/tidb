@@ -96,6 +96,8 @@ pub struct AccessPath {
     pub force_keep_order: bool,
     /// Go `ForceNoKeepOrder` (`NO_ORDER_INDEX` hint).
     pub force_no_keep_order: bool,
+    /// Go `ForceSkipScan`: a bound `SKIP_SCAN` hint names this path.
+    pub force_skip_scan: bool,
     /// Go `IndexLookUpPushDownBy`.
     pub index_lookup_push_down_by: IndexLookUpPushDownByType,
     /// Go `NoncacheableReason`: why a plan reading this path may not enter

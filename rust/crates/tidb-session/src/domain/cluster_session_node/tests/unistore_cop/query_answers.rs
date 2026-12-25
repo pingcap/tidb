@@ -149,4 +149,5 @@ go_answers! { "query_answers_go.txt":
     a_reused_plan_reads_a_decimal_at_its_own_scale,
     statements_without_a_result,
     create_table_checks_the_name_before_the_types,
+    skh,
 }

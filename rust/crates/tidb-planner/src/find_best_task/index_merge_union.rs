@@ -689,6 +689,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     ),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 }),
             ));
             let scan = partial_plans_raw
@@ -868,6 +869,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 )),
                 skip_scan: false,
                 skip_scan_prefix_column_count: 0,
+                skip_scan_hinted: false,
             }),
         ))
     });
@@ -1225,6 +1227,7 @@ pub(super) fn push_index_partial(
         pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
         skip_scan: false,
         skip_scan_prefix_column_count: 0,
+        skip_scan_hinted: false,
     })));
     let global_partition_filter = super::dispatch::add_selection_condition_for_global_index(
         ctx.allocator,

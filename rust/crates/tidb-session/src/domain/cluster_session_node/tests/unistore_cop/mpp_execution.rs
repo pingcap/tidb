@@ -2677,6 +2677,148 @@ fn test_inverted_index() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
 }
 
+/// A session whose mock TiFlash accepts columnar indexes, with the rows Go's
+/// late-materialization tests give their `t1`: 32768 of them.
+fn late_materialization_session(connection_id: u64, t1: &str) -> (UnistoreClusterStack, Session) {
+    let (stack, mut session) = tiflash_session(2, connection_id);
+    tidb_domain_infosync::tiflash_manager::set_mock_tiflash(std::sync::Arc::new(
+        tidb_domain_infosync::tiflash_manager::MockTiFlash::new(),
+    ));
+    rows(&mut session, t1);
+    rows(&mut session, "insert into t1 values(1,1,1,'08:00:00'), (2,2,2,'09:00:00'), (3,3,3,'10:00:00'), (4,4,4,'11:00:00')");
+    for _ in 0..13 {
+        rows(&mut session, "insert into t1(a,b,c,t) select a,b,c,t from t1");
+    }
+    late_materialization_replica(&stack, &mut session, "t1");
+    rows(&mut session, "set @@tidb_allow_tiflash_cop = ON");
+    rows(&mut session, "set @@tidb_isolation_read_engines = 'tiflash'");
+    (stack, session)
+}
+
+fn late_materialization_replica(stack: &UnistoreClusterStack, session: &mut Session, table: &str) {
+    if displayed(rows(session, &format!("show create table {table}")))[0][1].contains("COLUMNAR INDEX") {
+        // A columnar index brings its replica with it.
+    } else {
+        rows(session, &format!("alter table {table} set tiflash replica 1"));
+    }
+    replica_available(stack, session, table);
+    rows(session, &format!("analyze table {table} all columns"));
+}
+
+fn brief_plan(session: &mut Session, sql: &str) -> String {
+    let plan = displayed(rows(session, &format!("explain format = 'brief' {sql}")));
+    plan.iter().map(|row| row.join(" ")).collect::<Vec<_>>().join("\n")
+}
+
+/// Asserts on the plan's text: each `(part, present)`.
+fn assert_plan(session: &mut Session, sql: &str, parts: &[(&str, bool)]) {
+    let plan = brief_plan(session, sql);
+    for (part, present) in parts {
+        assert_eq!(plan.contains(part), *present, "{sql}\n{part}\n{plan}");
+    }
+}
+
+/// Go `TestTiFlashLateMaterialization`'s `TIFLASH_LM_FILTER` cases
+/// (e2f259adf7d): the hint names the late-materialization filter columns,
+/// whatever the cost and the table's size, under the switch.
+#[test]
+fn tiflash_lm_filter_forces_the_filter_columns() {
+    let (stack, mut session) =
+        late_materialization_session(2181, "create table t1 (a int, b int, c int, t time, index idx(a, b, c, t))");
+    rows(&mut session, "set @@tidb_opt_enable_late_materialization = on");
+    let expr = "select /*+ tiflash_lm_filter(t1, a, b) */ * from t1 where a + b > 100 and c in (1,2,3)";
+    assert_plan(
+        &mut session,
+        expr,
+        &[("pushed down filter:gt(plus(test.t1.a, test.t1.b), 100), keep order", true), ("in(test.t1.c, 1, 2, 3)", true)],
+    );
+    let one = "select /*+ tiflash_lm_filter(t1, a) */ * from t1 where a > 1 and b > 1";
+    assert_plan(
+        &mut session,
+        one,
+        &[("pushed down filter:gt(test.t1.a, 1), keep order", true), ("gt(test.t1.b, 1)", true)],
+    );
+    rows(&mut session, "set @@tidb_opt_enable_late_materialization = off");
+    assert_plan(
+        &mut session,
+        expr,
+        &[("Selection", true), ("gt(plus(test.t1.a, test.t1.b)", true), ("pushed down filter", false)],
+    );
+
+    // Forced filters also apply below the cost-based small-table threshold.
+    rows(&mut session, "create table t_lm_small (a int, b int)");
+    rows(&mut session, "insert into t_lm_small values (1, 1)");
+    late_materialization_replica(&stack, &mut session, "t_lm_small");
+    rows(&mut session, "set @@tidb_opt_enable_late_materialization = on");
+    assert_plan(
+        &mut session,
+        "select /*+ tiflash_lm_filter(t_lm_small, a) */ * from t_lm_small where a > 1 and b > 1",
+        &[("pushed down filter:gt(test.t_lm_small.a, 1)", true), ("Selection", true), ("gt(test.t_lm_small.b, 1)", true)],
+    );
+
+    // Go `setTiFlashLMFilterColumns`' warning, and the unmatched hint's.
+    rows(&mut session, "explain select /*+ tiflash_lm_filter(t1, a, nosuch, Gone) */ * from t1 where a > 1 and b > 1");
+    assert_eq!(
+        displayed(rows(&mut session, "show warnings")),
+        [[
+            "Warning",
+            "1815",
+            "tiflash_lm_filter(test.t1, a, nosuch, gone) is inapplicable, check whether the columns (nosuch, Gone) exist in table test.t1",
+        ]]
+    );
+}
+
+/// Go `TestInvertedIndex`'s `TIFLASH_LM_FILTER` cases (e2f259adf7d): a
+/// predicate an inverted index serves stays out of late materialization.
+#[test]
+fn tiflash_lm_filter_leaves_inverted_index_predicates() {
+    let (stack, mut session) = late_materialization_session(
+        2182,
+        "create table t1 (a int, b int, c int, t time, columnar index idx_a (a) using inverted, columnar index idx_b (b) using inverted)",
+    );
+    rows(&mut session, "set @@tidb_opt_enable_late_materialization = on");
+    for (sql, pushed) in [
+        ("select /*+ tiflash_lm_filter(t1, a) */ * from t1 where a > 3 and c > 1", false),
+        ("select /*+ tiflash_lm_filter(t1, a, c) */ * from t1 where a > 3 and c > 1", true),
+        ("select /*+ tiflash_lm_filter(t1, a, c) */ * from t1 force index(idx_a) where a > 1 and c > 1", true),
+    ] {
+        assert_plan(
+            &mut session,
+            sql,
+            &[
+                ("invertedindex:idx_a", true),
+                ("pushed down filter", pushed),
+                ("pushed down filter:gt(test.t1.c, 1), keep order:", pushed),
+            ],
+        );
+    }
+    rows(&mut session, "set @@tidb_opt_enable_late_materialization = off");
+    assert_plan(
+        &mut session,
+        "select /*+ tiflash_lm_filter(t1, a, c) */ * from t1 where a > 3 and c > 1",
+        &[("invertedindex:idx_a", true), ("pushed down filter", false)],
+    );
+
+    rows(&mut session, "create table t_lm_inverted_small (a int, b int, c int, columnar index idx_a(a) using inverted)");
+    rows(&mut session, "insert into t_lm_inverted_small values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)");
+    late_materialization_replica(&stack, &mut session, "t_lm_inverted_small");
+    rows(&mut session, "set @@tidb_opt_enable_late_materialization = on");
+    assert_plan(
+        &mut session,
+        "select /*+ tiflash_lm_filter(t_lm_inverted_small, c) */ * from t_lm_inverted_small where a = 1",
+        &[("invertedindex:", false), ("pushed down filter", false)],
+    );
+    assert_plan(
+        &mut session,
+        "select /*+ tiflash_lm_filter(t_lm_inverted_small, c) */ * from t_lm_inverted_small where a = 1 and c > 1",
+        &[
+            ("invertedindex:", false),
+            ("pushed down filter:gt(test.t_lm_inverted_small.c, 1), keep order:", true),
+            ("eq(test.t_lm_inverted_small.a, 1)", true),
+        ],
+    );
+}
+
 /// Go `buildTableReader`: an MPP read under a `tiflash_replica_read` other
 /// than `all_replicas` warns that the policy is ignored when this TiDB has no
 /// zone label (a Go testkit probe over mock TiFlash, whose advertise address

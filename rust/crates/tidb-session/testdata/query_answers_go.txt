@@ -4386,3 +4386,45 @@ alter table t2 modify column a datetime(7)
 => ERR 1426 Too-big precision 7 specified for 'a'. Maximum is 6.
 alter table t2 change column a c float(3,5)
 => ERR 1427 For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'c').
+## skh
+create table t(a int not null, b int not null, c int, key ab(a, b));
+insert into t values (1,1,1),(1,2,2),(2,1,3),(2,5,4),(3,3,3),(3,4,4),(4,4,4),(5,5,5);
+analyze table t;
+set tidb_opt_enable_skip_scan = 1;
+explain select a, min(b) from t group by a;
+=> RS       └─IndexFullScan_25|5.00|cop[tikv]|table:t, index:ab(a, b)|keep order:true, skip scan:true, prefix column count:1;    └─StreamAgg_9|5.00|cop[tikv]||group by:test.t.a, funcs:min(test.t.b)->Column#11;  └─IndexReader_27|5.00|root||index:StreamAgg_9;Projection_4|5.00|root||test.t.a, Column#6;└─StreamAgg_26|5.00|root||group by:test.t.a, funcs:min(Column#11)->Column#6, funcs:firstrow(test.t.a)->test.t.a
+explain select a, max(b) from t group by a;
+=> RS       └─IndexFullScan_25|5.00|cop[tikv]|table:t, index:ab(a, b)|keep order:true, desc, skip scan:true, prefix column count:1;    └─StreamAgg_9|5.00|cop[tikv]||group by:test.t.a, funcs:max(test.t.b)->Column#11;  └─IndexReader_27|5.00|root||index:StreamAgg_9;Projection_4|5.00|root||test.t.a, Column#6;└─StreamAgg_26|5.00|root||group by:test.t.a, funcs:max(Column#11)->Column#6, funcs:firstrow(test.t.a)->test.t.a
+explain select a from t group by a;
+=> RS     └─IndexFullScan_25|5.00|cop[tikv]|table:t, index:ab(a, b)|keep order:true, skip scan:true, prefix column count:1;  └─StreamAgg_9|5.00|cop[tikv]||group by:test.t.a, ;StreamAgg_26|5.00|root||group by:test.t.a, funcs:firstrow(test.t.a)->test.t.a;└─IndexReader_27|5.00|root||index:StreamAgg_9
+explain select /*+ tiflash_lm_filter(t, a, nosuch, Gone) */ * from t where a > 1 and b > 1;
+=> RS   └─TableFullScan_5|8.00|cop[tikv]|table:t|keep order:false;TableReader_7|4.50|root||data:Selection_6;└─Selection_6|4.50|cop[tikv]||gt(test.t.a, 1), gt(test.t.b, 1)
+show warnings;
+=> RS Warning|1815|tiflash_lm_filter(test.t, a, nosuch, gone) is inapplicable, check whether the columns (nosuch, Gone) exist in table test.t
+explain select /*+ tiflash_lm_filter(x, a) */ * from t where a > 1 and b > 1;
+=> RS   └─TableFullScan_5|8.00|cop[tikv]|table:t|keep order:false;TableReader_7|4.50|root||data:Selection_6;└─Selection_6|4.50|cop[tikv]||gt(test.t.a, 1), gt(test.t.b, 1)
+show warnings;
+=> RS Warning|1815|tiflash_lm_filter(test.x, a) is inapplicable, check whether the table(test.x) exists
+explain select /*+ skip_scan(t, Missing) */ * from t where a > 1 and b > 1;
+=> RS   └─TableFullScan_5|8.00|cop[tikv]|table:t|keep order:false;TableReader_7|4.50|root||data:Selection_6;└─Selection_6|4.50|cop[tikv]||gt(test.t.a, 1), gt(test.t.b, 1)
+show warnings;
+=> RS Warning|1815|skip_scan(test.t, missing) is inapplicable because the named index is unavailable
+explain select /*+ no_skip_scan(t partition(p0)) skip_scan(t partition(p0), Ab) skip_scan(T, aB, C) */ a from t group by a;
+=> RS     └─IndexFullScan_25|5.00|cop[tikv]|table:t, index:ab(a, b)|keep order:true, skip scan:true, prefix column count:1;  └─StreamAgg_9|5.00|cop[tikv]||group by:test.t.a, ;StreamAgg_26|5.00|root||group by:test.t.a, funcs:firstrow(test.t.a)->test.t.a;└─IndexReader_27|5.00|root||index:StreamAgg_9
+show warnings;
+=> RS Warning|1815|no_skip_scan(test.t) is inapplicable with a partition-qualified hint;Warning|1815|skip_scan(test.T, ab, c) is inapplicable, specify exactly one index;Warning|1815|skip_scan(test.t, ab) is inapplicable with a partition-qualified hint
+create table pt(a int not null, b int not null, primary key(a,b) clustered);
+explain select /*+ skip_scan(pt, nosuch) */ * from pt where a=1 and b=1;
+=> RS Point_Get_5|1.00|root|table:pt, clustered index:PRIMARY(a, b)|
+show warnings;
+=> RS Warning|1815|skip_scan(test.pt, nosuch) is inapplicable because the named index is unavailable
+explain update /*+ skip_scan(pt, nosuch) */ pt set b=2 where a=1 and b=1;
+=> RS Update_4|N/A|root||N/A;└─Point_Get_6|1.00|root|table:pt, clustered index:PRIMARY(a, b)|
+=> NEXTGEN RS Update_5|N/A|root||N/A;└─Point_Get_8|1.00|root|table:pt, clustered index:PRIMARY(a, b)|lock
+show warnings;
+=> RS Warning|1815|skip_scan(test.pt, nosuch) is inapplicable because the named index is unavailable
+explain delete /*+ skip_scan(pt, nosuch) */ from pt where a=1 and b=1;
+=> RS Delete_3|N/A|root||N/A;└─Point_Get_6|1.00|root|table:pt, clustered index:PRIMARY(a, b)|
+=> NEXTGEN RS Delete_4|N/A|root||N/A;└─Point_Get_8|1.00|root|table:pt, clustered index:PRIMARY(a, b)|lock
+show warnings;
+=> RS Warning|1815|skip_scan(test.pt, nosuch) is inapplicable because the named index is unavailable

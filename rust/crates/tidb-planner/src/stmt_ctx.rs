@@ -190,6 +190,9 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     fn only_full_group_by(&self) -> bool {
         StmtContext::only_full_group_by(self)
     }
+    fn disable_skip_scan(&self) -> bool {
+        StmtContext::disable_skip_scan(self)
+    }
     fn index_lookup_push_down_session(&self) -> tidb_sessionctx::IndexLookupPushDownSession {
         StmtContext::index_lookup_push_down_session(self)
     }

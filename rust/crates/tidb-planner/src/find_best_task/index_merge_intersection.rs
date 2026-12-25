@@ -109,6 +109,7 @@ pub(super) fn build_prepared_index_merge_task(
         )),
         skip_scan: false,
         skip_scan_prefix_column_count: 0,
+        skip_scan_hinted: false,
     }));
     // Go `BuildIndexMergeTableScan` separates root conditions before sealing
     // the cop table phase.

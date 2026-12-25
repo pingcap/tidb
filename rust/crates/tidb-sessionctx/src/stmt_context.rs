@@ -1265,6 +1265,8 @@ pub struct LogicalPlanBuildState {
     /// Go `ignoreCalcFoundRows`: a view expanded by one round can fall
     /// back to the noop, which the next round must not inherit.
     ignore_calc_found_rows: bool,
+    /// Go `disableSkipScan`.
+    disable_skip_scan: bool,
 }
 
 impl std::ops::Deref for StmtContext {
@@ -1367,6 +1369,9 @@ impl StatementRunaway {
 pub struct StmtCtxShared {
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     ignore_calc_found_rows: AtomicBool,
+    /// Go `StmtCtx.DisableSkipScan`: a `NO_SKIP_SCAN()` hint keeps the
+    /// statement's stream aggregates from asking for a skip scan.
+    disable_skip_scan: AtomicBool,
     /// Go `StmtCtx.mu.foundRows` plus one; zero before `SetFoundRows`.
     found_rows: AtomicU64,
     /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
@@ -1444,6 +1449,17 @@ impl StmtCtxShared {
         self.ignore_calc_found_rows.store(value, Ordering::Release);
     }
 
+    /// Go `StmtCtx.DisableSkipScan`.
+    #[must_use]
+    pub fn disable_skip_scan(&self) -> bool {
+        self.disable_skip_scan.load(Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.DisableSkipScan = value`.
+    pub fn set_disable_skip_scan(&self, value: bool) {
+        self.disable_skip_scan.store(value, Ordering::Release);
+    }
+
     /// Go `StmtCtx.SetFoundRows`.
     pub fn set_found_rows(&self, rows: u64) {
         self.found_rows.store(rows.wrapping_add(1), Ordering::Release);
@@ -1519,6 +1535,7 @@ impl StmtCtxShared {
     pub fn reset_in_place(&mut self) {
         let Self {
             ignore_calc_found_rows,
+            disable_skip_scan,
             found_rows,
             read_from_table_cache,
             short_point_get,
@@ -1539,6 +1556,7 @@ impl StmtCtxShared {
         *redact_diagnostics.get_mut() = false;
         txn_redact_diagnostics.take();
         *ignore_calc_found_rows.get_mut() = false;
+        *disable_skip_scan.get_mut() = false;
         *found_rows.get_mut() = 0;
         *read_from_table_cache.get_mut() = false;
         *short_point_get.get_mut() = false;
@@ -6408,6 +6426,7 @@ impl StmtContext {
                     .clone()
             }),
             ignore_calc_found_rows: self.ignore_calc_found_rows(),
+            disable_skip_scan: self.disable_skip_scan(),
         }
     }
 
@@ -6415,6 +6434,7 @@ impl StmtContext {
     pub fn restore_logical_plan_build_ctx(&self, saved: &LogicalPlanBuildState) {
         self.truncate_warnings(saved.warnings);
         self.0.shared().set_ignore_calc_found_rows(saved.ignore_calc_found_rows);
+        self.0.shared().set_disable_skip_scan(saved.disable_skip_scan);
         self.cells.extra_warnings.truncate(saved.extra_warnings);
         if let (Some(state), Some(tracker)) = (self.cells.range_fallback.get(), &saved.tracker) {
             let (use_cache, cache_type, unqualified, force, always_warn) = tracker.clone();
@@ -7056,6 +7076,12 @@ impl StmtContext {
     #[must_use]
     pub fn ignore_calc_found_rows(&self) -> bool {
         self.0.shared().ignore_calc_found_rows()
+    }
+
+    /// Go `StmtCtx.DisableSkipScan`.
+    #[must_use]
+    pub fn disable_skip_scan(&self) -> bool {
+        self.0.shared().disable_skip_scan()
     }
 
     /// Go `StmtCtx.SetFoundRows`: the final row count after successful
@@ -8757,6 +8783,13 @@ impl StmtContext {
         self.warnings.len()
     }
 
+    /// Whether a statement warning already prints as `message`.
+    #[must_use]
+    pub fn has_warning(&self, message: &str) -> bool {
+        self.warnings
+            .with(|warnings| warnings.iter().any(|warning| warning.message() == message))
+    }
+
     /// Go `StatementContext.TruncateWarnings`: drops the warnings recorded
     /// after the first `start`, for work that is redone from that point.
     pub fn truncate_warnings(&self, start: usize) {
@@ -9332,6 +9365,10 @@ impl Columns for StmtContext {
         &self,
     ) -> Option<&tidb_exprctx::context::AlternativeLogicalPlanSignals> {
         Some(&self.cells.alternative_logical_plan_signals)
+    }
+
+    fn set_disable_skip_scan(&self) {
+        self.0.shared().set_disable_skip_scan(true);
     }
 
     fn enable_vectorized_expression(&self) -> bool {

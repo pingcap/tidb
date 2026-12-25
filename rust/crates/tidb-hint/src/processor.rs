@@ -246,6 +246,14 @@ fn hint_scalar_value(hint: &Hint) -> String {
     }
 }
 
+/// Whether one of a statement's table hints is `hint_name` (lowercase).
+#[inline]
+pub fn contain_table_hint(hints: &[Hint], hint_name: &str) -> bool {
+    hints
+        .iter()
+        .any(|hint| matches_lower_name(hint.written_name(), hint_name))
+}
+
 /// Go `ContainTableHintInStmtNode`.
 #[inline]
 pub fn contain_table_hint_in_stmt_node(statement: &Stmt, hint_name: &str) -> bool {
@@ -256,11 +264,7 @@ pub fn contain_table_hint_in_stmt_node(statement: &Stmt, hint_name: &str) -> boo
     {
         return false;
     }
-    let contains = |hints: &[Hint]| {
-        hints
-            .iter()
-            .any(|hint| matches_lower_name(hint.written_name(), hint_name))
-    };
+    let contains = |hints: &[Hint]| contain_table_hint(hints, hint_name);
     let query_contains = |query: &QueryStmt| match query {
         QueryStmt::Select(select) => contains(&select.hints),
         QueryStmt::SetOpr(set) => set.terms.iter().any(|term| match &term.body {

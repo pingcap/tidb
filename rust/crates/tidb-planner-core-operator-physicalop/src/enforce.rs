@@ -291,6 +291,10 @@ impl MppWarningSink for tidb_sessionctx::StmtContext {
         self.append_warning_parts(1815, message);
     }
 
+    fn has_warning(&self, message: &str) -> bool {
+        tidb_sessionctx::StmtContext::has_warning(self, message)
+    }
+
     fn append_warning(&self, message: &str) {
         self.append_warning_parts(1105, message);
     }
@@ -406,6 +410,9 @@ mod tests {
                 self.warnings.borrow_mut().push(message.to_owned());
             }
             fn set_hint_warning(&self, _message: &str) {}
+            fn has_warning(&self, _message: &str) -> bool {
+                false
+            }
             fn append_warning(&self, _message: &str) {}
             fn append_planner_note(&self, _message: String) {}
             fn new_collation_enabled(&self) -> bool {
@@ -486,6 +493,9 @@ pub trait MppWarningSink: PushDownWarningSink {
 
     /// Go `StatementContext.SetHintWarning`: a planner `ErrInternal` hint warning.
     fn set_hint_warning(&self, message: &str);
+
+    /// Whether `StatementContext.GetWarnings()` holds a warning with this message.
+    fn has_warning(&self, message: &str) -> bool;
 
     /// Go `StatementContext.AppendWarning(errors.NewNoStackErrorf(message))`: a plain
     /// warning, which reports as `ErrUnknown`.

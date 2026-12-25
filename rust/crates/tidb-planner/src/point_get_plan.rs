@@ -264,6 +264,14 @@ fn try_fast_point_physical_plan_with_allocator_mode(
     dml_source: bool,
     check: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Option<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
+    // Go `TryFastPlan`: "Resolve the hint through the normal builder so it can
+    // report inapplicability."
+    if tidb_hint::contain_table_hint(&select.hints, "skip_scan") {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
+        if crate::optimizer::OptimizeContext::optimizer_cost_env(ctx).session.enable_skip_scan {
+            return Ok(None);
+        }
+    }
     let Some(of_warnings) = fast_point_lock_of_warnings(select, current_db) else {
         return Ok(None);
     };

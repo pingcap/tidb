@@ -1537,6 +1537,8 @@ pub struct PhysicalTableScan {
     /// Go `SkipScanPrefixColumnCount`: the leading key columns of the
     /// skip-scan prefix.
     pub skip_scan_prefix_column_count: usize,
+    /// Go `SkipScanHinted`: an explicit `SKIP_SCAN` hint chose this scan.
+    pub skip_scan_hinted: bool,
     /// Go `Ranges`: the scan's key ranges (`ranger.Ranges`). Empty means
     /// the builder predates range filling and reads as the full scan.
     pub ranges: tidb_ranger::types::SharedRanges,
@@ -3040,6 +3042,8 @@ pub struct PhysicalIndexScan {
     /// Go `SkipScanPrefixColumnCount`: the leading key columns of the
     /// skip-scan prefix.
     pub skip_scan_prefix_column_count: usize,
+    /// Go `SkipScanHinted`: an explicit `SKIP_SCAN` hint chose this scan.
+    pub skip_scan_hinted: bool,
     /// Go `Ranges` (`ranger.Ranges`); empty reads as the full range.
     pub ranges: tidb_ranger::types::SharedRanges,
     /// Go `GroupByColIdxs`; see [`PhysicalTableScan::group_by_col_idxs`].
@@ -4857,8 +4861,9 @@ pub fn get_stream_aggs(
     } else {
         prop.expected_cnt
     };
-    // Go (5d9691285f3): `HasOnlyFullGroupBy() && GetEnableSkipScan()`, the
-    // switch read last because the getter records it as relevant to the plan.
+    // Go (5d9691285f3): `!DisableSkipScan && HasOnlyFullGroupBy() &&
+    // GetEnableSkipScan()`, the switch read last because the getter records it
+    // as relevant to the plan.
     let mut enable_skip_scan =
         !group_by_cols.is_empty() && prop.index_join_prop.is_none() && skip_scan_session();
     let (mut skip_target, mut skip_desc) = (None, false);
@@ -4867,6 +4872,7 @@ pub fn get_stream_aggs(
             get_skip_scan_agg_requirement(&agg.agg_funcs, &group_by_cols, desc);
     }
     let mut stream_aggs = Vec::new();
+    let mut skip_scan_aggs = Vec::new();
     for possible in &agg.possible_properties.orders {
         if possible.len() < group_by_cols.len() {
             continue;
@@ -4923,7 +4929,7 @@ pub fn get_stream_aggs(
             // Go 5d9691285f3: a second candidate asks its child for a skip
             // scan over the grouping key, in the direction the aggregates need.
             let skip_req = enable_skip_scan.then(|| {
-                let mut req = child_prop.clone_essential_fields();
+                let mut req = child_prop.clone();
                 req.sort_items = group_order
                     .iter()
                     .map(|col| tidb_planner_property::SortItem::new(col.clone(), skip_desc))
@@ -4935,11 +4941,13 @@ pub fn get_stream_aggs(
                 if prop.is_prefix(&req) {
                     req.skip_scan_info =
                         Some(Box::new(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() }));
-                    stream_aggs.push(make_stream_agg(req));
+                    skip_scan_aggs.push(make_stream_agg(req));
                 }
             }
         }
     }
+    // Keep ordinary scans first when the costs tie.
+    stream_aggs.append(&mut skip_scan_aggs);
     // Go appends `getEnforcedStreamAggs` when STREAM_AGG is present. The
     // child's `CanAddEnforcer` is the essential difference: findBestTask may
     // install the group-key Sort below the StreamAgg when no access path
@@ -6261,6 +6269,7 @@ impl PhysicalPlan {
                 desc: op.desc,
                 skip_scan: op.skip_scan,
                 skip_scan_prefix_column_count: op.skip_scan_prefix_column_count,
+                skip_scan_hinted: op.skip_scan_hinted,
                 physical_table_id: op.physical_table_id,
                 is_partition: op.is_partition,
                 tbl_col_hists: op.tbl_col_hists.clone(),
@@ -6450,6 +6459,7 @@ impl PhysicalPlan {
                 desc: op.desc,
                 skip_scan: op.skip_scan,
                 skip_scan_prefix_column_count: op.skip_scan_prefix_column_count,
+                skip_scan_hinted: op.skip_scan_hinted,
                 ranges: op.ranges.clone(),
                 access_condition: op.access_condition.clone(),
                 range_info: op.range_info.clone(),

@@ -173,22 +173,51 @@ impl HintedIndex {
 
     /// Go `HintedIndex.IndexString`.
     pub fn index_string(&self) -> String {
-        let mut value = format!("{}.{}", self.database_name, self.table_name);
-        if !self.index_names.is_empty() {
-            // Go lowercases each index name here (`hint.go:699`:
-            // `IndexNames[i].L`), so the 1815 inapplicable-hint warning
-            // prints the folded spelling while the table keeps its own
-            // case.
-            let lowered: Vec<String> = self
-                .index_names
-                .iter()
-                .map(|name| tidb_mysql::to_lowercase(name))
-                .collect();
-            value.push_str(", ");
-            value.push_str(&lowered.join(", "));
-        }
-        value
+        // The 1815 inapplicable-hint warning prints the folded spelling of
+        // the index names while the table keeps its own case.
+        hinted_names_string(&self.database_name, &self.table_name, &self.index_names)
     }
+}
+
+/// Go `HintedColumn`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HintedColumn {
+    /// Database name.
+    pub database_name: String,
+    /// Table name or alias.
+    pub table_name: String,
+    /// Query-block offset.
+    pub select_offset: i32,
+    /// Column names.
+    pub columns: Vec<String>,
+    /// Whether a consumer applied the hint.
+    pub matched: bool,
+}
+
+impl HintedColumn {
+    /// Go `HintedColumn.Match`.
+    pub fn matches(&self, other: &HintedTable) -> bool {
+        self.select_offset == other.select_offset
+            && tidb_mysql::lowercase_equal(&self.table_name, &other.table_name)
+            && (tidb_mysql::lowercase_equal(&self.database_name, &other.database_name)
+                || self.database_name == "*"
+                || other.database_name == "*")
+    }
+
+    /// Go `HintedColumn.ColumnString`.
+    pub fn column_string(&self) -> String {
+        hinted_names_string(&self.database_name, &self.table_name, &self.columns)
+    }
+}
+
+/// `db.table[, name, ...]`, the names folded as Go prints their `.L`.
+fn hinted_names_string(database_name: &str, table_name: &str, names: &[String]) -> String {
+    let mut value = format!("{database_name}.{table_name}");
+    for name in names {
+        value.push_str(", ");
+        value.push_str(&tidb_mysql::to_lowercase(name));
+    }
+    value
 }
 
 /// Go `IndexJoinHints`.
@@ -225,6 +254,14 @@ pub struct PlanHints {
     pub index_hint_list: Vec<HintedIndex>,
     /// USE_INDEX_MERGE hints.
     pub index_merge_hint_list: Vec<HintedIndex>,
+    /// SKIP_SCAN hints.
+    pub skip_scan: Vec<HintedIndex>,
+    /// NO_SKIP_SCAN hints that name a table.
+    pub no_skip_scan: Vec<HintedIndex>,
+    /// NO_SKIP_SCAN(): no skip scan in the whole statement.
+    pub disable_skip_scan: bool,
+    /// TIFLASH_LM_FILTER hints.
+    pub tiflash_lm_filters: Vec<HintedColumn>,
     /// TiFlash storage hints.
     pub tiflash_tables: Vec<HintedTable>,
     /// TiKV storage hints.
@@ -529,7 +566,13 @@ pub fn parse_plan_hints(
             | "order_index"
             | "no_order_index"
             | "index_lookup_pushdown"
-            | "use_index_merge" => {
+            | "use_index_merge"
+            | "skip_scan"
+            | "no_skip_scan" => {
+                if name == "no_skip_scan" && tables.is_empty() {
+                    plan.disable_skip_scan = true;
+                    continue;
+                }
                 let HintKind::Index { table, indexes, .. } = &hint.kind else {
                     continue;
                 };
@@ -560,11 +603,38 @@ pub fn parse_plan_hints(
                     push_down_lookup: name == "index_lookup_pushdown",
                     matched: false,
                 };
-                if name == "use_index_merge" {
-                    plan.index_merge_hint_list.push(entry);
-                } else {
-                    plan.index_hint_list.push(entry);
+                match name.as_str() {
+                    "use_index_merge" => plan.index_merge_hint_list.push(entry),
+                    "skip_scan" => plan.skip_scan.push(entry),
+                    "no_skip_scan" => plan.no_skip_scan.push(entry),
+                    _ => plan.index_hint_list.push(entry),
                 }
+            }
+            "tiflash_lm_filter" => {
+                // The identifiers after the table are column names.
+                let HintKind::Index { table, indexes, qb_name } = &hint.kind else {
+                    continue;
+                };
+                if indexes.is_empty() {
+                    warnings.push(HintWarning::optimizer(
+                        "The TIFLASH_LM_FILTER hint is not used correctly, please specify at least one column name.",
+                    ));
+                    continue;
+                }
+                let qb_name = table.qb_name.as_deref().filter(|name| !name.is_empty()).or(qb_name.as_deref());
+                plan.tiflash_lm_filters.push(HintedColumn {
+                    database_name: hint_table_db_name(
+                        table,
+                        hint,
+                        query_blocks,
+                        current_level,
+                        current_database,
+                    ),
+                    table_name: table.name.clone(),
+                    select_offset: query_blocks.get_hint_offset(qb_name, current_level),
+                    columns: indexes.clone(),
+                    matched: false,
+                });
             }
             "read_from_storage" => {
                 let HintKind::ReadFromStorage { store, .. } = &hint.kind else {
@@ -649,7 +719,121 @@ pub fn parse_plan_hints(
             ));
         }
     }
+    skip_scan_hints_conflict(&mut plan, &mut warnings);
     (plan, subquery_flags, warnings)
+}
+
+/// Go `skipScanHintsMatchTable`.
+fn skip_scan_hints_match_table(a: &HintedIndex, b: &HintedIndex) -> bool {
+    tidb_mysql::lowercase_equal(&a.table_name, &b.table_name)
+        && (tidb_mysql::lowercase_equal(&a.database_name, &b.database_name)
+            || a.database_name == "*"
+            || b.database_name == "*")
+}
+
+/// Go `skipScanHintsConflict`. Conflicting skip-scan directives discard both
+/// hint lists of the query block, while NO_SKIP_SCAN() keeps its effect; a
+/// conflict with an index selection hint discards only the hints involved.
+fn skip_scan_hints_conflict(hints: &mut PlanHints, warnings: &mut Vec<HintWarning>) {
+    if has_conflicting_skip_scan_directives(hints, warnings) {
+        hints.skip_scan.clear();
+        hints.no_skip_scan.clear();
+        return;
+    }
+    if hints.skip_scan.is_empty() || hints.index_hint_list.is_empty() {
+        return;
+    }
+    let mut ignored = vec![false; hints.index_hint_list.len()];
+    let index_hints = &hints.index_hint_list;
+    hints.skip_scan.retain(|skip| {
+        let [target] = skip.index_names.as_slice() else {
+            return true;
+        };
+        if !skip.partitions.is_empty() {
+            return true;
+        }
+        let mut allowlist = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut allows_target = false;
+        for (i, hint) in index_hints.iter().enumerate() {
+            if !skip_scan_hints_match_table(skip, hint) || hint.should_push_down_index_look_up() {
+                continue;
+            }
+            let matches_target = hint.index_names.iter().any(|name| tidb_mysql::lowercase_equal(name, target));
+            match hint.kind {
+                IndexHintType::Use | IndexHintType::Force => {
+                    allowlist.push(i);
+                    allows_target |= matches_target
+                        || (hint.index_names.is_empty() && tidb_mysql::lowercase_equal(target, "primary"));
+                }
+                IndexHintType::Ignore if matches_target => conflicts.push(i),
+                IndexHintType::Ignore | IndexHintType::Order | IndexHintType::NoOrder => {}
+            }
+        }
+        if !allows_target {
+            conflicts.extend(allowlist);
+        }
+        if conflicts.is_empty() {
+            return true;
+        }
+        let conflicting: Vec<String> = conflicts
+            .into_iter()
+            .map(|i| {
+                ignored[i] = true;
+                format!("{}({})", index_hints[i].hint_type_string(), index_hints[i].index_string())
+            })
+            .collect();
+        warnings.push(HintWarning::optimizer(format!(
+            "skip_scan({}) conflicts with {}. The conflicting hints are ignored.",
+            skip.index_string(),
+            conflicting.join(", ")
+        )));
+        false
+    });
+    let mut ignored = ignored.into_iter();
+    hints.index_hint_list.retain(|_| !ignored.next().unwrap_or(false));
+}
+
+/// Go `hasConflictingSkipScanDirectives`.
+fn has_conflicting_skip_scan_directives(hints: &PlanHints, warnings: &mut Vec<HintWarning>) -> bool {
+    let conflict = |positive: &HintedIndex, negative: &str| {
+        format!("skip_scan({}) conflicts with no_skip_scan({negative})", positive.index_string())
+    };
+    if let (true, Some(first)) = (hints.disable_skip_scan, hints.skip_scan.first()) {
+        warnings.push(HintWarning::optimizer(conflict(first, "")));
+        return true;
+    }
+    for (i, positive) in hints.skip_scan.iter().enumerate() {
+        let [index_name] = positive.index_names.as_slice() else {
+            continue;
+        };
+        if !positive.partitions.is_empty() {
+            continue;
+        }
+        let negative = hints.no_skip_scan.iter().find(|negative| {
+            negative.partitions.is_empty()
+                && skip_scan_hints_match_table(positive, negative)
+                && (negative.index_names.is_empty()
+                    || negative.index_names.iter().any(|name| tidb_mysql::lowercase_equal(name, index_name)))
+        });
+        if let Some(negative) = negative {
+            warnings.push(HintWarning::optimizer(conflict(positive, &negative.index_string())));
+            return true;
+        }
+        let other_index = hints.skip_scan[..i].iter().any(|other| {
+            other.partitions.is_empty()
+                && matches!(other.index_names.as_slice(), [name] if !tidb_mysql::lowercase_equal(name, index_name))
+                && skip_scan_hints_match_table(positive, other)
+        });
+        if other_index {
+            warnings.push(HintWarning::optimizer(format!(
+                "conflicting SKIP_SCAN hints for {}.{}",
+                positive.database_name, positive.table_name
+            )));
+            return true;
+        }
+    }
+    false
 }
 
 fn requires_table_names(name: &str) -> bool {
@@ -672,6 +856,8 @@ fn requires_table_names(name: &str) -> bool {
             | "no_order_index"
             | "index_lookup_pushdown"
             | "use_index_merge"
+            | "skip_scan"
+            | "tiflash_lm_filter"
             | "leading"
     )
 }
@@ -860,8 +1046,11 @@ pub fn remove_duplicated_hints(hints: &[Hint]) -> Vec<Hint> {
 /// Go `CollectUnmatchedHintWarnings`.
 pub fn collect_unmatched_hint_warnings(plan: &PlanHints) -> Vec<String> {
     let mut warnings = Vec::new();
-    collect_unmatched_indexes(&mut warnings, &plan.index_hint_list, false);
-    collect_unmatched_indexes(&mut warnings, &plan.index_merge_hint_list, true);
+    collect_unmatched_indexes(&mut warnings, &plan.index_hint_list, None);
+    collect_unmatched_indexes(&mut warnings, &plan.index_merge_hint_list, Some("use_index_merge"));
+    warnings.extend(plan.tiflash_lm_filters.iter().filter(|hint| !hint.matched).map(|hint| {
+        inapplicable_table("tiflash_lm_filter", &hint.column_string(), &hint.database_name, &hint.table_name)
+    }));
     for (kind, alias, tables) in [
         ("inl_join", "tidb_inlj", &plan.index_join.inlj_tables),
         ("inl_hash_join", "", &plan.index_join.inlhj_tables),
@@ -885,23 +1074,22 @@ pub fn collect_unmatched_hint_warnings(plan: &PlanHints) -> Vec<String> {
             restore_2_storage_hint(&plan.tiflash_tables, &plan.tikv_tables)
         ));
     }
+    collect_unmatched_indexes(&mut warnings, &plan.skip_scan, Some("skip_scan"));
+    collect_unmatched_indexes(&mut warnings, &plan.no_skip_scan, Some("no_skip_scan"));
     warnings
 }
 
-fn collect_unmatched_indexes(warnings: &mut Vec<String>, hints: &[HintedIndex], index_merge: bool) {
+/// Go `collectUnmatchedIndexHintWarning`: `kind` names the hint when the
+/// index hint's own type does not.
+fn collect_unmatched_indexes(warnings: &mut Vec<String>, hints: &[HintedIndex], kind: Option<&str>) {
     for hint in hints.iter().filter(|hint| !hint.matched) {
-        let kind = if index_merge {
-            "use_index_merge"
-        } else {
-            hint.hint_type_string()
-        };
-        warnings.push(format!(
-            "{kind}({}) is inapplicable, check whether the table({}.{}) exists",
-            hint.index_string(),
-            hint.database_name,
-            hint.table_name
-        ));
+        let kind = kind.unwrap_or_else(|| hint.hint_type_string());
+        warnings.push(inapplicable_table(kind, &hint.index_string(), &hint.database_name, &hint.table_name));
     }
+}
+
+fn inapplicable_table(kind: &str, arguments: &str, database_name: &str, table_name: &str) -> String {
+    format!("{kind}({arguments}) is inapplicable, check whether the table({database_name}.{table_name}) exists")
 }
 
 fn collect_unmatched_join(
@@ -938,6 +1126,136 @@ fn unmatched_table_names(tables: &[HintedTable]) -> Vec<String> {
 mod tests {
     use super::*;
     use tidb_ast::HintTable;
+
+    fn index_hint(name: &str, table: &str, indexes: &[&str]) -> Hint {
+        Hint {
+            name: name.to_owned(),
+            written_name: None,
+            kind: HintKind::Index {
+                qb_name: None,
+                table: HintTable {
+                    db_name: None,
+                    name: table.to_owned(),
+                    qb_name: None,
+                    partitions: Vec::new(),
+                },
+                indexes: indexes.iter().map(|index| (*index).to_owned()).collect(),
+            },
+        }
+    }
+
+    fn no_skip_scan_statement() -> Hint {
+        Hint {
+            name: "NO_SKIP_SCAN".to_owned(),
+            written_name: None,
+            kind: HintKind::Nullary { qb_name: None },
+        }
+    }
+
+    fn parse(hints: &[Hint]) -> (PlanHints, Vec<String>) {
+        let (plan, _, warnings) =
+            parse_plan_hints(hints, 0, "test", &QBHintHandler::default(), false, false, false, false);
+        (plan, warnings.into_iter().map(|warning| warning.message).collect())
+    }
+
+    /// Go `TestParseSkipScanHints`.
+    #[test]
+    fn test_parse_skip_scan_hints() {
+        let (plan, _) = parse(&[
+            index_hint("USE_INDEX", "employee_salary", &["idx_use", "idx_dept_salary"]),
+            index_hint("IGNORE_INDEX", "employee_salary", &["idx_ignore"]),
+            index_hint("SKIP_SCAN", "employee_salary", &["idx_dept_salary"]),
+        ]);
+        assert_eq!(plan.skip_scan.len(), 1);
+        assert_eq!(plan.skip_scan[0].table_name, "employee_salary");
+        assert_eq!(plan.skip_scan[0].index_names, ["idx_dept_salary"]);
+        assert!(!plan.disable_skip_scan);
+        assert_eq!(collect_unmatched_hint_warnings(&plan), [
+            "use_index(test.employee_salary, idx_use, idx_dept_salary) is inapplicable, check whether the table(test.employee_salary) exists",
+            "ignore_index(test.employee_salary, idx_ignore) is inapplicable, check whether the table(test.employee_salary) exists",
+            "skip_scan(test.employee_salary, idx_dept_salary) is inapplicable, check whether the table(test.employee_salary) exists",
+        ]);
+
+        let hints = [no_skip_scan_statement(), index_hint("NO_SKIP_SCAN", "employee_salary", &[])];
+        assert_eq!(crate::restore_table_optimizer_hint(&hints[0]), "no_skip_scan()");
+        let (mut plan, _) = parse(&hints);
+        assert!(plan.disable_skip_scan);
+        assert_eq!(plan.no_skip_scan.len(), 1);
+        assert!(plan.no_skip_scan[0].index_names.is_empty());
+        assert_eq!(collect_unmatched_hint_warnings(&plan), [
+            "no_skip_scan(test.employee_salary) is inapplicable, check whether the table(test.employee_salary) exists",
+        ]);
+        plan.no_skip_scan[0].matched = true;
+        assert!(collect_unmatched_hint_warnings(&plan).is_empty());
+
+        let positive = "skip_scan(test.employee_salary, idx_dept_salary) conflicts with ";
+        for (hint, warning) in [
+            (no_skip_scan_statement(), format!("{positive}no_skip_scan()")),
+            (
+                index_hint("NO_SKIP_SCAN", "employee_salary", &[]),
+                format!("{positive}no_skip_scan(test.employee_salary)"),
+            ),
+            (
+                index_hint("NO_SKIP_SCAN", "employee_salary", &["idx_dept_salary"]),
+                format!("{positive}no_skip_scan(test.employee_salary, idx_dept_salary)"),
+            ),
+            (
+                index_hint("SKIP_SCAN", "employee_salary", &["idx_use"]),
+                "conflicting SKIP_SCAN hints for test.employee_salary".to_owned(),
+            ),
+        ] {
+            let whole_statement = matches!(hint.kind, HintKind::Nullary { .. });
+            let (plan, warnings) = parse(&[
+                index_hint("SKIP_SCAN", "employee_salary", &["idx_dept_salary"]),
+                hint,
+                index_hint("USE_INDEX", "employee_salary", &["idx_use"]),
+            ]);
+            assert_eq!(warnings, [warning.clone()]);
+            assert!(plan.skip_scan.is_empty() && plan.no_skip_scan.is_empty(), "{warning}");
+            assert_eq!(plan.disable_skip_scan, whole_statement, "{warning}");
+            assert_eq!(plan.index_hint_list.len(), 1, "{warning}");
+        }
+
+        for (hints, conflict) in [
+            (vec![index_hint("USE_INDEX", "t", &["id"])], true),
+            (vec![index_hint("FORCE_INDEX", "t", &["other_idx"])], true),
+            (vec![index_hint("IGNORE_INDEX", "t", &["idx"])], true),
+            (vec![index_hint("USE_INDEX", "t", &["idx", "other_idx"])], false),
+            (
+                vec![index_hint("USE_INDEX", "t", &["other_idx"]), index_hint("FORCE_INDEX", "t", &["idx"])],
+                false,
+            ),
+            (vec![index_hint("IGNORE_INDEX", "t", &["id"])], false),
+            (vec![index_hint("USE_INDEX", "other_table", &["other_idx"])], false),
+        ] {
+            let count = hints.len();
+            let mut all = vec![index_hint("SKIP_SCAN", "t", &["idx"])];
+            all.extend(hints);
+            let (plan, warnings) = parse(&all);
+            if conflict {
+                assert!(plan.skip_scan.is_empty() && plan.index_hint_list.is_empty());
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].contains("skip_scan(test.t, idx) conflicts with"), "{warnings:?}");
+            } else {
+                assert_eq!((plan.skip_scan.len(), plan.index_hint_list.len()), (1, count));
+                assert!(warnings.is_empty(), "{warnings:?}");
+            }
+        }
+    }
+
+    /// Go `ParsePlanHints`' TIFLASH_LM_FILTER arm.
+    #[test]
+    fn tiflash_lm_filter_names_columns() {
+        let (plan, warnings) =
+            parse(&[index_hint("TIFLASH_LM_FILTER", "t", &[]), index_hint("TIFLASH_LM_FILTER", "t", &["A", "b"])]);
+        assert_eq!(warnings, [
+            "The TIFLASH_LM_FILTER hint is not used correctly, please specify at least one column name."
+        ]);
+        assert_eq!(plan.tiflash_lm_filters.len(), 1);
+        assert_eq!(collect_unmatched_hint_warnings(&plan), [
+            "tiflash_lm_filter(test.t, a, b) is inapplicable, check whether the table(test.t) exists"
+        ]);
+    }
 
     fn read_from_storage(store: &str, tables: &[&str]) -> Hint {
         Hint {

@@ -229,6 +229,8 @@ pub struct DispatchContext<'a> {
     pub enable_skip_scan: bool,
     /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
     pub only_full_group_by: bool,
+    /// Go `StmtCtx.DisableSkipScan`.
+    pub disable_skip_scan: bool,
     /// Go `SessionVars.TxnCtx.IsExplicit`.
     pub txn_is_explicit: bool,
     /// Go `SessionVars.GetIsolationReadEngines()`.
@@ -358,6 +360,7 @@ impl<'a> DispatchContext<'a> {
             opt_prefix_index_single_scan: true,
             enable_skip_scan: false,
             only_full_group_by: true,
+            disable_skip_scan: false,
             txn_is_explicit: false,
             isolation_read: crate::access_path::IsolationRead::default(),
             mpp_warning_sink: None,
@@ -766,11 +769,18 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
-    /// Carries the session's skip-scan switch and `ONLY_FULL_GROUP_BY`.
+    /// Carries the session's skip-scan switch and `ONLY_FULL_GROUP_BY`, and
+    /// the statement's `NO_SKIP_SCAN()`.
     #[must_use]
-    pub const fn with_skip_scan_session(mut self, enable_skip_scan: bool, only_full_group_by: bool) -> Self {
+    pub const fn with_skip_scan_session(
+        mut self,
+        enable_skip_scan: bool,
+        only_full_group_by: bool,
+        disable_skip_scan: bool,
+    ) -> Self {
         self.enable_skip_scan = enable_skip_scan;
         self.only_full_group_by = only_full_group_by;
+        self.disable_skip_scan = disable_skip_scan;
         self
     }
 
@@ -1101,7 +1111,7 @@ fn exhaust_physical_plans(
                 ctx.skew_ratio,
                 prefer_agg_type,
                 ctx.allow_distinct_agg_push_down,
-                &|| ctx.only_full_group_by && ctx.get_enable_skip_scan(),
+                &|| !ctx.disable_skip_scan && ctx.only_full_group_by && ctx.get_enable_skip_scan(),
             );
             // Go's nil: a stream aggregation can not serve `prop` at all.
             if stream_aggs.is_none() && prefer_stream && !prop.is_sort_item_empty() {
@@ -2498,6 +2508,10 @@ fn match_sort_items(
             grouped_ranges: Vec::new(),
             matched_cols,
         };
+    }
+    // A skip scan reads the prefix in order; it cannot merge-sort range groups.
+    if prop.skip_scan_info.is_some() {
+        return OrderMatch::NOT_MATCHED;
     }
     match property_range_groups(ranges.map_or(&[][..], |ranges| &ranges[..]), &group_by_col_idxs) {
         None => OrderMatch::NOT_MATCHED,
@@ -4053,18 +4067,21 @@ fn find_best_task_4_logical_data_source_paths(
     // Go `skylinePruning` (5d9691285f3): a skip-scan request needs a plain
     // TiKV read of an analyzed table, priced at the grouping prefix's NDV.
     let skip_scan_ndv = if prop.skip_scan_info.is_some() {
-        if prop.is_flash_prop()
-            || ds.is_for_update_read
-            || ds.sample_info.is_some()
-            || ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH != 0
-            || !ds.all_conds.is_empty()
-            || !ds.pushed_down_conds.is_empty()
-            || !ctx.isolation_read.tikv
-        {
+        if !super::skip_scan::skip_scan_skyline_checking(ds, prop, ctx.isolation_read.tikv) {
+            super::skip_scan::warn_skip_scan_before_path_matching(
+                ds,
+                "the query does not meet the Skip Scan requirements",
+                ctx.mpp_warning_sink,
+            );
             return Ok(Task::invalid_task());
         }
         let ndv = super::skip_scan::estimate_skip_scan_ndv(ds, &prop.sort_items, ctx.group_ndv_skew_ratio);
         if !(ndv > 0.0) {
+            super::skip_scan::warn_skip_scan_before_path_matching(
+                ds,
+                "statistics for the grouping columns are unavailable",
+                ctx.mpp_warning_sink,
+            );
             return Ok(Task::invalid_task());
         }
         Some(ndv)
@@ -4096,8 +4113,6 @@ fn find_best_task_4_logical_data_source_paths(
     }
     let ordinary = |path: &&tidb_planner_util::path::AccessPath| {
         path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty()
-            // Go `skylinePruning`: a skip-scan request keeps the matching paths.
-            && (skip_scan_ndv.is_none() || super::skip_scan::matches_skip_scan_path(ds, path, prop))
     };
     // Declared first: `ordinary_paths` borrows from it.
     let pruned_paths;
@@ -4106,6 +4121,9 @@ fn find_best_task_4_logical_data_source_paths(
     } else {
         ds.possible_paths_or_all_iter().filter(ordinary).collect()
     };
+    // Go `skylinePruning`: a skip-scan request keeps the matching paths.
+    let skip_scan_hinted = skip_scan_ndv.is_some()
+        && super::skip_scan::retain_skip_scan_paths(ds, &mut ordinary_paths, prop, ctx.mpp_warning_sink);
     let preparation = super::candidate_preparation::prepare_access_paths(
         ds, &ordinary_paths, prop, ctx, table_pseudo,
     );
@@ -4722,6 +4740,7 @@ fn find_best_task_4_logical_data_source_paths(
                     )),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 }));
                 let table_plan = if table_filters.is_empty() {
                     scan
@@ -4945,6 +4964,7 @@ fn find_best_task_4_logical_data_source_paths(
                     )),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 };
                 // Go `convertToTableScan`'s MPP arm: the vector index the
                 // property matched answers the TopN's ANN query, so the scan
@@ -4986,6 +5006,7 @@ fn find_best_task_4_logical_data_source_paths(
                         tbl_col_hists.map_or(0, |hist_coll| hist_coll.realtime_count()),
                         &ds.ast_index_hints,
                         ctx.enable_late_materialization,
+                        &ds.tiflash_lm_filter_column_ids,
                         &|conds| {
                             table_stats.as_ref().and_then(|stats| {
                                 crate::stats::analyzed_filter_selectivity_with_evaluator(
@@ -5797,6 +5818,7 @@ fn find_best_task_4_logical_data_source_paths(
                     pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 }));
                 let (index_filters, mut large_in_lists) = keep_large_in_lists(prop, index_filters);
                 let (table_filters, large_in_lists_of_table) = keep_large_in_lists(prop, table_filters);
@@ -5928,6 +5950,7 @@ fn find_best_task_4_logical_data_source_paths(
                             ),
                             skip_scan: false,
                             skip_scan_prefix_column_count: 0,
+                            skip_scan_hinted: false,
                         }));
                         (Some(Box::new(table_scan)), rejected_table_filters)
                     }
@@ -6161,7 +6184,7 @@ fn find_best_task_4_logical_data_source_paths(
         // statistics.
         if let Some(ndv) = skip_scan_ndv {
             let applied = match &mut cop {
-                Task::Cop(cop) => super::skip_scan::apply_skip_scan_to_cop_task(prop.sort_items.len(), ndv, cop),
+                Task::Cop(cop) => super::skip_scan::apply_skip_scan_to_cop_task(prop.sort_items.len(), ndv, skip_scan_hinted, cop),
                 _ => false,
             };
             if !applied {
@@ -6591,6 +6614,9 @@ fn enumerate_physical_plans_4_task(
             if !matches!(cur_task, Task::Root(_)) && prop.task_tp == TaskType::Root {
                 cur_task = cur_task.convert_to_root_task_in(ctx.allocator, ctx.expression_evaluator)?;
             }
+            // Go `applySkipScanHint`.
+            let hint_applicable =
+                hint_applicable || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
             if add_enforcer {
                 cur_task = enforce_property_in(
             prop,
@@ -6904,6 +6930,10 @@ mod tests {
 
         fn set_hint_warning(&self, message: &str) {
             self.0.borrow_mut().push(message.to_owned());
+        }
+
+        fn has_warning(&self, message: &str) -> bool {
+            self.0.borrow().iter().any(|warning| warning == message)
         }
 
         fn append_warning(&self, message: &str) {

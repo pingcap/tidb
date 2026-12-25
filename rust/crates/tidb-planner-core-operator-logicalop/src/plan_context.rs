@@ -97,6 +97,9 @@ pub struct RuleContext<'a> {
     pub statistics_load: Option<&'a dyn StatisticsLoadRequester>,
     /// Go `SessionVars.OptIndexPruneThreshold`.
     pub opt_index_prune_threshold: i32,
+    /// Go `!StmtCtx.DisableSkipScan && SessionVars.GetEnableSkipScan()`: a
+    /// call, because Go's getter records the switch as relevant to the plan.
+    pub skip_scan_enabled: &'a dyn Fn() -> bool,
     /// Go `SessionVars.OptPrefixIndexSingleScan`, read while deriving access paths.
     pub opt_prefix_index_single_scan: bool,
     /// Go EnableIndexMerge, used before physical property search.

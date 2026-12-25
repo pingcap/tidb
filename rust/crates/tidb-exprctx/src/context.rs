@@ -602,6 +602,10 @@ pub trait Columns {
         None
     }
 
+    /// Go `StmtCtx.DisableSkipScan = true`, which a context that plans no
+    /// statement does not keep.
+    fn set_disable_skip_scan(&self) {}
+
     /// Whether executor expression batches use Go's vectorized path.
     fn enable_vectorized_expression(&self) -> bool {
         true
