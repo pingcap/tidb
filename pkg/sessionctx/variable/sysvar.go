@@ -28,6 +28,7 @@ import (
 
 	"github.com/docker/go-units"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/br/pkg/storage/endpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/executor/join/joinversion"
 	"github.com/pingcap/tidb/pkg/keyspace"
@@ -2904,6 +2905,15 @@ var defaultSysVars = []*SysVar{
 		DDLDiskQuota.Store(TidbOptUint64(val, DefTiDBDDLDiskQuota))
 		return nil
 	}},
+	{Scope: ScopeGlobal, Name: TiDBCloudStorageAllowedEndpoints, Value: "", Type: TypeStr,
+		Validation: func(_ *SessionVars, value, _ string, _ ScopeFlag) (string, error) {
+			normalized, ok := endpoint.Normalize(value)
+			if !ok {
+				// Invalid entries may be URLs containing credentials.
+				return "", ErrWrongValueForVar.GenWithStackByArgs(TiDBCloudStorageAllowedEndpoints, "expected comma-separated hosts, wildcard domains like *.example.com, or *")
+			}
+			return normalized, nil
+		}},
 	// can't assign validate function here. Because validation function will run after GetGlobal function
 	{Scope: ScopeGlobal, Name: TiDBCloudStorageURI, Value: "", Type: TypeStr, GetGlobal: func(ctx context.Context, sv *SessionVars) (string, error) {
 		cloudStorageURI := CloudStorageURI.Load()

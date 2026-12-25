@@ -61,10 +61,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/cpu"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
-	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	pd "github.com/tikv/pd/client"
@@ -799,12 +797,12 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
-			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			allowed, err := storage.IsAllowedEndpoint(u, seCtx.GetSessionVars().GlobalVarsAccessor)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
 			if !allowed {
-				return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a cloud_storage_uri endpoint outside the allowed domains")
+				return exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(opt.Name, "storage endpoint is not allowed by "+variable.TiDBCloudStorageAllowedEndpoints)
 			}
 			b, err := storage.ParseBackendFromURL(u, nil)
 			if err != nil {

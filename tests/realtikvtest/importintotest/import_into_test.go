@@ -93,6 +93,15 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 	sql := fmt.Sprintf(`import into t FROM 'gs://privilege-test/db.tbl.*.csv?endpoint=%s'`, gcsEndpoint)
 	s.tk.MustQuery(sql)
 	s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
+	// The suite allows the emulator endpoint; clear that exception to check
+	// the rejection path under SEM.
+	s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	originalAllowedEndpoints := s.tk.MustQuery("select @@global.tidb_cloud_storage_allowed_endpoints").Rows()[0][0]
+	s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = ''")
+	s.T().Cleanup(func() {
+		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+		s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = ?", originalAllowedEndpoints)
+	})
 	sem.Enable()
 	s.T().Cleanup(func() {
 		sem.Disable()
@@ -100,7 +109,7 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 	s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	s.tk.MustExec("truncate table t")
 	s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "test_import_into", Hostname: "localhost"}, nil, nil, nil))
-	s.ErrorIs(s.tk.ExecToErr(sql), plannererrors.ErrNotSupportedWithSem)
+	s.ErrorContains(s.tk.ExecToErr(sql), "storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints")
 	// Route the default GCS client to this test's emulator without allowing
 	// an explicit loopback endpoint under SEM.
 	s.T().Setenv("STORAGE_EMULATOR_HOST", s.server.URL())
