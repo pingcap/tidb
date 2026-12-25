@@ -4675,3 +4675,83 @@ set global tidb_schema_cache_size='1MB'
 show warnings
 => ROWS Warning|1292|Truncated incorrect tidb_schema_cache_size value: '1MB'
 set global tidb_schema_cache_size=default
+## unique_keys_outside_the_column_range
+create table ti(a int, k tinyint unique)
+insert into ti values(1,-128),(2,127)
+select * from ti where k=-129
+=> ROWS 
+select * from ti where k=-129 and a>0
+=> ROWS 
+select * from ti where k in (-129,-130)
+=> ROWS 
+select * from ti where k in (-129,-128)
+=> ROWS 1|-128
+select * from ti where k>=-129 and k<=-129
+=> ROWS 
+select * from ti where k=128 and a>0
+=> ROWS 
+select * from ti where k in (127,128)
+=> ROWS 2|127
+show warnings
+=> ROWS 
+create table tu(a int, k tinyint unsigned unique)
+insert into tu values(1,0),(2,255)
+select * from tu where k=-1
+=> ROWS 
+select * from tu where k=256 and a>0
+=> ROWS 
+select * from tu where k in (-1,0)
+=> ROWS 1|0
+select * from tu where k in (255,256)
+=> ROWS 2|255
+create table tl(a int, k int unique)
+insert into tl values(1,-2147483648),(2,2147483647)
+select * from tl where k=-2147483649
+=> ROWS 
+select * from tl where k in (2147483647,2147483648)
+=> ROWS 2|2147483647
+create table tm(a int, k1 int, k2 tinyint, unique(k1,k2))
+insert into tm values(1,1,-128),(2,1,127)
+select * from tm where k1=1 and k2=-129
+=> ROWS 
+select * from tm where (k1,k2) in ((1,-129),(1,127))
+=> ROWS 2|1|127
+create table td(a int, k decimal(4,1) unique)
+insert into td values(1,-999.9),(2,999.9)
+select * from td where k=-1000
+=> ROWS 
+select * from td where k=1000 and a>0
+=> ROWS 
+select * from td where k in (999.9,1000)
+=> ROWS 2|999.9
+create table tv(a int, k date unique)
+insert into tv values(1,'2020-01-31'),(2,'2020-03-01')
+select * from tv where k='2020-02-30' and a>0
+=> ROWS 
+create table tb(a int, k bit(4) unique)
+insert into tb values(1,15),(2,1)
+select * from tb where k=16
+=> ROWS 
+select a, k+0 from tb where k in (15,16)
+=> ROWS 1|15
+create table ty(a int, k year unique)
+insert into ty values(1,2155),(2,1901)
+select * from ty where k=2156
+=> ROWS 
+select * from ty where k in (1901,1900)
+=> ROWS 2|1901
+create table te(a int, k enum('x','y') unique)
+insert into te values(1,'x'),(2,'y')
+select * from te where k='z'
+=> ROWS 
+select * from te where k in ('y','z')
+=> ROWS 2|y
+create table tf(a int, k float unique)
+insert into tf values(1,3.4e38)
+select * from tf where k=1e39
+=> ROWS 
+update ti set a=9 where k=-129
+delete from ti where k in (-129,-130)
+delete from ti where k=128
+select * from ti
+=> ROWS 1|-128;2|127

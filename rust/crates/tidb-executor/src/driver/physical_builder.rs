@@ -4472,7 +4472,7 @@ fn cast_index_values_for_key(
         }
         let names_enum = code == FieldTypeCode::Enum
             && matches!(value, Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_));
-        match tidb_table::column::cast_value(value.clone(), &column.field_type, column.name.original(), ctx, false) {
+        match tidb_table::column::cast_value_or_err(value.clone(), &column.field_type, column.name.original(), ctx) {
             Ok(cast) => *value = cast,
             Err(_) if names_enum => return Ok(false),
             Err(error) => {

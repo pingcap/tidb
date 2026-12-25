@@ -155,4 +155,5 @@ go_answers! { "query_answers_go.txt":
     in_subqueries_over_binary_and_gbk_keys,
     concurrency_variables_are_deprecated,
     a_clamped_value_is_warned_about_before_the_variables_own_check,
+    unique_keys_outside_the_column_range,
 }

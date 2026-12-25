@@ -197,6 +197,30 @@ pub fn cast_table_value_with_flags(
     flags: tidb_datatype::ConversionFlags,
     force_ignore_truncate: bool,
 ) -> Result<Datum, CastError> {
+    cast_raw_value(value, field_type, column, ctx, flags, false, force_ignore_truncate)
+}
+
+/// Go `CastValue` with `returnErr`: for a caller that takes a failed conversion
+/// as its answer, so the error comes back even where the statement would turn
+/// it into a warning and keep the adjusted value.
+pub fn cast_value_or_err(
+    value: Datum,
+    field_type: &FieldType,
+    column: &str,
+    ctx: &dyn tidb_tblctx::MutateContext,
+) -> Result<Datum, CastError> {
+    cast_raw_value(value, field_type, column, ctx, tidb_exprctx::Columns::type_flags(ctx), true, false)
+}
+
+fn cast_raw_value(
+    value: Datum,
+    field_type: &FieldType,
+    column: &str,
+    ctx: &dyn tidb_tblctx::MutateContext,
+    flags: tidb_datatype::ConversionFlags,
+    return_err: bool,
+    force_ignore_truncate: bool,
+) -> Result<Datum, CastError> {
     // Go CastColumnValue overrides only matching, on a cloned type. Keep the
     // catalog type and the output datum's declared collation unchanged.
     let legacy_enum_set = matches!(
@@ -217,7 +241,7 @@ pub fn cast_table_value_with_flags(
         column,
         0,
         ctx,
-        &RawCast,
+        &RawCast { return_err },
         force_ignore_truncate,
         flags,
     )?;
@@ -326,12 +350,20 @@ pub trait CastCompletion {
     fn returns_handled_error(&self) -> bool {
         true
     }
+    /// Go `CastValue`'s `returnErr`: the error of the conversion itself is
+    /// returned, whatever the statement makes of truncated values.
+    fn returns_conversion_error(&self) -> bool {
+        false
+    }
 }
 
 /// `table.CastValue` itself: no statement caller has attached a row, and the
 /// error is the cast's own.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RawCast;
+pub(crate) struct RawCast {
+    /// Go `returnErr`.
+    return_err: bool,
+}
 
 impl CastCompletion for RawCast {
     fn complete_error(
@@ -354,6 +386,10 @@ impl CastCompletion for RawCast {
         _: usize,
     ) -> MysqlError {
         MysqlError::from_sql_error(error)
+    }
+
+    fn returns_conversion_error(&self) -> bool {
+        self.return_err
     }
 }
 
@@ -485,6 +521,12 @@ fn cast_contextual_value(
             return Err(CastError::Column(error, Box::new(Datum::Null)));
         }
     };
+    if completion.returns_conversion_error() {
+        if let Some(error) = &converted.error {
+            let error = completion.complete_error(error.to_sql_error(), source, field, column, row);
+            return Err(CastError::Column(error, Box::new(converted.value)));
+        }
+    }
     if let Datum::Time(time) = converted.value {
         let invalid = converted
             .error
