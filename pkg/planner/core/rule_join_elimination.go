@@ -399,6 +399,23 @@ func (o *OuterJoinEliminator) doOptimize(p base.LogicalPlan, aggCols []*expressi
 	if ok, newCols := logicalop.GetDupAgnosticAggCols(p, aggCols); ok {
 		aggCols = newCols
 	}
+	// Duplicate rows below a Limit/TopN decide which rows are kept, duplicate rows below a
+	// Window change what it computes, and duplicate rows below a MaxOneRow make it fail, so
+	// a duplicate agnostic aggregation above them must not be used to eliminate an outer
+	// join below them. Keeping only the first row is still fine (MAX/MIN elimination relies
+	// on it): duplicates don't change which rows can come first.
+	switch x := p.(type) {
+	case *logicalop.LogicalLimit:
+		if x.Offset > 0 || x.Count > 1 {
+			aggCols = nil
+		}
+	case *logicalop.LogicalTopN:
+		if x.Offset > 0 || x.Count > 1 {
+			aggCols = nil
+		}
+	case *logicalop.LogicalWindow, *logicalop.LogicalMaxOneRow:
+		aggCols = nil
+	}
 
 	for i, child := range p.Children() {
 		newChild, err := o.doOptimize(child, aggCols, parentCols)
