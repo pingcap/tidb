@@ -149,7 +149,7 @@ func TestSyncerMDLForNewLegacySystemTable(t *testing.T) {
 	require.NoError(t, versionSyncer.Init(ctx))
 	follower.sysSessionPool = pool
 	follower.SetMinJobIDRefresher(systable.NewMinJobIDRefresher(nil))
-	follower.InitRequiredFields(func() sessmgr.InfoSchemaCoordinator { return nil }, versionSyncer, nil, nil)
+	follower.InitRequiredFields(func() sessmgr.InfoSchemaCoordinator { return nil }, versionSyncer, nil, nil, nil)
 	follower.refreshMDLCheckTableInfo(ctx)
 	require.Contains(t, follower.mdlCheckTableInfo.jobs, builtinJobID)
 	require.NotContains(t, follower.mdlCheckTableInfo.jobs, customJobID)

@@ -14,7 +14,11 @@
 
 package validatorapi
 
-import "github.com/tikv/client-go/v2/txnkv/transaction"
+import (
+	"time"
+
+	"github.com/tikv/client-go/v2/txnkv/transaction"
+)
 
 // Result represents the result of info schema validation.
 type Result int
@@ -28,6 +32,13 @@ const (
 	ResultUnknown
 )
 
+// MembershipProvider reports the local server's /tidb/server/info etcd
+// membership lease snapshot. When enforced is false (e.g. mockstore without
+// etcd or diagnostic mode), membership gating is skipped.
+type MembershipProvider interface {
+	CurrentMembership() (leaseID int64, validUntil time.Time, enforced bool)
+}
+
 // Validator is the interface for checking the validity of schema version.
 type Validator interface {
 	// Update the schema validator, add a new item, delete the expired deltaSchemaInfos.
@@ -35,16 +46,23 @@ type Validator interface {
 	// Add the changed table IDs to the new schema information,
 	// which is produced when the oldSchemaVer is updated to the newSchemaVer.
 	Update(leaseGrantTime uint64, oldSchemaVer, newSchemaVer int64, change *transaction.RelatedSchemaChange)
+	// UpdateWithMembership atomically performs an optional restart, syncs the
+	// membershipLeaseID epoch (monotonically advancing the restart fence on lease
+	// change), and renews the schema lease under a single lock acquisition.
+	UpdateWithMembership(leaseGrantTime uint64, oldSchemaVer, newSchemaVer int64, change *transaction.RelatedSchemaChange, membershipLeaseID int64, restart bool)
 	// Check is it valid for a transaction to use schemaVer and related tables, at timestamp txnTS.
 	Check(txnTS uint64, schemaVer int64, relatedPhysicalTableIDs []int64, needCheckSchema bool) (*transaction.RelatedSchemaChange, Result)
 	// Stop stops checking the valid of transaction.
 	Stop()
-	// Restart restarts the schema validator after it is stopped.
+	// Restart restarts the schema validator after it is stopped and monotonically advances the restart fence.
 	Restart(currSchemaVer int64)
-	// Reset resets Validator to initial state.
+	// Reset clears cached schema deltas after a full schema reload without resuming a stopped validator,
+	// lowering the restart schema fence, or clearing the synced membership lease.
 	Reset()
 	// IsStarted indicates whether Validator is started.
 	IsStarted() bool
 	// IsLeaseExpired checks whether the current lease has expired
 	IsLeaseExpired() bool
+	// SetMembershipProvider attaches the MDL membership lease provider (/tidb/server/info).
+	SetMembershipProvider(provider MembershipProvider)
 }
