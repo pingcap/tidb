@@ -974,26 +974,33 @@ func TestDecodeOneToChunk(t *testing.T) {
 func TestHashGroup(t *testing.T) {
 	tp := types.NewFieldType(mysql.TypeNewDecimal)
 	tps := []*types.FieldType{tp}
-	chk1 := chunk.New(tps, 3, 3)
+	chk1 := chunk.New(tps, 4, 4)
 	chk1.Reset()
 	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("-123.123456789"))
-	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("-123.123456789"))
-	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("-123.123456789"))
+	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("-123.123456789000"))
+	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("1.000"))
+	chk1.Column(0).AppendMyDecimal(types.NewDecFromStringForTest("1.0"))
 
-	buf1 := make([][]byte, 3)
-	tp1 := tp
+	buf1 := make([][]byte, 4)
+	tp1 := tp.Clone()
 	tp1.SetFlen(20)
 	tp1.SetDecimal(5)
-	buf, err := HashGroupKey(time.Local, 3, chk1.Column(0), buf1, tp1)
-	require.Error(t, err)
-	require.Len(t, buf, 3)
+	buf, err := HashGroupKey(time.Local, 4, chk1.Column(0), buf1, tp1)
+	require.NoError(t, err)
+	require.Len(t, buf, 4)
+	require.Equal(t, buf[0], buf[1])
+	require.Equal(t, buf[2], buf[3])
+	require.NotEqual(t, buf[0], buf[2])
 
-	tp2 := tp
+	buf2 := make([][]byte, 4)
+	tp2 := tp.Clone()
 	tp2.SetFlen(12)
 	tp2.SetDecimal(10)
-	buf, err = HashGroupKey(time.Local, 3, chk1.Column(0), buf1, tp2)
-	require.Error(t, err)
-	require.Len(t, buf, 3)
+	buf, err = HashGroupKey(time.Local, 4, chk1.Column(0), buf2, tp2)
+	require.NoError(t, err)
+	require.Len(t, buf, 4)
+	require.Equal(t, buf1[0], buf[0])
+	require.Equal(t, buf[2], buf[3])
 }
 
 func datumsForTest() ([]types.Datum, []*types.FieldType) {

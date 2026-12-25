@@ -479,3 +479,60 @@ func TestVarSampAsAWindowFunction(t *testing.T) {
 	tk.MustExec("select var_samp(c1) from t1")
 	tk.MustExec("select c1, var_samp(c1) over (partition by c1) from t1")
 }
+
+func TestWindowPartitionByDecimalDifferentScales(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists decs")
+	tk.MustExec("create table decs (id int, a decimal(22,3), b decimal(22,1))")
+	tk.MustExec("insert into decs values (1, 1.000, null), (2, null, 1.0)")
+
+	for _, conc := range []int{1, 4} {
+		for _, pipe := range []int{0, 1} {
+			tk.MustExec(fmt.Sprintf("set @@tidb_window_concurrency = %d", conc))
+			tk.MustExec(fmt.Sprintf("set @@tidb_enable_pipelined_window_function = %d", pipe))
+
+			// Issue #75400: Query A and Query B must produce the same COUNT(*) OVER (PARTITION BY x).
+			tk.MustQuery(`
+				SELECT id, COUNT(*) OVER (PARTITION BY x) AS n
+				FROM (SELECT id, COALESCE(a, b) AS x FROM decs) AS q
+				ORDER BY id`).Check(testkit.Rows("1 2", "2 2"))
+
+			tk.MustQuery(`
+				SELECT id, COUNT(*) OVER (PARTITION BY x) AS n, DENSE_RANK() OVER (ORDER BY x) AS r
+				FROM (SELECT id, COALESCE(a, b) AS x FROM decs) AS q
+				ORDER BY id`).Check(testkit.Rows("1 2 1", "2 2 1"))
+		}
+	}
+
+	// Also verify other expressions producing numerically equal DECIMALs with different scales.
+	tk.MustExec("set @@tidb_window_concurrency = 4")
+	tk.MustExec("set @@tidb_enable_pipelined_window_function = 0")
+	tk.MustExec("drop table if exists t_round")
+	tk.MustExec("create table t_round (id int, d int)")
+	tk.MustExec("insert into t_round values (1, 3), (2, 1)")
+	tk.MustQuery(`
+		SELECT id, COUNT(*) OVER (PARTITION BY x) AS n
+		FROM (SELECT id, ROUND(1.000, d) AS x FROM t_round) AS q
+		ORDER BY id`).Check(testkit.Rows("1 2", "2 2"))
+
+	// Verify chunk boundary grouping when numerically equal DECIMALs with different scales span chunks.
+	tk.MustExec("drop table if exists decs_chunk")
+	tk.MustExec("create table decs_chunk (id int, a decimal(22,3), b decimal(22,1))")
+	for i := 1; i <= 32; i++ {
+		tk.MustExec(fmt.Sprintf("insert into decs_chunk values (%d, 1.000, null)", i))
+	}
+	tk.MustExec("insert into decs_chunk values (33, null, 1.0)")
+	tk.MustExec("set @@tidb_max_chunk_size = 32")
+	tk.MustExec("set @@tidb_init_chunk_size = 32")
+	for _, conc := range []int{1, 4} {
+		tk.MustExec(fmt.Sprintf("set @@tidb_window_concurrency = %d", conc))
+		tk.MustQuery(`
+			SELECT COUNT(DISTINCT n), MIN(n), MAX(n)
+			FROM (
+				SELECT COUNT(*) OVER (PARTITION BY x) AS n
+				FROM (SELECT COALESCE(a, b) AS x FROM decs_chunk) AS q
+			) AS t`).Check(testkit.Rows("1 33 33"))
+	}
+}

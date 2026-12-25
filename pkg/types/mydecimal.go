@@ -1411,16 +1411,18 @@ func (d *MyDecimal) WriteBin(precision, frac int, buf []byte) ([]byte, error) {
 	return buf, err
 }
 
-// ToHashKey removes the leading and trailing zeros and generates a hash key.
+// WriteHashKey removes the leading and trailing zeros and appends a hash key to buf.
 // Two Decimals dec0 and dec1 with different fraction will generate the same hash keys if dec0.Compare(dec1) == 0.
-func (d *MyDecimal) ToHashKey() ([]byte, error) {
+func (d *MyDecimal) WriteHashKey(buf []byte) ([]byte, error) {
 	_, digitsInt := d.removeLeadingZeros()
 	_, digitsFrac := d.removeTrailingZeros()
 	prec := digitsInt + digitsFrac
 	if prec == 0 { // zeroDecimal
-		prec = 1
+		buf, err := zeroMyDecimal.WriteBin(1, 0, buf)
+		buf = append(buf, 0)
+		return buf, err
 	}
-	buf, err := d.ToBin(prec, digitsFrac)
+	buf, err := d.WriteBin(prec, digitsFrac, buf)
 	if err == ErrTruncated {
 		// This err is caused by shorter digitsFrac;
 		// After removing the trailing zeros from a Decimal,
@@ -1430,6 +1432,26 @@ func (d *MyDecimal) ToHashKey() ([]byte, error) {
 	}
 	buf = append(buf, byte(digitsFrac))
 	return buf, err
+}
+
+// ToHashKey removes the leading and trailing zeros and generates a hash key.
+// Two Decimals dec0 and dec1 with different fraction will generate the same hash keys if dec0.Compare(dec1) == 0.
+func (d *MyDecimal) ToHashKey() ([]byte, error) {
+	return d.WriteHashKey(nil)
+}
+
+// TrimTrailingZeros returns a copy of the decimal with trailing fractional zeros removed
+// and negative zero normalized to zero.
+func (d *MyDecimal) TrimTrailingZeros() MyDecimal {
+	_, digitsInt := d.removeLeadingZeros()
+	_, digitsFrac := d.removeTrailingZeros()
+	if digitsInt == 0 && digitsFrac == 0 {
+		return zeroMyDecimal
+	}
+	res := *d
+	res.digitsFrac = int8(digitsFrac)
+	res.resultFrac = int8(digitsFrac)
+	return res
 }
 
 // HashKeySize returns the size of hash key

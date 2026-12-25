@@ -259,6 +259,26 @@ func TestToHashKey(t *testing.T) {
 			require.Equal(t, keys[0], keys[i])
 		}
 	}
+
+	// Verify WriteHashKey appends to an existing buffer and normalizes negative zero with fractional digits.
+	negZero := MyDecimal{digitsInt: 1, digitsFrac: 3, negative: true}
+	posZero := NewDecFromStringForTest("0.0")
+	k1, err := negZero.WriteHashKey([]byte("pre"))
+	require.NoError(t, err)
+	k2, err := posZero.WriteHashKey([]byte("pre"))
+	require.NoError(t, err)
+	require.Equal(t, k1, k2)
+
+	// Verify TrimTrailingZeros normalizes scale and negative zero without mutating the original.
+	d1 := NewDecFromStringForTest("1.000")
+	d2 := NewDecFromStringForTest("1.0")
+	t1 := d1.TrimTrailingZeros()
+	t2 := d2.TrimTrailingZeros()
+	require.Equal(t, "1", t1.String())
+	require.Equal(t, "1", t2.String())
+	require.Equal(t, "1.000", d1.String())
+	negZeroTrim := negZero.TrimTrailingZeros()
+	require.Equal(t, "0", negZeroTrim.String())
 }
 
 func TestRemoveTrailingZeros(t *testing.T) {
