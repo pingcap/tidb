@@ -1202,7 +1202,9 @@ func updateColumnDefaultValue(jobCtx *jobContext, job *model.Job, newCol *model.
 
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
-		job.State = model.JobStateCancelled
+		if !kv.ErrTxnRetryable.Equal(err) {
+			job.State = model.JobStateCancelled
+		}
 		return ver, errors.Trace(err)
 	}
 

@@ -3019,7 +3019,7 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 			job.State = model.JobStateCancelled
 			return ver, dbterror.ErrInvalidDDLState.GenWithStack("table %s is not in public, but %s", pt.Name, pt.State)
 		}
-		if err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpIsolate{
+		if err = validateOwnerFK(jobCtx, job, fkOpIsolate{
 			schema: ntDbInfo.Name.L,
 			tbl:    nt,
 			action: job.Type,
@@ -3476,6 +3476,15 @@ func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver 
 func (w *worker) prepareReorganizePartition(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, partNames []string, partInfo *model.PartitionInfo) (ver int64, err error) {
 	metaMut := jobCtx.metaMut
 	updateReorgPartitionTableInfo(tblInfo, partInfo)
+	if job.Type == model.ActionAlterTablePartitioning {
+		if err := validateOwnerFK(jobCtx, job, fkOpIsolate{
+			schema: job.SchemaName,
+			tbl:    tblInfo,
+			action: job.Type,
+		}); err != nil {
+			return ver, err
+		}
+	}
 	if err = w.validateReorganizePartition(job, tblInfo, partNames, partInfo); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, err
@@ -3562,15 +3571,6 @@ func applyReorganizePartitionExternalEffects(jobCtx *jobContext, job *model.Job,
 // validateReorganizePartition rechecks the current schema and normalizes the
 // requested definitions. The caller cancels validation failures.
 func (w *worker) validateReorganizePartition(job *model.Job, tblInfo *model.TableInfo, partNames []string, partInfo *model.PartitionInfo) error {
-	if job.Type == model.ActionAlterTablePartitioning {
-		if err := validateFK(w.infoCache.GetLatest(), job, fkOpIsolate{
-			schema: job.SchemaName,
-			tbl:    tblInfo,
-			action: job.Type,
-		}); err != nil {
-			return err
-		}
-	}
 	if tblInfo.Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")
 	}

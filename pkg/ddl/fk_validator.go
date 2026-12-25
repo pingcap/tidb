@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -37,6 +38,40 @@ import (
 type fkValidator struct {
 	fkGraph
 	job *model.Job
+}
+
+// A stale reverse FK index can omit a new child or point to its old database.
+// Version allocation commits separately, so gaps without a schema diff are safe.
+func ownerFKInfoSchema(jobCtx *jobContext) (infoschemactx.MetaOnlyInfoSchema, error) {
+	is := jobCtx.infoCache.GetLatest()
+	if is == nil {
+		return nil, kv.ErrTxnRetryable.GenWithStackByArgs("owner FK schema unavailable")
+	}
+	if jobCtx.metaMut == nil {
+		return is, nil
+	}
+	metaVer, err := jobCtx.metaMut.GetSchemaVersion()
+	if err != nil {
+		return nil, err
+	}
+	for v := metaVer; v > is.SchemaMetaVersion(); v-- {
+		diff, err := jobCtx.metaMut.GetSchemaDiff(v)
+		if err != nil {
+			return nil, err
+		}
+		if diff != nil {
+			return nil, kv.ErrTxnRetryable.GenWithStackByArgs("owner FK schema is stale")
+		}
+	}
+	return is, nil
+}
+
+func validateOwnerFK(jobCtx *jobContext, job *model.Job, op fkOp) error {
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return err
+	}
+	return validateFK(is, job, op)
 }
 
 func validateFK(is infoschemactx.MetaOnlyInfoSchema, job *model.Job, op fkOp) error {
@@ -361,7 +396,10 @@ func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		job.Type == model.ActionRefreshMeta || job.Type == model.ActionRepairTable {
 		return nil
 	}
-	is := jobCtx.infoCache.GetLatest()
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return err
+	}
 	oldTbl, ok := is.TableInfoByID(tblInfo.ID)
 	if !ok {
 		return nil

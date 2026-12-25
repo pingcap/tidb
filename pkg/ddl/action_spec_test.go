@@ -20,10 +20,12 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 )
@@ -367,9 +369,10 @@ func TestForeignKeyLifecycle(t *testing.T) {
 		cache := infoschema.NewCache(nil, 1)
 		cache.Insert(is, 0)
 		job := &model.Job{Type: model.ActionRenameTable, State: model.JobStateRunning}
-		mut := newFKMutator(&jobContext{infoCache: cache}, job)
+		mut, err := newFKMutator(&jobContext{infoCache: cache}, job)
+		require.NoError(t, err)
 		mut.addRenamed(ast.NewCIStr("test"), tbl.Name, 999, tbl)
-		err := mut.rewriteAfterRename()
+		err = mut.rewriteAfterRename()
 		require.True(t, isFKError(err))
 		require.ErrorIs(t, err, infoschema.ErrDatabaseNotExists)
 		require.Equal(t, model.JobStateRunning, job.State)
@@ -452,6 +455,56 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 	ref := &model.ReferredFKInfo{
 		ChildSchema: name("test"), ChildTable: child.Name, ChildFKName: name("fk"), Cols: []ast.CIStr{col.Name},
 	}
+	t.Run("OwnerFKSnapshot", func(t *testing.T) {
+		store, err := mockstore.NewMockStore()
+		require.NoError(t, err)
+		defer store.Close()
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		defer txn.Rollback()
+		m := meta.NewMutator(txn)
+		db, ok := is.SchemaByName(name("test"))
+		require.True(t, ok)
+		require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: db.ID, Name: db.Name}))
+		cache := infoschema.NewCache(nil, 1)
+		cache.Insert(&recoverTableForeignKeyInfoSchema{
+			InfoSchema: is.InfoSchema,
+			referred:   []*model.ReferredFKInfo{ref},
+		}, 0)
+		ctx := &jobContext{infoCache: cache, metaMut: m}
+		job := &model.Job{Type: model.ActionRenameTable, State: model.JobStateRunning}
+		v, err := m.GenSchemaVersion()
+		require.NoError(t, err)
+		_, err = m.GenSchemaVersion()
+		require.NoError(t, err)
+		checkRetry := func(err error) {
+			t.Helper()
+			require.Error(t, err)
+			require.False(t, isFKError(err))
+			require.True(t, isRetryableJobError(err, job.ErrorCount))
+			require.Same(t, err, handleFKError(job, job.SchemaState, err))
+			require.Equal(t, model.JobStateRunning, job.State)
+			require.True(t, resolveStepOutcome(job, runStepResult{err: err}).discardWrites)
+		}
+		// Both allocated versions are empty. Only the missing transaction child should fail.
+		mut, err := newFKMutator(ctx, job)
+		require.NoError(t, err)
+		checkRetry(mut.rewrite(fkTable{"test", "p"}, func(*model.FKInfo) bool { return true }))
+
+		// The newest empty version must not hide an earlier unapplied diff.
+		require.NoError(t, m.SetSchemaDiff(&model.SchemaDiff{Version: v, Type: model.ActionRenameTable}))
+		_, err = ownerFKInfoSchema(ctx)
+		checkRetry(err)
+		_, err = newFKMutator(ctx, job)
+		checkRetry(err)
+		job.Type = model.ActionDropTable
+		op := fkOpDrop{action: job.Type, fkCheck: true, targets: []ast.Ident{{Schema: db.Name, Name: parent.Name}}}
+		checkRetry(validateOwnerFK(ctx, job, op))
+		checkRetry(validateTableFKTransition(ctx, job, parent))
+
+		cache.Insert(infoschema.MockInfoSchemaWithSchemaVer([]*model.TableInfo{parent}, v), 0)
+		require.NoError(t, validateOwnerFK(ctx, job, op))
+	})
 	t.Run("AffectedChildren", func(t *testing.T) {
 		other := *ref
 		other.ChildSchema = name("other")

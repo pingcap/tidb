@@ -472,6 +472,43 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		return tk
 	}
 
+	t.Run("ConcurrentCrossDatabaseRename", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		other := testkit.NewTestKit(t, store)
+		for _, db := range []string{"repro_r0", "repro_r1", "repro_r2"} {
+			tk.MustExec("create database " + db)
+			t.Cleanup(func() { tk.MustExec("drop database " + db) })
+		}
+		tk.MustExec("create table repro_r0.p(id int primary key)")
+		tk.MustExec("create table repro_r0.c(pid int, constraint fk foreign key(pid) references repro_r0.p(id))")
+		tk.MustExec("insert into repro_r0.p values (1)")
+		tk.MustExec("insert into repro_r0.c values (1)")
+
+		start := make(chan struct{})
+		done := make(chan error, 2)
+		rename := func(session *testkit.TestKit, from, to string) {
+			<-start
+			_, err := session.Exec("rename table " + from + " to " + to)
+			if err == nil {
+				_, err = session.Exec("rename table " + to + " to " + from)
+			}
+			done <- err
+		}
+		go rename(tk, "repro_r0.p", "repro_r1.p")
+		go rename(other, "repro_r0.c", "repro_r2.c")
+		close(start)
+		first, second := <-done, <-done
+		require.NoError(t, first)
+		require.NoError(t, second)
+
+		create := tk.MustQuery("show create table repro_r0.c").Rows()[0][1]
+		require.Contains(t, create, "CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)")
+		tk.MustQuery("select unique_constraint_schema, referenced_table_name from information_schema.referential_constraints " +
+			"where constraint_schema = 'repro_r0' and table_name = 'c' and constraint_name = 'fk'").Check(testkit.Rows("repro_r0 p"))
+		tk.MustGetErrCode("insert into repro_r0.c values (2)", mysql.ErrNoReferencedRow2)
+		tk.MustGetErrCode("delete from repro_r0.p where id = 1", mysql.ErrRowIsReferenced2)
+	})
+
 	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
 	t.Run("ModifyColumnLookupRetry", func(t *testing.T) {
 		tk := newSession(t)

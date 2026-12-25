@@ -445,7 +445,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			job.State = model.JobStateCancelled
 			return ver, err
 		}
-		err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpDrop{
+		err = validateOwnerFK(jobCtx, job, fkOpDrop{
 			action:  model.ActionDropSchema,
 			ctx:     jobCtx.stepCtx,
 			schema:  dbInfo.Name,

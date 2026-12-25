@@ -138,7 +138,7 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
-			err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpDrop{
+			err = validateOwnerFK(jobCtx, job, fkOpDrop{
 				action:  job.Type,
 				fkCheck: args.FKCheck,
 				targets: []ast.Ident{{
@@ -298,7 +298,7 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	}
 	var snapshotMeta meta.Reader = meta.NewReader(w.store.GetSnapshot(kv.NewVersion(recoverInfo.SnapshotTS)))
 	failpoint.InjectCall("recoverTableForeignKeySnapshot", recoverInfo, &snapshotMeta)
-	if err = validateFK(jobCtx.infoCache.GetLatest(), nil, fkOpRecover{
+	if err = validateOwnerFK(jobCtx, nil, fkOpRecover{
 		schema: job.SchemaName,
 		info:   recoverInfo,
 		snap:   snapshotMeta,
@@ -775,7 +775,7 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	}
 	// Copy the old tableInfo for later usage.
 	oldTblInfo := tblInfo.Clone()
-	err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpDrop{
+	err = validateOwnerFK(jobCtx, job, fkOpDrop{
 		action:  job.Type,
 		fkCheck: args.FKCheck,
 		targets: []ast.Ident{{
@@ -1118,7 +1118,9 @@ func (w *worker) onShardRowID(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	}
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
-		job.State = model.JobStateCancelled
+		if !kv.ErrTxnRetryable.Equal(err) {
+			job.State = model.JobStateCancelled
+		}
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
@@ -1177,7 +1179,10 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
-	mut := newFKMutator(jobCtx, job)
+	mut, err := newFKMutator(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
 	mut.addRenamed(oldSchemaName, oldTableName, newSchemaID, tblInfo)
 	err = mut.rewriteAfterRename()
 	if err != nil {
@@ -1187,7 +1192,7 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 		return ver, errors.Trace(err)
 	}
 	// Update masking policy names after table rename.
-	is := jobCtx.infoCache.GetLatest()
+	is := mut.is
 	newDB, ok := is.SchemaByID(newSchemaID)
 	if !ok {
 		job.State = model.JobStateCancelled
@@ -1217,9 +1222,12 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return finishJobRenameTables(jobCtx, job)
 	}
 
-	mut := newFKMutator(jobCtx, job)
+	mut, err := newFKMutator(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
 	metaMut := jobCtx.metaMut
-	is := jobCtx.infoCache.GetLatest()
+	is := mut.is
 	renamed := make([]*model.TableInfo, 0, len(args.RenameTableInfos))
 	firstRenameByTableID := make(map[int64]*model.RenameTableArgs)
 	finalRenameByTableID := make(map[int64]*model.RenameTableArgs)

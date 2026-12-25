@@ -46,7 +46,10 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		return dropForeignKey(jobCtx, job, tblInfo, fkInfo.Name)
 	}
 	// Resolve by name again on the owner. Submission may predate a parent recreation.
-	is := jobCtx.infoCache.GetLatest()
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return ver, err
+	}
 	parent, err := (fkGraph{is}).parentForAddFK(tblInfo.ID, fkInfo)
 	if err != nil {
 		return ver, err

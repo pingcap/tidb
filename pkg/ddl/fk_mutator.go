@@ -19,6 +19,7 @@ import (
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -35,14 +36,18 @@ type fkMutator struct {
 	dirty   map[int64]schemaIDAndTableInfo
 }
 
-func newFKMutator(ctx *jobContext, job *model.Job) *fkMutator {
+func newFKMutator(ctx *jobContext, job *model.Job) (*fkMutator, error) {
+	is, err := ownerFKInfoSchema(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return &fkMutator{
-		fkGraph: fkGraph{ctx.infoCache.GetLatest()},
+		fkGraph: fkGraph{is},
 		ctx:     ctx,
 		job:     job,
 		loaded:  make(map[fkTable]schemaIDAndTableInfo),
 		dirty:   make(map[int64]schemaIDAndTableInfo),
-	}
+	}, nil
 }
 
 func (m *fkMutator) addRenamed(oldSchema, oldTable ast.CIStr, newSchemaID int64, tblInfo *model.TableInfo) {
@@ -70,6 +75,10 @@ func (m *fkMutator) child(ref *model.ReferredFKInfo) (schemaIDAndTableInfo, erro
 		return schemaIDAndTableInfo{}, err
 	}
 	t, err := getTableInfo(m.ctx.metaMut, child.ID, db.ID)
+	// Only a missing child in the graph itself is safe to skip.
+	if isFKTableMissing(err) {
+		return schemaIDAndTableInfo{}, kv.ErrTxnRetryable.GenWithStackByArgs("FK child missing from transaction metadata")
+	}
 	if err != nil {
 		return schemaIDAndTableInfo{}, err
 	}
@@ -81,7 +90,7 @@ func (m *fkMutator) child(ref *model.ReferredFKInfo) (schemaIDAndTableInfo, erro
 func (m *fkMutator) rewrite(parent fkTable, edit func(*model.FKInfo) bool) error {
 	for _, ref := range m.incomingRefs(parent.schema, parent.table) {
 		info, err := m.child(ref)
-		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+		if isFKTableMissing(err) {
 			continue
 		}
 		if err != nil {
@@ -143,11 +152,16 @@ func (m *fkMutator) rewriteAfterRename() error {
 	return nil
 }
 
-func (m *fkMutator) rewriteAfterColumnRename(
+func rewriteAfterColumnRename(
+	ctx *jobContext, job *model.Job,
 	t *model.TableInfo, old, newName ast.CIStr,
 ) ([]schemaIDAndTableInfo, error) {
 	if old.L == newName.L {
 		return nil, nil
+	}
+	m, err := newFKMutator(ctx, job)
+	if err != nil {
+		return nil, err
 	}
 	for _, fk := range t.ForeignKeys {
 		for i, c := range fk.Cols {
@@ -162,7 +176,7 @@ func (m *fkMutator) rewriteAfterColumnRename(
 	parent := fkTable{m.job.SchemaName, t.Name.L}
 	// Reuse t so self-referencing foreign keys update the in-flight table.
 	m.loaded[parent] = schemaIDAndTableInfo{schemaID: m.job.SchemaID, tblInfo: t}
-	err := m.rewrite(parent, func(fk *model.FKInfo) bool {
+	err = m.rewrite(parent, func(fk *model.FKInfo) bool {
 		changed := false
 		for i, c := range fk.RefCols {
 			if c.L == old.L {

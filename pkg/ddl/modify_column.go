@@ -188,7 +188,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
-		if err := validateFK(jobCtx.infoCache.GetLatest(), job, fkOpModifyCol{
+		if err := validateOwnerFK(jobCtx, job, fkOpModifyCol{
 			schema: job.SchemaName,
 			tbl:    tblInfo,
 			oldCol: oldCol,
@@ -540,7 +540,7 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		return ver, errors.Trace(err)
 	}
 
-	childTableInfos, err := newFKMutator(jobCtx, job).rewriteAfterColumnRename(tblInfo, oldCol.Name, newCol.Name)
+	childTableInfos, err := rewriteAfterColumnRename(jobCtx, job, tblInfo, oldCol.Name, newCol.Name)
 	if err != nil {
 		// A checked change can persist temporary flags while still in StateNone.
 		if isFKError(err) && hasModifyFlag(oldCol) {
@@ -1434,7 +1434,7 @@ func (w *worker) doModifyColumnTypeWithData(
 			moveIndexInfoToDest(tblInfo, changingCol, oldIdxInfos, changingIdxInfos)
 			updateModifyingCols(oldCol, changingCol)
 
-			children, err := newFKMutator(jobCtx, job).rewriteAfterColumnRename(tblInfo, args.OldColumnName, colName)
+			children, err := rewriteAfterColumnRename(jobCtx, job, tblInfo, args.OldColumnName, colName)
 			if err != nil {
 				return ver, err
 			}
@@ -1661,7 +1661,7 @@ func (w *worker) doModifyColumnIndexReorg(
 					}
 				}
 			}
-			children, err := newFKMutator(jobCtx, job).rewriteAfterColumnRename(tblInfo, args.OldColumnName, colName)
+			children, err := rewriteAfterColumnRename(jobCtx, job, tblInfo, args.OldColumnName, colName)
 			if err != nil {
 				return ver, err
 			}

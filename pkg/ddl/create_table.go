@@ -85,7 +85,7 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 		return tbInfo, errors.Trace(err)
 	}
 
-	if err := validateFK(jobCtx.infoCache.GetLatest(), job, fkOpAdd{
+	if err := validateOwnerFK(jobCtx, job, fkOpAdd{
 		schema:  job.SchemaName,
 		tbl:     tbInfo,
 		fkCheck: fkCheck,
@@ -403,7 +403,9 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 				autoidCli: w.autoidCli,
 			}, tblArgs)
 			if err != nil {
-				job.State = model.JobStateCancelled
+				if !kv.ErrTxnRetryable.Equal(err) {
+					job.State = model.JobStateCancelled
+				}
 				return ver, errors.Trace(err)
 			}
 			tableInfos = append(tableInfos, tbInfo)
