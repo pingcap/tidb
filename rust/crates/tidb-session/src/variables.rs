@@ -228,7 +228,7 @@ impl Session {
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
         // A statement without hints runs in the session's group; only hints
         // are parsed for a `RESOURCE_GROUP` one.
-        if statement_hints(stmt).is_none_or(|hints| hints.is_empty()) {
+        if statement_hints(stmt).is_empty() {
             return Cow::Borrowed(&self.vars.resource_group);
         }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
@@ -353,10 +353,7 @@ impl Session {
 
     fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {
         self.active_resource_group.clone_from(&self.vars.resource_group);
-        let Some(hints) = statement_hints(stmt) else {
-            return;
-        };
-        if hints.is_empty() {
+        if statement_hints(stmt).is_empty() {
             return;
         }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
@@ -524,12 +521,17 @@ impl Session {
         } else {
             value.clone()
         };
-        // The value stored, not what `GetGlobal` reports for it (an LDAP
-        // bind password reads back masked).
-        let result = self
-            .vars
-            .set_global_sys_var(name, value)
-            .and_then(|()| self.vars.global_sysvars().get(name));
+        // The value stored, not what a read reports for it: an LDAP bind
+        // password reads back masked, and a value a `Validation` let through
+        // outside the variable's range reads back clamped. An INSTANCE-only
+        // variable has no row.
+        let result = self.vars.set_global_sys_var(name, value).and_then(|()| {
+            let globals = self.vars.global_sysvars();
+            match globals.overrides().remove(&name.to_ascii_lowercase()) {
+                Some(stored) => Ok(stored),
+                None => globals.get(name),
+            }
+        });
         self.swap_globals(live);
         self.take_var_warnings();
         // `SetGlobal` stores Go's type-normalized value, which the hooks
@@ -815,13 +817,11 @@ impl Session {
     ///
     pub(crate) fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
         let from_cached_plan = std::mem::take(&mut self.hints_from_cached_plan);
-        let Some(hints) = statement_hints(stmt) else {
-            return Ok(());
-        };
+        let hints = statement_hints(stmt);
         if hints.is_empty() {
             return Ok(());
         }
-        self.apply_hints(stmt, hints, from_cached_plan)
+        self.apply_hints(stmt, &hints, from_cached_plan)
     }
 
     /// [`Self::apply_set_var_hints`] of a statement that carries hints.
@@ -860,7 +860,23 @@ impl Session {
         // Go takes a cached plan's hints from the entry (`StmtHints`), whose
         // parse warned when the plan was built.
         if !from_cached_plan {
-            for warning in warnings {
+            // Go extracts the hints before it parses them, and an EXPLAIN's
+            // target once more for the EXPLAIN itself.
+            let extracted = match stmt {
+                Stmt::Admin(admin) => match &**admin {
+                    tidb_ast::AdminStmt::Explain(explain) => explain
+                        .statement()
+                        .map(|inner| {
+                            let mut twice = tidb_hint::check_insert_stmt_hint_duplicated(inner);
+                            twice.extend_from_within(..);
+                            twice
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                },
+                _ => tidb_hint::check_insert_stmt_hint_duplicated(stmt),
+            };
+            for warning in extracted.into_iter().chain(warnings) {
                 self.append_sql_warning(tidb_context::SqlWarn::from_error(
                     tidb_context::WarningLevel::Warning,
                     warning.code,
@@ -981,27 +997,21 @@ fn add_extra_limit(stmt: &mut Stmt, cap: u64) {
 /// SQL bindings may replace a statement's hints later in optimization; that
 /// producer belongs to `pkg/bindinfo` and is deliberately not folded into
 /// this direct-AST helper.
-pub(crate) fn statement_hints(stmt: &Stmt) -> Option<&tidb_ast::HintList> {
+pub(crate) fn statement_hints(stmt: &Stmt) -> Cow<'_, tidb_ast::HintList> {
     match stmt {
-        Stmt::Query(query) => match &**query {
-            tidb_ast::QueryStmt::Select(select) => Some(&select.hints),
-            tidb_ast::QueryStmt::SetOpr(set_opr) => set_opr.terms.first().and_then(|term| {
-                if let tidb_ast::SetOprTermBody::Select(select) = &term.body {
-                    Some(&select.hints)
-                } else {
-                    None
-                }
-            }),
+        Stmt::Dml(dml) => match &**dml {
+            DmlStmt::Batch(batch) => match &batch.dml {
+                tidb_ast::BatchDml::Insert(insert) => Cow::Borrowed(&insert.hints),
+                tidb_ast::BatchDml::Update(update) => Cow::Borrowed(&update.hints),
+                tidb_ast::BatchDml::Delete(delete) => Cow::Borrowed(&delete.hints),
+            },
+            _ => tidb_hint::stmt_node_table_hints(stmt),
         },
-        Stmt::Dml(dml) => dml_hints(dml),
-        Stmt::Admin(admin) => {
-            if let tidb_ast::AdminStmt::Explain(explain) = &**admin {
-                explain.statement().and_then(statement_hints)
-            } else {
-                None
-            }
-        }
-        Stmt::Ddl(_) | Stmt::Session(_) => None,
+        Stmt::Admin(admin) => match &**admin {
+            tidb_ast::AdminStmt::Explain(explain) => explain.statement().map(statement_hints).unwrap_or_default(),
+            _ => Cow::default(),
+        },
+        _ => tidb_hint::stmt_node_table_hints(stmt),
     }
 }
 
@@ -1036,11 +1046,12 @@ pub(crate) fn parse_statement_hints_without_catalog(
     stmt: &Stmt,
     current_database: &str,
 ) -> tidb_hint::StmtHints {
-    let Some(hints) = statement_hints(stmt).filter(|hints| !hints.is_empty()) else {
+    let hints = statement_hints(stmt);
+    if hints.is_empty() {
         // Go `ParseStmtHints` of no hints: the defaults.
         return tidb_hint::StmtHints::default();
-    };
-    parse_hints_without_catalog(hints, current_database)
+    }
+    parse_hints_without_catalog(&hints, current_database)
 }
 
 #[inline(never)] // seldom run: kept out of its hot caller
@@ -1057,21 +1068,4 @@ fn parse_hints_without_catalog(hints: &tidb_ast::HintList, current_database: &st
         REPLICA_READ_FOLLOWER,
     )
     .0
-}
-
-fn dml_hints(dml: &DmlStmt) -> Option<&tidb_ast::HintList> {
-    match dml {
-        DmlStmt::Insert(insert) => Some(&insert.hints),
-        DmlStmt::Update(update) => Some(&update.hints),
-        DmlStmt::Delete(delete) => Some(&delete.hints),
-        DmlStmt::Batch(batch) => match &batch.dml {
-            tidb_ast::BatchDml::Insert(insert) => Some(&insert.hints),
-            tidb_ast::BatchDml::Update(update) => Some(&update.hints),
-            tidb_ast::BatchDml::Delete(delete) => Some(&delete.hints),
-        },
-        DmlStmt::ImportInto(_)
-        | DmlStmt::LoadData(_)
-        | DmlStmt::DistributeTable(_)
-        | DmlStmt::Call(_) => None,
-    }
 }

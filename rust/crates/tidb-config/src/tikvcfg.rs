@@ -330,6 +330,24 @@ pub struct TiKVClient {
     /// RU v2 TiKV-side weights.
     #[serde(rename = "ru-v2")]
     pub ru_v2: RuV2TiKVConfig,
+    /// Address of the txn chunk writer for file-based txn.
+    #[serde(rename = "txn-chunk-writer-addr")]
+    pub txn_chunk_writer_addr: String,
+    /// Concurrency of the requests to the txn chunk writer.
+    #[serde(rename = "txn-chunk-writer-concurrency")]
+    pub txn_chunk_writer_concurrency: u64,
+    /// Max size of a txn chunk of file-based txn.
+    #[serde(rename = "txn-chunk-max-size")]
+    pub txn_chunk_max_size: u64,
+    /// Min size of mutations to use file-based txn.
+    #[serde(rename = "txn-file-min-mutation-size")]
+    pub txn_file_min_mutation_size: u64,
+    /// Resource-unit discount ratio of file-based txn; ignored outside (0, 1).
+    #[serde(rename = "txn-file-ru-discount-ratio")]
+    pub txn_file_ru_discount_ratio: f64,
+    /// Request source types of internal requests that can use file-based txn.
+    #[serde(rename = "txn-file-request-source-whitelist")]
+    pub txn_file_request_source_whitelist: Vec<String>,
 }
 
 impl Default for TiKVClient {
@@ -360,6 +378,12 @@ impl Default for TiKVClient {
             max_concurrency_request_limit: DEF_MAX_CONCURRENCY_REQUEST_LIMIT,
             enable_replica_selector_v2: true,
             ru_v2: RuV2TiKVConfig::default(),
+            txn_chunk_writer_addr: String::new(),
+            txn_chunk_writer_concurrency: 4,
+            txn_chunk_max_size: 128 * 1024 * 1024,
+            txn_file_min_mutation_size: 16 * 1024 * 1024,
+            txn_file_ru_discount_ratio: 0.125,
+            txn_file_request_source_whitelist: Vec::new(),
         }
     }
 }
@@ -400,6 +424,31 @@ impl TiKVClient {
                 "grpc-keepalive-timeout should be at least 0.05, but got {:.6}",
                 self.grpc_keep_alive_timeout
             ));
+        }
+        self.validate_txn_file_config()
+    }
+
+    /// Go `validateTxnFileConfig`.
+    fn validate_txn_file_config(&self) -> Result<(), String> {
+        if self.txn_chunk_writer_addr.is_empty() {
+            // Skip validation when txn file is not enabled.
+            return Ok(());
+        }
+        const MAX_INT: u64 = i64::MAX as u64;
+        for (name, value, limits) in [
+            (
+                "txn-chunk-max-size",
+                self.txn_chunk_max_size,
+                &[MAX_INT, tikv_client::config::MAX_TXN_CHUNK_SIZE_IN_PARALLEL][..],
+            ),
+            ("txn-chunk-writer-concurrency", self.txn_chunk_writer_concurrency, &[MAX_INT]),
+        ] {
+            if value == 0 {
+                return Err(format!("{name} should be greater than 0"));
+            }
+            if let Some(limit) = limits.iter().find(|limit| value > **limit) {
+                return Err(format!("{name} should not exceed {limit}, but got {value}"));
+            }
         }
         Ok(())
     }
@@ -550,6 +599,12 @@ fn client_config(config: &Config) -> tikv_client::Config {
                 tikv_storage_processed_keys_batch_get,
                 tikv_storage_processed_keys_get,
             },
+            txn_chunk_writer_addr,
+            txn_chunk_writer_concurrency,
+            txn_chunk_max_size,
+            txn_file_min_mutation_size,
+            txn_file_ru_discount_ratio,
+            txn_file_request_source_whitelist,
         },
         security: Security { cluster_ssl_ca, cluster_ssl_cert, cluster_ssl_key, cluster_verify_cn },
         pd_client: PdClient { pd_server_timeout },
@@ -616,7 +671,12 @@ fn client_config(config: &Config) -> tikv_client::Config {
             tikv_storage_processed_keys_batch_get: *tikv_storage_processed_keys_batch_get,
             tikv_storage_processed_keys_get: *tikv_storage_processed_keys_get,
         },
-        ..client::TiKvClient::default()
+        txn_chunk_writer_addr: txn_chunk_writer_addr.clone(),
+        txn_chunk_writer_concurrency: *txn_chunk_writer_concurrency,
+        txn_chunk_max_size: *txn_chunk_max_size,
+        txn_file_min_mutation_size: *txn_file_min_mutation_size,
+        txn_file_ru_discount_ratio: *txn_file_ru_discount_ratio,
+        txn_file_request_source_whitelist: txn_file_request_source_whitelist.clone(),
     };
     client_config.security = client::Security::new(
         cluster_ssl_ca.as_str(),
@@ -823,6 +883,44 @@ mod tls_tikv_config_tests {
 
     /// Go has one `tikvcfg.Config`: the defaults TiDB names are the client's,
     /// and what TiDB stores is what the client reads.
+    /// client-go `TestTxnFileConfigValidation`'s rules, and the client
+    /// configuration of a file that enables file-based transactions.
+    #[test]
+    fn the_txn_file_settings_load_validate_and_reach_the_client() {
+        let load = |text: &str| toml::from_str::<TiKVClient>(text).unwrap();
+        let enabled = load(
+            "txn-chunk-writer-addr = \"127.0.0.1:1\"\ntxn-chunk-writer-concurrency = 7\ntxn-chunk-max-size = 1024\n\
+             txn-file-min-mutation-size = 9\ntxn-file-ru-discount-ratio = 0.5\n\
+             txn-file-request-source-whitelist = [\"ddl\"]\n",
+        );
+        assert_eq!(enabled.valid(), Ok(()));
+        let client = client_config(&Config { tikv_client: enabled.clone(), ..Config::default() }).tikv_client;
+        assert_eq!(client.txn_chunk_writer_addr, "127.0.0.1:1");
+        assert_eq!((client.txn_chunk_writer_concurrency, client.txn_chunk_max_size), (7, 1024));
+        assert_eq!((client.txn_file_min_mutation_size, client.txn_file_ru_discount_ratio), (9, 0.5));
+        assert_eq!(client.txn_file_request_source_whitelist, ["ddl"]);
+        // Without an address nothing is checked.
+        assert_eq!(load("txn-chunk-max-size = 0").valid(), Ok(()));
+        let refused = |change: fn(&mut TiKVClient)| {
+            let mut config = enabled.clone();
+            change(&mut config);
+            config.valid().unwrap_err()
+        };
+        assert_eq!(refused(|config| config.txn_chunk_max_size = 0), "txn-chunk-max-size should be greater than 0");
+        assert_eq!(
+            refused(|config| config.txn_chunk_max_size = u64::MAX),
+            "txn-chunk-max-size should not exceed 9223372036854775807, but got 18446744073709551615"
+        );
+        assert_eq!(
+            refused(|config| config.txn_chunk_max_size = (4 << 30) + 1),
+            "txn-chunk-max-size should not exceed 4294967296, but got 4294967297"
+        );
+        assert_eq!(
+            refused(|config| config.txn_chunk_writer_concurrency = 0),
+            "txn-chunk-writer-concurrency should be greater than 0"
+        );
+    }
+
     #[test]
     fn a_stored_configuration_is_the_one_the_client_reads() {
         assert_eq!(client_config(&Config::default()), tikv_client::Config::default());

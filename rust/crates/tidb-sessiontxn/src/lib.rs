@@ -167,6 +167,10 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     ///
     /// The timestamp could not be fetched.
     fn current_version(&self) -> Result<u64, SqlQueryError>;
+    /// Go `StmtCtx.GetLockWaitStartTime()`.
+    fn lock_wait_start_time(&self) -> std::time::SystemTime;
+    /// Go `SessionVars.LockWaitTimeout`, in milliseconds.
+    fn lock_wait_timeout(&self) -> u64;
     /// Go `pkg/sessiontxn/failpoint.go`'s session counters.
     fn tso_counters(&self) -> std::sync::Arc<failpoint::TsoCounters>;
 }

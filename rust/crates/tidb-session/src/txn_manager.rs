@@ -280,6 +280,14 @@ impl TxnContext for SessionTxnContext<'_> {
         self.transactions.fresh_timestamp().map_err(SqlQueryError::unknown)
     }
 
+    fn lock_wait_start_time(&self) -> std::time::SystemTime {
+        self.session.statement_kv_context.lock_wait_start_time()
+    }
+
+    fn lock_wait_timeout(&self) -> u64 {
+        self.session.vars().lock_wait_timeout()
+    }
+
     fn tso_counters(&self) -> Arc<tidb_sessiontxn::failpoint::TsoCounters> {
         Arc::clone(self.session.tso_counters())
     }

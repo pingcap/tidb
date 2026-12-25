@@ -19,7 +19,8 @@ use crate::{no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnCont
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_store_driver_error::pessimistic_lock_error::{lock_error_to_sql_error, ERR_WRITE_CONFLICT};
+use tidb_store_driver_error::sql_query_error::{lock_sql_error, SqlQueryError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -156,20 +157,21 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
     }
 
-    /// Go `handleAfterPessimisticLockError`: a write conflict or a
-    /// retryable single-statement deadlock retries the statement; the lock
+    /// Go `handleAfterPessimisticLockError`: a write conflict within the
+    /// statement's lock wait timeout or a retryable single-statement deadlock retries the statement; the lock
     /// step reports every other lock error to the statement directly, as the
     /// `ErrorAction` Go answers for it.
     fn on_stmt_error_for_next_action(
         &mut self,
         cx: &mut dyn TxnContext,
         point: StmtErrorHandlePoint,
-        _error: SqlQueryError,
+        error: SqlQueryError,
     ) -> Result<StmtErrorAction, SqlQueryError> {
         match point {
             // Go `handleAfterPessimisticLockError`: `updateForUpdateTS`, then
             // retry.
             StmtErrorHandlePoint::AfterPessimisticLock => {
+                check_lock_wait_timeout(cx, &error)?;
                 update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
                 retry_ready()
             }
@@ -177,6 +179,20 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         }
     }
 
+}
+
+/// Go `handleAfterPessimisticLockError`'s write conflict arm: a statement that
+/// has waited for locks as long as `innodb_lock_wait_timeout` allows fails
+/// with `ErrLockWaitTimeout` instead of retrying.
+pub(crate) fn check_lock_wait_timeout(cx: &dyn TxnContext, lock_err: &SqlQueryError) -> Result<(), SqlQueryError> {
+    if lock_err.code != ERR_WRITE_CONFLICT {
+        return Ok(());
+    }
+    let wait_time = cx.lock_wait_start_time().elapsed().unwrap_or_default();
+    if wait_time.as_millis() >= u128::from(cx.lock_wait_timeout()) {
+        return Err(lock_sql_error(&lock_error_to_sql_error(&*tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT)));
+    }
+    Ok(())
 }
 
 /// Go `updateForUpdateTS`: a fresh `CurrentVersion` becomes the
@@ -307,7 +323,11 @@ mod tests {
         }
     }
 
-    struct Cx;
+    #[derive(Default)]
+    struct Cx {
+        /// How long the statement has waited for locks.
+        waited: std::time::Duration,
+    }
 
     impl crate::isolation::ProviderSessionVars for Cx {
         fn retry_limit(&self) -> i64 {
@@ -347,6 +367,12 @@ mod tests {
         fn current_version(&self) -> Result<u64, SqlQueryError> {
             Ok(42)
         }
+        fn lock_wait_start_time(&self) -> std::time::SystemTime {
+            std::time::SystemTime::now() - self.waited
+        }
+        fn lock_wait_timeout(&self) -> u64 {
+            1_000
+        }
         fn tso_counters(&self) -> Arc<crate::failpoint::TsoCounters> {
             Arc::default()
         }
@@ -360,7 +386,7 @@ mod tests {
         let txn = RecordingTxn::default();
         let calls = std::sync::Arc::clone(&txn.calls);
         let mut provider = PessimisticRRTxnContextProvider::new(Box::new(txn));
-        let mut cx = Cx;
+        let mut cx = Cx::default();
         let action = provider
             .on_stmt_error_for_next_action(
                 &mut cx,
@@ -374,6 +400,36 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), ["SetForUpdateTS(42)", "RetryFairLocking"]);
     }
 
+    /// Go `handleAfterPessimisticLockError` of both pessimistic providers: a
+    /// write conflict met after `LockWaitTimeout` ends the statement with
+    /// `ErrLockWaitTimeout`; before it, and for a retryable deadlock at any
+    /// time, the statement retries.
+    #[test]
+    fn a_write_conflict_past_the_lock_wait_timeout_ends_the_statement() {
+        let conflict = || SqlQueryError { code: ERR_WRITE_CONFLICT, ..SqlQueryError::unknown("write conflict") };
+        let deadlock = || SqlQueryError { code: 1213, ..SqlQueryError::unknown("deadlock") };
+        for read_committed in [false, true] {
+            let mut provider: Box<dyn TxnContextProvider> = if read_committed {
+                Box::new(crate::isolation::readcommitted::PessimisticRCTxnContextProvider::new(Box::new(
+                    RecordingTxn::default(),
+                )))
+            } else {
+                Box::new(PessimisticRRTxnContextProvider::new(Box::new(RecordingTxn::default())))
+            };
+            let mut act = |waited, error| {
+                let mut cx = Cx { waited: std::time::Duration::from_millis(waited) };
+                provider.on_stmt_error_for_next_action(&mut cx, StmtErrorHandlePoint::AfterPessimisticLock, error)
+            };
+            assert!(matches!(act(0, conflict()), Ok(crate::StmtErrorAction::RetryReady)));
+            let error = act(1_000, conflict()).err().expect("the lock wait timeout passed");
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (1205, "Lock wait timeout exceeded; try restarting transaction")
+            );
+            assert!(matches!(act(1_000, deadlock()), Ok(crate::StmtErrorAction::RetryReady)));
+        }
+    }
+
     /// Go `getForUpdateTs`: a fresh timestamp unless the plan advisor set
     /// `optimizeForNotFetchingLatestTS` (a point get), which the next
     /// statement's `OnStmtStart` clears.
@@ -382,7 +438,7 @@ mod tests {
         let txn = RecordingTxn::default();
         let source = std::sync::Arc::clone(&txn.source);
         let mut provider = PessimisticRRTxnContextProvider::new(Box::new(txn));
-        let mut cx = Cx;
+        let mut cx = Cx::default();
         let mut ask = |provider: &mut PessimisticRRTxnContextProvider| {
             let _ = provider.get_snapshot_with_stmt_for_update_ts(&mut cx);
             (source.lock().unwrap().take().unwrap())().unwrap()
@@ -392,7 +448,7 @@ mod tests {
         let point_get = PhysicalPlan::PointGet(Default::default());
         assert!(!advisor.advise_optimize_with_plan(&point_get, false));
         assert_eq!(ask(&mut provider), None);
-        provider.on_stmt_start(&mut Cx, None).unwrap();
+        provider.on_stmt_start(&mut Cx::default(), None).unwrap();
         assert_eq!(ask(&mut provider), Some(42));
     }
 }

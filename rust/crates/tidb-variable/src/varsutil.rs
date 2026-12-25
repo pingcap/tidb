@@ -140,17 +140,26 @@ fn scan_uint(s: &str) -> Option<(u64, &str)> {
     Some((s[..end].parse().ok()?, &s[end..]))
 }
 
-/// The scanner's `SkipSpace`; a line break is no blank to `Sscanf`.
-fn skip_blanks(s: &str) -> &str {
-    s.trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\n' | '\r'))
+/// The scanner's `SkipSpace`; a line break is no blank to `Sscanf`, and a
+/// carriage return is one unless a line feed follows.
+fn skip_blanks(mut s: &str) -> &str {
+    while let Some(c) = s.chars().next() {
+        if !c.is_whitespace() || c == '\n' || s.starts_with("\r\n") {
+            break;
+        }
+        s = &s[c.len_utf8()..];
+    }
+    s
 }
 
 /// Go's private `parsePercentage`: `N%`, with the blanks `%d%%%s` skips, and
-/// nothing for 0% or anything at or above 100%.
+/// nothing for 0% or anything at or above 100%. `Sscanf` meets the end of the
+/// text as `io.EOF` in the blanks after the number too, so `"N "` is `N%`.
 #[must_use]
 pub fn parse_percentage(s: &str) -> Option<(u64, String)> {
     let (percentage, rest) = scan_uint(s)?;
-    if !skip_blanks(skip_blanks(rest).strip_prefix('%')?).is_empty() {
+    let after_blanks = skip_blanks(rest);
+    if rest.is_empty() || !skip_blanks(after_blanks.strip_prefix('%').unwrap_or(after_blanks)).is_empty() {
         return None;
     }
     if percentage == 0 || percentage >= 100 {
@@ -421,7 +430,14 @@ mod tests {
         assert_eq!(parse_percentage("150%"), None);
         assert_eq!(parse_percentage(" 99 % "), Some((99, "99%".to_owned())));
         assert_eq!(parse_percentage("+90%"), None);
-        assert_eq!(parse_percentage("50"), None);
+        // `Sscanf` answers `io.EOF` for blanks at the end of the text, and
+        // `io.ErrUnexpectedEOF` for the end right after the number.
+        for blanks in [" ", "  ", "\t", "\r"] {
+            assert_eq!(parse_percentage(&format!("1{blanks}")), Some((1, "1%".to_owned())), "{blanks:?}");
+        }
+        for text in ["50", " 50", "1\n", "1 \n", "1\r\n", "1%\n", "1\n%"] {
+            assert_eq!(parse_percentage(text), None, "{text:?}");
+        }
         assert_eq!(parse_percentage("x%"), None);
         assert_eq!(parse_percentage("50%x"), None);
     }

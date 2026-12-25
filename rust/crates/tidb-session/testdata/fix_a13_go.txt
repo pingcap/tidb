@@ -1,0 +1,211 @@
+## hints_of_every_branch
+create table t(a int primary key, b int)
+insert into t values(1,1),(2,2)
+select 1/3 union all select /*+ set_var(div_precision_increment=10) */ 1/3
+=> ROWS 0.3333333333;0.3333333333
+(select /*+ set_var(div_precision_increment=10) */ 1/3) union all (select 1/3)
+=> ROWS 0.3333;0.3333
+(select /*+ set_var(div_precision_increment=9) */ 1/3) order by 1
+=> ROWS 0.3333
+(select /*+ set_var(div_precision_increment=9) */ 1/3) limit 1
+=> ROWS 0.3333
+insert /*+ memory_quota(100 mb) */ into t select /*+ memory_quota(200 mb) */ a+10,b from t
+show warnings
+=> ROWS Warning|3126|Hint memory_quota(`209715200`) is ignored as conflicting/duplicated.;Warning|1105|MEMORY_QUOTA() is defined more than once, only the last definition takes effect: MEMORY_QUOTA(209715200)
+explain format='brief' insert /*+ memory_quota(100 mb) */ into t select /*+ memory_quota(200 mb) */ a+20,b from t
+=> ROWS Insert|N/A|root||N/A;└─Projection|10000.00|root||plus(test.t.a, 20)->Column#6, test.t.b;  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|3126|Hint memory_quota(`209715200`) is ignored as conflicting/duplicated.;Warning|3126|Hint memory_quota(`209715200`) is ignored as conflicting/duplicated.;Warning|1105|MEMORY_QUOTA() is defined more than once, only the last definition takes effect: MEMORY_QUOTA(209715200)
+insert into t select /*+ set_var(sql_mode='') */ length(@@sql_mode)+100, 3 from t where a=1
+select a from t where a>=100
+=> ROWS 237
+select 1 from t where a=1 union all select /*+ no_such_hint() */ 2 from t where a=1
+=> ROWS 1;2
+show warnings
+=> ROWS Warning|1064|Optimizer hint syntax error at line 1 column 61 near ") */" 
+## set_var_restores_with_its_warnings
+select /*+ set_var(tidb_hash_join_concurrency=1) */ 1
+=> ROWS 1
+show warnings
+=> ROWS Warning|3637|Variable 'tidb_hash_join_concurrency' might not be affected by SET_VAR hint.;Warning|1287|'tidb_hash_join_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead;Warning|1287|'tidb_hash_join_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead;Warning|1287|'tidb_hash_join_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead
+select /*+ set_var(tidb_index_serial_scan_concurrency=1) */ 1
+=> ROWS 1
+show warnings
+=> ROWS Warning|1287|The 'tidb_index_serial_scan_concurrency' variable is deprecated. Sequential scans follow 'tidb_executor_concurrency', and index statistics collection uses 'tidb_analyze_distsql_scan_concurrency'.;Warning|1287|The 'tidb_index_serial_scan_concurrency' variable is deprecated. Sequential scans follow 'tidb_executor_concurrency', and index statistics collection uses 'tidb_analyze_distsql_scan_concurrency'.;Warning|1287|The 'tidb_index_serial_scan_concurrency' variable is deprecated. Sequential scans follow 'tidb_executor_concurrency', and index statistics collection uses 'tidb_analyze_distsql_scan_concurrency'.
+select /*+ set_var(max_execution_time=100) */ 1
+=> ROWS 1
+show warnings
+=> ROWS 
+## isolation_levels
+set tx_isolation_one_shot='SERIALIZABLE'
+=> ERR 8048 The isolation level 'SERIALIZABLE' is not supported. Set tidb_skip_isolation_level_check=1 to skip this error
+set transaction isolation level serializable
+=> ERR 8048 The isolation level 'SERIALIZABLE' is not supported. Set tidb_skip_isolation_level_check=1 to skip this error
+set transaction isolation level read uncommitted
+=> ERR 8048 The isolation level 'READ-UNCOMMITTED' is not supported. Set tidb_skip_isolation_level_check=1 to skip this error
+set tidb_skip_isolation_level_check=1
+set transaction isolation level serializable
+show warnings
+=> ROWS Warning|8048|The isolation level 'SERIALIZABLE' is not supported. Set tidb_skip_isolation_level_check=1 to skip this error
+set transaction isolation level read uncommitted
+show warnings
+=> ROWS Warning|8048|The isolation level 'READ-UNCOMMITTED' is not supported. Set tidb_skip_isolation_level_check=1 to skip this error
+## percentages_and_sizes
+set global tidb_server_memory_limit=' 1 '
+select @@global.tidb_server_memory_limit
+=> ROWS 1%
+set global tidb_server_memory_limit='1'
+set global tidb_server_memory_limit='20000000TB'
+select @@global.tidb_server_memory_limit
+=> ROWS 20000000TB
+set global tidb_server_memory_limit=default
+set global tidb_server_memory_limit_gc_trigger=' 1 '
+=> ERR 1231 Variable 'tidb_server_memory_limit_gc_trigger' can't be set to the value of ' 1 '
+## as_of_with_cte
+create table t(id int primary key, v int)
+insert into t values(1,1),(2,2)
+do sleep(0.2)
+set @ts=now(6)
+do sleep(0.2)
+insert into t values(3,3)
+with c as (select * from t as of timestamp @ts) select * from c
+=> ROWS 1|1;2|2
+with c as (select 5 id) select t.id from t as of timestamp @ts, c
+=> ROWS 1;2
+with recursive c as (select 1 id union all select id+1 from c where id<4) select c.id,t.v from c join t as of timestamp @ts on t.id=c.id
+=> ROWS 1|1;2|2
+with t as (select * from t as of timestamp @ts) select * from t
+=> ROWS 1|1;2|2
+select * from (with c as (select * from t as of timestamp @ts) select * from c) x
+=> ROWS 1|1;2|2
+select * from t as of timestamp @ts where id in (with c as (select id from t as of timestamp @ts) select id from c)
+=> ROWS 1|1;2|2
+with c as (select * from t as of timestamp @ts) select * from c join t using(id)
+=> ERR 8135 can not set different time in the as of
+prepare p from 'with c as (select * from t as of timestamp @ts) select * from c'
+execute p
+=> ROWS 1|1;2|2
+## stale_reads_of_temporary_tables
+create table t(id int primary key, v int)
+create temporary table x(a int primary key, b int, key ib(b))
+insert into x values(1,1),(2,2)
+create global temporary table gx(a int primary key) on commit delete rows
+do sleep(0.2)
+set @ts=now(6)
+do sleep(0.2)
+select * from x as of timestamp @ts
+=> ERR 1105 can not stale read temporary table
+select * from gx as of timestamp @ts
+=> ERR 1105 can not stale read temporary table
+set transaction read only as of timestamp @ts
+select * from x where a=1
+=> ERR 1105 can not stale read temporary table
+set transaction read only as of timestamp @ts
+select * from x where a in (1,2)
+=> ERR 1105 can not stale read temporary table
+set transaction read only as of timestamp @ts
+select b from x where b=1
+=> ERR 1105 can not stale read temporary table
+set transaction read only as of timestamp @ts
+select * from t join x on t.id=x.a
+=> ERR 1105 can not stale read temporary table
+select * from x
+=> ROWS 1|1;2|2
+## snapshot_and_staleness
+set tidb_read_staleness=-5
+set tidb_snapshot='nonsense'
+=> ERR 1105 tidb_read_staleness should be clear before setting tidb_snapshot
+set tidb_snapshot='2020-01-01 00:00:00'
+=> ERR 1105 tidb_read_staleness should be clear before setting tidb_snapshot
+set tidb_read_staleness=0
+set tidb_snapshot='nonsense'
+=> ERR 1292 Incorrect datetime value: 'nonsense'
+## flush_tables_names
+create table t(a int)
+flush tables t
+flush tables no_such_table
+=> ERR 1146 Table 'test.no_such_table' doesn't exist
+flush tables t, no_such_table
+=> ERR 1146 Table 'test.no_such_table' doesn't exist
+flush tables no_db.no_such_table
+=> ERR 1146 Table 'no_db.no_such_table' doesn't exist
+flush tables no_such_table with read lock
+=> ERR 1146 Table 'test.no_such_table' doesn't exist
+flush tables t with read lock
+=> ERR 1105 FLUSH TABLES WITH READ LOCK is not supported.  Please use @@tidb_snapshot
+## session_states_syntax
+set session_states 'x'
+=> ERR 1105 invalid character 'x' looking for beginning of value
+set session_states '{'
+=> ERR 1105 unexpected EOF
+set session_states '[]'
+=> ERR 1105 json: cannot unmarshal array into Go value of type sessionstates.SessionStates
+set session_states '1'
+=> ERR 1105 json: cannot unmarshal number into Go value of type sessionstates.SessionStates
+set session_states '{"a" 1}'
+=> ERR 1105 invalid character '1' after object key
+set session_states '{"a":tru}'
+=> ERR 1105 invalid character '}' in literal true (expecting 'e')
+set session_states '"abc'
+=> ERR 1105 unexpected EOF
+set session_states '"abc"'
+=> ERR 1105 json: cannot unmarshal string into Go value of type sessionstates.SessionStates
+set session_states 'true'
+=> ERR 1105 json: cannot unmarshal bool into Go value of type sessionstates.SessionStates
+set session_states '{a:1}'
+=> ERR 1105 invalid character 'a' looking for beginning of object key string
+## nontransactional_floats_and_bulk
+create table t(a float primary key clustered, b int)
+insert into t values(1.1,1),(2.2,2),(3.3,3),(4.4,4)
+set tidb_dml_type='bulk'
+=> NEXTGEN ERR 1235 tidb_dml_type is not supported in the next generation of TiDB
+batch on a limit 2 update t set b=b+1
+=> ROWS 2|all succeeded
+select a,b from t
+=> ROWS 1.1|2;2.2|3;3.3|4;4.4|5
+select @@tidb_dml_type
+=> ROWS bulk
+=> NEXTGEN ROWS STANDARD
+batch on a limit 1 delete from t where a<3
+=> ROWS 2|all succeeded
+select a,b from t
+=> ROWS 3.3|4;4.4|5
+## init_connect_values
+set global init_connect='set @a=1; set @b=2'
+select @@global.init_connect
+=> ROWS set @a=1; set @b=2
+set global init_connect='select from'
+=> ERR 1232 Incorrect argument type to variable 'init_connect'
+set global init_connect=''
+## global_foreign_key_checks_reach_the_session
+create table p(a int primary key)
+create table c(a int, foreign key (a) references p(a))
+set global foreign_key_checks=0
+select @@foreign_key_checks, @@global.foreign_key_checks
+=> ROWS 1|0
+insert into c values(1)
+set global foreign_key_checks=1
+insert into c values(2)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk_1` FOREIGN KEY (`a`) REFERENCES `p` (`a`))
+set foreign_key_checks=0
+insert into c values(3)
+set global foreign_key_checks=1
+select @@foreign_key_checks
+=> ROWS 0
+insert into c values(4)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk_1` FOREIGN KEY (`a`) REFERENCES `p` (`a`))
+select /*+ set_var(foreign_key_checks=0) */ 1
+=> ROWS 1
+insert into c values(5)
+## a_minimum_below_the_range
+set global tidb_gogc_tuner_min_value=1
+select @@global.tidb_gogc_tuner_min_value
+=> ROWS 1
+set global tidb_gogc_tuner_min_value=default
+## not_a_percentage
+set global tidb_server_memory_limit_gc_trigger='1%x'
+=> ERR 1105 strconv.ParseFloat: parsing "1%x": invalid syntax
+set global tidb_server_memory_limit_gc_trigger='70% '
+select @@global.tidb_server_memory_limit_gc_trigger
+=> ROWS 0.7
+set global tidb_server_memory_limit_gc_trigger=default

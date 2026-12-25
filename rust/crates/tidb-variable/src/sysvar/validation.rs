@@ -622,17 +622,10 @@ pub(super) fn tidb_auto_analyze_concurrency(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    if !tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst)
-        || !tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE
-            .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        let run_auto_analyze =
-            tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst);
-        let enable_auto_analyze_priority_queue = tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE
-            .load(std::sync::atomic::Ordering::SeqCst);
+    if !tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(ValidationError::Refused(format!(
-            "cannot set {}: requires both tidb_enable_auto_analyze and tidb_enable_auto_analyze_priority_queue to be true. Current values: tidb_enable_auto_analyze={}, tidb_enable_auto_analyze_priority_queue={}",
-            def.name, run_auto_analyze, enable_auto_analyze_priority_queue
+            "cannot set {}: requires tidb_enable_auto_analyze to be true",
+            def.name
         )));
     }
     Ok(validated)
@@ -987,7 +980,7 @@ pub(super) fn tidb_runtime_filter_mode(
 }
 
 /// Go's init_connect Validation (`sysvar.go:704`): the value must
-/// parse as SQL (Go parses with the session's SQL mode; this
+/// parse as SQL, one statement or several (Go parses with the session's SQL mode; this
 /// boundary has no mode, so the stock mode stands in). A parse
 /// failure is `ErrWrongTypeForVar` (1232); an empty value parses as
 /// zero statements and passes, as in Go.
@@ -998,7 +991,7 @@ pub(super) fn init_connect(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    if !validated.is_empty() && tidb_parser::parse(&validated).is_err() {
+    if !validated.is_empty() && tidb_parser::parse_multi(&validated).is_err() {
         return Err(ValidationError::WrongType);
     }
     Ok(validated)
@@ -1270,37 +1263,6 @@ pub(super) fn tidb_evolve_plan_baselines(
     Ok(validated)
 }
 
-/// Go's `checkIsolationLevel` (`varsutil.go:116`): SERIALIZABLE and
-/// READ-UNCOMMITTED are refused with `ErrUnsupportedIsolationLevel`
-/// (8048) unless the session's own
-/// `tidb_skip_isolation_level_check` is ON, in which case the set
-/// proceeds with that warning (no sink on this boundary).
-pub(super) fn tx_isolation_one_shot(
-    def: &SysVarDef,
-    validated: String,
-    original: &str,
-    scope: u8,
-    lookup: Lookup<'_>,
-) -> Result<String, ValidationError> {
-    if matches!(
-        validated.as_str(),
-        "SERIALIZABLE" | "READ-UNCOMMITTED"
-    ) {
-        let skip_on = lookup
-            .and_then(|cx| cx.read("tidb_skip_isolation_level_check"))
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true"))
-            .unwrap_or(false);
-        if !skip_on {
-            return Err(ValidationError::SqlError(SqlError::new(
-                8048,
-                &[FormatArg::from(validated.as_str())],
-            )));
-        }
-        return Ok(validated);
-    }
-    Ok(validated)
-}
-
 /// Go's `validateReadConsistencyLevel` (`session.go:702`): only
 /// `strict` and `weak` in any case pass, stored as typed; everything
 /// else is `ErrWrongTypeForVar` (1232).
@@ -1319,7 +1281,8 @@ pub(super) fn tidb_read_consistency(
 }
 
 /// Go `tidb_snapshot`: `parseTSFromNumberOrTime` accepts an unsigned TSO
-/// before datetime parsing, and `tidb_read_staleness` must be clear.
+/// before datetime parsing, after `setSnapshotTS` checked that
+/// `tidb_read_staleness` is clear.
 pub(super) fn tidb_snapshot(
     def: &SysVarDef,
     validated: String,
@@ -1327,6 +1290,15 @@ pub(super) fn tidb_snapshot(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
+    if let Some(lookup) = lookup {
+        if !validated.is_empty()
+            && lookup.read("tidb_read_staleness").is_some_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
+        {
+            return Err(conflict(
+                "tidb_read_staleness should be clear before setting tidb_snapshot",
+            ));
+        }
+    }
     if !original.is_empty() && original.parse::<u64>().is_err() {
         let zone = tidb_datatype::SessionTimeZone::utc();
         if tidb_datatype::parse_datetime(original, &zone, false, false).is_err() {
@@ -1336,15 +1308,6 @@ pub(super) fn tidb_snapshot(
                 &[0],
                 &[FormatArg::from(original)],
             )));
-        }
-    }
-    if let Some(lookup) = lookup {
-        if !validated.is_empty()
-            && lookup.read("tidb_read_staleness").is_some_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
-        {
-            return Err(conflict(
-                "tidb_read_staleness should be clear before setting tidb_snapshot",
-            ));
         }
     }
     Ok(validated)

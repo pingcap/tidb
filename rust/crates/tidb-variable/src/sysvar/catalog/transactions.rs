@@ -903,7 +903,7 @@ pub(super) static ENTRIES: [SysVarDef; 48] = [
         max_value: 0,
         possible_values: &[],
         auto_convert_negative_bool: false,
-        validation: Some(super::super::validation::tx_isolation_one_shot),
+        validation: Some(super::super::validation::check_isolation_level),
         set_session: Some(crate::vars::SessionVars::set_session_tx_isolation_one_shot),
         set_global: None,
         get_session: None,

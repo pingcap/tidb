@@ -97,6 +97,15 @@ impl SessionVars {
         Ok(old)
     }
 
+    /// The `Validate` of Go `SetSystemVar(name, old)` with which
+    /// `ResetContextOfStmt` puts back a variable a `SET_VAR` hint changed: the
+    /// restored value's own warnings.
+    pub fn validate_restored_system_var(&mut self, name: &str) {
+        if let Ok(value) = self.get_system(name) {
+            let _ = self.run_set_closures(name, &value, crate::sysvar::SCOPE_SESSION);
+        }
+    }
+
     /// An adapter over `set_node_wide_sys_var`: Go `GlobalVarsAccessor.SetGlobalSysVar` as a `SET GLOBAL` runs it,
     /// up to the store: `Validation` (Go's `require_secure_transport` closure
     /// included) and the GLOBAL table.

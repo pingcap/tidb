@@ -86,14 +86,14 @@ impl Session {
     /// Go `session.CheckCanMigrateStates`: whether the session's state can
     /// move to another session.
     pub fn check_can_migrate_states(&self) -> Result<(), DriverError> {
-        // Go `s.txn.Valid()`: a `tidb_snapshot` statement's read context is
-        // no transaction there -- Go reads that snapshot without activating
-        // one -- so only this port's statement-scoped stale context is
-        // excluded.
-        let valid = self
-            .txn_ctx
-            .as_ref()
-            .is_some_and(|txn| !(txn.stale.is_some() && !txn.is_staleness));
+        // Go `s.txn.Valid()`: a transaction `autocommit = 0` opened is only
+        // pending until a statement activates it, which publishes its start
+        // timestamp; `BEGIN` activates its own at once. A `tidb_snapshot`
+        // statement's read context is no transaction there -- Go reads that
+        // snapshot without activating one -- so only this port's
+        // statement-scoped stale context is excluded.
+        let valid = self.server_status_in_trans()
+            && !self.txn_ctx.as_ref().is_some_and(|txn| txn.stale.is_some() && !txn.is_staleness);
         if valid {
             return Err(DriverError::Mysql(MysqlError::from_terror(
                 &tidb_sessionstates::sessionstates_errors::ERR_CANNOT_MIGRATE_SESSION
@@ -450,6 +450,23 @@ fn binding_time_to_json(text: &str) -> Value {
 ///
 /// The decoder's error when the text is not Go's shape.
 pub fn parse_session_states(text: &str) -> Result<SessionStates, DriverError> {
+    // Go decodes with a `json.Decoder`, which reports a text that ends early
+    // as `io.ErrUnexpectedEOF`.
+    tidb_model::go_json_scanner::check_valid(text.as_bytes()).map_err(|error| {
+        invalid_state(if error == "unexpected end of JSON input" { "unexpected EOF" } else { error.as_str() })
+    })?;
+    let kind = match text.trim_start().as_bytes().first() {
+        Some(b'[') => Some("array"),
+        Some(b'"') => Some("string"),
+        Some(b't' | b'f') => Some("bool"),
+        Some(b'{' | b'n') | None => None,
+        Some(_) => Some("number"),
+    };
+    if let Some(kind) = kind {
+        return Err(invalid_state(format_args!(
+            "json: cannot unmarshal {kind} into Go value of type sessionstates.SessionStates"
+        )));
+    }
     tidb_sessionstates::decode_session_states(text).map_err(invalid_state)
 }
 

@@ -34,10 +34,10 @@ pub use plan::{
     PREFER_STREAM_AGG,
 };
 pub use processor::{
-    bind_hint, check_binding_from_history_complete, collect_hint, contain_table_hint, contain_table_hint_in_stmt_node,
+    bind_hint, check_binding_from_history_complete, check_insert_stmt_hint_duplicated, collect_hint, contain_table_hint, contain_table_hint_in_stmt_node,
     extract_table_hints_from_stmt_node, node_type_4_stmt, parse_hints_set,
     restore_index_hint as restore_ast_index_hint, restore_optimizer_hints,
-    restore_table_optimizer_hint, HintsSet,
+    restore_table_optimizer_hint, stmt_node_table_hints, HintsSet,
 };
 pub use query_block::{
     generate_qb_name, NodeType, QBHintBuildState, QBHintHandler, ViewHintContext,

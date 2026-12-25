@@ -51,6 +51,7 @@ mod buffered_read_conn;
 mod packet_io;
 pub mod binary_params;
 pub mod prepared_statement;
+mod proxy_protocol;
 pub mod error_packet;
 pub mod command;
 /// Result-set packets: column definitions, rows and EOF.
@@ -66,6 +67,7 @@ pub mod driver;
 mod driver_tidb;
 pub mod handshake;
 mod handshake_response;
+mod init_connect;
 pub mod http_settings;
 pub mod http_status;
 /// Go `IngestConcurrencyHandler`.

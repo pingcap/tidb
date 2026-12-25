@@ -239,8 +239,8 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
     }
 
-    /// Go `handleAfterPessimisticLockError`: a write conflict or a
-    /// retryable single-statement deadlock retries the statement; the lock
+    /// Go `handleAfterPessimisticLockError`: a write conflict within the
+    /// statement's lock wait timeout or a retryable single-statement deadlock retries the statement; the lock
     /// step reports every other lock error to the statement directly, as the
     /// `ErrorAction` Go answers for it.
     fn on_stmt_error_for_next_action(
@@ -251,6 +251,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     ) -> Result<StmtErrorAction, SqlQueryError> {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => {
+                super::repeatable_read::check_lock_wait_timeout(cx, &error)?;
                 super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
                 retry_ready()
             }

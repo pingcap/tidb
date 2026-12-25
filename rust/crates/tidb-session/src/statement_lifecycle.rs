@@ -285,6 +285,10 @@ impl StatementLifecycle<'_> {
                     // (`pkg/session/session.go:1207`), so a schema that moved
                     // under the conflict is picked up before the next try.
                     self.follower.rebuild_if_stale(self.session, self.txn);
+                    // Go's replay enters a new transaction, whose
+                    // `SchemaVer` its commit checks.
+                    self.hooks.schema_version = self.follower.schema_version();
+                    self.txn.pin_statement_schema(self.hooks.schema_version);
                     self.session.assert_txn_manager_in_rebuild_plan();
                     // An autocommit attempt's failure ended its transaction
                     // and reset the whole buffer; the replay is a new
@@ -1133,15 +1137,8 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         self.session.rerecord_last_query_error(error);
     }
 
-    fn pending_max_exec_time_error(&self) -> Option<SqlQueryError> {
-        // Go `handlePendingSQLKillerSignal`, for the timeout signal only.
-        let killer = self.session.sql_killer();
-        if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::MaxExecTimeExceeded {
-            return None;
-        }
-        killer
-            .handle_signal()
-            .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
+    fn pending_sql_killer_error(&self) -> Option<SqlQueryError> {
+        handle_pending_sql_killer_signal(self.session)
     }
 
     fn finish_stmt(&mut self) -> Result<(), SqlQueryError> {
@@ -1221,6 +1218,73 @@ fn finish_stmt_error(session: &Session) -> Option<SqlQueryError> {
 fn should_rollback_txn_on_error(error: &SqlQueryError, pessimistic: bool) -> bool {
     error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity())
         || (pessimistic && error.identity == Some(tidb_exeerrors::ERR_DEADLOCK.identity()))
+}
+
+/// Go `minConnectionAliveCheckBeforeCommitDuration`: fast DML does not probe
+/// the socket.
+const MIN_CONNECTION_ALIVE_CHECK_BEFORE_COMMIT_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Go `shouldCheckConnectionAliveBeforeCommit`: an autocommit INSERT, UPDATE
+/// or DELETE (an EXECUTE's included) that has run for a second.
+fn should_check_connection_alive_before_commit(session: &Session) -> bool {
+    session.is_autocommit()
+        && !session.in_transaction()
+        && session.statement_kind == crate::classify::StatementKind::Dml
+        && session
+            .statement_observation
+            .as_ref()
+            .is_none_or(|observation| observation.started.elapsed() >= MIN_CONNECTION_ALIVE_CHECK_BEFORE_COMMIT_DURATION)
+}
+
+/// Go `finishStmt`'s kill check of a statement that is not read-only
+/// (`handlePendingSQLKillerSignal`): signals other than the timeout are the
+/// executors' unless the connection was checked here.
+fn handle_pending_sql_killer_signal(session: &Session) -> Option<SqlQueryError> {
+    let killer = session.sql_killer();
+    let check_connection_alive = should_check_connection_alive_before_commit(session);
+    if check_connection_alive {
+        killer.check_connection_alive();
+    }
+    let signal = killer.get_kill_signal();
+    if signal == tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
+        || !check_connection_alive && signal != tidb_sqlkiller::KillSignal::MaxExecTimeExceeded
+    {
+        return None;
+    }
+    killer
+        .handle_signal()
+        .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
+}
+
+#[cfg(test)]
+mod finish_stmt_kill_tests {
+    use super::handle_pending_sql_killer_signal;
+    use crate::classify::StatementKind;
+
+    /// Go `finishStmt`: an autocommit DML that ran for a second and whose
+    /// client is gone ends with the interruption instead of its commit; a
+    /// fast one, one inside a transaction and any other statement do not
+    /// probe the connection.
+    #[test]
+    fn a_long_autocommit_dml_checks_the_connection_before_its_commit() {
+        let mut session = crate::Session::new();
+        let killer = session.sql_killer();
+        let _probe = killer.set_is_connection_alive(std::sync::Arc::new(|| false));
+        let mut answer = |kind, started_ago: u64, autocommit: &str| {
+            killer.reset();
+            session.run(&format!("set autocommit = {autocommit}")).unwrap();
+            session.begin_statement_observation("insert into t values (1)");
+            session.statement_observation.as_mut().expect("the statement is observed").started =
+                tidb_goruntime::time::Instant::now() - std::time::Duration::from_millis(started_ago);
+            session.statement_kind = kind;
+            handle_pending_sql_killer_signal(&session).map(|error| error.code)
+        };
+        assert_eq!(answer(StatementKind::Dml, 1_500, "1"), Some(1317));
+        assert_eq!(answer(StatementKind::Dml, 0, "1"), None);
+        assert_eq!(answer(StatementKind::Select, 1_500, "1"), None);
+        assert_eq!(answer(StatementKind::Other, 1_500, "1"), None);
+        assert_eq!(answer(StatementKind::Dml, 1_500, "0"), None);
+    }
 }
 
 #[cfg(test)]
