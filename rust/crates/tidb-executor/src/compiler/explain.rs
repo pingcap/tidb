@@ -112,6 +112,9 @@ pub trait ExplainCompile: super::CompilerSession {
         // planned (`buildExplain` builds no target plan for EXPLORE).
         if let Some(sql_or_digest) = match &explain.target {
             tidb_ast::ExplainTarget::ExploreStatement(statement) => {
+                // Go's `Preprocess` walks the explored statement too.
+                tidb_planner::preprocess::preprocess_traced(statement, self.preprocess_context())
+                    .map_err(crate::driver::planner_error_to_driver)?;
                 let text = String::from_utf8_lossy(statement.text()).into_owned();
                 if text.is_empty() {
                     return Err(DriverError::Mysql(crate::driver::MysqlError::unknown(

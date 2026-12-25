@@ -123,9 +123,12 @@ pub(super) fn materialize_physical_expression(expression: &mut Expression) {
         }
         Expression::Constant(constant) => {
             // Go's `GetType` infers a parameter's type from this execution's
-            // value. Only a decimal's scale shows in the result, so the other
-            // types keep the one the plan was built with.
-            if constant.param_marker.take().is_some() && matches!(constant.value, tidb_datatype::Datum::Decimal(_)) {
+            // value, and a vector evaluation of a deferred constant is its
+            // expression's own, so neither rounds a decimal to the scale the
+            // plan was built with. Only that scale shows in the result, so
+            // the other types keep theirs.
+            let reevaluated = constant.param_marker.take().is_some() || constant.deferred_expr.is_some();
+            if reevaluated && matches!(constant.value, tidb_datatype::Datum::Decimal(_)) {
                 constant.ret_type = Some(tidb_datatype::infer_param_type_from_datum(&constant.value).into());
             }
             // A deferred constant no rebuild has evaluated (a fresh plan's,

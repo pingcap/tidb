@@ -3106,6 +3106,10 @@ fn build_column(
         Some(built) => built_column_field_type(&column.name, built.clone(), table_charset, table_collate, context)?,
         None => build_column_field_type(column, table_charset, table_collate, context)?,
     };
+    // Go `columnDefToCol` refuses a geometry column before its options.
+    if field_type.code() == FieldTypeCode::Geometry {
+        check_column_attributes(name, &field_type)?;
+    }
     // Go `checkColumnValueConstraint` (1291 for a duplicate ENUM/SET member),
     // asked of the declared type, as this builder always has.
     crate::column_field_type::check_column_value_constraint(&field_type)

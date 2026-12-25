@@ -513,6 +513,11 @@ impl tidb_executor::admin::AdminExec for Session {
         &mut self,
         show: &tidb_ast::ShowStmt,
     ) -> Result<StmtOutput, DriverError> {
+        // Go's `Preprocess` looks up the table the SHOW names, before a plan.
+        if let Some(table) = &show.table {
+            tidb_planner::preprocess::PreprocessContext::table_by_name(self, table, "SHOW")
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         let ctx = self.statement_context(false);
         let mut physical = match self.plan_show(show, &ctx)? {
             tidb_planner::common_plans::Plan::Physical(physical) => physical,
