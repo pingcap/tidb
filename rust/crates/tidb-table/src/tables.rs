@@ -1795,18 +1795,22 @@ impl TableCommon {
                     .collect(),
             ),
             Some(_) => None,
-            None if self.read_partitions.is_none() && self.partition.is_none() => Some(
-                handles
-                    .iter()
-                    .map(|handle| {
-                        Key::from_bytes(encode_row_key_with_handle(
-                            self.table_id,
-                            &handle.record_handle(),
-                        ))
-                    })
-                    .collect(),
-            ),
-            None => None,
+            None => {
+                let physical_id = match (self.read_partitions.as_deref(), &self.partition) {
+                    // The plan has routed the read to its one partition.
+                    (Some(&[routed]), _) => routed,
+                    (None, None) => self.table_id,
+                    _ => return None,
+                };
+                Some(
+                    handles
+                        .iter()
+                        .map(|handle| {
+                            Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()))
+                        })
+                        .collect(),
+                )
+            }
         }
     }
 

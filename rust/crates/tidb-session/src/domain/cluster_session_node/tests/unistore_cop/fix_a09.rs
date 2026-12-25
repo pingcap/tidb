@@ -187,3 +187,49 @@ fn an_integer_display_width_warns_where_go_does() {
     exec_all(&mut tk, &["create materialized view mv1 (a, c) as select a, count(*) from mt group by a"]);
     assert_eq!(warnings(&mut tk), 2);
 }
+
+/// Go `PointGetExecutor.getAndLock` locks the row's key in the partition
+/// `PrunePartitions` chose before it reads it, so a pessimistic transaction
+/// reads the newest row: one another session inserted since BEGIN, and one a
+/// DDL moved to a new partition.
+#[test]
+fn a_point_write_reads_the_newest_row_of_a_partition() {
+    let reorganize = "alter table t reorganize partition p0 into \
+                      (partition p00 values less than (50), partition p0 values less than (100))";
+    let (stack, _users) = cop_backed_stack();
+    for (other, statement, want) in [
+        ("insert into t values (70, 70)", "update t set a = 71 where id = 70", "1:1 59:1 70:71 150:3"),
+        ("insert into t values (70, 70)", "update t set a = a + 1 where b = 70", "1:1 59:1 70:71 150:3"),
+        ("insert into t values (70, 70)", "delete from t where id = 70", "1:1 59:1 150:3"),
+        ("update t set a = 5 where id = 59", "update t set a = a + 1 where id = 59", "1:1 59:6 150:3"),
+        (reorganize, "update t set a = 10 where id = 59", "1:1 59:10 150:3"),
+        (reorganize, "delete from t where id = 59", "1:1 150:3"),
+        ("alter table t add partition (partition p2 values less than (300))", "insert into t values (250, 1)", "1:1 59:1 150:3 250:1"),
+    ] {
+        let (mut a, mut b) = (session(&stack, 1), session(&stack, 2));
+        exec_all(
+            &mut b,
+            &[
+                "drop table if exists s, t",
+                "create table s (a int)",
+                "create table t (id int primary key, a int, b int as (id), unique key (b, id)) partition by range (id) \
+                 (partition p0 values less than (100), partition p1 values less than (200))",
+                "insert into t (id, a) values (1, 1), (59, 1), (150, 3)",
+            ],
+        );
+        let other = other.replace("into t values", "into t (id, a) values");
+        let statement = statement.replace("into t values", "into t (id, a) values");
+        exec_all(&mut a, &["begin pessimistic", "select * from s"]);
+        exec_all(&mut b, &[&other]);
+        exec_all(&mut a, &[&statement, "commit"]);
+        let got: Vec<String> = q(&mut b, "select id, a from t order by id").iter().map(|row| row.join(":")).collect();
+        assert_eq!(got.join(" "), want, "{other}; {statement}");
+        exec_all(&mut b, &["admin check table t"]);
+    }
+    // A key that is not there is locked too.
+    let (mut a, mut b) = (session(&stack, 1), session(&stack, 2));
+    exec_all(&mut a, &["begin pessimistic", "select * from t where id = 80 for update"]);
+    exec_all(&mut b, &["set innodb_lock_wait_timeout = 1"]);
+    assert_eq!(error(&mut b, "insert into t (id, a) values (80, 1)").code, 1205);
+    exec_all(&mut a, &["rollback"]);
+}

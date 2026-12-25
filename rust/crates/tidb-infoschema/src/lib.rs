@@ -1922,6 +1922,25 @@ impl SessionExtendedInfoSchema {
         })
     }
 
+    /// The pinned table that is `physical_id` or has it as a partition: a
+    /// partition the DDL made is in no other schema of the transaction.
+    fn mdl_table_by_physical_id(&self, physical_id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
+        self.mdl_table_by_id(physical_id).or_else(|| {
+            self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
+                TableEntry::Kv(table)
+                    if table.read_meta().get_partition_info().is_some_and(|partitions| {
+                        partitions.read().definitions.with_visible(|definitions| {
+                            definitions.iter().any(|definition| definition.id == physical_id)
+                        })
+                    }) =>
+                {
+                    Some((key.database.as_str(), table))
+                }
+                _ => None,
+            })
+        })
+    }
+
     /// Go `SessionExtendedInfoSchema.SetMaskingPolicySchema`: "records that
     /// the table in MdlTables with ID tableID was taken from src, while
     /// InfoSchema has it under oldID".
@@ -2617,7 +2636,7 @@ impl SessionExtendedInfoSchema {
             }
             _ => None,
         });
-        local.or_else(|| self.mdl_table_by_id(physical_id)).or_else(|| {
+        local.or_else(|| self.mdl_table_by_physical_id(physical_id)).or_else(|| {
             if let Some(v2) = self.v2() {
                 if let Some((key, table)) = self.v2_pins.get_entry_by_id(v2, physical_id).ok()? {
                     return match self.stored_table_or(key, &table.table) {
