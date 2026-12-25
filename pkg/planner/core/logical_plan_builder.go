@@ -6996,11 +6996,6 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 	var authErr error
 	sessionVars := b.ctx.GetSessionVars()
 
-	del := Delete{
-		IsMultiTable: ds.IsMultiTable,
-		IgnoreErr:    ds.IgnoreErr,
-	}.Init(b.ctx)
-
 	localResolveCtx := resolve.NewContext()
 	// Collect visitInfo.
 	if ds.Tables != nil {
@@ -7101,6 +7096,11 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 			return nil, err
 		}
 	}
+
+	del := Delete{
+		IsMultiTable: ds.IsMultiTable,
+		IgnoreErr:    ds.IgnoreErr,
+	}.Init(b.ctx)
 
 	handleColsMap := b.handleHelper.tailMap()
 	tblID2Handle, err := resolveIndicesForTblID2Handle(handleColsMap, p.Schema())
