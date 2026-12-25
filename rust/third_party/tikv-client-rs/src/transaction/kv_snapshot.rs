@@ -1950,6 +1950,32 @@ mod tests {
         assert_eq!(manager.exec_log(), ["CALLER"]);
     }
 
+    /// client-go `KVSnapshot.Get(ctx, k)`'s request carries the trace ID and
+    /// the source statement of the ctx it is called with, also when the
+    /// calling thread runs under a ctx without the statement's ID.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_get_carries_the_caller_contexts_trace() {
+        let (pd_client, requests) = recording_store();
+        let (_, snapshot) = read_pair(&pd_client, u64::MAX);
+        let connection = crate::trace::TraceContext::new().with_source_stmt(kvrpcpb::SourceStmt {
+            connection_id: 9,
+            ..Default::default()
+        });
+        snapshot.set_caller_context(connection.with_trace_id(b"statement".to_vec()));
+        snapshot.get(b"key".to_vec()).await.unwrap();
+        snapshot.set_exec_details(Arc::new(crate::util::ExecDetails::default()));
+        crate::trace::with_trace_context(connection, async { snapshot.get(b"other".to_vec()).await })
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &*requests {
+            let context = request.context.as_ref().unwrap();
+            assert_eq!(context.trace_id[..], b"statement"[..]);
+            assert_eq!(context.source_stmt.as_ref().unwrap().connection_id, 9);
+        }
+    }
+
     /// client-go `NewTiKVSnapshot`'s sanity check.
     #[test]
     #[should_panic(expected = "try to get snapshot with a large ts")]

@@ -2222,11 +2222,16 @@ fn check_job_submission_precedes_every_schema_transition() {
         .expect("table metadata exists");
 
     let sql_mode = (1_i64 << 2) | (1_i64 << 24);
+    let kv_context = tidb_kv::StatementKvContextCell::default();
+    kv_context.update(|context| {
+        context.caller_context = Some(tikv_client::trace::TraceContext::new().with_trace_id(vec![1, 2, 3]));
+    });
     let context = tidb_sessionctx::StmtContext::for_query()
         .with_enable_check_constraint(true)
         .with_ddl_sql_mode(sql_mode)
         .with_connection_id(Some(77))
-        .with_ddl_job_context(9, 2, "ddl-alias", vec![1, 2, 3])
+        .with_ddl_job_context(9, 2, "ddl-alias")
+        .with_statement_kv_context(Some(kv_context))
         .with_ddl_query("ALTER TABLE queued_check ADD CONSTRAINT c_positive CHECK (a > 0)");
     let parsed =
         tidb_parser::parse("ALTER TABLE queued_check ADD CONSTRAINT c_positive CHECK (a > 0)")

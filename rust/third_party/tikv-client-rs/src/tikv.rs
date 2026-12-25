@@ -1446,6 +1446,14 @@ impl<PdC: PdClient> KvStore<PdC> {
             PdClient::kv_client_with_store_type(self.pd_client().as_ref(), address, store_type)
                 .await?;
         let trace_context = crate::trace::current_trace_context();
+        // A request to a TiDB goes through client-go's `SendReqCtx`, which
+        // stamps the trace fields; every other one only through TiDB's
+        // `injectTraceClient`.
+        if store_type == EndpointType::TiDb {
+            crate::store::edit_request_context(request, |context| trace_context.stamp(context));
+        } else if trace_context.source_stmt().is_some() {
+            crate::store::edit_request_context(request, |context| trace_context.stamp_source_stmt(context));
+        }
         let ru_details = crate::util::ru_details_from_context(&trace_context).cloned();
         let global_controller = crate::resource_control::global_controller();
         let selected = global_controller.as_ref().and_then(|controller| {

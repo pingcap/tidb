@@ -60,7 +60,7 @@ pub trait DdlSessionContext: Send + Sync {
         None
     }
     /// The statement's trace id.
-    fn ddl_trace_id(&self) -> &[u8];
+    fn ddl_trace_id(&self) -> Vec<u8>;
     /// `tidb_session_alias`.
     fn ddl_session_alias(&self) -> &str;
     /// `tidb_ddl_reorg_priority`.
@@ -267,7 +267,7 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         (**self).get_global_var(name)
     }
 
-    fn ddl_trace_id(&self) -> &[u8] {
+    fn ddl_trace_id(&self) -> Vec<u8> {
         (**self).ddl_trace_id()
     }
 

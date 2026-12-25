@@ -96,8 +96,8 @@ pub use checker::{
     REQ_TYPE_SELECT,
 };
 pub use client::{
-    endpoint_type, inject_source_stmt, map_replica_read_type, BackoffMetadata,
-    ClientReplicaReadType, EndpointType, TraceInfo,
+    endpoint_type, map_replica_read_type, BackoffMetadata,
+    ClientReplicaReadType, EndpointType,
 };
 pub use counter::{get_int64, inc_int64, CounterError, CounterStorage};
 pub use error::{

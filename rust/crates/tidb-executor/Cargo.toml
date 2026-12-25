@@ -110,6 +110,7 @@ tidb-password-validation = { path = "../tidb-password-validation" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 tidb-redact = { path = "../tidb-redact" }
+tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-sem-compat = { path = "../tidb-sem-compat" }
 tidb-sem-v2 = { path = "../tidb-sem-v2" }
 tidb-servermemorylimit = { path = "../tidb-servermemorylimit" }

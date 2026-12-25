@@ -1841,15 +1841,18 @@ pub fn build_import_query_info_schema(
     Ok(built.catalog)
 }
 
+/// The trace values of a caller's ctx.
+pub(super) fn context_trace(context: &dyn tidb_sqlexec::ExecutionContext) -> Option<&tikv_client::trace::TraceContext> {
+    let context = context.as_any();
+    context
+        .downcast_ref::<tikv_client::trace::TraceContext>()
+        .or_else(|| context.downcast_ref::<tidb_gocontext::Context>().and_then(tidb_kv::trace_context))
+}
+
 /// Go `ctx.Value(kv.RequestSourceKey)`: the request source a caller's
 /// context carries.
 pub(super) fn context_request_source(context: &dyn tidb_sqlexec::ExecutionContext) -> Option<&tikv_client::util::RequestSource> {
-    let any = context.as_any();
-    any.downcast_ref::<tikv_client::trace::TraceContext>()
-        .or_else(|| {
-            any.downcast_ref::<tidb_gocontext::Context>().and_then(tidb_kv::trace_context)
-        })
-        .and_then(tikv_client::util::request_source_value)
+    context_trace(context).and_then(tikv_client::util::request_source_value)
 }
 
 /// Runs `session`'s next statements under their caller's context (a

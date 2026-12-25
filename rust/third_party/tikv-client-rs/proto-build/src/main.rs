@@ -39,6 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".coprocessor.BatchResponse.data",
         ".coprocessor.StoreBatchTaskResponse.data",
         ".kvrpcpb.TiFlashSystemTableResponse.data",
+        // Every request of a statement shares its trace id (Go `req.TraceId =
+        // traceID`).
+        ".kvrpcpb.Context.trace_id",
     ]);
 
     // client-go attaches a *Consumption only after resource-control

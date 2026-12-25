@@ -303,6 +303,10 @@ impl Session {
             .pending_statement_exec_details
             .take()
             .filter(|pending| &*pending.source.sql == sql);
+        if pending.is_none() {
+            // `begin_statement` has counted this statement.
+            self.reset_stmt_trace_id(self.txn_statement_count.get().saturating_sub(1));
+        }
         let PendingStatementExecDetails { source, ru_details, exec_details } =
             pending.unwrap_or_else(|| PendingStatementExecDetails {
                 source: self.statement_source(sql.into()),
@@ -506,7 +510,8 @@ impl Session {
         let allow_shared_lock_upgrade = self.vars.enable_shared_lock_upgrade();
         let killed = &self.sql_killer().signal;
         let lock_expired = self.txn_ctx.as_ref().map(|ctx| &ctx.lock_expire);
-        let caller_context = tikv_client::trace::current_trace_context();
+        let mut caller_context = tikv_client::trace::current_trace_context();
+        caller_context.set_trace_id(self.stmt_trace_ids.current.clone());
         // Every field is the statement's own, assigned in place: a handle
         // the previous statement already published is kept, not recounted.
         self.statement_kv_context.reset_lock_state();
@@ -612,6 +617,7 @@ impl Session {
         // on the test's ctx, past no server door: that ctx's
         // `util.ExecDetailsKey` value is the statement's.
         let exec_details = self.ctx_exec_details.take().unwrap_or_default();
+        self.reset_stmt_trace_id(self.txn_statement_count.get());
         self.publish_kv_context(&ru_details, &exec_details, &source.normalized, &source.digest, None);
         self.pending_statement_exec_details =
             Some(PendingStatementExecDetails { source, ru_details, exec_details });
@@ -719,7 +725,9 @@ impl Session {
             return;
         }
         let user = self.top_ru_user();
+        let mut started = false;
         if let Some(observation) = &mut self.statement_observation {
+            started = observation.label.is_empty();
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
                 && !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_))
@@ -772,6 +780,9 @@ impl Session {
             if let (Some(text), Some(process)) = (&observation.secure_text, &self.process) {
                 process.redact_statement_info(text);
             }
+        }
+        if started {
+            self.trace_stmt_start();
         }
     }
 
@@ -933,6 +944,8 @@ impl Session {
         let Some(observation) = self.statement_observation.take() else {
             return;
         };
+        let sql_digest = if observation.source.normalized.is_empty() { "" } else { observation.source.digest.as_str() };
+        self.trace_stmt_finish(sql_digest, &observation.label, succeeded, error.as_deref());
         self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, error);
         // The statement is over: its privilege check's slot lets go of its
         // phases, and the next statement resets them in place once nothing

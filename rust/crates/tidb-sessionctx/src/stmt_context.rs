@@ -3011,8 +3011,6 @@ pub struct StmtContextData {
     ddl_reorg_priority: i64,
     /// Go `TraceInfo.SessionAlias`, captured when the DDL job is submitted.
     ddl_session_alias: String,
-    /// Go `TraceInfo.TraceID`, captured when the DDL job is submitted.
-    ddl_trace_id: Vec<u8>,
     /// `None` reads as the defaults: only a DDL statement captures them.
     ddl_reorg_vars: Option<Box<DdlReorgVars>>,
     /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
@@ -3242,7 +3240,6 @@ impl StmtContextData {
         // allocate one only to discard it, and nothing runs on its drop.
         self.rpc_interceptor = Default::default();
         self.explain_table_hints.clear();
-        self.ddl_trace_id.clear();
         if let Some(m) = Arc::get_mut(&mut self.used_stats_info) {
             m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3428,12 +3425,10 @@ context_configuration! {
         cdc_write_source: u64,
         reorg_priority: i64,
         session_alias: impl Into<String>,
-        trace_id: Vec<u8>,
     ) -> Self {
         self.ddl_cdc_write_source = cdc_write_source;
         self.ddl_reorg_priority = reorg_priority;
         self.ddl_session_alias = session_alias.into();
-        self.ddl_trace_id = trace_id;
         self
     }
 
@@ -5091,7 +5086,6 @@ statement_context_fields! {
             // Go initializes `DDLReorgPriority` to `kv.PriorityLow`.
             ddl_reorg_priority: 1,
             ddl_session_alias: String::new(),
-            ddl_trace_id: Vec::new(),
             ddl_reorg_vars: None,
             stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
             stats_load_pseudo_timeout: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
@@ -5817,10 +5811,15 @@ impl StmtContext {
         self.vars.enable_vectorized_expression
     }
 
-    /// Trace identifier captured in Go `TraceInfo`.
+    /// Go `TraceIDFromContext(ctx.GetTraceCtx())`: the statement's trace ID,
+    /// which its DDL job keeps.
     #[must_use]
-    pub fn ddl_trace_id(&self) -> &[u8] {
-        &self.ddl_trace_id
+    pub fn ddl_trace_id(&self) -> Vec<u8> {
+        self.handles.statement_kv_context.as_ref().map_or_else(Vec::new, |cell| {
+            cell.with(|context| {
+                context.caller_context.as_ref().and_then(|ctx| ctx.trace_id()).unwrap_or_default().to_vec()
+            })
+        })
     }
 
     /// The session settings Go `initJobReorgMetaFromVariables` copies into a

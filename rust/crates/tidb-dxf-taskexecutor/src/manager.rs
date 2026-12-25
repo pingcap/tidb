@@ -178,6 +178,7 @@ impl Manager {
     fn handle_tasks_loop(self: &Arc<Self>) {
         let ticker = tidb_goruntime::chan::tick(read(&TASK_CHECK_INTERVAL));
         let done = self.ctx.done();
+        let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
         loop {
             tidb_goruntime::select! {
                 recv(done) -> _ => {
@@ -187,7 +188,7 @@ impl Manager {
                 recv(ticker) -> _ => {}
             }
 
-            self.handle_tasks();
+            tidb_traceevent::run_recorded(&trace_ctx, || self.handle_tasks());
 
             // service scope might change, so we call WithLabelValues every time.
             tidb_dxf_dxfmetric::USED_SLOTS_GAUGE

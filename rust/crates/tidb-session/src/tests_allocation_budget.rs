@@ -101,7 +101,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id = ?", &[3])],
         cost: [
-            cost(98, 9486, 116, 43424, "Get 1"),
+            cost(99, 9916, 116, 43952, "Get 1"),
             cost(103, 9551, 120, 41680, "Get 1"),
         ],
     },

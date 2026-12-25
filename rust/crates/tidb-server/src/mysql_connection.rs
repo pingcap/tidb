@@ -2451,6 +2451,20 @@ fn send_file_from_connection(
     Ok(reader.sequence())
 }
 
+/// Go `tracing.ContextWithTraceInfo`: the connection's requests name it and
+/// its session's alias.
+fn trace_info_ctx(
+    parent: &tikv_client::trace::TraceContext,
+    connection_id: u64,
+    session_alias: &str,
+) -> tikv_client::trace::TraceContext {
+    parent.with_source_stmt(tikv_client::proto::kvrpcpb::SourceStmt {
+        connection_id,
+        session_alias: session_alias.to_owned(),
+        ..Default::default()
+    })
+}
+
 /// Go `SessionVars.InTxn`.
 fn session_in_txn<S: QuerySession>(engine: &S) -> bool {
     engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0
@@ -2500,6 +2514,10 @@ fn run_connection_commands<S: QuerySession>(
     // deadline itself still follows the session variable statement by
     // statement.
     let mut applied_read_timeout: Option<Option<std::time::Duration>> = None;
+    // Go `clientConn.Run`'s `parentCtx`: the connection's trace, which every
+    // command's events and dump triggers go to.
+    let parent_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
+    let mut trace_ctx = trace_info_ctx(&parent_ctx, connection_id, engine.session_alias());
     loop {
         // A `KILL` that arrived while the previous command ran ends the
         // connection here, before it serves another one.
@@ -2648,7 +2666,11 @@ fn run_connection_commands<S: QuerySession>(
             Option<(PreparedGeneral, Vec<tidb_param::PreparedValue>)>,
         )> = None;
         WARNINGS_RECORDED.with(|recorded| recorded.set(false));
-        let dispatch_result = (|| -> Result<Option<ConnectionReport>, MysqlConnectionError> {
+        // Go resets the ctx's trace info when the session alias changed.
+        if trace_ctx.source_stmt().is_none_or(|source| source.session_alias != engine.session_alias()) {
+            trace_ctx = trace_info_ctx(&parent_ctx, connection_id, engine.session_alias());
+        }
+        let dispatch = || -> Result<Option<ConnectionReport>, MysqlConnectionError> {
             let command = match decode_command(&payload) {
                 Ok(command) => command,
                 Err(error) => {
@@ -2692,7 +2714,8 @@ fn run_connection_commands<S: QuerySession>(
                 Command::Query(bytes) => dispatch_ctx.handle_com_query(bytes),
                 other => dispatch_ctx.handle_other_command(other),
             }
-        })();
+        };
+        let dispatch_result = tidb_traceevent::run_recorded(&trace_ctx, dispatch);
         if let Some((sql, node, binary)) = pending_extension {
             let error = dispatch_result.as_ref().err().map(ToString::to_string);
             engine.on_extension_stmt_end(

@@ -315,10 +315,6 @@ impl Request for TxnRequest {
         self.wire_mut().tikv_context_mut()
     }
 
-    fn dispatch_context_matches(&self, trace_id: Option<&[u8]>, trace_flags: u64) -> bool {
-        self.wire().dispatch_context_matches(trace_id, trace_flags)
-    }
-
     fn attach_context(&mut self, context: kvrpcpb::Context) -> bool {
         self.wire_mut().attach_context(context)
     }

@@ -996,10 +996,41 @@ fn refresh_delivered_job(
     }
 }
 
+/// The trace ID of the statement that submitted `job`; empty without one.
+pub(crate) fn job_trace_id(job: &tidb_model::Job) -> Vec<u8> {
+    job.trace_info.as_ref().map_or_else(Vec::new, |info| info.read().trace_id.snapshot().to_vec())
+}
+
 /// Go `jobScheduler.deliveryJob`: execute the delivered JobW and refresh
 /// it through systable.Manager between steps until final state or ErrNotFound.
 #[allow(clippy::too_many_arguments)]
 pub fn run_persisted_ddl_job<S: StoreClient>(
+    opener: Arc<TikvStorage<S>>,
+    job_w: tidb_model::JobW,
+    timeout: Duration,
+    job_done: Option<&JobDoneCh>,
+    notifier: Option<&dyn SchemaVersionNotifier>,
+    backfiller: &dyn IndexBackfiller,
+    schema_sync: &dyn DdlSchemaSync,
+    check_owner: &(dyn Fn() -> Result<(), String> + Sync),
+    wait_retry: &dyn Fn(Duration) -> Result<(), String>,
+) -> Result<PersistedDdlJobOutcome, ClusterDdlError> {
+    // Go `getJobRunCtx`: the job's own trace, under the ID of the statement
+    // that submitted it.
+    let mut ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
+    let trace_id = job_w.job.as_ref().map_or_else(Vec::new, |job| job_trace_id(&job.read()));
+    if !trace_id.is_empty() {
+        ctx.set_trace_id(trace_id);
+    }
+    tidb_traceevent::run_recorded(&ctx, || {
+        run_delivered_job(
+            opener, job_w, timeout, job_done, notifier, backfiller, schema_sync, check_owner, wait_retry,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_delivered_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     mut job_w: tidb_model::JobW,
     timeout: Duration,

@@ -1036,7 +1036,6 @@ fn a_request_carries_the_statements_context() {
         explicit_source_type: "analyze".to_owned(),
     };
     let config = CopRuntimeConfig {
-        trace: Some(tidb_kv::TraceInfo { connection_id: 123, session_alias: "trace-alias".to_owned() }),
         ..CopRuntimeConfig::default()
     };
     let mut worker = Worker::with_config(&store, request, config);
@@ -1066,8 +1065,6 @@ fn a_request_carries_the_statements_context() {
     assert_eq!(context.request_source, "internal_stats_analyze");
     assert_eq!(context.request_origin, tidb_proto::KvrpcRequestOrigin::TiDb as i32);
     assert_eq!(context.resource_control_context.unwrap().resource_group_name, "rg1");
-    let source_stmt = context.source_stmt.unwrap();
-    assert_eq!((source_stmt.connection_id, source_stmt.session_alias.as_str()), (123, "trace-alias"));
 }
 
 /// Go `SendReqCtx(..., getEndPointType(task.storeType), ...)`.

@@ -2960,11 +2960,28 @@ impl<'s> ClusterServerSession<'s> {
         ),
         SqlQueryError,
     > {
-        let stmt = self
-            .session
-            .parse_at_statement_boundary(sql)
-            .map_err(map_error)?;
-        self.execute_internal_stmt(sql, &stmt)
+        self.execute_internal_fields_under(None, sql)
+    }
+
+    /// Go `ExecuteInternal(ctx, sql)`; `context` holds `ctx`'s trace values.
+    fn execute_internal_fields_under(
+        &mut self,
+        context: Option<&tikv_client::trace::TraceContext>,
+        sql: &str,
+    ) -> Result<
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_executor::adapter::ResultFieldMetadata>,
+        ),
+        SqlQueryError,
+    > {
+        crate::session_traceevent::with_internal_trace(context, sql, || {
+            let stmt = self
+                .session
+                .parse_at_statement_boundary(sql)
+                .map_err(map_error)?;
+            self.execute_internal_stmt(sql, &stmt)
+        })
     }
 
     /// [`Self::execute_internal_fields`] of a statement whose boundary is
@@ -3036,6 +3053,7 @@ impl<'s> ClusterServerSession<'s> {
         if self.node.txn.explicit().is_none() {
             self.session.start_statement_transaction_scope();
         }
+        self.session.count_txn_statement(self.node.txn.explicit().is_none());
         self.session.clear_statement_message();
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
@@ -3677,7 +3695,7 @@ pub(crate) fn execute_internal_under(
     }
     let _caller = sessions::enter_caller(session, context)?;
     let restricted = std::mem::replace(&mut session.vars.restricted_sql, true);
-    let result = session.node_conn().execute_internal_fields(sql);
+    let result = session.node_conn().execute_internal_fields_under(sessions::context_trace(context), sql);
     session.vars.restricted_sql = restricted;
     let (rows, fields) = result.map_err(boxed_sql_query_error)?;
     Ok((rows, sessions::stats_result_fields(fields)))

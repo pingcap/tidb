@@ -2207,7 +2207,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         snapshot.ddl_cdc_write_source,
                         snapshot.ddl_reorg_priority,
                         snapshot.ddl_session_alias.clone(),
-                        Vec::new(),
                     )
                     // What it records.
                     .with_column_stats_usage(self.column_stats_usage_updater())

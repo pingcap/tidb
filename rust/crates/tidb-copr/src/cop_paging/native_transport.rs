@@ -294,7 +294,6 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
         let shared = Arc::new(NativeCopShared {
             store: Arc::clone(&self.store),
             cluster_id: self.store.cluster_id(),
-            trace: self.config.trace.clone(),
             trace_parent,
             event_callback: self.event_callback.clone(),
             cancellation,
@@ -448,7 +447,6 @@ pub(super) const ON_BEFORE_ACQUIRE_COPR_REQUEST_LIMITER: &str =
 pub(super) struct NativeCopShared<S: ?Sized> {
     pub(super) store: Arc<S>,
     pub(super) cluster_id: u64,
-    pub(super) trace: Option<tidb_kv::TraceInfo>,
     /// A traced statement's `distsql.Select` span: Go's copr workers run
     /// with its ctx, and each task's backoffer takes it as its `bo.ctx`, so
     /// the client spans of the request's sends report under it.

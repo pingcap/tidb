@@ -411,6 +411,11 @@ impl BaseTaskExecutor {
     }
 
     fn run_loop(&self) {
+        let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
+        tikv_client::trace::with_trace_context_blocking(trace_ctx.clone(), || self.run_recorded_loop(&trace_ctx));
+    }
+
+    fn run_recorded_loop(&self, trace_ctx: &tikv_client::trace::TraceContext) {
         // task executor occupies resources, if there's no subtask to run for 10s,
         // we release the resources so that other tasks can use them.
         // 300ms + 600ms + 1.2s + 2s * 4 = 10.1s
@@ -419,6 +424,7 @@ impl BaseTaskExecutor {
         let (mut check_interval, mut no_subtask_check_cnt) = (subtask_check_interval(), 0);
         let mut skip_backoff = false;
         loop {
+            tidb_traceevent::discard_or_flush_client(trace_ctx);
             if self.ctx.err().is_some() || self.draining.load(Ordering::SeqCst) {
                 return;
             }

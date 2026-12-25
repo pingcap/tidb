@@ -40,6 +40,7 @@ use super::native_transport::{
     region_topology, CopRequestAttemptLimiter, NativeCopError, NativeCopResponse, NativeCopShared,
     ON_BEFORE_ACQUIRE_COPR_REQUEST_LIMITER, ON_BEFORE_SEND_REQ_CTX,
 };
+use tidb_tracing::TraceCategory;
 use super::tikv_rpc_contract::build_tikv_unary_context;
 use super::{
     calculate_paging_remain, cop_response_mem_size, coprocessor_response_process_time_nanos,
@@ -108,6 +109,9 @@ pub(super) fn build_cop_tasks<S: NativeCopStore + ?Sized>(
     opt: BuildCopTaskOpt,
 ) -> Result<Vec<RegionTaskEnvelope>, NativeCopError> {
     let started = Instant::now();
+    if tidb_traceevent::is_enabled(TraceCategory::KV_REQUEST) {
+        trace_build_ranges(metadata, kv_context, ranges);
+    }
     let sorted;
     let tasks = if range_issues(ranges.iter().map(Borrow::borrow)).is_empty() {
         let hints = hints.filter(|hints| hints.len() == ranges.len());
@@ -135,6 +139,50 @@ pub(super) fn build_cop_tasks<S: NativeCopStore + ?Sized>(
         tasks.iter().map(|task| 1 + task.batch_task_list.len()).sum(),
     );
     Ok(tasks)
+}
+
+#[cold]
+#[inline(never)]
+fn trace_build_ranges(
+    metadata: &KvRequestMetadata,
+    kv_context: &tidb_kv::StatementKvContext,
+    ranges: &[impl Borrow<KeyRange>],
+) {
+    use tidb_log::{Field, Value};
+    // Go `formatRanges`.
+    let key = |key: &[u8]| {
+        if tidb_redact::need_redact() { Value::Str("?".to_owned()) } else { Value::Binary(key.to_vec()) }
+    };
+    let mut formatted = vec![int("count", ranges.len())];
+    if !ranges.is_empty() {
+        let ranges = ranges.iter().map(|range| {
+            let range = range.borrow();
+            Value::Object(vec![Field::new("start", key(&range.start_key)), Field::new("end", key(&range.end_key))])
+        });
+        formatted.push(Field::new("ranges", Value::Array(ranges.collect())));
+    }
+    tidb_traceevent::trace_client_event(
+        &kv_context.trace_context().unwrap_or_default(),
+        TraceCategory::KV_REQUEST,
+        "copr.build_ranges",
+        vec![
+            Field::new("connID", Value::U64(metadata.connection_id)),
+            Field::new("connAlias", Value::Str(metadata.connection_alias.clone())),
+            int("rangeCount", ranges.len()),
+            Field::new("ranges", Value::Object(formatted)),
+        ],
+    );
+}
+
+/// Go `getRegionError`'s dump trigger.
+fn check_region_error_dump_trigger(kv_context: &tidb_kv::StatementKvContext) {
+    if tidb_traceevent::flight_recorder_started() {
+        tidb_traceevent::check_client_dump_trigger(
+            &kv_context.trace_context().unwrap_or_default(),
+            "dump_trigger.suspicious_event",
+            |config| config.and_then(|config| config.event.as_ref()).is_some_and(|event| event.kind == "region_error"),
+        );
+    }
 }
 
 fn owned_ranges(ranges: &[impl Borrow<KeyRange>]) -> Vec<KeyRange> {
@@ -376,7 +424,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 },
             )
         });
-        let mut context = build_tikv_unary_context(&task, metadata, shared.trace.as_ref(), shared.cluster_id);
+        let mut context = build_tikv_unary_context(&task, metadata, shared.cluster_id);
         // Go `CoprReqTimeout`, or the task's `tikvClientReadTimeout`.
         let mut timeout = if task.tikv_client_read_timeout_ms > 0 {
             Duration::from_millis(task.tikv_client_read_timeout_ms)
@@ -638,6 +686,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             );
         }
         if let Some(region_error) = &response.region_error {
+            check_region_error_dump_trigger(&shared.kv_context);
             shared.backoff_region_miss(
                 backoffer,
                 format!("{}, error:{}", task_text(metadata, task), region_error_text(region_error)),
@@ -944,6 +993,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 answer.region_error = Some(Default::default());
             }
             if let Some(region_error) = answer.region_error {
+                check_region_error_dump_trigger(&self.shared.kv_context);
                 remains.extend(self.handle_batch_cop_region_error(backoffer, &task, region_error)?);
                 fallback += 1;
                 continue;
@@ -1134,7 +1184,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let hinted = locks.iter().any(|lock| {
             hints.resolved.contains(&lock.lock_version) || hints.committed.contains(&lock.lock_version)
         });
-        let context = build_tikv_unary_context(task, &shared.metadata, shared.trace.as_ref(), shared.cluster_id);
+        let context = build_tikv_unary_context(task, &shared.metadata, shared.cluster_id);
         let recovered = shared.store.resolve_lock(
             backoffer,
             &context,

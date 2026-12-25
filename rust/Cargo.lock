@@ -5894,7 +5894,9 @@ dependencies = [
  "tidb-owner",
  "tidb-spill-storage",
  "tidb-sqlkiller",
+ "tidb-traceevent",
  "tidb-tracing",
+ "tikv-client",
 ]
 
 [[package]]
@@ -7788,6 +7790,7 @@ dependencies = [
  "tidb-util-disttask",
  "tidb-vardef",
  "tidb-worker-stack",
+ "tikv-client",
 ]
 
 [[package]]
@@ -7901,6 +7904,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-vardef",
  "tidb-worker-stack",
+ "tikv-client",
 ]
 
 [[package]]
@@ -13885,6 +13889,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64",
+ "bytes",
  "chrono",
  "foldhash 0.2.0",
  "futures",
@@ -13978,6 +13983,7 @@ dependencies = [
  "tidb-globalconn",
  "tidb-go-net",
  "tidb-go-rand",
+ "tidb-go-regexp",
  "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-gomock",
@@ -16811,7 +16817,9 @@ dependencies = [
 name = "tidb-traceevent"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "base64",
+ "bytes",
  "serde",
  "serde_json",
  "tidb-config-kerneltype",

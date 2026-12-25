@@ -423,7 +423,7 @@ fn create_columnar_index(
     job.cdc_write_source = context.0.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.0.ddl_session_alias().into(),
-        trace_id: context.0.ddl_trace_id().to_vec().into(),
+        trace_id: context.0.ddl_trace_id().into(),
         connection_id: context.0.ddl_connection_id(),
     }));
     job.session_vars = Some(GoShared::new(std::collections::BTreeMap::new()));
@@ -715,7 +715,7 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     job.cdc_write_source = context.0.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.0.ddl_session_alias().into(),
-        trace_id: context.0.ddl_trace_id().to_vec().into(),
+        trace_id: context.0.ddl_trace_id().into(),
         connection_id: context.0.ddl_connection_id(),
     }));
     let mut session_vars = std::collections::BTreeMap::new();

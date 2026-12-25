@@ -14,7 +14,7 @@
 
 //! The `kvrpcpb.Context` of a coprocessor task's request.
 
-use tidb_kv::{inject_source_stmt, map_replica_read_type, ClientReplicaReadType, KvRequestMetadata, TraceInfo};
+use tidb_kv::{map_replica_read_type, ClientReplicaReadType, KvRequestMetadata};
 use tidb_proto::{KvrpcContext, KvrpcPeer, KvrpcRegionEpoch, KvrpcRequestOrigin, KvrpcResourceControlContext};
 
 use crate::region_task::RegionTaskEnvelope;
@@ -24,7 +24,6 @@ use crate::region_task::RegionTaskEnvelope;
 pub(super) fn build_tikv_unary_context(
     task: &RegionTaskEnvelope,
     metadata: &KvRequestMetadata,
-    trace: Option<&TraceInfo>,
     cluster_id: u64,
 ) -> KvrpcContext {
     // A task that met a lock reads the leader (`DisableStaleReadMeetLock`).
@@ -54,7 +53,7 @@ pub(super) fn build_tikv_unary_context(
     } else {
         metadata.resource_group_name.clone()
     };
-    let mut context = KvrpcContext {
+    KvrpcContext {
         region_id: task.region_id,
         region_epoch: task.region_epoch.map(|epoch| KvrpcRegionEpoch {
             conf_ver: epoch.conf_ver,
@@ -94,7 +93,5 @@ pub(super) fn build_tikv_unary_context(
         buckets_version: task.buckets_version,
         cluster_id,
         ..KvrpcContext::default()
-    };
-    inject_source_stmt(&mut context, trace);
-    context
+    }
 }

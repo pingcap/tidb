@@ -587,8 +587,8 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         if let Some(prepare) = &self.env.request_preparer {
             prepare(&mut request)?;
         }
-        self.apply_dispatch_context(&mut request);
-        self.send_physical(Cow::Owned(request), None).await
+        stamp_dispatch_context(&self.env.trace_context, &mut request);
+        self.send_physical(request).await
     }
 
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
@@ -603,44 +603,24 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
                 prepare(&mut self.request)?;
             }
             let mut dispatched_target = None;
-            let result = {
-                let trace_id = self.env.trace_context.trace_id().filter(|id| !id.is_empty());
-                let trace_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
-                let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
-                if !own_context && self.request.tikv_context_mut().is_none() {
-                    self.send_copy(&mut dispatched_target).await
-                } else {
-                    // Where the attempt's context differs from the request's
-                    // own, it differs only in the fields `dispatch_context`
-                    // sets: they are set in place for this send and restored
-                    // after it, rather than the whole context copied.
-                    let attempt = if own_context {
-                        DispatchContextAttempt::own(self)
-                    } else {
-                        DispatchContextAttempt::begin(self, trace_flags)
-                    };
-                    // client-go's interceptor writes the penalty and the
-                    // priority into the request it sends; the attempt owns
-                    // its request, so they are written there and the
-                    // transport encodes it once, as it is. One admission
-                    // and one send here, not one for each case and not
-                    // behind a function of their own: each copy of them in
-                    // this boxed future is memory every KV request
-                    // allocates, and each level of polling is stack.
-                    let dispatch = &mut *attempt.dispatch;
-                    let mut admission = dispatch.admit(&dispatch.request);
-                    if admission.waits {
-                        Box::pin(dispatch.admit_wait(&dispatch.request, &mut admission)).await;
-                    }
-                    if let Some(patch) = admission.patch.take() {
-                        dispatch.request.apply_resource_control_patch(&patch);
-                        admission.applied = true;
-                    }
-                    dispatch
-                        .send_admitted(&dispatch.request, &mut admission, Some(&mut dispatched_target))
-                        .await
-                }
-            };
+            // client-go `SendReqCtx` writes the trace fields into the request
+            // it sends, where they stay.
+            stamp_dispatch_context(&self.env.trace_context, &mut self.request);
+            // client-go's interceptor writes the penalty and the priority
+            // into the request it sends; the attempt owns its request, so
+            // they are written there and the transport encodes it once, as
+            // it is. The send is not behind a function of its own: each
+            // copy of it in this boxed future is memory every KV request
+            // allocates, and each level of polling is stack.
+            let mut admission = self.admit(&self.request);
+            if admission.waits {
+                Box::pin(self.admit_wait(&self.request, &mut admission)).await;
+            }
+            if let Some(patch) = admission.patch.take() {
+                self.request.apply_resource_control_patch(&patch);
+                admission.applied = true;
+            }
+            let result = self.send_admitted(&self.request, &mut admission, Some(&mut dispatched_target)).await;
             if let Some(target) = dispatched_target {
                 self.last_dispatched_target = Some(target);
             }
@@ -701,87 +681,10 @@ struct UnpaidResponse {
 /// response's size if that measured it.
 type SettledSend = (crate::interceptor::RpcDispatchResult, Option<u64>);
 
-/// Restores the logical context after each attempt, including cancellation.
-/// One send of a plan's own request under the attempt's dispatch context
-/// ([`Dispatch::dispatch_context`]): its trace id, trace control flags and
-/// default request origin are written into the request's context, and the
-/// request's own values come back when the attempt ends.
-struct DispatchContextAttempt<'a, Req: KvRequest> {
-    dispatch: &'a mut Dispatch<Req>,
-    /// The request's own context is already the attempt's: nothing was
-    /// written, nothing comes back.
-    own: bool,
-    /// The request had no context of its own.
-    had_none: bool,
-    trace_id: Option<Vec<u8>>,
-    trace_control_flags: u64,
-    request_origin: i32,
-}
-
-impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
-    /// The attempt on a request whose context already is the attempt's
-    /// ([`KvRequest::dispatch_context_matches`]): the same value, so one
-    /// send serves both cases, and it writes and restores nothing.
-    fn own(dispatch: &'a mut Dispatch<Req>) -> Self {
-        Self {
-            dispatch,
-            own: true,
-            had_none: false,
-            trace_id: None,
-            trace_control_flags: 0,
-            request_origin: 0,
-        }
-    }
-
-    fn begin(dispatch: &'a mut Dispatch<Req>, trace_flags: u64) -> Self {
-        let trace_id = dispatch
-            .env.trace_context
-            .trace_id()
-            .filter(|id| !id.is_empty())
-            .map(<[u8]>::to_vec);
-        let slot = dispatch
-            .request
-            .tikv_context_mut()
-            .expect("an attempt begins only on a request that carries a context");
-        let had_none = slot.is_none();
-        let context = slot.get_or_insert_with(kvrpcpb::Context::default);
-        let trace_id = trace_id.map(|id| std::mem::replace(&mut context.trace_id, id));
-        let trace_control_flags = std::mem::replace(&mut context.trace_control_flags, trace_flags);
-        let request_origin = context.request_origin;
-        if request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
-            context.request_origin = crate::store::get_default_request_origin() as i32;
-        }
-        Self {
-            dispatch,
-            own: false,
-            had_none,
-            trace_id,
-            trace_control_flags,
-            request_origin,
-        }
-    }
-}
-
-impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
-    fn drop(&mut self) {
-        if self.own {
-            return;
-        }
-        let Some(slot) = self.dispatch.request.tikv_context_mut() else {
-            return;
-        };
-        if self.had_none {
-            *slot = None;
-            return;
-        }
-        if let Some(context) = slot.as_mut() {
-            if let Some(trace_id) = self.trace_id.take() {
-                context.trace_id = trace_id;
-            }
-            context.trace_control_flags = self.trace_control_flags;
-            context.request_origin = self.request_origin;
-        }
-    }
+/// The trace fields of a dispatch's context, in the context of the request it
+/// sends.
+fn stamp_dispatch_context<Req: KvRequest>(trace: &crate::trace::TraceContext, request: &mut Req) {
+    crate::store::edit_request_context(request, |context| trace.stamp(context));
 }
 
 impl<Req: KvRequest> Dispatch<Req> {
@@ -864,32 +767,16 @@ impl<Req: KvRequest> Dispatch<Req> {
             prepare(&mut self.request)?;
         }
         let mut dispatched_target = None;
-        let result = {
-            let trace_id = self.env.trace_context.trace_id().filter(|id| !id.is_empty());
-            let trace_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
-            let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
-            if !own_context && self.request.tikv_context_mut().is_none() {
-                let mut request = self.request.clone();
-                self.apply_dispatch_context(&mut request);
-                self.send_physical_blocking(ctx, &mut request, Some(&mut dispatched_target))
-            } else {
-                let attempt = if own_context {
-                    DispatchContextAttempt::own(self)
-                } else {
-                    DispatchContextAttempt::begin(self, trace_flags)
-                };
-                let dispatch = &mut *attempt.dispatch;
-                let mut admission = dispatch.admit(&dispatch.request);
-                if admission.waits {
-                    crate::go::block_on(ctx.scope(dispatch.admit_wait(&dispatch.request, &mut admission)));
-                }
-                if let Some(patch) = admission.patch.take() {
-                    dispatch.request.apply_resource_control_patch(&patch);
-                    admission.applied = true;
-                }
-                dispatch.send_admitted_blocking(ctx, &dispatch.request, &mut admission, Some(&mut dispatched_target))
-            }
-        };
+        stamp_dispatch_context(&self.env.trace_context, &mut self.request);
+        let mut admission = self.admit(&self.request);
+        if admission.waits {
+            crate::go::block_on(ctx.scope(self.admit_wait(&self.request, &mut admission)));
+        }
+        if let Some(patch) = admission.patch.take() {
+            self.request.apply_resource_control_patch(&patch);
+            admission.applied = true;
+        }
+        let result = self.send_admitted_blocking(ctx, &self.request, &mut admission, Some(&mut dispatched_target));
         if let Some(target) = dispatched_target {
             self.last_dispatched_target = Some(target);
         }
@@ -909,24 +796,6 @@ impl<Req: KvRequest> Dispatch<Req> {
             && crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context)
                 .as_ref()
                 .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
-    }
-
-    /// [`Self::send_physical`] on the caller's goroutine.
-    fn send_physical_blocking(
-        &self,
-        ctx: &crate::context::Context,
-        request: &mut Req,
-        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
-    ) -> Result<Req::Response> {
-        let mut admission = self.admit(request);
-        if admission.waits {
-            crate::go::block_on(ctx.scope(self.admit_wait(request, &mut admission)));
-        }
-        if let Some(patch) = admission.patch.take() {
-            request.apply_resource_control_patch(&patch);
-            admission.applied = true;
-        }
-        self.send_admitted_blocking(ctx, request, &mut admission, dispatched_target)
     }
 
     /// [`Self::send_admitted`] on the caller's goroutine, for an attempt
@@ -982,48 +851,20 @@ impl<Req: KvRequest> Dispatch<Req> {
         self.settle_send(request, settled, admission)
     }
 
-    /// The dispatch's trace fields, written into the request's context where
-    /// it is.
-    fn apply_dispatch_context(&self, request: &mut Req) {
-        crate::store::edit_request_context(request, |context| {
-            if let Some(trace_id) = self.env.trace_context.trace_id().filter(|id| !id.is_empty()) {
-                context.trace_id = trace_id.to_vec();
-            }
-            context.trace_control_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
-        });
-    }
-
     /// One send of `request`: client-go's resource-control interceptor
     /// ([`Self::admit`]), its writes into the request, then the transport
     /// ([`Self::send_admitted`]). A caller that sends the plan's own request
     /// runs the three itself, so the writes land in that request in place.
-    async fn send_physical(
-        &self,
-        mut request: Cow<'_, Req>,
-        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
-    ) -> Result<Req::Response> {
-        let mut admission = self.admit(request.as_ref());
+    async fn send_physical(&self, mut request: Req) -> Result<Req::Response> {
+        let mut admission = self.admit(&request);
         if admission.waits {
-            Box::pin(self.admit_wait(request.as_ref(), &mut admission)).await;
+            Box::pin(self.admit_wait(&request, &mut admission)).await;
         }
         if let Some(patch) = admission.patch.take() {
-            request.to_mut().apply_resource_control_patch(&patch);
+            request.apply_resource_control_patch(&patch);
             admission.applied = true;
         }
-        self.send_admitted(request.as_ref(), &mut admission, dispatched_target).await
-    }
-
-    /// The send of a request with no context of its own: a copy that has
-    /// one. Boxed: the copy and its send are larger than the attempt's own
-    /// send, and would set the size of every attempt's future.
-    #[inline(never)]
-    fn send_copy<'a>(
-        &'a self,
-        dispatched_target: &'a mut Option<crate::store::StoreAddr>,
-    ) -> futures::future::BoxFuture<'a, Result<Req::Response>> {
-        let mut request = self.request.clone();
-        self.apply_dispatch_context(&mut request);
-        Box::pin(self.send_physical(Cow::Owned(request), Some(dispatched_target)))
+        self.send_admitted(&request, &mut admission, None).await
     }
 
     /// client-go's resource-control interceptor before the send: the request
@@ -1031,7 +872,7 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// at once. The penalty and priority it answers with are for the caller
     /// to write into the request (`req.ResourceControlContext.Penalty` and
     /// `OverridePriority`, which Go writes into the request it sends).
-    // Not inlined, like `admitted` and `send_copy`: what they keep on the
+    // Not inlined, like `admitted`: what they keep on the
     // stack is theirs for the call, not the attempt's for the whole send.
     #[inline(never)]
     fn admit(&self, request: &Req) -> Admission {
@@ -6217,40 +6058,6 @@ mod test {
 
     struct ResetTraceHandlers;
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cancelled_coprocessor_attempt_restores_the_logical_context() {
-        let mut interceptor = RpcInterceptorChain::default();
-        interceptor.link(crate::interceptor::new_rpc_interceptor(
-            "pause coprocessor send",
-            |_, request, _| {
-                assert_eq!(
-                    request.tikv_context().unwrap().trace_control_flags,
-                    crate::trace::TraceControlFlags::TIKV_CATEGORY_REQUEST.0
-                );
-                Box::pin(std::future::poll_fn(|_| std::task::Poll::Pending))
-            },
-        ));
-        let mut plan = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            crate::proto::coprocessor::Request::default(),
-        )
-        .rpc_interceptor(interceptor)
-        .single_region_with_store(RegionStore::new(
-            MockPdClient::region1(),
-            Arc::new(MockKvClient::default()),
-        ))
-        .await
-        .unwrap()
-        .plan();
-        let original = plan.request.context.clone();
-        let mut attempt = plan.execute_attempt();
-        assert!(futures::poll!(&mut attempt).is_pending());
-        drop(attempt);
-        assert_eq!(plan.request.context, original);
-    }
-
     impl Drop for ResetTraceHandlers {
         fn drop(&mut self) {
             crate::trace::set_trace_event_handler(None);
@@ -6295,7 +6102,7 @@ mod test {
         let client = MockKvClient::with_dispatch_hook(|request| {
             let request = request.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
             let context = request.context.as_ref().unwrap();
-            assert_eq!(context.trace_id, b"trace-id");
+            assert_eq!(context.trace_id, b"trace-id"[..]);
             assert_eq!(context.trace_control_flags, 0b11);
             Ok(Box::new(kvrpcpb::GetResponse::default()))
         });
@@ -9331,10 +9138,10 @@ mod test {
         source_physical_dispatch_propagates_trace_context_and_emits_kv_events().await;
 
         let context = kvrpcpb::Context {
-            trace_id: b"send-req-ctx".to_vec(),
+            trace_id: b"send-req-ctx"[..].into(),
             ..Default::default()
         };
-        assert_eq!(context.trace_id, b"send-req-ctx");
+        assert_eq!(context.trace_id, b"send-req-ctx"[..]);
     }
 
     #[tokio::test]
@@ -9434,7 +9241,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn dispatch_execute_attempt_borrows_and_restores_get_request_context() {
+    async fn an_attempt_writes_its_trace_fields_into_its_own_request() {
         let seen_trace_id = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let seen_ptr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen_trace_id_c = Arc::clone(&seen_trace_id);
@@ -9444,7 +9251,7 @@ mod test {
             *seen_trace_id_c.lock().unwrap() = get
                 .context
                 .as_ref()
-                .map(|ctx| ctx.trace_id.clone())
+                .map(|ctx| ctx.trace_id.to_vec())
                 .unwrap_or_default();
             seen_ptr_c.store(get.key.as_ptr().addr(), std::sync::atomic::Ordering::SeqCst);
             Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn std::any::Any>)
@@ -9455,7 +9262,7 @@ mod test {
             version: 1,
             context: Some(kvrpcpb::Context {
                 region_id: 7,
-                trace_id: b"orig".to_vec(),
+                trace_id: b"orig"[..].into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -9466,7 +9273,9 @@ mod test {
             .retry_multi_region(Backoff::no_backoff())
             .plan();
         plan.inner.env_mut().trace_context =
-            crate::trace::TraceContext::default().with_trace_id(b"override".to_vec());
+            crate::trace::TraceContext::default().with_trace_id(b"override".to_vec()).with_source_stmt(
+                kvrpcpb::SourceStmt { connection_id: 9, session_alias: "alias".to_owned(), ..Default::default() },
+            );
         plan.inner.kv_client = Some(Arc::new(client));
         plan.inner.execute_attempt().await.unwrap();
         assert_eq!(
@@ -9479,11 +9288,12 @@ mod test {
             b"override",
             "attempt must transmit the overridden trace_id"
         );
-        assert_eq!(
-            plan.inner.request.context.as_ref().unwrap().trace_id,
-            b"orig",
-            "original GetRequest context must be restored after execute_attempt"
-        );
+        // client-go `SendReqCtx` sets `req.TraceId` for good; TiDB's
+        // `injectTraceClient` names the statement.
+        let context = plan.inner.request.context.as_ref().unwrap();
+        assert_eq!(context.trace_id, b"override"[..]);
+        let source = context.source_stmt.as_ref().unwrap();
+        assert_eq!((source.connection_id, source.session_alias.as_str()), (9, "alias"));
     }
 
     /// client-go's resource-control interceptor writes the penalty and the

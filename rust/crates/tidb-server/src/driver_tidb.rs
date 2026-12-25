@@ -95,6 +95,9 @@ impl QuerySession for Session {
     fn current_database(&self) -> &str {
         Session::current_database(self)
     }
+    fn session_alias(&self) -> &str {
+        self.vars().session_alias()
+    }
     fn auth_without_verification(&mut self) {
         Session::auth_without_verification(self);
     }

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use lazy_static::lazy_static;
 
 use crate::proto::kvrpcpb;
@@ -1143,8 +1144,14 @@ impl<V: ?Sized> Drop for ContextValue<V> {
 #[derive(Clone, Default)]
 pub struct TraceContext {
     values: Option<Arc<ContextValue>>,
-    trace_id: Option<Arc<[u8]>>,
+    /// Go `ContextWithTraceID`: shared with every request sent under the
+    /// context.
+    trace_id: Option<Bytes>,
 }
+
+/// The statement a context's requests name in `kvrpcpb.Context.source_stmt`
+/// (TiDB `tracing.TraceInfo`).
+struct SourceStmtKey;
 
 impl TraceContext {
     pub fn new() -> Self {
@@ -1189,14 +1196,56 @@ impl TraceContext {
         None
     }
 
-    pub fn with_trace_id(&self, trace_id: impl Into<Vec<u8>>) -> Self {
+    pub fn with_trace_id(&self, trace_id: impl Into<Bytes>) -> Self {
         let mut derived = self.clone();
-        derived.trace_id = Some(Arc::from(trace_id.into()));
+        derived.set_trace_id(trace_id);
         derived
+    }
+
+    /// [`Self::with_trace_id`] on a context its caller owns.
+    pub fn set_trace_id(&mut self, trace_id: impl Into<Bytes>) {
+        self.trace_id = Some(trace_id.into());
+    }
+
+    /// A context whose requests carry `source` (TiDB
+    /// `tracing.ContextWithTraceInfo`, which its `injectTraceClient` writes
+    /// into every request).
+    pub fn with_source_stmt(&self, source: kvrpcpb::SourceStmt) -> Self {
+        self.with_value::<SourceStmtKey, _>(source)
+    }
+
+    /// The statement the context's requests come from.
+    pub fn source_stmt(&self) -> Option<&kvrpcpb::SourceStmt> {
+        self.value::<SourceStmtKey, _>()
+    }
+
+    /// Writes the context's trace fields into a request's: client-go
+    /// `SendReqCtx`'s `req.TraceId` (when the context has one) and
+    /// `req.TraceControlFlags`, and TiDB `injectTraceClient`'s source
+    /// statement.
+    pub(crate) fn stamp(&self, context: &mut kvrpcpb::Context) {
+        if let Some(trace_id) = self.shared_trace_id() {
+            context.trace_id = trace_id.clone();
+        }
+        context.trace_control_flags = trace_control_flags(self).0;
+        self.stamp_source_stmt(context);
+    }
+
+    pub(crate) fn stamp_source_stmt(&self, context: &mut kvrpcpb::Context) {
+        if let Some(source) = self.source_stmt() {
+            let slot = context.source_stmt.get_or_insert_with(Default::default);
+            slot.connection_id = source.connection_id;
+            slot.session_alias.clone_from(&source.session_alias);
+        }
     }
 
     pub fn trace_id(&self) -> Option<&[u8]> {
         self.trace_id.as_deref()
+    }
+
+    /// The non-empty trace ID, as the bytes its requests share.
+    pub(crate) fn shared_trace_id(&self) -> Option<&Bytes> {
+        self.trace_id.as_ref().filter(|trace_id| !trace_id.is_empty())
     }
 }
 

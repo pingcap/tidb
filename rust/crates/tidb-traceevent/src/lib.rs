@@ -30,11 +30,14 @@ use tidb_jemalloc as _;
 mod adapter;
 mod flightrecorder;
 
-pub use adapter::register_with_client_go;
+pub use adapter::{
+    check_client_dump_trigger, client_trace, discard_or_flush_client, generate_client_trace_id, recorded_context, register_with_client_go,
+    run_recorded, trace_client_event, with_flight_recorder,
+};
 #[cfg(test)]
 use adapter::test_support::{field_value, handle_trace_control_extractor};
 pub use flightrecorder::{
-    check_flight_recorder_dump_trigger, get_flight_recorder, start_http_flight_recorder,
+    check_flight_recorder_dump_trigger, flight_recorder_started, get_flight_recorder, start_http_flight_recorder,
     start_log_flight_recorder, DevDebugConfig, DumpTriggerConfig, FlightRecorderConfig,
     HttpFlightRecorder, SuspiciousEventConfig, Trace, UserCommandConfig,
     DEV_DEBUG_TYPE_EXECUTE_INTERNAL_TRACE_MISSING, DEV_DEBUG_TYPE_SEND_REQUEST_TRACE_ID_MISSING,
@@ -252,13 +255,15 @@ pub fn context_with_trace_id(ctx: &TraceContext, trace_id: &[u8]) -> TraceContex
 /// statement's [`Trace`] when the context sink is one. Call once per statement
 /// execution, not per retry.
 pub fn generate_trace_id(ctx: &TraceContext, start_ts: u64, stmt_count: u64) -> Vec<u8> {
-    let mut trace_id = vec![0_u8; 20];
+    let trace = ctx.sink().and_then(|sink| sink.as_any().downcast_ref::<Trace>());
+    trace_id_of(trace, start_ts, stmt_count).to_vec()
+}
+
+fn trace_id_of(trace: Option<&Trace>, start_ts: u64, stmt_count: u64) -> [u8; 20] {
+    let mut trace_id = [0_u8; 20];
     trace_id[0..8].copy_from_slice(&start_ts.to_be_bytes());
     trace_id[8..16].copy_from_slice(&stmt_count.to_be_bytes());
-    let mut rand32 = ctx
-        .sink()
-        .and_then(|sink| sink.as_any().downcast_ref::<Trace>())
-        .map_or(0, Trace::rand32);
+    let mut rand32 = trace.map_or(0, Trace::rand32);
     if rand32 == 0 {
         rand32 = tidb_fastrand::uint32();
     }

@@ -17,7 +17,6 @@
 
 use std::time::Duration;
 
-use tidb_kv::TraceInfo;
 
 use super::ReadEngineGeneration;
 use crate::copr_cache::CoprCache;
@@ -41,8 +40,6 @@ pub struct CopRuntimeConfig {
     /// Production supplies this handle so entries survive across statements
     /// and workers.
     pub shared_cache: Option<CoprCache>,
-    /// Optional source-statement trace data injected before dispatch.
-    pub trace: Option<TraceInfo>,
 }
 
 impl Default for CopRuntimeConfig {
@@ -53,7 +50,6 @@ impl Default for CopRuntimeConfig {
             seed_read_bytes: 0,
             cache: None,
             shared_cache: None,
-            trace: None,
         }
     }
 }

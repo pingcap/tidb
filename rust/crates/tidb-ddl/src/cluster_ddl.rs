@@ -2526,7 +2526,7 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
     job.cdc_write_source = context.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.ddl_session_alias().into(),
-        trace_id: context.ddl_trace_id().to_vec().into(),
+        trace_id: context.ddl_trace_id().into(),
         connection_id: context.ddl_connection_id(),
     }));
     job
@@ -2749,6 +2749,14 @@ fn dispatch_persisted_action(
     // each sub-job its own.
     let reorg_outcome = reorg_outcomes.last();
     let action = active.job.type_;
+    if tidb_traceevent::is_enabled(tidb_tracing::TraceCategory::DDL_JOB) {
+        tidb_traceevent::trace_client_event(
+            &tikv_client::trace::current_trace_context(),
+            tidb_tracing::TraceCategory::DDL_JOB,
+            "runDDLJob callback",
+            vec![tidb_log::Field::new("ActionType", tidb_log::Value::Str(action.to_string()))],
+        );
+    }
     match action {
         ActionType::ACTION_ADD_CHECK_CONSTRAINT
         | ActionType::ACTION_DROP_CHECK_CONSTRAINT

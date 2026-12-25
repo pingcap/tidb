@@ -1126,31 +1126,43 @@ pub(super) fn snapshot_read_trace_context_of(
 }
 
 /// The statement ctx for one operation: the active trace context with the
-/// caller ctx's RPC interceptor and the statement's execution details as
-/// client-go's `ExecDetailsKey`. `None` once the operation already runs under
-/// both.
+/// caller ctx's trace ID and RPC interceptor, and the statement's execution
+/// details as client-go's `ExecDetailsKey`. `None` once the operation already
+/// runs under them.
 fn statement_trace_context_of(
     exec_details: Option<&Arc<crate::util::ExecDetails>>,
     caller_context: Option<&crate::trace::TraceContext>,
 ) -> Option<crate::trace::TraceContext> {
-    let active = crate::trace::current_trace_context();
+    let mut active = crate::trace::current_trace_context();
+    // A worker with no ctx of its own runs under the caller's.
+    let adopted = active.is_empty() && caller_context.is_some_and(|caller| !caller.is_empty());
+    if let Some(caller) = caller_context.filter(|_| adopted) {
+        active = caller.clone();
+    }
+    let trace_id = caller_context
+        .and_then(crate::trace::TraceContext::shared_trace_id)
+        .filter(|trace_id| active.trace_id() != Some(&trace_id[..]));
     let details = exec_details.filter(|details| {
         !crate::util::exec_details_from_context(&active)
             .is_some_and(|active| Arc::ptr_eq(active, details))
     });
     // The active ctx keeps what the caller scoped around this call (its
     // commit and lock-keys detail slots); the statement's caller ctx adds
-    // its RPC interceptor, which client-go's `ctx` carries throughout.
+    // its trace ID and RPC interceptor, which client-go's `ctx` carries
+    // throughout.
     let interceptor = caller_context
         .and_then(crate::interceptor::get_rpc_interceptor_from_ctx)
         .filter(|chain| {
             !crate::interceptor::get_rpc_interceptor_from_ctx(&active)
                 .is_some_and(|active| active.contains_all(chain))
         });
-    if details.is_none() && interceptor.is_none() {
+    if !adopted && trace_id.is_none() && details.is_none() && interceptor.is_none() {
         return None;
     }
     let mut context = active;
+    if let Some(trace_id) = trace_id {
+        context.set_trace_id(trace_id.clone());
+    }
     if let Some(chain) = interceptor {
         context = crate::interceptor::with_rpc_interceptor(&context, Arc::new(chain));
     }

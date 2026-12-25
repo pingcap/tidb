@@ -254,6 +254,7 @@ impl Session {
     /// Go `session.Parse` of one statement, after loading the common global
     /// variables.
     pub fn parse_at_statement_boundary(&mut self, sql: &str) -> Result<Stmt, DriverError> {
+        Self::check_sql_regexp_dump_trigger(sql);
         let previous = self.open_statement_boundary()?;
         let parse_started = std::time::Instant::now();
         let (mut stmt, parse_warnings) = match tidb_parser::parse_with_sql_mode_config_and_warnings(

@@ -772,6 +772,14 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         // Go `SlowLogFormat` clears `CurrentDBChanged` once it printed `use`.
         self.session_vars_mut().current_db_changed = false;
         tidb_logutil::slow_query_logger().warn(&entry, &[]);
+        // Go `CheckFlightRecorderDumpTrigger(a.GoCtx, ..., slowQueryDumpTriggerCheck)`.
+        tidb_traceevent::check_client_dump_trigger(
+            &tikv_client::trace::current_trace_context(),
+            "dump_trigger.suspicious_event",
+            |config| {
+                config.and_then(|config| config.event.as_ref()).is_some_and(|event| event.kind == "slow_query")
+            },
+        );
 
         if !match_rules {
             return;
@@ -1026,6 +1034,20 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             let plan = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             plan.plan_facts.clone()
         };
+        // Go's `planDigest` of a plan that is no `Point_Get`.
+        if let Some(facts) = plan_facts.as_ref().filter(|_| tidb_traceevent::flight_recorder_started()) {
+            if !facts.plan_digest.is_empty() {
+                tidb_traceevent::check_client_dump_trigger(
+                    &tikv_client::trace::current_trace_context(),
+                    "dump_trigger.user_command.plan_digest",
+                    |config| {
+                        config
+                            .and_then(|config| config.user_command.as_ref())
+                            .is_some_and(|command| command.plan_digest == *facts.plan_digest)
+                    },
+                );
+            }
+        }
         let tikv_exec_details = tidb_variable::slow_log::load_tikv_exec_details(&observation.exec_details);
         let ru_details =
             &ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total);

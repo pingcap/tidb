@@ -598,6 +598,10 @@ pub struct Session {
     /// The `util.ExecDetailsKey` value of the ctx a Go testkit
     /// `MustQueryWithContext` hands `ExecuteStmt`, for the next statement.
     ctx_exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
+    /// Go `SessionVars.PrevTraceID` and the running statement's own.
+    stmt_trace_ids: session_traceevent::StmtTraceIds,
+    /// Go `TxnCtx.StatementCount`.
+    txn_statement_count: std::cell::Cell<u64>,
     routed_statement_observation_depth: u32,
     /// The outer routed statement's kind, for Go `ResetContextOfStmt`'s
     /// `ROW_COUNT()` promotion that a routed statement does not reach
@@ -1240,6 +1244,8 @@ impl Session {
             tso_counters: std::sync::Arc::default(),
             pending_observation_parse: None,
             pending_statement_exec_details: None,
+            stmt_trace_ids: Default::default(),
+            txn_statement_count: Default::default(),
             ctx_exec_details: None,
             routed_statement_observation_depth: 0,
             routed_statement_kind: None,
@@ -4253,6 +4259,7 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
 
 
 mod extension;
+mod session_traceevent;
 
 pub mod extensionimpl;
 

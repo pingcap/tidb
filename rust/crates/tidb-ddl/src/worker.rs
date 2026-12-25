@@ -45,6 +45,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
 use tidb_ddl_systable::MinJobIdRefresher;
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_tracing::TraceCategory;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use crate::real_tikv_ddl::{
     load_history_persisted_ddl_job, run_persisted_ddl_job,
@@ -1286,6 +1287,7 @@ where
         // Go `schedule`: the scheduler's one session of `s.sessPool`.
         let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
             None;
+        let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
         while !stop.load(Ordering::Acquire) {
             // The wake generation is read BEFORE the jobs are loaded: a job
             // submitted while this pass runs bumps it, and the wait below then
@@ -1326,11 +1328,13 @@ where
                 Ok(Vec::new())
             } else {
                 match &se {
-                    Some((_, sess_ctx)) => load_ddl_jobs(
-                        &tidb_ddl_session::Session::new(Arc::clone(sess_ctx)),
-                        min_job_id,
-                        &running_jobs.all_ids(),
-                    ),
+                    Some((_, sess_ctx)) => tikv_client::trace::with_trace_context_blocking(trace_ctx.clone(), || {
+                        load_ddl_jobs(
+                            &tidb_ddl_session::Session::new(Arc::clone(sess_ctx)),
+                            min_job_id,
+                            &running_jobs.all_ids(),
+                        )
+                    }),
                     None => Err(crate::real_tikv_ddl::ClusterDdlError::NotCommitted(
                         "the DDL session pool has no sessions".to_owned(),
                     )),
@@ -1377,6 +1381,7 @@ where
                         }
                         target_pool.get();
                         // Go `deliveryJob`.
+                        trace_delivery_job(&trace_ctx, &job);
                         running_jobs.add_running(job.id, &involving);
                         let job_id = job.id;
                         // A job runs backfill and ingest, whose TiKV import client still blocks
@@ -1496,6 +1501,7 @@ where
             }
             // Go `defer s.runningJobs.resetAllPending()`.
             running_jobs.reset_all_pending();
+            tidb_traceevent::discard_or_flush_client(&trace_ctx);
 
             loop {
                 let (generation, condvar) = &*wake;
@@ -2065,6 +2071,21 @@ where
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         spec: tidb_ddl_jobsubmit::JobSpec,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
+        if let Some(trace_info) = spec.job.trace_info.as_ref().filter(|_| tidb_traceevent::is_enabled(TraceCategory::DDL_JOB)) {
+            let trace_info = trace_info.read();
+            tidb_traceevent::trace_client_event(
+                &tikv_client::trace::current_trace_context(),
+                TraceCategory::DDL_JOB,
+                "ddlDelieverJobTask",
+                vec![
+                    tidb_log::Field::new("ConnID", tidb_log::Value::U64(trace_info.connection_id)),
+                    tidb_log::Field::new(
+                        "SessionAlias",
+                        tidb_log::Value::Str(trace_info.session_alias.to_utf8_lossy_go().to_string()),
+                    ),
+                ],
+            );
+        }
         let twice = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockParallelSameDDLJobTwice")
             .is_some_and(|val| val.bool())
             .then(|| spec.clone());
@@ -5605,4 +5626,24 @@ mod classic_compatibility_tests {
         reset();
         tidb_vardef::set_legacy_ecdsa_session_token_disabled(original_disabled);
     }
+}
+
+/// Go `deliveryJob`'s event, for a job whose statement had a trace ID.
+fn trace_delivery_job(ctx: &tikv_client::trace::TraceContext, job: &tidb_model::Job) {
+    if !tidb_traceevent::is_enabled(TraceCategory::DDL_JOB) {
+        return;
+    }
+    let trace_id = crate::real_tikv_ddl::job_trace_id(job);
+    if trace_id.is_empty() {
+        return;
+    }
+    tidb_traceevent::trace_client_event(
+        ctx,
+        TraceCategory::DDL_JOB,
+        "deliveryJob",
+        vec![
+            tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
+            tidb_log::Field::new("traceID", tidb_log::Value::Str(hex::encode(trace_id))),
+        ],
+    );
 }

@@ -110,6 +110,8 @@ tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-topsql-stmtstats = { path = "../tidb-topsql-stmtstats" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
+tidb-go-regexp = { path = "../tidb-go-regexp" }
+bytes.workspace = true
 tidb-versioninfo = { path = "../tidb-versioninfo" }
 tidb-vitess = { path = "../tidb-vitess" }
 tidb-driver-error = { path = "../tidb-driver-error" }

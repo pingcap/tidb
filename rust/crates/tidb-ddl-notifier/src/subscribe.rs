@@ -255,13 +255,16 @@ impl DdlNotifier {
         let handlers = self.handlers.lock().expect("handler lock poisoned").clone();
         let interval = self.poll_interval;
         let (stop, stopped) = mpsc::unbounded();
+        let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
         let join = tidb_goruntime::go::spawn(move || loop {
             match stopped.recv_timeout(interval) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Err(error) = process_events(pool.as_ref(), store.as_ref(), &handlers) {
-                        notifier_logger().error("Error processing events", &[zap_error(&error)]);
-                    }
+                    tidb_traceevent::run_recorded(&trace_ctx, || {
+                        if let Err(error) = process_events(pool.as_ref(), store.as_ref(), &handlers) {
+                            notifier_logger().error("Error processing events", &[zap_error(&error)]);
+                        }
+                    });
                 }
             }
         });

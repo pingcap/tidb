@@ -1176,12 +1176,16 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         let rollback_txn = !committing && self.txn.explicit().is_none() && !self.session.in_transaction();
         let _rollback_txn = rollback_txn.then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));
         let start_ts = self.session.txn_ctx_start_ts();
+        if rollback_txn {
+            self.session.trace_txn_rollback();
+        }
         self.txn.rollback_implicit();
         if rollback_txn {
             // Go `RollbackTxn`'s `OnTxnEnd`.
             let vars = self.session.vars();
             let (threshold, conn) = (vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0));
-            self.txn.events_mut().on_txn_end(threshold, conn, start_ts);
+            let (duration, slow) = self.txn.events_mut().on_txn_end(threshold, conn, start_ts);
+            self.session.trace_txn_end(duration, slow);
         }
         // Cancel the client's active fair scope. Ordinary locks remain
         // transaction-owned, following Go StmtRollback.

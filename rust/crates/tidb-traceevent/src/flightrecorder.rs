@@ -551,20 +551,22 @@ pub struct HttpFlightRecorder {
 }
 
 /// Go `globalHTTPFlightRecorder`.
-static GLOBAL_HTTP_FLIGHT_RECORDER: RwLock<Option<Arc<HttpFlightRecorder>>> = RwLock::new(None);
+/// An `atomic.Pointer` there: every statement reads it, a start or stop of the
+/// recorder writes it.
+static GLOBAL_HTTP_FLIGHT_RECORDER: arc_swap::ArcSwapOption<HttpFlightRecorder> = arc_swap::ArcSwapOption::const_empty();
 
 fn store_global(recorder: Option<Arc<HttpFlightRecorder>>) {
-    *GLOBAL_HTTP_FLIGHT_RECORDER
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = recorder;
+    GLOBAL_HTTP_FLIGHT_RECORDER.store(recorder);
+}
+
+/// Whether a recorder runs (Go `GetFlightRecorder() != nil`).
+pub fn flight_recorder_started() -> bool {
+    GLOBAL_HTTP_FLIGHT_RECORDER.load().is_some()
 }
 
 /// Go `GetFlightRecorder`.
 pub fn get_flight_recorder() -> Option<Arc<HttpFlightRecorder>> {
-    GLOBAL_HTTP_FLIGHT_RECORDER
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    GLOBAL_HTTP_FLIGHT_RECORDER.load_full()
 }
 
 /// Go `newHTTPFlightRecorder`.
