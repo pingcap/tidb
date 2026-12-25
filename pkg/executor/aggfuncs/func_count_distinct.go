@@ -715,8 +715,11 @@ func WriteTime(buf []byte, t types.Time) {
 	buf[5] = uint8(t.Minute())
 	buf[6] = uint8(t.Second())
 	binary.BigEndian.PutUint32(buf[8:], uint32(t.Microsecond()))
-	buf[12] = t.Type()
-	buf[13] = uint8(t.Fsp())
+	// The type tag and fsp are metadata, not part of the temporal value: DATE and
+	// DATETIME values (or DATETIME values with different fsp) that compare equal
+	// must produce the same distinct key. See issue #75399.
+	buf[12] = 0
+	buf[13] = 0
 
 	buf[7], buf[14], buf[15] = uint8(0), uint8(0), uint8(0)
 }
