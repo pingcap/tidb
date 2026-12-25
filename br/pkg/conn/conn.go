@@ -341,6 +341,14 @@ func (mgr *Mgr) ProcessTiKVConfigs(ctx context.Context, cfg *kvconfig.KVConfig, 
 		return
 	}
 
+	// The store with the fewest region split keys gives the most conservative
+	// thresholds. Track it separately from the user's values, so that an explicit
+	// key count does not change which store's size is used.
+	var (
+		tikvFound bool
+		tikvSize  uint64
+		tikvKeys  uint64
+	)
 	err := mgr.GetConfigFromTiKV(ctx, client, func(resp *http.Response) error {
 		respBytes, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -352,14 +360,15 @@ func (mgr *Mgr) ProcessTiKVConfigs(ctx context.Context, cfg *kvconfig.KVConfig, 
 				log.Warn("Failed to parse region split size and keys from config", logutil.ShortError(e))
 				return e
 			}
-			if mergeRegionKeyCount.Value == DefaultMergeRegionKeyCount || keys < mergeRegionKeyCount.Value {
-				// Only fill in the thresholds the user did not set explicitly.
-				if !mergeRegionSize.Modified {
-					mergeRegionSize.Value = size
-				}
-				if !mergeRegionKeyCount.Modified {
-					mergeRegionKeyCount.Value = keys
-				}
+			if !tikvFound || keys < tikvKeys {
+				tikvFound, tikvSize, tikvKeys = true, size, keys
+			}
+			// Only fill in the thresholds the user did not set explicitly.
+			if !mergeRegionSize.Modified {
+				mergeRegionSize.Value = tikvSize
+			}
+			if !mergeRegionKeyCount.Modified {
+				mergeRegionKeyCount.Value = tikvKeys
 			}
 		}
 		if !importGoroutines.Modified {
