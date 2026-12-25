@@ -20,4 +20,6 @@
 use tidb_jemalloc as _;
 mod integration_parser_diff;
 mod lexer_diff;
+mod parser_answer;
+mod parser_answers;
 mod parser_diff;

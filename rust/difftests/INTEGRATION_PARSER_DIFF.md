@@ -40,6 +40,25 @@ The script also regenerates `corpus/parser`. It sends the integration inputs
 through the `framed-restore` mode; the ordinary `godump` line protocol must not
 be used for this ring.
 
+The corpus holds what people wrote. For the rest of the grammar, compare the two
+parsers on statements made from Go's `parser.y` and on mutations of the corpus:
+
+```sh
+python3 -I difftests/compare-parsers.py <go-master-tree>
+```
+
+It prints one example of each kind of difference; the ones that stay are listed
+in its `KNOWN`. `scripts/pre-gate.sh` runs it when the parser changed.
+
+`corpus/answers.sql` holds the statements where the two once differed, one per
+line, and `corpus/answers.golden.txt` Go master's answers; the test
+`parser_answers_match_go_master` checks them without Go. Add a statement to the
+first file and record the second:
+
+```sh
+python3 -I difftests/compare-parsers.py <go-master-tree> --record
+```
+
 ## Wire format
 
 Requests are adjacent byte-counted frames:
