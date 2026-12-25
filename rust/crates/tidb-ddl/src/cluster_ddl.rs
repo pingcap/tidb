@@ -470,8 +470,9 @@ fn check_and_normalize_placement_policy<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[name.original().into()]),
         )));
     };
-    placement_policy_ref.write().id = policy.id;
-    Ok(Some(placement_policy_ref))
+    // A fresh copy: the reference may be shared with the cached metadata of the
+    // table that a CREATE TABLE ... LIKE copies.
+    Ok(Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo { id: policy.id, name })))
 }
 
 /// The statement's `PLACEMENT POLICY = name` option as Go's
@@ -2567,6 +2568,9 @@ pub struct DdlJobSchemaState {
     /// own schemas, which it reads from meta (`jobCtx.metaMut`). `None` reads
     /// the whole schema from the snapshot.
     pub info_cache: Option<std::sync::Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>>,
+    /// Go `stepOutcome.panicked` of the step that ran last: the job waits
+    /// before its next step, whether or not this one could be saved.
+    pub(crate) step_panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DdlJobSchemaState {
@@ -2581,6 +2585,7 @@ impl DdlJobSchemaState {
             worker,
             step_kv_context: None,
             info_cache: None,
+            step_panicked: Default::default(),
         }
     }
 }
@@ -3194,6 +3199,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             error_count: active.job.error_count,
         }));
     }
+    let entry_state = active.job.state;
     let cancelling = active.job.is_cancelling();
     let was_rollingback = active.job.is_rollingback();
     let previous_schema_version = active.job.last_schema_version;
@@ -3212,6 +3218,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         }
     };
     *schema_state.worker.step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    schema_state.step_panicked.store(false, std::sync::atomic::Ordering::Relaxed);
     let outcome = recover_ddl_action(|| {
         // Go `runOneJobStep`: mock for run ddl job panic, under its recover.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob");
@@ -3271,7 +3278,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             // Go's recovered runOneJobStep also skips LastSchemaVersion and
             // raw-argument publication after the panicking action call.
             active.job.last_schema_version = previous_schema_version;
-            count_ddl_action_panic(&mut active.job, load_error_count_limit);
+            count_for_panic(&mut active.job, entry_state, load_error_count_limit);
             job_control_step(&active.job)
         }
     };
@@ -3312,6 +3319,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             outcome: explicit_outcome,
         },
     );
+    schema_state.step_panicked.store(outcome.panicked, std::sync::atomic::Ordering::Relaxed);
     if outcome.discard_writes {
         step.write = job_only_write(ddl_job_id, Vec::new());
         schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
@@ -5185,9 +5193,14 @@ fn count_ddl_action_error(job: &mut Job, error: &DdlPlanError, load_limit: &dyn 
 
 // Go worker.countForPanic is distinct from countForError: below the limit it
 // keeps the earlier error (including nil), and counts every panic just once.
-fn count_ddl_action_panic(job: &mut Job, load_limit: &dyn Fn() -> i64) {
-    job.state = if job.is_rollingback() && !rollingback::needs_schema_read_only_rollback(job) {
-        JobState::CANCELLED
+//
+// A job whose rollback is already saved goes on rolling back, so that one
+// panic does not leave a half-made schema object behind. A step that only
+// turned the job to its rollback in memory returns to its entry, and the job
+// is cancelled again.
+fn count_for_panic(job: &mut Job, entry_state: JobState, load_limit: &dyn Fn() -> i64) {
+    job.state = if entry_state == JobState::ROLLINGBACK {
+        JobState::ROLLINGBACK
     } else {
         JobState::CANCELLING
     };
@@ -5782,8 +5795,9 @@ fn check_exchange_partition(
         .map_err(DdlPlanError::from_mysql_error)
 }
 
-/// Go `checkTableDefCompatible`.
-fn check_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -> Result<(), DdlPlanError> {
+/// Go `checkExchangePartitionTableDefCompatible`: whether a partitioned table
+/// and a table without partitions can exchange a partition.
+fn check_exchange_partition_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -> Result<(), DdlPlanError> {
     if standalone.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(exchange_refusal(
             &tidb_dbterror::ERR_PARTITION_EXCHANGE_TEMP_TABLE,
@@ -5867,6 +5881,8 @@ fn check_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -
         if source.tp != target.tp
             || source.unique != target.unique
             || source.primary != target.primary
+            // A partitioned table has no partial index.
+            || target.has_condition()
             || source.columns.len() != target.columns.len()
         {
             return Err(different_metadata());

@@ -473,3 +473,231 @@ fn test_check_constraint_mid_rollback_error_retries_cleanly() {
     assert!(!format!("{show:?}").contains("chk_pos"), "{show:?}");
     tk.must_exec("set @@global.tidb_enable_check_constraint = 0");
 }
+
+/// Go `TestRollbackPanicRecovery`'s `rollbackPanicHarness`.
+#[derive(Default)]
+struct RollbackPanics {
+    in_rollback: bool,
+    job_id: i64,
+    cancelled: bool,
+    panic_times: Vec<std::time::Instant>,
+    retried_after_panic: bool,
+    update_fails: usize,
+}
+
+/// Go `setupRollbackPanic`: cancels the first job of `action` at write-only
+/// and panics in its rollback steps, `max_panics` times (0: every time).
+/// The hooks end with the returned guard.
+fn setup_rollback_panic(
+    action: ActionType,
+    retry_wait: std::time::Duration,
+    max_panics: usize,
+    message: &'static str,
+) -> (Arc<tidb_goruntime::sync::Mutex<RollbackPanics>>, impl Sized) {
+    struct RetryWait(std::time::Duration);
+    impl Drop for RetryWait {
+        fn drop(&mut self) {
+            tidb_ddl::worker::set_wait_time_when_error_occurred(self.0);
+        }
+    }
+    let wait = RetryWait(tidb_ddl::worker::get_wait_time_when_error_occurred());
+    tidb_ddl::worker::set_wait_time_when_error_occurred(retry_wait);
+    let state = Arc::new(tidb_goruntime::sync::Mutex::new(RollbackPanics::default()));
+    let before = {
+        let state = Arc::clone(&state);
+        tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
+            let job = job_arg(arg);
+            let mut state = state.lock().unwrap();
+            state.in_rollback = job.type_ == action && job.is_rollingback();
+            if job.type_ == action {
+                state.job_id = job.id;
+                state.retried_after_panic |= !state.panic_times.is_empty() && state.in_rollback;
+            }
+        })
+    };
+    let after = {
+        let state = Arc::clone(&state);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", move |arg| {
+            let job = arg.downcast_mut::<Job>().expect("a job");
+            let mut state = state.lock().unwrap();
+            if job.type_ == action
+                && !state.cancelled
+                && job.state == JobState::RUNNING
+                && job.schema_state == tidb_model::SchemaState::WRITE_ONLY
+            {
+                state.cancelled = true;
+                job.state = JobState::CANCELLING;
+            }
+        })
+    };
+    let panics = {
+        let state = Arc::clone(&state);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", move |_| {
+            let mut state = state.lock().unwrap();
+            let should_panic = state.in_rollback && (max_panics == 0 || state.panic_times.len() < max_panics);
+            if should_panic {
+                state.panic_times.push(std::time::Instant::now());
+            }
+            drop(state);
+            assert!(!should_panic, "{message}");
+        })
+    };
+    (state, (wait, before, after, panics))
+}
+
+/// Go `TestRollbackPanicRecovery`'s "transient panic during ADD INDEX
+/// rollback completes cleanup and allows same-name ADD INDEX".
+#[test]
+fn test_rollback_panic_recovery_of_add_index() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 9411);
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE rollback_probe(a INT, b INT)");
+    tk.must_exec("INSERT INTO rollback_probe VALUES (1, 10), (2, 20)");
+    let (state, _hooks) = setup_rollback_panic(
+        ActionType::ACTION_ADD_INDEX,
+        std::time::Duration::from_millis(10),
+        1,
+        "one transient panic during ADD INDEX rollback",
+    );
+    assert!(tk.exec_to_err("ALTER TABLE rollback_probe ADD INDEX idx(a)").is_some());
+    let job_id = {
+        let state = state.lock().unwrap();
+        assert_eq!(state.panic_times.len(), 1);
+        assert!(state.retried_after_panic);
+        state.job_id
+    };
+    let history = history_job(&mut tk, job_id);
+    assert_eq!((history.state, history.schema_state), (JobState::ROLLBACK_DONE, tidb_model::SchemaState::NONE));
+    assert!(durable_table(&stack, &mut tk, "rollback_probe").indices.is_empty());
+
+    // Ordinary DML and same-name ADD INDEX must succeed without a manual
+    // DROP INDEX.
+    tk.must_exec("INSERT INTO rollback_probe VALUES (3, 30)");
+    tk.must_exec("UPDATE rollback_probe SET b = 11 WHERE a = 1");
+    tk.must_exec("DELETE FROM rollback_probe WHERE a = 2");
+    tk.must_query("SELECT a, b FROM rollback_probe ORDER BY a").check(["1 11", "3 30"]);
+    tk.must_exec("ALTER TABLE rollback_probe ADD INDEX idx(b)");
+    let table = durable_table(&stack, &mut tk, "rollback_probe");
+    assert_eq!(table.indices.len(), 1);
+    let index = table.indices.handles()[0].as_ref().unwrap().read().clone();
+    assert_eq!(index.state, tidb_model::SchemaState::PUBLIC);
+    assert_eq!(index.columns.handles()[0].as_ref().unwrap().read().name.original(), "b");
+    tk.must_exec("ADMIN CHECK TABLE rollback_probe");
+}
+
+/// Go `TestRollbackPanicRecovery`'s "transient panic during ADD PRIMARY KEY
+/// rollback clears residual PRIMARY and PreventNullInsertFlag".
+#[test]
+fn test_rollback_panic_recovery_of_add_primary_key() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 9412);
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE pk_rollback_probe(id INT, k VARCHAR(36) DEFAULT NULL)");
+    tk.must_exec("INSERT INTO pk_rollback_probe VALUES (1, 'k1'), (2, 'k2')");
+    let (state, _hooks) = setup_rollback_panic(
+        ActionType::ACTION_ADD_PRIMARY_KEY,
+        std::time::Duration::from_millis(10),
+        1,
+        "one transient panic during ADD PRIMARY KEY rollback",
+    );
+    assert!(tk.exec_to_err("ALTER TABLE pk_rollback_probe ADD PRIMARY KEY (k) NONCLUSTERED").is_some());
+    let job_id = {
+        let state = state.lock().unwrap();
+        assert_eq!(state.panic_times.len(), 1);
+        state.job_id
+    };
+    let history = history_job(&mut tk, job_id);
+    assert_eq!((history.state, history.schema_state), (JobState::ROLLBACK_DONE, tidb_model::SchemaState::NONE));
+    let table = durable_table(&stack, &mut tk, "pk_rollback_probe");
+    assert!(table.indices.is_empty());
+    assert_eq!(table.columns.handles()[1].as_ref().unwrap().read().get_flag(), 0);
+
+    // Re-adding PRIMARY KEY (k) NONCLUSTERED must succeed without 1068.
+    tk.must_exec("ALTER TABLE pk_rollback_probe ADD PRIMARY KEY (k) NONCLUSTERED");
+    tk.must_exec("ADMIN CHECK TABLE pk_rollback_probe");
+}
+
+/// Go `TestRollbackPanicRecovery`'s "repeated rollback panics sleep between
+/// retries and terminate at error limit".
+#[test]
+fn test_repeated_rollback_panics_end_at_the_error_limit() {
+    let retry_wait = std::time::Duration::from_millis(60);
+    let (stack, _users) = cop_backed_stack();
+    let tk = Arc::new(tidb_goruntime::sync::Mutex::new(testkit(&stack, 9413)));
+    tk.lock().unwrap().must_exec("use test");
+    let _limit = with_ddl_error_count_limit(&tk, 3);
+    let (state, _hooks) = setup_rollback_panic(
+        ActionType::ACTION_ADD_INDEX,
+        retry_wait,
+        0,
+        "persistent panic during ADD INDEX rollback",
+    );
+    let mut kit = tk.lock().unwrap();
+    kit.must_exec("CREATE TABLE rollback_limit_probe(a INT)");
+    kit.must_exec("INSERT INTO rollback_limit_probe VALUES (1), (2)");
+    let error = kit.exec_to_err("ALTER TABLE rollback_limit_probe ADD INDEX idx(a)").expect("cancelled").to_string();
+    assert!(
+        error.contains("panic in handling DDL logic and error count beyond the limitation 3, cancelled"),
+        "{error}"
+    );
+    // The change from cancel to rollback counts one error; two retries wait,
+    // and the third panic ends the job.
+    let (job_id, times) = {
+        let state = state.lock().unwrap();
+        (state.job_id, state.panic_times.clone())
+    };
+    assert_eq!(times.len(), 3);
+    assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= retry_wait), "{times:?}");
+    let history = history_job(&mut kit, job_id);
+    assert_eq!((history.state, history.error_count), (JobState::CANCELLED, 4));
+}
+
+/// Go `TestRollbackPanicRecovery`'s "rollback panic followed by updateDDLJob
+/// error still paces retries".
+#[test]
+fn test_rollback_panic_with_a_failed_job_update_paces_retries() {
+    let retry_wait = std::time::Duration::from_millis(60);
+    let (stack, _users) = cop_backed_stack();
+    let tk = Arc::new(tidb_goruntime::sync::Mutex::new(testkit(&stack, 9414)));
+    tk.lock().unwrap().must_exec("use test");
+    let _limit = with_ddl_error_count_limit(&tk, 5);
+    let (state, _hooks) = setup_rollback_panic(
+        ActionType::ACTION_ADD_INDEX,
+        retry_wait,
+        3,
+        "rollback panic with failed job update",
+    );
+    let _update = {
+        let state = Arc::clone(&state);
+        let hook: Arc<tidb_ddl::cluster_ddl::AfterUpdateJobToTable> = Arc::new(move |job, error| {
+            let mut state = state.lock().unwrap();
+            if job.id == state.job_id
+                && job.is_rollingback()
+                && !state.panic_times.is_empty()
+                && state.update_fails < 2
+                && error.is_none()
+            {
+                state.update_fails += 1;
+                *error = Some(tidb_ddl_build::plan_error::DdlPlanError::Encode(format!(
+                    "injected updateDDLJob failure #{}",
+                    state.update_fails
+                )));
+            }
+        });
+        tidb_failpoint::enable_call_ref_for_test("github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", hook)
+    };
+    let mut kit = tk.lock().unwrap();
+    kit.must_exec("CREATE TABLE rollback_update_err_probe(a INT)");
+    kit.must_exec("INSERT INTO rollback_update_err_probe VALUES (1), (2)");
+    assert!(kit.exec_to_err("ALTER TABLE rollback_update_err_probe ADD INDEX idx(a)").is_some());
+    let (job_id, times, update_fails) = {
+        let state = state.lock().unwrap();
+        (state.job_id, state.panic_times.clone(), state.update_fails)
+    };
+    assert_eq!((update_fails, times.len()), (2, 3));
+    // Each failed update after a panic waits too.
+    assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= retry_wait), "{times:?}");
+    assert_eq!(history_job(&mut kit, job_id).state, JobState::ROLLBACK_DONE);
+    assert!(durable_table(&stack, &mut kit, "rollback_update_err_probe").indices.is_empty());
+}

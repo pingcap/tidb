@@ -83,6 +83,7 @@ use crate::column_field_type::{
     build_field_type as build_shared_field_type,
     process_column_flags, check_too_big_field_length_and_try_auto_convert, ColumnTypeError,
 };
+use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_hack::GoCaseCompare;
 use tidb_model::column::{
     ColumnDefaultValue, ColumnInfo, GoAny, GoStringSet, CURR_LATEST_COLUMN_INFO_VERSION,
@@ -853,9 +854,18 @@ pub fn build_table_info_with_like(
             .map(Some)
             .collect(),
     );
+    info.constraints = tidb_model::GoSharedPointerSlice::from_handles(
+        info.constraints
+            .iter_deref()
+            .filter(|constraint| constraint.read().state == SchemaState::PUBLIC)
+            .map(Some)
+            .collect(),
+    );
     info.name = CiString::from(table);
     info.auto_inc_id = 0;
     info.foreign_keys = tidb_model::GoSharedPointerSlice::from_handles(Vec::new());
+    info.lock = None;
+    info.exchange_partition_info = None;
     // Go master: a copy is a plain table -- no materialized view, log,
     // shadow or base-table metadata comes with it.
     info.materialized_view_base = None;
@@ -881,6 +891,19 @@ pub fn build_table_info_with_like(
         info.ttl_info = None;
         info.affinity = None;
     }
+    if let Some(partition) = &info.partition {
+        let mut partition = partition.write();
+        partition.definitions = clone_partition_definitions(&partition.definitions);
+        // What a running DDL job keeps of the source's partitions is not the
+        // new table's.
+        partition.clear_reorg_intermediate_info();
+        partition.adding_definitions = Default::default();
+        partition.dropping_definitions = Default::default();
+        partition.new_partition_ids = Default::default();
+        partition.original_partition_ids_order = Default::default();
+        partition.ddl_update_indexes = Default::default();
+        partition.states = Default::default();
+    }
     // Go `renameCheckConstraint`: target-local names from `<table>_chk_1` in
     // declaration order, pointed at the target table.
     for (offset, constraint) in info.constraints.iter_deref().enumerate() {
@@ -890,6 +913,23 @@ pub fn build_table_info_with_like(
         constraint.table = CiString::from(table);
     }
     Ok(info)
+}
+
+/// Go `clonePartitionDefinitions`: the definitions with their own LIST values.
+fn clone_partition_definitions(
+    definitions: &GoSharedSlice<tidb_model::PartitionDefinition>,
+) -> GoSharedSlice<tidb_model::PartitionDefinition> {
+    GoSharedSlice::from_vec(definitions.map_visible(|definition| {
+        let mut cloned = definition.clone_like_go();
+        if definition.in_values.is_allocated() {
+            cloned.in_values = GoSharedSlice::from_vec(
+                definition
+                    .in_values
+                    .map_visible(|values| GoSharedSlice::from_vec(values.snapshot())),
+            );
+        }
+        cloned
+    }))
 }
 
 /// Go `CreateTable`'s region split loop (`executor.go:1053`), after
@@ -4657,5 +4697,145 @@ mod full_text_tests {
             true,
         ));
         tidb_config::config_tree::config::store_global_config((*previous).clone());
+    }
+
+    fn ci(name: &str) -> CiString {
+        CiString::from(name)
+    }
+
+    fn like(source: &TableInfo) -> TableInfo {
+        build_table_info_with_like("other", "base", source, tidb_ast::CreateTableTemporary::None, false).unwrap()
+    }
+
+    fn definition(id: i64, less_than: &[&str], in_values: Option<&[&str]>) -> tidb_model::PartitionDefinition {
+        let mut definition = tidb_model::PartitionDefinition { id, name: ci("p0"), ..Default::default() };
+        definition.less_than = GoSharedSlice::from_vec(less_than.iter().map(|value| (*value).to_owned()).collect());
+        if let Some(values) = in_values {
+            definition.in_values = GoSharedSlice::from_vec(
+                values.iter().map(|value| GoSharedSlice::from_vec(vec![(*value).to_owned()])).collect(),
+            );
+        }
+        definition
+    }
+
+    /// Go `TestBuildTableInfoWithLikeIsolation`'s "constraints filtered and
+    /// cloned without mutating source".
+    #[test]
+    fn a_copy_has_its_own_public_constraints() {
+        let constraint = |id, name: &str, column: &str, enforced, state| tidb_model::table::ConstraintInfo {
+            id,
+            name: ci(name),
+            table: ci("base"),
+            constraint_cols: vec![ci(column)].into(),
+            enforced,
+            expr_string: format!("{column} > 0"),
+            state,
+            ..Default::default()
+        };
+        let source = TableInfo {
+            name: ci("base"),
+            constraints: tidb_model::GoSharedPointerSlice::from_nullable(vec![
+                Some(constraint(2, "base_chk_2", "b", true, SchemaState::PUBLIC)),
+                Some(constraint(3, "base_chk_1", "a", false, SchemaState::PUBLIC)),
+                Some(constraint(4, "pending_chk", "c", true, SchemaState::WRITE_ONLY)),
+            ]),
+            lock: Some(tidb_model::GoShared::new(tidb_model::table::TableLockInfo::default())),
+            exchange_partition_info: Some(tidb_model::GoShared::new(tidb_model::table::ExchangePartitionInfo {
+                exchange_partition_table_id: 100,
+                exchange_partition_def_id: 200,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let summary = |info: &TableInfo| -> Vec<(String, String, bool)> {
+            info.constraints
+                .iter_deref()
+                .map(|constraint| {
+                    let constraint = constraint.read();
+                    (constraint.name.original().to_owned(), constraint.expr_string.clone(), constraint.enforced)
+                })
+                .collect()
+        };
+        let row = |name: &str, expr: &str, enforced| (name.to_owned(), expr.to_owned(), enforced);
+        let before = summary(&source);
+        let copy = like(&source);
+        assert_eq!(summary(&copy), [row("base_chk_1", "b > 0", true), row("base_chk_2", "a > 0", false)]);
+        assert!(copy.lock.is_none() && copy.exchange_partition_info.is_none());
+        assert_eq!(summary(&source), before);
+        assert!(source.lock.is_some() && source.exchange_partition_info.is_some());
+    }
+
+    /// Its "list partition validation does not mutate source InValues" and
+    /// "range partition preserves nil InValues".
+    #[test]
+    fn a_copy_has_its_own_partition_values() {
+        let partitioned = |partition_type, definition| TableInfo {
+            name: ci("source"),
+            partition: Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
+                partition_type,
+                enable: true,
+                definitions: GoSharedSlice::from_vec(vec![definition]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let first = |info: &TableInfo| info.partition.as_ref().unwrap().read().definitions.get(0);
+        let source = partitioned(tidb_ast::PartitionType::LIST, definition(1, &[], Some(&["1 + 1", "3"])));
+        let copy = like(&source);
+        first(&copy).in_values.set(0, GoSharedSlice::from_vec(vec!["2".to_owned()]));
+        assert_eq!(first(&source).in_values.get(0).snapshot(), ["1 + 1"]);
+
+        let source = partitioned(tidb_ast::PartitionType::RANGE, definition(1, &["10"], None));
+        let copy = like(&source);
+        assert!(!first(&copy).in_values.is_allocated());
+        first(&copy).less_than.set(0, "20".to_owned());
+        assert_eq!(first(&source).less_than.snapshot(), ["10"]);
+    }
+
+    /// Its "in-flight partition DDL state cleared without mutating source".
+    #[test]
+    fn a_copy_has_no_running_partition_ddl() {
+        let running = tidb_model::PartitionInfo {
+            partition_type: tidb_ast::PartitionType::RANGE,
+            expr: "`id`".to_owned(),
+            enable: true,
+            num: 2,
+            definitions: GoSharedSlice::from_vec(vec![definition(1, &["10"], None)]),
+            adding_definitions: GoSharedSlice::from_vec(vec![definition(2, &["20"], None)]),
+            dropping_definitions: GoSharedSlice::from_vec(vec![definition(3, &["30"], None)]),
+            new_partition_ids: GoSharedSlice::from_vec(vec![4]),
+            original_partition_ids_order: GoSharedSlice::from_vec(vec![1, 3]),
+            states: GoSharedSlice::from_vec(vec![tidb_model::PartitionState { id: 2, state: SchemaState::WRITE_ONLY }]),
+            ddl_action: tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION,
+            ddl_state: SchemaState::WRITE_ONLY,
+            new_table_id: 99,
+            ddl_type: tidb_ast::PartitionType::HASH,
+            ddl_expr: "`id`".to_owned(),
+            ddl_columns: GoSharedSlice::from_vec(vec![ci("id")]),
+            ..Default::default()
+        };
+        let json = |info: &tidb_model::PartitionInfo| serde_json::to_value(info).unwrap();
+        let mut idle = running.clone_like_go();
+        idle.definitions = GoSharedSlice::from_vec(vec![definition(1, &["10"], None)]);
+        idle.adding_definitions = Default::default();
+        idle.dropping_definitions = Default::default();
+        idle.new_partition_ids = Default::default();
+        idle.original_partition_ids_order = Default::default();
+        idle.states = Default::default();
+        idle.ddl_action = Default::default();
+        idle.ddl_state = SchemaState::NONE;
+        idle.new_table_id = 0;
+        idle.ddl_type = Default::default();
+        idle.ddl_expr = String::new();
+        idle.ddl_columns = Default::default();
+
+        let before = json(&running);
+        let source = TableInfo {
+            name: ci("source"),
+            partition: Some(tidb_model::GoShared::new(running)),
+            ..Default::default()
+        };
+        assert_eq!(json(&like(&source).partition.unwrap().read()), json(&idle));
+        assert_eq!(json(&source.partition.unwrap().read()), before);
     }
 }

@@ -1062,41 +1062,36 @@ fn persisted_panic_during_cancellation_or_rollback_keeps_go_budget_and_prior_err
         let PersistedDdlJobPlan::Step(step) = run_step(&mut store, 10_000) else {
             panic!("panic must checkpoint")
         };
-        assert_eq!(step.terminal, initial_state == JobState::ROLLINGBACK);
+        // Go `countForPanic`: a job whose rollback is saved goes on rolling
+        // back, like a cancelling one, until the error limit.
+        assert!(!step.terminal);
         assert!(step.run_error.is_none());
         assert_eq!(step.write.schema_version, 0);
         apply(&mut store, &step.write);
-        if initial_state == JobState::CANCELLING {
-            let active = stored_job(&mut store, job.id).unwrap();
-            assert_eq!(active.job.state, JobState::CANCELLING);
-            assert_eq!(active.job.error_count, 3);
-            assert_eq!(
-                active.job.error.unwrap().read().message(),
-                "original validation failure"
-            );
-            assert_eq!(active.job.raw_args, raw);
-            let PersistedDdlJobPlan::Step(step) = run_step(&mut store, 20_000) else {
-                panic!("exhausted panic budget must terminate")
-            };
-            assert!(step.terminal);
-            apply(&mut store, &step.write);
-        }
+        let active = stored_job(&mut store, job.id).unwrap();
+        assert_eq!(active.job.state, initial_state);
+        assert_eq!(active.job.error_count, 3);
+        assert_eq!(
+            active.job.error.unwrap().read().message(),
+            "original validation failure"
+        );
+        assert_eq!(active.job.raw_args, raw);
+        let PersistedDdlJobPlan::Step(step) = run_step(&mut store, 20_000) else {
+            panic!("exhausted panic budget must terminate")
+        };
+        assert!(step.terminal);
+        apply(&mut store, &step.write);
         let history = stored_history(&mut store);
         let history = history.iter().find(|j| j.id == job.id).unwrap();
         assert_eq!(history.state, JobState::CANCELLED);
         assert_eq!(history.raw_args, raw);
         let error = history.error.as_ref().unwrap().read();
-        if initial_state == JobState::ROLLINGBACK {
-            assert_eq!(history.error_count, 3);
-            assert_eq!(error.message(), "original validation failure");
-        } else {
-            assert_eq!(history.error_count, 4);
-            assert_eq!(error.code(), tidb_terror::CODE_UNKNOWN);
-            assert_eq!(
-                error.message(),
-                "panic in handling DDL logic and error count beyond the limitation 3, cancelled"
-            );
-        }
+        assert_eq!(history.error_count, 4);
+        assert_eq!(error.code(), tidb_terror::CODE_UNKNOWN);
+        assert_eq!(
+            error.message(),
+            "panic in handling DDL logic and error count beyond the limitation 3, cancelled"
+        );
     }
 }
 

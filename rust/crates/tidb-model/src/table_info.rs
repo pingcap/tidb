@@ -372,6 +372,11 @@ impl TableInfo {
             self.foreign_keys
                 .map_clone_with(GoNullClonePolicy::Panic, FKInfo::clone_like_go)
         };
+        let constraints = if self.constraints.is_empty() {
+            GoSharedPointerSlice::default()
+        } else {
+            self.constraints.map_clone_with(GoNullClonePolicy::Preserve, Clone::clone)
+        };
 
         Self {
             id: self.id,
@@ -380,7 +385,7 @@ impl TableInfo {
             collate: self.collate.clone(),
             columns,
             indices,
-            constraints: self.constraints.clone(),
+            constraints,
             foreign_keys,
             state: self.state,
             pk_is_handle: self.pk_is_handle,
@@ -1253,8 +1258,8 @@ mod tests {
         assert!(!cloned.indices.backing_ptr_eq(&source.indices));
         assert!(!cloned.indices.get(0).unwrap().ptr_eq(&index));
         assert!(cloned.indices.get(1).is_none());
-        assert!(cloned.constraints.backing_ptr_eq(&source.constraints));
-        assert!(cloned.constraints.get(0).unwrap().ptr_eq(&constraint));
+        assert!(!cloned.constraints.backing_ptr_eq(&source.constraints));
+        assert!(!cloned.constraints.get(0).unwrap().ptr_eq(&constraint));
         assert!(!cloned.foreign_keys.backing_ptr_eq(&source.foreign_keys));
         assert!(!cloned.foreign_keys.get(0).unwrap().ptr_eq(&foreign_key));
 
@@ -1292,6 +1297,7 @@ mod tests {
         assert!(nil_columns.columns.is_allocated());
         assert!(nil_columns.indices.is_allocated());
         assert!(!nil_columns.foreign_keys.is_allocated());
+        assert!(!nil_columns.constraints.is_allocated());
         let allocated_empty_foreign_keys = TableInfo {
             foreign_keys: GoSharedPointerSlice::from_nullable(Vec::new()),
             ..Default::default()

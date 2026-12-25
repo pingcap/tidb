@@ -19,6 +19,9 @@
 use super::sql_kit::*;
 
 go_answers! { "query_answers_go.txt":
+    foreign_key_on_update_unchanged_key,
+    exchange_partition_partial_index,
+    create_like_keeps_the_source_check_constraints,
     joins_over_an_eliminated_aggregation,
     the_hidden_side_of_a_using_join,
     window_frames_and_parameters,

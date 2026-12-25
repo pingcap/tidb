@@ -1164,6 +1164,61 @@ fn mock_down_before_update_global_version(report: &ClusterDdlReport) -> Result<(
     Ok(())
 }
 
+/// Go `worker.waitBeforeRetry`: the wait before the job's next try, without
+/// which a failing job would run again at once, like a deadlock. The step's
+/// lock on the schema version is released by now.
+fn wait_before_retry(
+    job_id: i64,
+    error: Option<&ClusterDdlError>,
+    panicked: bool,
+    wait_retry: &dyn Fn(Duration) -> Result<(), String>,
+) -> Result<(), ClusterDdlError> {
+    let wait_time = crate::worker::get_wait_time_when_error_occurred();
+    let mut fields = vec![
+        tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
+        tidb_log::Field::new("waitTime", tidb_log::Value::Duration(i64::try_from(wait_time.as_nanos()).unwrap_or(i64::MAX))),
+    ];
+    fields.extend(error.map(|error| zap_error(error)));
+    fields.push(tidb_log::Field::new("panicked", tidb_log::Value::Bool(panicked)));
+    tidb_ddl_logutil::ddl_logger().info("run DDL job failed, sleeps a while then retries it.", &fields);
+    wait_retry(wait_time).map_err(ClusterDdlError::SchemaSync)
+}
+
+/// Go `worker.applyStepOutcome`: a panicked step waits before the next try
+/// even if it could not be saved, unless this server is no longer the owner.
+/// Answers the step's outcome and whether it panicked.
+fn apply_step_outcome(
+    schema_state: &crate::cluster_ddl::DdlJobSchemaState,
+    job_id: i64,
+    outcome: Result<DdlPhaseOutcome, ClusterDdlError>,
+    wait_retry: &dyn Fn(Duration) -> Result<(), String>,
+) -> Result<(DdlPhaseOutcome, bool), ClusterDdlError> {
+    let panicked = schema_state.step_panicked.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if let Err(error) = &outcome {
+        if panicked && !matches!(error, ClusterDdlError::SchemaSync(_)) {
+            wait_before_retry(job_id, Some(error), true, wait_retry)?;
+        }
+    }
+    outcome.map(|outcome| (outcome, panicked))
+}
+
+/// Go `jobScheduler.cleanMDLInfo`: the statement on a pooled session, in its
+/// own transaction, best effort once the version is acknowledged. Only this
+/// owner run may reuse that success; a replacement recovers any retained row.
+fn clean_mdl_info(
+    schema_state: &crate::cluster_ddl::DdlJobSchemaState,
+    mdl_info: &MdlInfoUpdate,
+    job_id: i64,
+    owner_id: &str,
+) {
+    if let Err(error) = schema_state.worker.sess_pool.exec_restricted_sql(&mdl_info.clean_sql(job_id, owner_id)) {
+        tidb_ddl_logutil::ddl_logger().warn(
+            "unexpected error when clean mdl info",
+            &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job_id)), zap_error(error)],
+        );
+    }
+}
+
 /// Go `jobScheduler.transitOneJobStepAndWaitSync`: recover the previous
 /// version barrier, execute the delivered object, and wait for this step.
 #[allow(clippy::too_many_arguments)]
@@ -1204,7 +1259,8 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
             notifier,
             backfiller,
             schema_sync.owner_id(),
-        )?;
+        );
+        let (outcome, panicked) = apply_step_outcome(schema_state, ddl_job_id, outcome, wait_retry)?;
         match outcome {
             DdlPhaseOutcome::Paused => {
                 let mut job = job_w.job.as_ref().unwrap().write();
@@ -1259,24 +1315,8 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 check_owner().map_err(ClusterDdlError::SchemaSync)?;
                 schema_state.synced_version = Some(version);
                 schema_state.pending_version = None;
-                // Like Go cleanMDLInfo, cleanup is best effort after the
-                // acknowledgement succeeded. Only this owner run may reuse
-                // that success; a replacement recovers any retained MDL row.
-                if let Some(mdl_info) = mdl_info {
-                    // Go `cleanMDLInfo`: the statement on a pooled session, in
-                    // its own transaction.
-                    let pool = &schema_state.worker.sess_pool;
-                    let cleaned = pool
-                        .exec_restricted_sql(&mdl_info.clean_sql(ddl_job_id, schema_sync.owner_id()));
-                    if let Err(error) = cleaned {
-                        tidb_ddl_logutil::ddl_logger().warn(
-                            "unexpected error when clean mdl info",
-                            &[
-                                tidb_log::Field::new("job ID", tidb_log::Value::I64(ddl_job_id)),
-                                zap_error(error),
-                            ],
-                        );
-                    }
+                if let Some(mdl_info) = &mdl_info {
+                    clean_mdl_info(schema_state, mdl_info, ddl_job_id, schema_sync.owner_id());
                 }
                 if step_committed {
                     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", &mut *job);
@@ -1349,26 +1389,19 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 }
                 *job_w.job.as_ref().unwrap().write() = *job;
                 step_committed = true;
-                if let Some((error, error_count)) = committed.run_error {
-                    // Go master 2098c6222d2: a non-retryable error skips the
-                    // sleep unless the job is rolling back or in a
-                    // non-rollbackable state and must keep retrying.
-                    let roll_forward = {
-                        let job = job_w.job.as_ref().unwrap().read();
-                        job.is_rollingback() || (job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable())
-                    };
-                    if is_retryable_job_error(
-                        &error,
-                        error_count,
-                        tidb_vardef::ddl_error_count_limit(),
-                    ) || roll_forward {
-                        check_owner().map_err(ClusterDdlError::SchemaSync)?;
-                        // Go `GetWaitTimeWhenErrorOccurred()`. This wait
-                        // belongs to the committed job step, not the
-                        // scheduler's scan cadence or the submitting session.
-                        wait_retry(crate::worker::get_wait_time_when_error_occurred())
-                            .map_err(ClusterDdlError::SchemaSync)?;
-                    }
+                // Go `commitActiveJobStep`: a non-retryable error skips the
+                // sleep unless the job panicked, is rolling back or is in a
+                // non-rollbackable state and must keep retrying.
+                let must_wait = committed.run_error.as_ref().is_some_and(|(error, error_count)| {
+                    let job = job_w.job.as_ref().unwrap().read();
+                    job.is_rollingback()
+                        || (job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable())
+                        || is_retryable_job_error(error, *error_count, tidb_vardef::ddl_error_count_limit())
+                });
+                if panicked || must_wait {
+                    check_owner().map_err(ClusterDdlError::SchemaSync)?;
+                    let error = committed.run_error.map(|(error, _)| ClusterDdlError::Plan(error));
+                    wait_before_retry(ddl_job_id, error.as_ref(), panicked, wait_retry)?;
                 }
                 if schema_state.pending_version.is_none() {
                     return Ok(());

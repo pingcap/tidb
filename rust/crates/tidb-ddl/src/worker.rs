@@ -3674,6 +3674,13 @@ mod schema_sync_tests {
         };
         let pause_then_panic =
             tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", pause_then_panic);
+        // Go `waitBeforeRetry`: a panicked step waits before the next try,
+        // saved or not (2135ef001d).
+        let waits = std::cell::Cell::new(0);
+        let count_wait = |_| {
+            waits.set(waits.get() + 1);
+            Ok(())
+        };
         assert_eq!(
             run_persisted_ddl_job(
                 opener.clone(),
@@ -3684,11 +3691,12 @@ mod schema_sync_tests {
                 &test_backfiller(&opener),
                 &barrier,
                 &|| Ok(()),
-                &|_| panic!("this job must not wait after an action error"),
+                &count_wait,
             )
             .unwrap(),
             PersistedDdlJobOutcome::Paused
         );
+        assert_eq!(waits.take(), 1);
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active[0].state, JobState::PAUSED);
         assert_eq!(active[0].error_count, 0);
@@ -3717,11 +3725,12 @@ mod schema_sync_tests {
                 &test_backfiller(&opener),
                 &barrier,
                 &|| Ok(()),
-                &|_| panic!("this job must not wait after an action error"),
+                &count_wait,
             )
             .unwrap(),
             PersistedDdlJobOutcome::Finished
         );
+        assert_eq!(waits.take(), 1);
         drop(panicking);
         let history = load_history_persisted_ddl_job(opener.clone(), 703)
             .unwrap()

@@ -84,12 +84,10 @@ pub(super) fn expected_ingest_worker_cnt(
         0.5
     } else if avg_row_size <= 500 {
         1.0
-    } else if avg_row_size <= 1000 {
-        2.0
-    } else if avg_row_size <= 3000 {
-        4.0
     } else {
-        8.0
+        // Each local ingest reader buffers a whole scan task, so the ratio
+        // stops at 2 to limit peak memory.
+        2.0
     };
     (
         ((concurrency as f64 * ratio) as usize).max(1),
@@ -425,11 +423,12 @@ mod tests {
             (10, 0, false, 5, 7),
             (40, 0, false, 16, 16),
             (1, 0, false, 1, 2),
-            (10, 100, false, 5, 10),
-            (10, 300, false, 10, 10),
-            (10, 600, false, 20, 10),
-            (10, 2000, false, 40, 10),
-            (10, 5000, false, 80, 10),
+            (10, 200, false, 5, 10),
+            (10, 201, false, 10, 10),
+            (10, 500, false, 10, 10),
+            (10, 501, false, 20, 10),
+            (10, 2000, false, 20, 10),
+            (10, 5000, false, 20, 10),
         ] {
             assert_eq!(
                 expected_ingest_worker_cnt(concurrency, size, global),

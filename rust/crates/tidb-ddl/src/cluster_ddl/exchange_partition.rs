@@ -77,7 +77,7 @@ pub(crate) fn exchange_table_partition_job(
                 ),
             )
         })?;
-    check_table_def_compatible(&partitioned, &standalone)?;
+    check_exchange_partition_table_def_compatible(&partitioned, &standalone)?;
     let mut job = session_job(job_context, ActionType::ACTION_EXCHANGE_TABLE_PARTITION);
     job.schema_id = standalone_db_id;
     job.table_id = standalone.id;
@@ -319,7 +319,7 @@ pub(super) fn on_exchange_table_partition(
             ));
         }
         check_exchange_partition(&partitioned, &standalone)
-            .and_then(|()| check_table_def_compatible(&partitioned, &standalone))
+            .and_then(|()| check_exchange_partition_table_def_compatible(&partitioned, &standalone))
             .and_then(|()| {
                 check_exchange_partition_placement_policy(
                     txn,
