@@ -4899,8 +4899,9 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/pd/client",
-        sum = "h1:R0Ijy0sooyj8RzU0f8L0KfZ2raeI3rlXD+irzkPy4kE=",
-        version = "v0.0.0-20261208034717-d5c1ba0823cb",
+        replace = "github.com/YuhaoZhang00/pd/client",
+        sum = "h1:KZZ8CZTMHZ8QkrkMpcy6oFPJdUc1wjiRXsuPaFtPC9U=",
+        version = "v0.0.0-20261225080843-20625bf93c9b",
     )
     go_repository(
         name = "com_github_timakin_bodyclose",
