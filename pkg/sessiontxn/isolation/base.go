@@ -66,11 +66,12 @@ type baseTxnContextProvider struct {
 	getStmtForUpdateTSFunc func() (uint64, error)
 
 	// Runtime states
-	ctx             context.Context
-	infoSchema      infoschema.InfoSchema
-	txn             kv.Transaction
-	isTxnPrepared   bool
-	enterNewTxnType sessiontxn.EnterNewTxnType
+	ctx               context.Context
+	infoSchema        infoschema.InfoSchema
+	txn               kv.Transaction
+	isTxnPrepared     bool
+	fastCommitEnabled bool
+	enterNewTxnType   sessiontxn.EnterNewTxnType
 	// constStartTS is only used by point get max ts optimization currently.
 	// When constStartTS != 0, we use constStartTS directly without fetching it from tso.
 	// To save the cpu cycles `PrepareTSFuture` will also not be called when warmup (postpone to activate txn).
@@ -134,8 +135,9 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 	sessVars.TxnCtxMu.Lock()
 	sessVars.TxnCtx = txnCtx
 	sessVars.TxnCtxMu.Unlock()
-	if vardef.IsMDLEnabled() {
+	if enabled, epoch := vardef.GetMDLState(); enabled {
 		sessVars.TxnCtx.EnableMDL = true
+		sessVars.TxnCtx.MDLEpoch = epoch
 	}
 
 	txn, err := p.sctx.Txn(false)
@@ -532,6 +534,7 @@ func (p *baseTxnContextProvider) SetOptionsOnTxnActive(txn kv.Transaction) {
 	}
 
 	txn.SetOption(kv.CommitHook, func(info string, _ error) { sessVars.LastTxnInfo = info })
+	p.fastCommitEnabled = sessVars.EnableAsyncCommit || sessVars.Enable1PC
 	txn.SetOption(kv.EnableAsyncCommit, sessVars.EnableAsyncCommit)
 	txn.SetOption(kv.Enable1PC, sessVars.Enable1PC)
 	if sessVars.DiskFullOpt != kvrpcpb.DiskFullOpt_NotAllowedOnFull {
@@ -644,14 +647,17 @@ func (p *baseTxnContextProvider) SetOptionsBeforeCommit(
 	// or non-pessimistic internal read-only accesses in a transaction that later writes) are
 	// checked via schema delta so MDL-locked tables are not falsely invalidated, while
 	// retaining all written/skipped IDs in case MDL is disabled before commit validation runs.
+	globalMDL, globalEpoch := vardef.GetMDLState()
+	txnMDLValid := sessVars.TxnCtx != nil && sessVars.TxnCtx.EnableMDL && globalMDL && sessVars.TxnCtx.MDLEpoch == globalEpoch
 	var checker *domain.SchemaChecker
-	if sessVars.TxnCtx != nil && sessVars.TxnCtx.EnableMDL && vardef.IsMDLEnabled() {
+	if txnMDLValid {
 		checker = domain.NewSchemaCheckerWithSkippedMDL(
 			p.sctx.GetSchemaValidator(),
 			p.GetTxnInfoSchema().SchemaMetaVersion(),
 			physicalTableIDs,
 			nonTempSkippedIDs,
 		)
+		checker.SetMDLEpoch(sessVars.TxnCtx.MDLEpoch)
 	} else {
 		checker = domain.NewSchemaChecker(
 			p.sctx.GetSchemaValidator(),
@@ -661,14 +667,23 @@ func (p *baseTxnContextProvider) SetOptionsBeforeCommit(
 		)
 	}
 
+	disableFastCommit := len(nonTempSkippedIDs) > 0 || (!txnMDLValid && globalMDL)
+	if !disableFastCommit && !txnMDLValid && p.fastCommitEnabled {
+		// Reject pre-prewrite schema checks if global MDL flips ON after SetOptionsBeforeCommit
+		// and before calculateMaxCommitTS finishes, while keeping 1PC and async commit enabled
+		// for steady-state MDL=OFF workloads.
+		checker.SetRejectIfMDLEnabled(true)
+	}
+
 	// TODO: refactor SetOption usage to avoid race risk, should detect it in test.
 	// The pipelined txn will may be flushed in background, not touch the options to avoid races.
 	// to avoid session set overlap the txn set.
 	txn.SetOption(kv.SchemaChecker, checker)
-	if len(nonTempSkippedIDs) > 0 {
+	if disableFastCommit {
 		// DDL skips delayForAsyncCommit while global MDL is enabled, so transactions that
-		// skipped MDL on any table must use standard 2PC to re-validate schema at commitTS
-		// after prewrite instead of finishing via 1PC or async commit.
+		// skipped MDL on any table or were not protected by the current MDL epoch must use
+		// standard 2PC to re-validate schema at commitTS after prewrite instead of finishing
+		// via 1PC or async commit.
 		txn.SetOption(kv.EnableAsyncCommit, false)
 		txn.SetOption(kv.Enable1PC, false)
 	}

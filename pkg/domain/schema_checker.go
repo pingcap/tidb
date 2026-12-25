@@ -38,6 +38,9 @@ type SchemaChecker struct {
 	skippedMDLTableIDs     []int64
 	hasSkippedMDLTableIDs  bool
 	needCheckSchemaByDelta bool
+	mdlEpoch               uint64
+	checkMDLEpoch          bool
+	rejectIfMDLEnabled     bool
 }
 
 type intSchemaVer int64
@@ -67,6 +70,7 @@ func NewSchemaChecker(validator validatorapi.Validator, schemaVer int64, related
 // skippedMDLTableIDs while MDL is enabled, while retaining relatedTableIDs as the
 // fallback set if MDL is disabled before the commit check runs.
 func NewSchemaCheckerWithSkippedMDL(validator validatorapi.Validator, schemaVer int64, relatedTableIDs, skippedMDLTableIDs []int64) *SchemaChecker {
+	_, mdlEpoch := vardef.GetMDLState()
 	hasSkipped := len(skippedMDLTableIDs) > 0
 	return &SchemaChecker{
 		Validator:              validator,
@@ -75,7 +79,21 @@ func NewSchemaCheckerWithSkippedMDL(validator validatorapi.Validator, schemaVer 
 		skippedMDLTableIDs:     skippedMDLTableIDs,
 		hasSkippedMDLTableIDs:  hasSkipped,
 		needCheckSchemaByDelta: hasSkipped,
+		mdlEpoch:               mdlEpoch,
+		checkMDLEpoch:          true,
 	}
+}
+
+// SetMDLEpoch pins the MDL transition epoch that must remain active to rely on MDL.
+func (s *SchemaChecker) SetMDLEpoch(epoch uint64) {
+	s.mdlEpoch = epoch
+	s.checkMDLEpoch = true
+}
+
+// SetRejectIfMDLEnabled causes CheckBySchemaVer to fail with ErrInfoSchemaChanged
+// if global MDL turns ON before or during validation.
+func (s *SchemaChecker) SetRejectIfMDLEnabled(reject bool) {
+	s.rejectIfMDLEnabled = reject
 }
 
 // Check checks the validity of the schema version.
@@ -88,13 +106,27 @@ func (s *SchemaChecker) CheckBySchemaVer(txnTS uint64, startSchemaVer tikv.Schem
 	schemaOutOfDateRetryInterval := SchemaOutOfDateRetryInterval.Load()
 	schemaOutOfDateRetryTimes := int(SchemaOutOfDateRetryTimes.Load())
 	for range schemaOutOfDateRetryTimes {
+		if s.rejectIfMDLEnabled && vardef.IsMDLEnabled() {
+			metrics.SchemaLeaseErrorCounter.WithLabelValues("changed").Inc()
+			return nil, ErrInfoSchemaChanged
+		}
+		mdlEnabled, mdlEpoch := vardef.GetMDLState()
+		mdlValid := mdlEnabled
+		if s.checkMDLEpoch {
+			mdlValid = mdlEnabled && mdlEpoch == s.mdlEpoch
+		}
 		checkIDs := s.relatedTableIDs
-		if s.hasSkippedMDLTableIDs && vardef.IsMDLEnabled() {
+		if s.hasSkippedMDLTableIDs && mdlValid {
 			checkIDs = s.skippedMDLTableIDs
 		}
-		relatedChange, checkResult := s.Validator.Check(txnTS, startSchemaVer.SchemaMetaVersion(), checkIDs, s.needCheckSchemaByDelta)
+		needDelta := s.needCheckSchemaByDelta || !mdlValid
+		relatedChange, checkResult := s.Validator.Check(txnTS, startSchemaVer.SchemaMetaVersion(), checkIDs, needDelta)
 		switch checkResult {
 		case validatorapi.ResultSucc:
+			if s.rejectIfMDLEnabled && vardef.IsMDLEnabled() {
+				metrics.SchemaLeaseErrorCounter.WithLabelValues("changed").Inc()
+				return nil, ErrInfoSchemaChanged
+			}
 			failpoint.InjectCall("afterSchemaCheckSucc", s.relatedTableIDs)
 			return nil, nil
 		case validatorapi.ResultFail:

@@ -18,10 +18,12 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ingesttestutil "github.com/pingcap/tidb/pkg/ddl/ingest/testutil"
@@ -2353,4 +2355,299 @@ func TestMDLInternalSessionMViewRefreshBlocksDDL(t *testing.T) {
 
 	tkDDL.MustExec("admin check table test.mv_mdl")
 	tkDDL.MustQuery("select g, s, cnt from test.mv_mdl order by g").Check(testkit.Rows("1 30 2", "2 30 1"))
+}
+
+func TestMDLEnableWithFastCommit(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("MDL is always enabled and read only in nextgen")
+	}
+	restoreCfg := config.RestoreFunc()
+	defer restoreCfg()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.AsyncCommit.SafeWindow = 400 * time.Millisecond
+		conf.TiKVClient.AsyncCommit.AllowedClockDrift = 100 * time.Millisecond
+	})
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	sv := server.CreateMockServer(t, store)
+	sv.SetDomain(dom)
+	dom.InfoSyncer().SetSessionManager(sv)
+	defer sv.Close()
+
+	// Use ConnectionID == 0 on tkDDL so tikvclient/beforePrewrite only pauses tkTxn.
+	tkDDL := testkit.NewTestKit(t, store)
+	tkDDL.Session().SetConnectionID(0)
+	t.Cleanup(func() {
+		_ = failpoint.Disable("tikvclient/beforePrewrite")
+		tkDDL.MustExec("set global tidb_enable_metadata_lock = 1")
+	})
+
+	conn := server.CreateMockConn(t, sv)
+	tkTxn := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+
+	configureMode := func(tk *testkit.TestKit, mode string) {
+		tk.MustExec("set @@tidb_retry_limit = 0")
+		switch mode {
+		case "1pc":
+			tk.MustExec("set @@tidb_enable_async_commit = 0")
+			tk.MustExec("set @@tidb_enable_1pc = 1")
+		case "async_commit":
+			tk.MustExec("set @@tidb_enable_async_commit = 1")
+			tk.MustExec("set @@tidb_enable_1pc = 0")
+		default:
+			t.Fatalf("unexpected commit mode: %s", mode)
+		}
+	}
+
+	resetTable := func() {
+		tkDDL.MustExec("use test")
+		tkDDL.MustExec("drop table if exists test.t")
+		tkDDL.MustExec("create table test.t(a int primary key, b int)")
+		tkDDL.MustExec("insert into test.t values (1, 1)")
+		require.NoError(t, dom.Reload())
+	}
+
+	for _, mode := range []string{"1pc", "async_commit"} {
+		t.Run("caseA_mdl_enabled_before_set_options_"+mode, func(t *testing.T) {
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 0")
+			resetTable()
+
+			tkTxn.MustExec("use test")
+			configureMode(tkTxn, mode)
+			tkTxn.MustExec("begin")
+			tkTxn.MustExec("insert into test.t values (2, 2)")
+
+			// Turn MDL ON and let any transition safe window elapse before commit.
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 1")
+			time.Sleep(600 * time.Millisecond)
+
+			var commitStarted atomic.Bool
+			var schemaCheckedOnce sync.Once
+			schemaChecked := make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/afterSchemaCheckSucc", func(_ []int64) {
+				if commitStarted.Load() {
+					schemaCheckedOnce.Do(func() { close(schemaChecked) })
+				}
+			})
+			require.NoError(t, failpoint.Enable("tikvclient/beforePrewrite", "pause"))
+			defer func() {
+				_ = failpoint.Disable("tikvclient/beforePrewrite")
+			}()
+
+			commitDone := make(chan error, 1)
+			commitStarted.Store(true)
+			go func() {
+				commitDone <- tkTxn.ExecToErr("commit")
+			}()
+
+			// Before the fix, afterSchemaCheckSucc fires immediately inside calculateMaxCommitTS.
+			// After the fix, 2PC skips calculateMaxCommitTS and pauses at beforePrewrite.
+			select {
+			case <-schemaChecked:
+			case <-time.After(150 * time.Millisecond):
+			}
+
+			tkDDL.MustExec("alter table test.t add index idx_b(b)")
+
+			require.NoError(t, failpoint.Disable("tikvclient/beforePrewrite"))
+			var commitErr error
+			select {
+			case commitErr = <-commitDone:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for commit")
+			}
+
+			require.Error(t, commitErr)
+			require.Contains(t, commitErr.Error(), "Information schema is changed")
+			tkDDL.MustExec("admin check table test.t")
+			tkDDL.MustQuery("select a, b from test.t order by a").Check(testkit.Rows("1 1"))
+		})
+
+		t.Run("caseA_no_ddl_uses_2pc_"+mode, func(t *testing.T) {
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 0")
+			resetTable()
+
+			tkTxn.MustExec("use test")
+			configureMode(tkTxn, mode)
+			tkTxn.MustExec("begin")
+			tkTxn.MustExec("insert into test.t values (2, 2)")
+
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 1")
+			tkTxn.MustExec("commit")
+
+			rows := tkTxn.MustQuery("select json_extract(@@tidb_last_txn_info, '$.txn_commit_mode')").Rows()
+			require.Equal(t, `"2pc"`, rows[0][0])
+			tkDDL.MustQuery("select a, b from test.t order by a").Check(testkit.Rows("1 1", "2 2"))
+		})
+
+		t.Run("caseB1_late_unpause_"+mode, func(t *testing.T) {
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 0")
+			resetTable()
+
+			tkTxn.MustExec("use test")
+			configureMode(tkTxn, mode)
+			tkTxn.MustExec("begin")
+			tkTxn.MustExec("insert into test.t values (2, 2)")
+
+			var commitStarted atomic.Bool
+			var schemaCheckedOnce sync.Once
+			schemaChecked := make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/afterSchemaCheckSucc", func(_ []int64) {
+				if commitStarted.Load() {
+					schemaCheckedOnce.Do(func() { close(schemaChecked) })
+				}
+			})
+			require.NoError(t, failpoint.Enable("tikvclient/beforePrewrite", "pause"))
+			defer func() {
+				_ = failpoint.Disable("tikvclient/beforePrewrite")
+			}()
+
+			commitDone := make(chan error, 1)
+			commitStarted.Store(true)
+			go func() {
+				commitDone <- tkTxn.ExecToErr("commit")
+			}()
+
+			select {
+			case <-schemaChecked:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for pre-prewrite schema check")
+			}
+			// Give the commit goroutine a brief moment to reach beforePrewrite.
+			time.Sleep(20 * time.Millisecond)
+
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 1")
+			tkDDL.MustExec("alter table test.t add index idx_b(b)")
+
+			require.NoError(t, failpoint.Disable("tikvclient/beforePrewrite"))
+			var commitErr error
+			select {
+			case commitErr = <-commitDone:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for commit")
+			}
+
+			require.Error(t, commitErr)
+			require.Contains(t, commitErr.Error(), "Information schema is changed")
+			tkDDL.MustExec("admin check table test.t")
+			tkDDL.MustQuery("select a, b from test.t order by a").Check(testkit.Rows("1 1"))
+		})
+
+		t.Run("caseB1_early_unpause_"+mode, func(t *testing.T) {
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 0")
+			resetTable()
+
+			tkTxn.MustExec("use test")
+			configureMode(tkTxn, mode)
+			tkTxn.MustExec("begin")
+			tkTxn.MustExec("insert into test.t values (2, 2)")
+
+			var commitStarted atomic.Bool
+			var schemaCheckedOnce sync.Once
+			schemaChecked := make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/afterSchemaCheckSucc", func(_ []int64) {
+				if commitStarted.Load() {
+					schemaCheckedOnce.Do(func() { close(schemaChecked) })
+				}
+			})
+			require.NoError(t, failpoint.Enable("tikvclient/beforePrewrite", "pause"))
+			defer func() {
+				_ = failpoint.Disable("tikvclient/beforePrewrite")
+			}()
+
+			commitDone := make(chan error, 1)
+			commitStarted.Store(true)
+			go func() {
+				commitDone <- tkTxn.ExecToErr("commit")
+			}()
+
+			select {
+			case <-schemaChecked:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for pre-prewrite schema check")
+			}
+			time.Sleep(20 * time.Millisecond)
+
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 1")
+
+			waitSyncCh := make(chan struct{})
+			var waitSyncOnce sync.Once
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, schemaVer int64) {
+				if job.Type == model.ActionAddIndex && schemaVer != 0 {
+					waitSyncOnce.Do(func() { close(waitSyncCh) })
+				}
+			})
+
+			ddlDone := make(chan error, 1)
+			go func() {
+				ddlDone <- tkDDL.ExecToErr("alter table test.t add index idx_b(b)")
+			}()
+
+			select {
+			case <-waitSyncCh:
+			case err := <-ddlDone:
+				require.FailNowf(t, "ADD INDEX finished before waiting on transition safe window", "err=%v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for ADD INDEX to enter schema sync")
+			}
+			select {
+			case err := <-ddlDone:
+				require.FailNowf(t, "ADD INDEX should wait for transition safe window before finishing", "err=%v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			require.NoError(t, failpoint.Disable("tikvclient/beforePrewrite"))
+			select {
+			case err := <-commitDone:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for commit")
+			}
+			select {
+			case err := <-ddlDone:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for ADD INDEX")
+			}
+
+			tkDDL.MustExec("admin check table test.t")
+			tkDDL.MustQuery("select a, b from test.t order by a").Check(testkit.Rows("1 1", "2 2"))
+			tkDDL.MustQuery("select a, b from test.t use index (idx_b) order by a").Check(testkit.Rows("1 1", "2 2"))
+		})
+
+		t.Run("steady_state_mdl_off_"+mode, func(t *testing.T) {
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 0")
+			resetTable()
+
+			tkTxn.MustExec("use test")
+			configureMode(tkTxn, mode)
+			tkTxn.MustExec("begin")
+			tkTxn.MustExec("insert into test.t values (2, 2)")
+			tkTxn.MustExec("commit")
+
+			rows := tkTxn.MustQuery("select json_extract(@@tidb_last_txn_info, '$.txn_commit_mode')").Rows()
+			require.Equal(t, fmt.Sprintf(`"%s"`, mode), rows[0][0])
+			tkDDL.MustQuery("select a, b from test.t order by a").Check(testkit.Rows("1 1", "2 2"))
+		})
+
+		t.Run("on_off_ddl_on_"+mode, func(t *testing.T) {
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 1")
+			resetTable()
+
+			tkTxn.MustExec("use test")
+			configureMode(tkTxn, mode)
+			tkTxn.MustExec("begin")
+			tkTxn.MustExec("insert into test.t values (2, 2)")
+
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 0")
+			tkDDL.MustExec("alter table test.t add index idx_b(b)")
+			tkDDL.MustExec("set global tidb_enable_metadata_lock = 1")
+
+			commitErr := tkTxn.ExecToErr("commit")
+			require.Error(t, commitErr)
+			require.Contains(t, commitErr.Error(), "Information schema is changed")
+			tkDDL.MustExec("admin check table test.t")
+			tkDDL.MustQuery("select a, b from test.t order by a").Check(testkit.Rows("1 1"))
+		})
+	}
 }
