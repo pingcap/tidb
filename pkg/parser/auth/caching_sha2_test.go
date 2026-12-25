@@ -15,6 +15,7 @@ package auth
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -57,6 +58,18 @@ func TestCheckShaPasswordIterationsInvalid(t *testing.T) {
 	pwhash, _ := hex.DecodeString("24412430304724031A69251C34295C4B35167C7F1E5A7B63091349503974624D34504B5A424679354856336868686F52485A736E4A733368786E427575516C73446469496537")
 	_, err := CheckHashingPassword(pwhash, pwd, mysql.AuthCachingSha2Password)
 	require.Error(t, err)
+}
+
+// A hash whose last field is shorter than the salt must be rejected with an
+// error, not panic while slicing the salt.
+func TestCheckShaPasswordSaltTooShort(t *testing.T) {
+	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
+		for _, pwhash := range []string{"$A$005$", "$A$005$short", "$A$005$" + strings.Repeat("s", SALT_LENGTH-1)} {
+			ok, err := CheckHashingPassword([]byte(pwhash), "foobar", plugin)
+			require.Error(t, err, "%s %q", plugin, pwhash)
+			require.False(t, ok, "%s %q", plugin, pwhash)
+		}
+	}
 }
 
 // The output from NewHashPassword is not stable as the hash is based on the generated salt.
