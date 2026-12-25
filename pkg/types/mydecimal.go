@@ -1293,7 +1293,16 @@ func (d *MyDecimal) ToBin(precision, frac int) ([]byte, error) {
 
 // WriteBin encode and write the binary encoded to target buffer
 func (d *MyDecimal) WriteBin(precision, frac int, buf []byte) ([]byte, error) {
-	if precision > digitsPerWord*maxWordBufLen || precision < 0 || frac > mysql.MaxDecimalScale || frac < 0 {
+	if frac > mysql.MaxDecimalScale {
+		return buf, ErrBadNumber
+	}
+	return d.writeBin(precision, frac, buf)
+}
+
+// writeBin is WriteBin without the mysql.MaxDecimalScale limit on frac, so hash keys can
+// encode the full internal fractional precision of intermediate results such as division.
+func (d *MyDecimal) writeBin(precision, frac int, buf []byte) ([]byte, error) {
+	if precision > digitsPerWord*maxWordBufLen || precision < 0 || frac < 0 {
 		return buf, ErrBadNumber
 	}
 	var err error
@@ -1422,7 +1431,9 @@ func (d *MyDecimal) WriteHashKey(buf []byte) ([]byte, error) {
 		buf = append(buf, 0)
 		return buf, err
 	}
-	buf, err := d.WriteBin(prec, digitsFrac, buf)
+	// Intermediate DECIMAL results (for example division) can keep more than
+	// mysql.MaxDecimalScale fractional digits, so bypass WriteBin's scale guard.
+	buf, err := d.writeBin(prec, digitsFrac, buf)
 	if err == ErrTruncated {
 		// This err is caused by shorter digitsFrac;
 		// After removing the trailing zeros from a Decimal,

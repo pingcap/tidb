@@ -1357,3 +1357,37 @@ func TestDatumHashEquals(t *testing.T) {
 	require.NotEqual(t, hasher1.Sum64(), hasher2.Sum64())
 	require.False(t, tests[len(tests)-1].d1.Equals(tests[len(tests)-1].d2))
 }
+
+func TestHashGroupKeyDecimalInternalScaleAboveMax(t *testing.T) {
+	div := func(a, b string, inc int) *types.MyDecimal {
+		var x, y, q types.MyDecimal
+		require.NoError(t, x.FromString([]byte(a)))
+		require.NoError(t, y.FromString([]byte(b)))
+		require.NoError(t, types.DecimalDiv(&x, &y, &q, inc))
+		return &q
+	}
+	tp := types.NewFieldType(mysql.TypeNewDecimal)
+	tp.SetFlen(65)
+	tp.SetDecimal(30)
+	chk := chunk.New([]*types.FieldType{tp}, 4, 4)
+	d1 := div("1", "3", 30)
+	d2 := div("2", "3", 30)
+	d3 := div("1.000000000000000000000000000000", "7", 4)
+	chk.AppendMyDecimal(0, d1)
+	chk.AppendMyDecimal(0, d2)
+	chk.AppendMyDecimal(0, d3)
+	chk.AppendMyDecimal(0, d1)
+
+	buf, err := HashGroupKey(time.Local, 4, chk.Column(0), make([][]byte, 4), tp)
+	require.NoError(t, err)
+	require.Len(t, buf, 4)
+	for _, k := range buf {
+		// decimalFlag, length byte, encoded digits and scale byte.
+		require.Greater(t, len(k), 3)
+		require.Equal(t, byte(len(k)-2), k[1])
+	}
+	require.NotEqual(t, buf[0], buf[1])
+	require.NotEqual(t, buf[0], buf[2])
+	require.NotEqual(t, buf[1], buf[2])
+	require.Equal(t, buf[0], buf[3])
+}

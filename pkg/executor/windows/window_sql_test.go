@@ -536,3 +536,28 @@ func TestWindowPartitionByDecimalDifferentScales(t *testing.T) {
 			) AS t`).Check(testkit.Rows("1 33 33"))
 	}
 }
+
+func TestGroupByDecimalInternalScaleAboveMax(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// Division by a DECIMAL with scale 30 keeps more than 30 nonzero fractional
+	// digits internally, which must still produce distinct group keys.
+	for _, sqlMode := range []string{"", "STRICT_TRANS_TABLES"} {
+		tk.MustExec("set @@sql_mode='" + sqlMode + "'")
+		tk.MustQuery(`
+			SELECT x, COUNT(*)
+			FROM (
+				SELECT CAST(1 AS DECIMAL(31,30)) / 7 AS x
+				UNION ALL SELECT CAST(2 AS DECIMAL(31,30)) / 7
+				UNION ALL SELECT CAST(1 AS DECIMAL(31,30)) / 7
+			) AS t
+			GROUP BY x
+			ORDER BY x`).Check(testkit.Rows(
+			"0.142857142857142857142857142857 2",
+			"0.285714285714285714285714285714 1",
+		))
+		tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows())
+	}
+}
