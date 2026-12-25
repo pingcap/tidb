@@ -30,9 +30,13 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -380,6 +384,38 @@ func TestExplainExploreReplayer(t *testing.T) {
 			require.NotEmpty(t, row[3])
 		}
 	}
+
+	// The replayer file is read from the TiDB server's disk, so it needs the
+	// FILE privilege and is rejected under SEM, like LOAD DATA INFILE.
+	loadTK.MustExec("create user 'explore_replayer_user'@'%'")
+	userTK := testkit.NewTestKit(t, loadStore)
+	require.NoError(t, userTK.Session().Auth(&auth.UserIdentity{Username: "explore_replayer_user", Hostname: "%"}, nil, nil, nil))
+	err = userTK.ExecToErr(fmt.Sprintf("explain explore replayer '%s'", replayerPath))
+	require.ErrorContains(t, err, "FILE privilege")
+	loadTK.MustExec("grant file on *.* to 'explore_replayer_user'@'%'")
+	loadTK.MustExec("grant all on test.* to 'explore_replayer_user'@'%'")
+	// Authenticate again so the session picks up the new grants.
+	grantedTK := testkit.NewTestKit(t, loadStore)
+	require.NoError(t, grantedTK.Session().Auth(&auth.UserIdentity{Username: "explore_replayer_user", Hostname: "%"}, nil, nil, nil))
+	require.NotEmpty(t, grantedTK.MustQuery(fmt.Sprintf("explain explore replayer '%s'", replayerPath)).Rows())
+
+	semv1.Enable()
+	err = loadTK.ExecToErr(fmt.Sprintf("explain explore replayer '%s'", replayerPath))
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+	semv1.Disable()
+
+	// SEM v2 goes through the `explain_replayer_from_local` rule instead of the
+	// planner check, so cover the end-to-end path with the rule enabled. The
+	// granted user has FILE but not RESTRICTED_SQL_ADMIN.
+	require.NoError(t, semv2.EnableBy(&semv2.Config{
+		TiDBVersion:   "v0.0.0",
+		RestrictedSQL: semv2.SQLRestriction{Rule: []string{"explain_replayer_from_local"}},
+	}))
+	defer semv2.Disable()
+	err = grantedTK.ExecToErr(fmt.Sprintf("explain explore replayer '%s'", replayerPath))
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+	// A plain EXPLAIN is not matched by the rule.
+	grantedTK.MustQuery("explain select * from test.t_explain_explore_replayer where b=1")
 }
 
 func TestPlanReplayerDumpPresignedURLOutput(t *testing.T) {
