@@ -82,7 +82,7 @@ pub(crate) fn construct_dag_req(
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),
         // Go `sc.RuntimeStatsColl != nil`.
-        collect_execution_summaries: ctx.cop_response_sink().is_some().then_some(true),
+        collect_execution_summaries: ctx.dist_sql_stats().is_some().then_some(true),
         flags: Some(statement.push_down_flags),
         div_precision_increment: (statement.div_precision_increment
             != crate::dag_request::DEFAULT_DIV_PRECISION_INCREMENT)

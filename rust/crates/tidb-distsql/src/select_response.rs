@@ -18,7 +18,6 @@
 //! response closed after consumption.
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +30,8 @@ use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_proto::{Chunk as ResponseChunk, EncodeType, ExecutorExecutionSummary, SelectResponse};
 
 use crate::chunk_decode::{decode_chunk, decode_select_response, ChunkDecodeError, RawChunk};
-use crate::distsql_runtime::{SelectResultMetadata, SelectResultRuntimeStats};
+use crate::distsql_runtime::{SelectResultMetadata};
+use crate::select_result_stats::{DistSqlStats, SelectResultRuntimeStats};
 use tidb_kv::LimiterWaitStats;
 use crate::query_runtime::QueryResponse;
 use tidb_kv::QueryResponseError;
@@ -41,52 +41,6 @@ use crate::Warning;
 use crate::WarningCollector;
 
 use tidb_copr::response_channel::*;
-
-/// The statement-wide consumer of every coprocessor response a select result
-/// reads: Go's `selectResult.fetchResp` merges each response's
-/// `CopRuntimeStats` into `StmtCtx.ExecDetails` (`MergeCopExecDetails`) and
-/// the statement's `RuntimeStatsColl`. The statement owns the implementation;
-/// the select iterator only reports what it consumed.
-pub trait CopResponseSink: Send + Sync + fmt::Debug {
-    /// One consumed response. `fetch_duration` is Go's `resp.Next` wait for
-    /// it; `execution_summaries` are the response's tipb summaries.
-    fn record_cop_response(
-        &self,
-        stream: u64,
-        metadata: &SelectResultMetadata,
-        sample: &ResponseRuntimeStats,
-        fetch_duration: Duration,
-        execution_summaries: &[ExecutorExecutionSummary],
-    );
-
-    /// Go `selectResult.closeImpl`: the select result `stream` (the id its
-    /// responses were recorded under) closed.
-    fn close_select_result(
-        &self,
-        _stream: u64,
-        _metadata: &SelectResultMetadata,
-        _close: &SelectResultClose,
-    ) {
-    }
-
-    /// Go `StmtCtx.MergeReadPoolTaskDetails` of a point read's snapshot
-    /// stats (`PointGetExecutor.Close` / `BatchPointGetExec.Close`).
-    fn merge_read_pool_task_details(&self, _details: Option<&tikv_client::util::PoolTaskDetails>) {}
-}
-
-/// What a select result knows only when it closes (Go `selectResult.close`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SelectResultClose {
-    /// Go `selectResult.fetchDuration`.
-    pub fetch_duration: Duration,
-    /// Go `HasLimiterWaitStats.GetLimiterWaitStats`.
-    pub limiter_wait: LimiterWaitStats,
-    /// Go `copr.CopInfo`.
-    pub cop_info: Option<tidb_kv::CopInfo>,
-}
-
-static SELECT_RESULT_STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 
 /// A response's error as its select result's.
 fn response_channel_error(error: QueryResponseError) -> ResponseChannelError {
@@ -118,6 +72,20 @@ impl SelectResponseSource {
         }
     }
 
+    fn take_failed_response_stats(&mut self) -> Option<Box<ResponseRuntimeStats>> {
+        match self {
+            Self::Channel(_) => None,
+            Self::Query(source) => source.take_failed_response_stats(),
+        }
+    }
+
+    fn collect_unconsumed_cop_runtime_stats(&mut self) -> Vec<Box<ResponseRuntimeStats>> {
+        match self {
+            Self::Channel(_) => Vec::new(),
+            Self::Query(source) => source.collect_unconsumed_cop_runtime_stats(),
+        }
+    }
+
     /// Go `selectResult.mppReportsDirectly()`; `None` is Go's nil func.
     fn reports_execution_summaries_directly(&self) -> Option<bool> {
         match self {
@@ -140,12 +108,7 @@ impl SelectResponseSource {
                     },
                     None => ResponseChannelEvent::Result(subset.data),
                 })),
-                Ok(None) => {
-                    // The drained response is closed here, so Go
-                    // `Response.Close`'s error is this fetch's.
-                    source.close().map_err(response_channel_error)?;
-                    Ok(Some(ResponseChannelEvent::Closed))
-                }
+                Ok(None) => Ok(Some(ResponseChannelEvent::Closed)),
                 Err(error) => Err(response_channel_error(error)),
             },
         }
@@ -247,15 +210,13 @@ impl SelectResult for ResponseChannel<prost::bytes::Bytes> {
             warnings,
             channels: Vec::new(),
             reusable_chunks: Vec::new(),
-            runtime_stats: SelectResultRuntimeStats::default(),
-            runtime_stats_binding: None,
             result_metadata: None,
-            cop_response_sink: None,
-            runtime_stats_coll: None,
+            dist_sql_stats: None,
+            stats: None,
+            partial_count: 0,
             last_fetch: Duration::ZERO,
             total_fetch: Duration::ZERO,
-            stream_id: SELECT_RESULT_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            close_reported: false,
+            close_once: false,
             memory_tracker: None,
             closed: false,
             close_err: Ok(()),
@@ -280,23 +241,21 @@ pub struct SelectResponseIter {
     /// each channel's decoder intermediate chunk after that channel is
     /// consumed, so a later response decodes into the same columns.
     reusable_chunks: Vec<Option<DecodedChunk>>,
-    runtime_stats: SelectResultRuntimeStats,
-    runtime_stats_binding: Option<RuntimeStatsBinding>,
     result_metadata: Option<SelectResultMetadata>,
-    /// The statement's consumer of per-response execution details.
-    cop_response_sink: Option<Arc<dyn CopResponseSink>>,
-    /// Go `selectResult.ctx.RuntimeStatsColl`, which an MPP result records
-    /// streamed TiFlash execution summaries into.
-    runtime_stats_coll: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    /// Go `selectResult.ctx`'s statistics, `None` when the statement collects
+    /// no execution info.
+    dist_sql_stats: Option<Arc<DistSqlStats>>,
+    /// Go `selectResult.stats`.
+    stats: Option<Box<SelectResultRuntimeStats>>,
+    /// Go `selectResult.partialCount`: number of partial results.
+    partial_count: u64,
     /// How long the last `source.next_event` took, which Go adds to
     /// `ExecDetails.CopTime` for the response it produced.
     last_fetch: Duration,
     /// Go `selectResult.fetchDuration`: the sum of every fetch.
     total_fetch: Duration,
-    /// The id this select result's responses are recorded under.
-    stream_id: u64,
-    /// Whether the sink has been told this select result ended.
-    close_reported: bool,
+    /// Go `closeOnce`: whether `closeImpl` ran.
+    close_once: bool,
     /// Go `selectResult.memTracker` and the bytes of the response it holds
     /// (`selectRespSize`).
     memory_tracker: Option<(Arc<tidb_memory::Tracker>, i64)>,
@@ -305,10 +264,14 @@ pub struct SelectResponseIter {
     close_err: Result<(), ResponseChannelError>,
 }
 
-#[derive(Clone, Debug)]
-struct RuntimeStatsBinding {
-    metadata: SelectResultMetadata,
-    collector_enabled: bool,
+/// What one Go `selectResult.fetchResp` found.
+enum Fetched {
+    /// A response, now in the channels.
+    Response,
+    /// The stream's end (Go's nil `selectResp`).
+    Ended,
+    /// Nothing yet, from a source that is still being filled.
+    Pending,
 }
 
 #[derive(Debug)]
@@ -587,13 +550,7 @@ impl SelectResponseIter {
         time_zone: SessionTimeZone,
         warnings: WarningCollector,
         result_metadata: SelectResultMetadata,
-        runtime_stats_collector_enabled: Option<bool>,
     ) -> Self {
-        let runtime_stats_binding =
-            runtime_stats_collector_enabled.map(|collector_enabled| RuntimeStatsBinding {
-                metadata: result_metadata.clone(),
-                collector_enabled,
-            });
         Self {
             source: SelectResponseSource::Query(response),
             final_field_types: Arc::from(final_field_types),
@@ -605,15 +562,13 @@ impl SelectResponseIter {
             warnings,
             channels: Vec::new(),
             reusable_chunks: Vec::new(),
-            runtime_stats: SelectResultRuntimeStats::default(),
-            runtime_stats_binding,
             result_metadata: Some(result_metadata),
-            cop_response_sink: None,
-            runtime_stats_coll: None,
+            dist_sql_stats: None,
+            stats: None,
+            partial_count: 0,
             last_fetch: Duration::ZERO,
             total_fetch: Duration::ZERO,
-            stream_id: SELECT_RESULT_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            close_reported: false,
+            close_once: false,
             memory_tracker: None,
             closed: false,
             close_err: Ok(()),
@@ -671,51 +626,10 @@ impl SelectResponseIter {
                 }
             }
 
-            let fetch_started = std::time::Instant::now();
-            let fetched = self.source.next_event(required_rows);
-            self.last_fetch = fetch_started.elapsed();
-            self.total_fetch += self.last_fetch;
-            let event = match fetched {
-                Ok(event) => event,
-                Err(ResponseChannelError::Pending) => return Err(ResponseChannelError::Pending),
-                Err(error) => {
-                    let _ = self.close();
-                    return Err(error);
-                }
-            };
-            match event {
-                Some(ResponseChannelEvent::Result(bytes)) => {
-                    if let Err(error) = self.install_encoded_response(bytes, None) {
-                        let _ = self.close();
-                        return Err(error);
-                    }
-                }
-                Some(ResponseChannelEvent::ResultWithRuntime {
-                    result,
-                    runtime_stats,
-                }) => {
-                    if let Err(error) = self.install_encoded_response(result, Some(&runtime_stats))
-                    {
-                        let _ = self.close();
-                        return Err(error);
-                    }
-                }
-                Some(ResponseChannelEvent::Warning(warning)) => {
-                    append_warning(&self.warnings, warning);
-                }
-                Some(ResponseChannelEvent::Error(message)) => {
-                    let error = ResponseChannelError::Source(message);
-                    let _ = self.close();
-                    return Err(error);
-                }
-                Some(ResponseChannelEvent::Closed) => {
-                    // Go `fetchResp`: the ended stream releases its response;
-                    // `Close` registers the select result.
-                    self.release_response_memory();
-                    self.closed = true;
-                    return Ok(None);
-                }
-                None => return Err(ResponseChannelError::Pending),
+            match self.fetch_resp(required_rows)? {
+                Fetched::Response => {}
+                Fetched::Ended => return Ok(None),
+                Fetched::Pending => return Err(ResponseChannelError::Pending),
             }
         }
     }
@@ -841,60 +755,83 @@ impl SelectResponseIter {
                 }
             }
 
-            let fetch_started = std::time::Instant::now();
-            let fetched = self.source.next_event(required_rows);
-            self.last_fetch = fetch_started.elapsed();
-            self.total_fetch += self.last_fetch;
-            let event = match fetched {
-                Ok(event) => event,
-                Err(ResponseChannelError::Pending) => {
-                    return output
-                        .as_ref()
-                        .map_or(Err(ResponseChannelError::Pending), |_| Ok(()))
-                }
-                Err(error) => {
-                    let _ = self.close();
-                    return Err(error);
-                }
-            };
-            match event {
-                Some(ResponseChannelEvent::Result(bytes)) => {
-                    if let Err(error) = self.install_encoded_response(bytes, None) {
-                        let _ = self.close();
-                        return Err(error);
-                    }
-                }
-                Some(ResponseChannelEvent::ResultWithRuntime {
-                    result,
-                    runtime_stats,
-                }) => {
-                    if let Err(error) = self.install_encoded_response(result, Some(&runtime_stats))
-                    {
-                        let _ = self.close();
-                        return Err(error);
-                    }
-                }
-                Some(ResponseChannelEvent::Warning(warning)) => {
-                    append_warning(&self.warnings, warning);
-                }
-                Some(ResponseChannelEvent::Error(message)) => {
-                    let error = ResponseChannelError::Source(message);
-                    let _ = self.close();
-                    return Err(error);
-                }
-                Some(ResponseChannelEvent::Closed) => {
-                    // Go `fetchResp`: the ended stream releases its response;
-                    // `Close` registers the select result.
-                    self.release_response_memory();
-                    self.closed = true;
-                    return Ok(());
-                }
-                None => {
+            match self.fetch_resp(required_rows)? {
+                Fetched::Response => {}
+                Fetched::Ended => return Ok(()),
+                Fetched::Pending => {
                     return output
                         .as_ref()
                         .map_or(Err(ResponseChannelError::Pending), |_| Ok(()))
                 }
             }
+        }
+    }
+
+    /// Go `selectResult.fetchRespWithIntermediateResults`: reads the next
+    /// response into the channels. Its error is the statement's, and closes
+    /// the select result.
+    fn fetch_resp(&mut self, required_rows: usize) -> Result<Fetched, ResponseChannelError> {
+        loop {
+            let fetch_started = std::time::Instant::now();
+            let fetched = self.source.next_event(required_rows);
+            self.last_fetch = fetch_started.elapsed();
+            self.total_fetch += self.last_fetch;
+            let installed = match fetched {
+                Ok(Some(ResponseChannelEvent::Result(bytes))) => self.install_encoded_response(bytes, None),
+                Ok(Some(ResponseChannelEvent::ResultWithRuntime { result, runtime_stats })) => {
+                    self.install_encoded_response(result, Some(&runtime_stats))
+                }
+                Ok(Some(ResponseChannelEvent::Warning(warning))) => {
+                    append_warning(&self.warnings, warning);
+                    continue;
+                }
+                Ok(Some(ResponseChannelEvent::Error(message))) => Err(ResponseChannelError::Source(message)),
+                Ok(Some(ResponseChannelEvent::Closed)) => {
+                    // The ended stream releases its response; `Close`
+                    // registers the select result.
+                    self.release_response_memory();
+                    self.closed = true;
+                    self.record_copr_cache_hit_ratio();
+                    // The final round of fetch.
+                    if let Some(metadata) = &self.result_metadata {
+                        tidb_metrics::distsql::distsql_query(
+                            metadata.label,
+                            metadata.sql_type.unwrap_or_default(),
+                            metadata.paging,
+                        )
+                        .observe(self.total_fetch.as_secs_f64());
+                    }
+                    return Ok(Fetched::Ended);
+                }
+                Ok(None) | Err(ResponseChannelError::Pending) => return Ok(Fetched::Pending),
+                Err(error) => {
+                    // The response beside the error (e.g.
+                    // ErrMaxKeysReadExceeded) is not decoded, so it has no
+                    // execution summaries for per-operator stats.
+                    if let (Some(cop_stats), Some(ctx)) =
+                        (self.source.take_failed_response_stats(), &self.dist_sql_stats)
+                    {
+                        ctx.merge_cop_exec_details(&cop_stats, self.last_fetch);
+                        ctx.merge_read_pool_task_details(cop_stats.read_pool_task_details.as_ref());
+                    }
+                    Err(error)
+                }
+            };
+            return match installed {
+                Ok(()) => Ok(Fetched::Response),
+                Err(error) => {
+                    self.record_copr_cache_hit_ratio();
+                    let _ = self.close();
+                    Err(error)
+                }
+            };
+        }
+    }
+
+    /// Go `fetchRespWithIntermediateResults`' deferred telemetry.
+    fn record_copr_cache_hit_ratio(&self) {
+        if let Some(ctx) = &self.dist_sql_stats {
+            ctx.record_copr_cache_hit_ratio(self.stats.as_deref());
         }
     }
 
@@ -905,9 +842,8 @@ impl SelectResponseIter {
     /// # Errors
     /// The response's close error.
     pub fn close(&mut self) -> Result<(), ResponseChannelError> {
-        if self.closed {
-            // A drained stream is still registered by its `Close`.
-            self.report_select_result_close();
+        // Go `closeOnce`: also a stream read to its end closes its response.
+        if std::mem::replace(&mut self.close_once, true) {
             return self.close_err.clone();
         }
         for channel in &mut self.channels {
@@ -932,30 +868,46 @@ impl SelectResponseIter {
         }
     }
 
-    /// Go `selectResult.closeImpl`'s registration, once per select result,
-    /// from `close`.
+    /// The rest of Go `selectResult.closeImpl` once its response is closed.
     fn report_select_result_close(&mut self) {
-        if self.close_reported {
+        tidb_metrics::distsql::DISTSQL_PARTIAL_NUM.observe(self.partial_count as f64);
+        let unconsumed = self.source.collect_unconsumed_cop_runtime_stats();
+        let (Some(ctx), Some(metadata)) = (&self.dist_sql_stats, &self.result_metadata) else {
             return;
+        };
+        let source = &self.source;
+        for mut cop_stats in unconsumed {
+            cop_stats.resp_time = Duration::ZERO;
+            let _ =
+                ctx.update_cop_runtime_stats(metadata, &mut self.stats, &|| source.cop_info(), &cop_stats, None);
+            ctx.merge_cop_exec_details(&cop_stats, Duration::ZERO);
+            ctx.merge_read_pool_task_details(cop_stats.read_pool_task_details.as_ref());
         }
-        self.close_reported = true;
-        let cop_info = self.source.cop_info();
-        let mut limiter_wait = self.runtime_stats.limiter_wait;
-        limiter_wait.merge(self.source.limiter_wait_stats());
-        if let (Some(binding), Some(sink)) = (&self.runtime_stats_binding, &self.cop_response_sink)
-        {
-            if binding.collector_enabled {
-                sink.close_select_result(
-                    self.stream_id,
-                    &binding.metadata,
-                    &SelectResultClose {
-                        fetch_duration: self.total_fetch,
-                        limiter_wait,
-                        cop_info,
-                    },
-                );
+        let Some(root_plan_id) = metadata.root_plan_id.filter(|plan_id| *plan_id > 0) else {
+            return;
+        };
+        let limiter_wait = source.limiter_wait_stats();
+        if !limiter_wait.is_zero() {
+            SelectResultRuntimeStats::get_or_create(&mut self.stats, metadata, &|| source.cop_info())
+                .limiter_wait
+                .merge(limiter_wait);
+        }
+        let Some(mut stats) = self.stats.take() else {
+            return;
+        };
+        if let Some(info) = source.cop_info() {
+            stats.build_task_duration = info.build_task_elapsed;
+            let (batched, fallback) = (info.store_batched_num, info.store_batched_fallback_num);
+            if batched != 0 || fallback != 0 {
+                stats.store_batched_num = batched;
+                stats.store_batched_fallback_num = fallback;
+                tidb_metrics::telemetry::TELEMETRY_STORE_BATCHED_CNT.inc_by(batched as f64);
+                tidb_metrics::telemetry::TELEMETRY_STORE_BATCHED_FALLBACK_CNT.inc_by(fallback as f64);
+                tidb_metrics::telemetry::TELEMETRY_BATCHED_QUERY_TASK_CNT.inc_by(stats.cop_resp_count() as f64);
             }
         }
+        stats.fetch_rsp_duration = self.total_fetch;
+        ctx.runtime_stats_coll.register_stats(root_plan_id as i64, stats);
     }
 
     /// Returns whether close or natural source exhaustion has occurred.
@@ -964,39 +916,11 @@ impl SelectResponseIter {
         self.closed
     }
 
-    /// Merges one response subset's runtime sample into this consumer.
-    ///
-    /// The caller supplies the non-protobuf coprocessor detail carried beside
-    /// the raw response; the checked execution summaries remain authoritative
-    /// tipb values. This delegates to the single runtime-stat accumulator.
-    pub fn update_runtime_stats(
-        &mut self,
-        metadata: &SelectResultMetadata,
-        collector_enabled: bool,
-        callee_address: &str,
-        request_rpc_stats_present: bool,
-        backoff_sleep_ns: impl IntoIterator<Item = (String, u64)>,
-    ) {
-        self.runtime_stats.update(
-            metadata,
-            collector_enabled,
-            callee_address,
-            request_rpc_stats_present,
-            backoff_sleep_ns,
-        );
-    }
-
-    /// Merges request-limiter wait evidence transferred from the response
-    /// owner. Go records this once when `selectResult` closes, rather than
-    /// attaching it to an individual protobuf response sample.
-    pub fn record_limiter_wait(&mut self, stats: LimiterWaitStats) {
-        self.runtime_stats.limiter_wait.merge(stats);
-    }
-
-    /// Borrows the runtime statistics accumulated by this consumer.
+    /// Go `selectResult.stats`: what this select result recorded so far,
+    /// which its close registers on the root plan.
     #[must_use]
-    pub const fn runtime_stats(&self) -> &SelectResultRuntimeStats {
-        &self.runtime_stats
+    pub fn runtime_stats(&self) -> Option<&SelectResultRuntimeStats> {
+        self.stats.as_deref()
     }
 
     /// Borrows source result metadata retained with this live iterator.
@@ -1005,36 +929,19 @@ impl SelectResponseIter {
         self.result_metadata.as_ref()
     }
 
-    /// Binds plan metadata used to merge each consumed response's execution
-    /// summaries automatically.
+    /// Binds the plans this select result reads for (Go
+    /// `SelectWithRuntimeStats`' `copPlanIDs` and `rootPlanID`).
     #[must_use]
-    pub fn with_runtime_stats(
-        mut self,
-        metadata: SelectResultMetadata,
-        collector_enabled: bool,
-    ) -> Self {
-        self.runtime_stats_binding = Some(RuntimeStatsBinding {
-            metadata,
-            collector_enabled,
-        });
+    pub fn with_result_metadata(mut self, metadata: SelectResultMetadata) -> Self {
+        self.result_metadata = Some(metadata);
         self
     }
 
-    /// Binds the statement's consumer of per-response execution details
-    /// (Go's `StmtCtx.ExecDetails` and `RuntimeStatsColl`).
+    /// Binds Go `selectResult.ctx`'s statistics, which record every response
+    /// this select result reads.
     #[must_use]
-    pub fn with_cop_response_sink(mut self, sink: Option<Arc<dyn CopResponseSink>>) -> Self {
-        self.cop_response_sink = sink;
-        self
-    }
-
-    /// Binds Go's `selectResult.ctx.RuntimeStatsColl`.
-    #[must_use]
-    pub fn with_runtime_stats_coll(
-        mut self,
-        coll: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
-    ) -> Self {
-        self.runtime_stats_coll = coll;
+    pub fn with_dist_sql_stats(mut self, stats: Option<Arc<DistSqlStats>>) -> Self {
+        self.dist_sql_stats = stats;
         self
     }
 
@@ -1080,12 +987,34 @@ impl SelectResponseIter {
         self
     }
 
+    /// Go `selectResult.updateCopRuntimeStats`.
+    fn update_cop_runtime_stats(
+        &mut self,
+        cop_stats: &ResponseRuntimeStats,
+        execution_summaries: Option<&[ExecutorExecutionSummary]>,
+    ) -> Result<(), String> {
+        let (Some(ctx), Some(metadata)) = (&self.dist_sql_stats, &self.result_metadata) else {
+            return Ok(());
+        };
+        let source = &self.source;
+        ctx.update_cop_runtime_stats(metadata, &mut self.stats, &|| source.cop_info(), cop_stats, execution_summaries)
+    }
+
     fn install_response(
         &mut self,
         response: SelectResponse,
         response_runtime_stats: Option<&ResponseRuntimeStats>,
     ) -> Result<(), ResponseChannelError> {
         if let Some(error) = response.error.as_ref() {
+            // An error response still carries the stats of the work done
+            // before it. Its execution summaries may not match the cop plan,
+            // so they are merged as unconsumed stats.
+            if let Some(cop_stats) = response_runtime_stats {
+                let _ = self.update_cop_runtime_stats(cop_stats, None);
+                if let Some(ctx) = &self.dist_sql_stats {
+                    ctx.merge_cop_exec_details(cop_stats, self.last_fetch);
+                }
+            }
             return Err(ResponseChannelError::SelectResponse {
                 code: error.code.unwrap_or_default(),
                 message: error.msg.clone().unwrap_or_default(),
@@ -1105,41 +1034,22 @@ impl SelectResponseIter {
         }
         // Go `selectResult.fetchResp`: an MPP gather whose coordinator does
         // not report directly streams its TiFlash summaries here.
-        if let (Some(false), Some(coll), Some(metadata)) = (
+        if let (Some(false), Some(ctx), Some(metadata)) = (
             self.source.reports_execution_summaries_directly(),
-            &self.runtime_stats_coll,
+            &self.dist_sql_stats,
             &self.result_metadata,
         ) {
             let plan_ids: Vec<i64> = metadata.cop_plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
-            coll.record_tiflash_execution_summaries(&plan_ids, &response.execution_summaries);
+            ctx.runtime_stats_coll.record_tiflash_execution_summaries(&plan_ids, &response.execution_summaries);
         }
-        if let (Some(binding), Some(sample), Some(sink)) = (
-            &self.runtime_stats_binding,
-            response_runtime_stats,
-            &self.cop_response_sink,
-        ) {
-            if binding.collector_enabled {
-                sink.record_cop_response(
-                    self.stream_id,
-                    &binding.metadata,
-                    sample,
-                    self.last_fetch,
-                    &response.execution_summaries,
-                );
+        self.partial_count += 1;
+        if let Some(cop_stats) = response_runtime_stats {
+            self.update_cop_runtime_stats(cop_stats, Some(&response.execution_summaries))
+                .map_err(ResponseChannelError::Source)?;
+            if let Some(ctx) = &self.dist_sql_stats {
+                ctx.merge_cop_exec_details(cop_stats, self.last_fetch);
+                ctx.merge_read_pool_task_details(cop_stats.read_pool_task_details.as_ref());
             }
-        }
-        if let (Some(binding), Some(sample)) = (&self.runtime_stats_binding, response_runtime_stats)
-        {
-            self.runtime_stats.update(
-                &binding.metadata,
-                binding.collector_enabled,
-                &sample.callee_address,
-                sample.request_rpc_stats_present,
-                sample
-                    .backoff_sleep_ns
-                    .iter()
-                    .map(|(kind, nanos)| (kind.clone(), *nanos)),
-            );
         }
 
         if self.intermediate_output_types.is_empty() && self.channels.len() == 1 {
@@ -1148,6 +1058,9 @@ impl SelectResponseIter {
             channel.chunks = response.chunks;
             channel.next_chunk_index = 0;
             channel.decoded = None;
+            if !channel.chunks.is_empty() {
+                self.record_copr_cache_hit_ratio();
+            }
             return Ok(());
         }
 
@@ -1185,6 +1098,9 @@ impl SelectResponseIter {
             next_chunk_index: 0,
             decoded: None,
         });
+        if self.channels.iter().any(|channel| !channel.chunks.is_empty()) {
+            self.record_copr_cache_hit_ratio();
+        }
         Ok(())
     }
 }

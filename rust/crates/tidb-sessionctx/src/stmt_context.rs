@@ -1215,10 +1215,10 @@ pub struct StatementHandles {
     pub process_plan_info: Option<Arc<Mutex<ProcessPlanInfo>>>,
     /// The session's observation of this statement ([`StatementHooks`]).
     pub statement_hooks: Option<Arc<dyn StatementHooks>>,
-    /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
-    /// coprocessor response this statement reads; `None` unless the
+    /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as every coprocessor
+    /// response this statement reads is recorded in them; `None` unless the
     /// statement collects execution info.
-    pub cop_response_sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    pub dist_sql_stats: Option<Arc<tidb_distsql::select_result_stats::DistSqlStats>>,
     /// Go `session.PrepareTSFuture`'s session half; `None` is a context with
     /// no session transaction.
     pub session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
@@ -7191,15 +7191,12 @@ impl StmtContext {
         Self(self.0.clone(), None)
     }
 
-    /// Routes every coprocessor response this statement reads to `sink`
+    /// Records every coprocessor response this statement reads in `stats`
     /// (Go `selectResult.fetchResp` merging `CopRuntimeStats`).
     #[must_use]
-    pub fn with_cop_response_sink(
-        mut self,
-        sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
-    ) -> Self {
-        if sink.is_some() || self.1.is_some() {
-            self.handles_mut().cop_response_sink = sink;
+    pub fn with_dist_sql_stats(mut self, stats: Option<Arc<tidb_distsql::select_result_stats::DistSqlStats>>) -> Self {
+        if stats.is_some() || self.1.is_some() {
+            self.handles_mut().dist_sql_stats = stats;
         }
         self
     }
@@ -8055,10 +8052,11 @@ impl StmtContext {
         &self.keys_read
     }
 
-    /// The statement's consumer of coprocessor response details.
+    /// Go `DistSQLContext`'s statistics fields: where the statement's
+    /// coprocessor responses are recorded.
     #[must_use]
-    pub fn cop_response_sink(&self) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        self.1.as_ref()?.cop_response_sink.clone()
+    pub fn dist_sql_stats(&self) -> Option<Arc<tidb_distsql::select_result_stats::DistSqlStats>> {
+        self.1.as_ref()?.dist_sql_stats.clone()
     }
 
     /// Go executor InitSnapshotWithSessCtx/newReplicaReadAdjuster for point readers.

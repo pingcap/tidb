@@ -344,7 +344,7 @@ pub(crate) fn open_table_read<'a>(
         let result = tidb_distsql::select_with_runtime_stats_over_client(
             client,
             &request,
-            SelectInput::default(),
+            SelectInput { in_restricted_sql: statement.request.in_restricted_sql, ..SelectInput::default() },
             // THE SESSION'S collector, not a fresh one: `response_channel`
             // appends TiKV's warnings in Go's order into whatever it is
             // given, and a fresh collector is dropped with them inside.
@@ -352,12 +352,11 @@ pub(crate) fn open_table_read<'a>(
                 .with_time_zone(statement.time_zone.clone()),
             cop_plan_ids,
             read.root_plan_id,
-            true,
         )
         .map_err(|error| error.to_string())?;
         Ok(result
             .into_select_iter(intermediate_output_types)
-            .with_cop_response_sink(statement.cop_response_sink.clone())
+            .with_dist_sql_stats(statement.dist_sql_stats.clone())
             .with_memory_tracker(memory_tracker))
     })
 }
@@ -476,8 +475,16 @@ fn closest_read_adjuster(
 
 pub(crate) fn select_response_error(error: tidb_copr::response_channel::ResponseChannelError) -> StorageError {
     match error {
-        // Go `selectResult.fetchResp`: a `SelectResponse` error is
-        // `ClassTiKV.Synthesize`d; the iterator's own error is returned as is.
+        // Go `selectRespError`: a `tidb_max_keys_read` stop is the error TiDB
+        // raises itself; any other `SelectResponse` error is
+        // `ClassTiKV.Synthesize`d. The iterator's own error is returned as is.
+        tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, .. }
+            if code == i32::from(tidb_errno::errcode::ErrMaxKeysReadExceeded) =>
+        {
+            StorageError::Sql(tidb_terror::MysqlError::from_terror(
+                &tidb_exeerrors::ERR_MAX_KEYS_READ_EXCEEDED.gen_with_stack_by_args(&[]),
+            ))
+        }
         tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, message } => {
             StorageError::Sql(tidb_dbterror::ErrClass::synthesize_tikv(code as u16, message))
         }
@@ -577,6 +584,21 @@ pub(crate) fn column_parts_to_proto(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `selectRespError`: TiKV stopping at `tidb_max_keys_read` is TiDB's
+    /// own error, whatever TiKV calls it; another code keeps TiKV's text.
+    #[test]
+    fn a_stores_key_limit_stop_is_tidbs_own_error() {
+        let answer = |code| {
+            let message = "keys read limit".to_owned();
+            match select_response_error(tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, message }) {
+                StorageError::Sql(error) => (error.code, error.message.to_string()),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(answer(8274), (8274, "tidb_max_keys_read limit exceeded".to_owned()));
+        assert_eq!(answer(1690), (1690, "keys read limit".to_owned()));
+    }
 
     /// Go `SetFromSessionVars` copies the statement DistSQL context's
     /// `PagingSizeBytes` and `TiFlashReplicaRead` onto every request a table

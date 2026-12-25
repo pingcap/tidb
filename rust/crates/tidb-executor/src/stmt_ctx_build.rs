@@ -2018,20 +2018,19 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         {
             Arc::make_mut(&mut scope).parser_charset_info = Some(Arc::clone(info));
         }
-        // Go `selectResult.updateCopRuntimeStats` feeds the statement's
-        // `RuntimeStatsColl` with every response it reads.
-        let cop_response_sink: Option<Arc<dyn crate::CopResponseSink>> =
-            match &runtime_stats_coll {
-                Some(coll) => Some(Arc::new(
-                    crate::statement_cop_stats::RuntimeStatsCollSink::new(
-                        Arc::clone(coll),
-                        self.statement_cop_response_sink(),
-                    )
-                    .with_in_restricted_sql(self.session_vars().restricted_sql)
-                    .with_resource_group_name(Arc::clone(&scope.resource_group_name)),
-                )),
-                None => self.statement_cop_response_sink(),
-            };
+        // Go `GetDistSQLCtx`'s statistics fields.
+        let dist_sql_stats = runtime_stats_coll.as_ref().map(|coll| {
+            Arc::new(tidb_distsql::select_result_stats::DistSqlStats {
+                exec_details: self.statement_exec_details(),
+                runtime_stats_coll: Arc::clone(coll),
+                cpu_usage: Some(Arc::clone(self.sql_cpu_usages_ref())),
+                ru_details: self.statement_kv_context_cell().with(|context| context.ru_details.clone()),
+                ruv2_metrics: self.statement_ruv2_metrics(),
+                resource_group_name: Arc::clone(&scope.resource_group_name),
+                report_ru_consumption: crate::table_reader::report_ru_consumption,
+                in_restricted_sql: self.session_vars().restricted_sql,
+            })
+        });
         let session_state = crate::StmtContextSessionState {
             shared: Arc::clone(self.stmt_ctx_shared()),
             mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
@@ -2059,7 +2058,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             statement_handles: Some(tidb_sessionctx::StatementHandles {
                 process_plan_info: Some(Arc::clone(self.process_plan_info_ref())),
                 statement_hooks: self.statement_hooks(),
-                cop_response_sink,
+                dist_sql_stats,
                 session_txn_future: self.session_txn_future(),
             }),
             locked_tables: self.locked_tables(),
@@ -2750,10 +2749,9 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_ruv2_metrics(&self) -> Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
         None
     }
-    /// Go `tidb_enable_collect_execution_info`: the statement's consumer of
-    /// coprocessor response details, `None` while the instance switch is OFF
-    /// (Go's `copIteratorWorker.stats` is only created when it is ON).
-    fn statement_cop_response_sink(&self) -> Option<Arc<dyn crate::CopResponseSink>>;
+    /// Go `StmtCtx.ExecDetails` of the running statement, `None` outside a
+    /// recorded one.
+    fn statement_exec_details(&self) -> Option<Arc<tidb_execdetails::exec_details::SyncExecDetails>>;
     /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
     /// unspecified.
     fn choose_mpp_version(&self) -> tidb_kv::MppVersion {

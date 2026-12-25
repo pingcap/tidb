@@ -60,7 +60,7 @@ pub struct StatementObservation {
     pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Go `StmtCtx.ExecDetails`: what the statement's coprocessor responses
     /// reported, read back when the summary is recorded.
-    pub cop_stats: Arc<crate::statement_cop_stats::StatementCopStats>,
+    pub cop_stats: Arc<tidb_execdetails::exec_details::SyncExecDetails>,
     /// Go `ctx.Value(util.RUDetailsCtxKey)`: the statement's resource units,
     /// created with its ctx (`execdetails.ContextWithInitializedExecDetails`)
     /// and charged by every TiKV/TiFlash RPC it issues.
@@ -708,11 +708,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // response's process time (`selectResult.updateCopRuntimeStats`)
             // and every point reader's (`PointGetExecutor.Close`).
             cpu_usages: tidb_variable::slow_log::CpuUsages {
-                tikv_cpu_time: exec_detail.cop_exec_details.time_detail.process_time
-                    + Duration::from_nanos(
-                        u64::try_from(self.sql_tikv_cpu_time())
-                            .unwrap_or(0),
-                    ),
+                tikv_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tikv_cpu_time()).unwrap_or(0)),
                 tidb_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tidb_cpu_time()).unwrap_or(0)),
             },
             storage_kv,
@@ -1061,8 +1057,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             tikv_exec_details: Some(&tikv_exec_details),
             write_sql_resp_duration: phases.write_sql_resp,
             ru_detail: Some(&**ru_details),
-            // Go `SQLCPUUsages.GetCPUUsages()`: the point readers' TiKV time;
-            // the coprocessor responses' joins it with the details below.
+            // Go `SQLCPUUsages.GetCPUUsages()`.
             cpu_usages: tidb_ppcpuusage::CpuUsages {
                 tikv_cpu_time: self.sql_tikv_cpu_time(),
                 tidb_cpu_time: self.sql_tidb_cpu_time(),
@@ -1214,23 +1209,15 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     }
 }
 
-/// `fast` with the statement's execution details, whose coprocessor time
-/// joins the TiKV CPU time.
+/// `fast` with the statement's execution details.
 fn with_details<'a>(
     fast: &StmtExecFastUpdate<'a>,
     exec_detail: &'a ExecDetails,
     cop_tasks: Option<&'a CopTasksSummary>,
 ) -> StmtExecFastUpdate<'a> {
-    let cop_process_time = exec_detail.cop_exec_details.time_detail.process_time;
     StmtExecFastUpdate {
         exec_detail,
         cop_tasks,
-        cpu_usages: tidb_ppcpuusage::CpuUsages {
-            tikv_cpu_time: i64::try_from(cop_process_time.as_nanos())
-                .unwrap_or(i64::MAX)
-                .wrapping_add(fast.cpu_usages.tikv_cpu_time),
-            ..fast.cpu_usages
-        },
         ..*fast
     }
 }

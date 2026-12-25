@@ -724,6 +724,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             network_stale_read: self.network_stale_read,
             v1_response_codec: self.v1_response_codec,
             last_dispatched_target: None,
+            read_source: self.read_source,
             env: std::sync::Arc::clone(&self.env),
         };
         dispatch.refresh_snapshot_replica_read_adjustment();
@@ -756,10 +757,17 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
                     .restore_suspect_leader(leader.id);
             }
         }
-        self.request.apply_store(store).map(|()| {
-            self.request
-                .set_buckets_version(store.region_with_leader.buckets_version())
-        })
+        self.request.apply_store(store)?;
+        self.request
+            .set_buckets_version(store.region_with_leader.buckets_version());
+        // client-go `sendReqState.next`: `InputRequestSource != "" &&
+        // replicaSelector != nil`, which is a TiKV request's.
+        if self.read_source.input && store.physical_endpoint_type == crate::store::EndpointType::TiKv {
+            if let Some(context) = self.request.tikv_context_mut() {
+                self.read_source.patch(context.get_or_insert_with(Default::default), store);
+            }
+        }
+        Ok(())
     }
 
     fn transaction_batch_trace(
@@ -899,6 +907,20 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn start_round(&mut self, first: bool) {
+        if !self.read_source.input {
+            self.request.set_is_retry_request();
+        } else if !self.request.as_any().is::<crate::proto::kvrpcpb::GetRequest>() {
+            // client-go's snapshot BatchGet and Scan loops build each round's
+            // request anew and carry `ReadType` over; `KVSnapshot.get` keeps
+            // its one request as the sender left it.
+            if first {
+                self.read_source.read_type = "";
+            }
+            let is_retry = !self.read_source.read_type.is_empty();
+            if let Some(Some(context)) = self.request.tikv_context_mut() {
+                context.is_retry_request = is_retry;
+            }
+        }
         if let Some(timeouts) = self.env.round_timeouts {
             let timeout = if first { timeouts.first } else { timeouts.later };
             self.env_mut().request_timeout = Some(timeout);
@@ -1352,6 +1374,7 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
             request_preparer: None,
@@ -1419,6 +1442,7 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
             request_preparer: None,
@@ -1500,6 +1524,7 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
             request_preparer: None,
@@ -1571,6 +1596,7 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: Some(Arc::new(move |request| {
                 let call = captured_calls.fetch_add(1, Ordering::SeqCst) + 1;

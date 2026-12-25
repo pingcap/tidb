@@ -71,7 +71,6 @@ pub mod stats_exec;
 pub mod record_set;
 pub mod staticrecordset;
 pub mod stmt_ctx_build;
-pub mod statement_cop_stats;
 mod statement_ru_mpp;
 pub mod statement_ru_plan_walk;
 mod statement_ru_reporting;
@@ -147,7 +146,6 @@ pub mod driver;
 pub mod explain;
 pub(crate) mod foreign_key;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_distsql::select_response::CopResponseSink;
 #[cfg(test)]
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;

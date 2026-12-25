@@ -23,6 +23,7 @@ tidb-copr-metrics = { path = "../tidb-copr-metrics" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-context = { path = "../tidb-context" }
 tidb-errno = { path = "../tidb-errno" }
+tidb-redact = { path = "../tidb-redact" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-paging = { path = "../tidb-paging" }
 tidb-ristretto = { path = "../tidb-ristretto" }

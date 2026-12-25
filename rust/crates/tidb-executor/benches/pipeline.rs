@@ -683,8 +683,6 @@ fn main() {
 /// Go `buildCopTasks`: prepare one lookup batch, including region/bucket
 /// splitting and paging attempts, without timing TiKV or the network.
 fn bench_read_task_setup() {
-    use tidb_copr::cop_paging::CopPagingState;
-    use tidb_copr::cop_paging::ReadEngineGeneration;
     use tidb_copr::region_task::RegionTaskTopology;
     use tidb_distsql::RegionTaskRequest;
     use tidb_kv::KeyRange;
@@ -714,18 +712,18 @@ fn bench_read_task_setup() {
             .map(|region| RegionTaskTopology {
                 region_id: u64::from(region + 1),
                 start_key: if region == 0 {
-                    Vec::new()
+                    Vec::new().into()
                 } else {
-                    key(region * count / 4)
+                    key(region * count / 4).into()
                 },
                 end_key: if region == 7 {
-                    Vec::new()
+                    Vec::new().into()
                 } else {
-                    key((region + 1) * count / 4)
+                    key((region + 1) * count / 4).into()
                 },
                 buckets_version: 1,
                 bucket_keys: (1..4)
-                    .map(|bucket| key(region * count / 4 + bucket * count / 16))
+                    .map(|bucket| key(region * count / 4 + bucket * count / 16).into())
                     .collect(),
                 ..RegionTaskTopology::default()
             })
@@ -734,20 +732,8 @@ fn bench_read_task_setup() {
         let mut split = || {
             black_box(request.build_region_tasks(&topology).unwrap());
         };
-        let mut prepare = || {
-            black_box(
-                CopPagingState::prepare_read_tasks(
-                    request.metadata(),
-                    &topology,
-                    None,
-                    ReadEngineGeneration::Classic,
-                    0,
-                )
-                .unwrap(),
-            );
-        };
-        let measurements = best_of_blocks(&mut [("split", &mut split), ("prepare", &mut prepare)]);
-        for (stage, (elapsed, ratio)) in ["split", "prepare"].into_iter().zip(measurements) {
+        let measurements = best_of_blocks(&mut [("split", &mut split)]);
+        for (stage, (elapsed, ratio)) in ["split"].into_iter().zip(measurements) {
             println!(
                 "read_task_{stage}_{count} ns_per_range {:.1}",
                 elapsed.as_secs_f64() * 1e9 / f64::from(count)

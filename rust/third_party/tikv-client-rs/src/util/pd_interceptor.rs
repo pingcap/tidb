@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -257,6 +257,27 @@ where
 
     fn record_server_load(&self, store_id: StoreId, estimated_wait_ms: u32) {
         self.inner.record_server_load(store_id, estimated_wait_ms);
+    }
+
+    fn cached_region_for_key(&self, key: &Key) -> Option<RegionWithLeader> {
+        self.inner.cached_region_for_key(key)
+    }
+
+    fn cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
+        self.inner.cached_region(ver_id)
+    }
+
+    fn update_buckets_if_needed(&self, ver_id: RegionVerId, request_version: u64, latest_version: u64) {
+        self.inner
+            .update_buckets_if_needed(ver_id, request_version, latest_version);
+    }
+
+    fn store_estimated_wait(&self, store_id: StoreId) -> Duration {
+        self.inner.store_estimated_wait(store_id)
+    }
+
+    async fn region_for_id_from_pd(&self, id: RegionId) -> Result<RegionWithLeader> {
+        self.inner.region_for_id_from_pd(id).await
     }
 
     async fn record_forwarding_proxy(&self, id: RegionVerId, store_id: StoreId) {

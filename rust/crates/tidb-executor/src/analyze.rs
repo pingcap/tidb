@@ -224,17 +224,17 @@ pub struct AnalyzeStatement {
     pub eval_context: AnalyzeEvalContext,
     /// The effective knobs.
     pub options: AnalyzeOptions,
-    /// Go `e.ctx.GetDistSQLCtx()`'s `RuntimeStatsColl` and `e.planID`.
+    /// Go `e.ctx.GetDistSQLCtx()`'s statistics and `e.planID`.
     pub runtime_stats: AnalyzeRuntimeStats,
 }
 
-/// Go `distsql.Analyze`'s `dctx` collector and `planID`: where the
+/// Go `distsql.Analyze`'s `dctx` statistics and `planID`: where the
 /// statement's analyze requests record their statistics and scan bytes.
 #[derive(Clone, Default)]
 pub struct AnalyzeRuntimeStats {
-    /// Go `DistSQLContext.RuntimeStatsColl`, `None` when the statement
+    /// Go `DistSQLContext`'s statistics fields, `None` when the statement
     /// collects no execution info.
-    pub source: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    pub dctx: Option<std::sync::Arc<tidb_distsql::select_result_stats::DistSqlStats>>,
     /// Go `Analyze.ID()`.
     pub plan_id: i64,
 }
@@ -243,7 +243,7 @@ impl std::fmt::Debug for AnalyzeRuntimeStats {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AnalyzeRuntimeStats")
-            .field("collects", &self.source.is_some())
+            .field("collects", &self.dctx.is_some())
             .field("plan_id", &self.plan_id)
             .finish()
     }

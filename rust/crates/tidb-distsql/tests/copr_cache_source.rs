@@ -243,9 +243,9 @@ fn test_disable() {
 #[test]
 fn test_cache_value_len() {
     // On the source's 64-bit target this is four 24-byte slice headers and
-    // three 8-byte integers, the Go unsafe.Sizeof value the accounting keeps
+    // four 8-byte integers, the Go unsafe.Sizeof value the accounting keeps
     // whatever the Rust value's own layout is.
-    assert_eq!(tidb_copr::copr_cache::GO_COPR_CACHE_VALUE_SIZE, 120);
+    assert_eq!(tidb_copr::copr_cache::GO_COPR_CACHE_VALUE_SIZE, 128);
 
     let value = CoprCacheValue {
         timestamp: 0x123,
@@ -253,7 +253,7 @@ fn test_cache_value_len() {
         region_data_version: 0x3,
         ..CoprCacheValue::default()
     };
-    assert_eq!(value.len(), 120);
+    assert_eq!(value.len(), 128);
 
     let value = CoprCacheValue {
         key: b"foobar".to_vec(),
@@ -263,7 +263,7 @@ fn test_cache_value_len() {
         region_data_version: 0x3,
         ..CoprCacheValue::default()
     };
-    assert_eq!(value.len(), 120 + value.key.len() + value.data.len());
+    assert_eq!(value.len(), 128 + value.key.len() + value.data.len());
 
     let value = CoprCacheValue {
         key: b"foobar".to_vec(),
@@ -276,7 +276,7 @@ fn test_cache_value_len() {
     };
     assert_eq!(
         value.len(),
-        120 + value.key.len() + value.data.len() + value.page_end.as_ref().unwrap().len()
+        128 + value.key.len() + value.data.len() + value.page_end.as_ref().unwrap().len()
     );
 }
 

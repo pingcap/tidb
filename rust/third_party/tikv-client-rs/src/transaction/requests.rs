@@ -587,6 +587,10 @@ impl HasRegionError for ScannerBatchResponse {
         self.region_error.take()
     }
 
+    fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+        self.region_error = Some(error);
+    }
+
     fn has_region_error(&self) -> bool {
         self.region_error.is_some()
     }
@@ -2697,6 +2701,10 @@ impl crate::store::HasKeyErrors for kvrpcpb::BroadcastTxnStatusResponse {
 impl crate::store::HasRegionError for kvrpcpb::BroadcastTxnStatusResponse {
     fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
         None
+    }
+
+    fn set_region_error(&mut self, _: crate::proto::errorpb::Error) {
+        unreachable!("a store request has no region error")
     }
 
     fn has_region_error(&self) -> bool {

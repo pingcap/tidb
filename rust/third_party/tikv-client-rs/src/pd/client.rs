@@ -125,6 +125,13 @@ pub trait PdClient: Send + Sync + 'static {
         None
     }
 
+    /// client-go `RegionCache.GetCachedRegionWithRLock`: the region as cached
+    /// under exactly this version. A client without a cache has none.
+    fn cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
+        let _ = ver_id;
+        None
+    }
+
     /// [`Self::region_for_key`] on the caller's goroutine (client-go
     /// `LocateKey`, a plain call): a cached region answers without a wait.
     fn region_for_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
@@ -738,6 +745,19 @@ pub trait PdClient: Send + Sync + 'static {
     /// Records TiKV's estimated server queue delay. Custom PD clients that
     /// do not own a region/store cache retain a no-op default.
     fn record_server_load(&self, _store_id: StoreId, _estimated_wait_ms: u32) {}
+
+    /// client-go `Store.EstimatedWaitTime`: how long a request sent to the
+    /// store now would wait in its queue. A client without a store cache
+    /// knows of no wait.
+    fn store_estimated_wait(&self, _store_id: StoreId) -> Duration {
+        Duration::ZERO
+    }
+
+    /// client-go `RegionCache.LocateRegionByIDFromPD`: the region as PD has it
+    /// now, the region cache neither read nor changed.
+    async fn region_for_id_from_pd(&self, id: RegionId) -> Result<RegionWithLeader> {
+        self.region_for_id(id).await
+    }
 
     /// Remembers the physical proxy that successfully forwarded a logical
     /// leader request. Custom clients without a region cache retain a no-op.
@@ -2018,6 +2038,10 @@ where
         self.region_cache.get_cached_region_by_key(key)
     }
 
+    fn cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
+        self.region_cache.cached_region(ver_id)
+    }
+
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
         self.region_cache.get_region_by_end_key(key).await
     }
@@ -2313,6 +2337,14 @@ where
     fn record_server_load(&self, store_id: StoreId, estimated_wait_ms: u32) {
         self.region_cache
             .record_server_load(store_id, estimated_wait_ms);
+    }
+
+    fn store_estimated_wait(&self, store_id: StoreId) -> Duration {
+        self.region_cache.estimated_store_wait(store_id).unwrap_or_default()
+    }
+
+    async fn region_for_id_from_pd(&self, id: RegionId) -> Result<RegionWithLeader> {
+        self.region_cache.load_region_by_id_from_pd(id).await
     }
 
     async fn record_forwarding_proxy(&self, ver_id: RegionVerId, store_id: StoreId) {

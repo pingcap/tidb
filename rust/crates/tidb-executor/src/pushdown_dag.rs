@@ -126,7 +126,7 @@ impl DagMemo {
             location_offset: statement.location.offset_now(),
             push_down_flags: statement.push_down_flags,
             div_precision_increment: statement.div_precision_increment,
-            collect_execution_summaries: ctx.cop_response_sink().is_some(),
+            collect_execution_summaries: ctx.dist_sql_stats().is_some(),
             enable_chunk_rpc: crate::builder_utils::enable_chunk_rpc(ctx),
             tiflash_fast_scan: ctx.tiflash_fast_scan(),
             in_explain_stmt: ctx.in_explain_stmt(),

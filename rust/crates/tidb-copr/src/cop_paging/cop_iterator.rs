@@ -23,11 +23,34 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_kv::rpc::{
     go_max_procs, wait_with_call};
 
-use tidb_kv::Response;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
+use tidb_kv::ResponseRuntimeStats;
+
+/// What `copIterator.Next` does with a response it received, and the counts
+/// its workers keep for it.
+pub trait ReadState: Send + Sync {
+    /// Charges `keys_read`, the keys the response read, and proves GC has not
+    /// passed the read's timestamp.
+    fn deliver(&self, keys_read: u64) -> Result<(), DeliverError>;
+    /// Go `GetStoreBatchInfo`: the batched tasks their store answered, and
+    /// those that fell back to their own requests.
+    fn store_batch_info(&self) -> (u64, u64);
+    /// Go `copIteratorRuntimeStats.stats`.
+    fn take_unconsumed_stats(&self) -> Vec<Box<ResponseRuntimeStats>>;
+}
+
+/// Why a received response does not reach the reader.
+pub enum DeliverError {
+    /// Go `ErrMaxKeysReadExceeded`, which comes with the response so that the
+    /// reader still merges its runtime stats.
+    MaxKeysRead(QueryResponseError),
+    /// `CheckVisibility`'s error.
+    Visibility(QueryResponseError),
+}
 
 pub trait CopTaskSource: tidb_kv::Response {
+
     /// The next response if one is already there (a batched child's, or the
     /// end after draining): `next` without a wait on the network.
     fn try_next_ready(
@@ -58,6 +81,14 @@ pub trait CopTaskSource: tidb_kv::Response {
     fn take_response_charge(&mut self) -> i64 {
         0
     }
+    /// Go `copResponse.keysRead` of the last response `next` returned.
+    fn take_response_keys(&mut self) -> u64 {
+        0
+    }
+    /// What the source's workers share with the iterator over them.
+    fn read_state(&self) -> Option<Arc<dyn ReadState>> {
+        None
+    }
 }
 
 pub(crate) trait CopWorkerSource: CopTaskSource + Sized {
@@ -72,7 +103,14 @@ pub(crate) trait CopWorkerSource: CopTaskSource + Sized {
 }
 
 pub(crate) type ConcurrentStart<R> =
-    fn(R, bool, Option<Arc<RateLimitAction>>) -> Box<dyn tidb_kv::Response + Send>;
+    fn(R, bool, Option<Arc<RateLimitAction>>) -> Box<dyn ConcurrentRead + Send>;
+
+/// The responses of a read's workers, each with the keys it read.
+pub(crate) trait ConcurrentRead {
+    fn next(&mut self) -> Result<Option<(QueryResultSubset, u64)>, QueryResponseError>;
+    fn close(&mut self);
+    fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats;
+}
 
 /// Go `rateLimitAction`: an OOM action on the session tracker that, while
 /// enabled, answers an exceeded quota by destroying one send token -- the
@@ -208,7 +246,9 @@ impl tidb_memory::ActionOnExceed for RateLimitAction {
 
 enum Driver<R> {
     Inline(R),
-    Concurrent(Box<dyn tidb_kv::Response + Send>),
+    Concurrent(Box<dyn ConcurrentRead + Send>),
+    /// Go `copErrorResponse`: the tasks could not be built.
+    Failed(QueryResponseError),
     Closed,
 }
 
@@ -220,9 +260,9 @@ pub struct CopIterator<R: tidb_kv::Response> {
     lite: Option<Arc<AtomicBool>>,
     limiter_wait: tidb_kv::LimiterWaitStats,
     info: Option<tidb_kv::CopInfo>,
-    /// Go `copIterator.storeBatchedNum` / `storeBatchedFallbackNum`, read at
-    /// close (`GetStoreBatchInfo`).
-    store_batch: Option<Arc<tidb_kv::StoreBatchCounts>>,
+    state: Option<Arc<dyn ReadState>>,
+    /// The runtime stats of a response that came with the read's error.
+    failed_stats: Option<Box<ResponseRuntimeStats>>,
     /// Go `copIterator.actionOnExceed`.
     action_on_exceed: Option<Arc<RateLimitAction>>,
     /// Go `copIterator.memTracker`.
@@ -242,7 +282,7 @@ impl<R: tidb_kv::Response> CopIterator<R> {
         R: CopWorkerSource,
     {
         let info = source.cop_info();
-        let store_batch = source.store_batch_counts();
+        let state = source.read_state();
         let mem_tracker = source.mem_tracker();
         let task_count = source.task_count();
         // Go `copClient.Send`: the `rateLimitAction` starts with as many
@@ -287,10 +327,28 @@ impl<R: tidb_kv::Response> CopIterator<R> {
             lite,
             limiter_wait: tidb_kv::LimiterWaitStats::default(),
             info,
-            store_batch,
+            state,
+            failed_stats: None,
             action_on_exceed,
             mem_tracker,
             task_count,
+        }
+    }
+
+    /// Go `copErrorResponse`: a read whose tasks could not be built, which
+    /// its first `next` reports.
+    pub(crate) fn failed(error: QueryResponseError) -> Self {
+        Self {
+            driver: Driver::Failed(error),
+            start: None,
+            lite: None,
+            limiter_wait: tidb_kv::LimiterWaitStats::default(),
+            info: None,
+            state: None,
+            failed_stats: None,
+            action_on_exceed: None,
+            mem_tracker: None,
+            task_count: 0,
         }
     }
 }
@@ -331,15 +389,35 @@ impl<R: tidb_kv::Response> CopIterator<R> {
                 self.limiter_wait.merge(source.limiter_wait_stats());
             }
             Driver::Concurrent(mut source) => {
-                let _ = source.close();
+                source.close();
                 self.limiter_wait.merge(source.limiter_wait_stats());
             }
-            Driver::Closed => {}
+            Driver::Failed(_) | Driver::Closed => {}
         }
     }
 }
 
 impl<R: CopTaskSource> CopIterator<R> {
+    /// The end of Go `copIterator.Next`: keys are charged on delivery, so
+    /// responses fetched ahead but never consumed (e.g. by a LIMIT) do not
+    /// count.
+    fn deliver(
+        &mut self,
+        received: Result<Option<(QueryResultSubset, u64)>, QueryResponseError>,
+    ) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+        let Some((response, keys_read)) = received? else {
+            return Ok(None);
+        };
+        match self.state.as_ref().map_or(Ok(()), |state| state.deliver(keys_read)) {
+            Ok(()) => Ok(Some(response)),
+            Err(DeliverError::MaxKeysRead(error)) => {
+                self.failed_stats = response.runtime;
+                Err(error)
+            }
+            Err(DeliverError::Visibility(error)) => Err(error),
+        }
+    }
+
     fn next_response(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         let result = match &mut self.driver {
             Driver::Inline(source) => {
@@ -350,9 +428,18 @@ impl<R: CopTaskSource> CopIterator<R> {
                 if let Some(tracker) = &self.mem_tracker {
                     let _ = tracker.consume(-charge);
                 }
-                result
+                let keys_read = source.take_response_keys();
+                self.deliver(result.map(|response| response.map(|response| (response, keys_read))))
             }
-            Driver::Concurrent(source) => return source.next(),
+            Driver::Concurrent(source) => {
+                let result = source.next();
+                let result = self.deliver(result);
+                if result.is_err() {
+                    self.close_inner();
+                }
+                return result;
+            }
+            Driver::Failed(error) => return Err(error.clone()),
             Driver::Closed => return Ok(None),
         };
         // Go releases TryCopLiteWorker after the first response, including
@@ -417,9 +504,8 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
 
     fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         self.info.map(|mut info| {
-            if let Some(counts) = &self.store_batch {
-                info.store_batched_num = counts.batched.load(Ordering::Relaxed);
-                info.store_batched_fallback_num = counts.fallback.load(Ordering::Relaxed);
+            if let Some(state) = &self.state {
+                (info.store_batched_num, info.store_batched_fallback_num) = state.store_batch_info();
             }
             info
         })
@@ -430,9 +516,17 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
         match &self.driver {
             Driver::Inline(source) => stats.merge(source.limiter_wait_stats()),
             Driver::Concurrent(source) => stats.merge(source.limiter_wait_stats()),
-            Driver::Closed => {}
+            Driver::Failed(_) | Driver::Closed => {}
         }
         stats
+    }
+
+    fn take_failed_response_stats(&mut self) -> Option<Box<ResponseRuntimeStats>> {
+        self.failed_stats.take()
+    }
+
+    fn collect_unconsumed_cop_runtime_stats(&mut self) -> Vec<Box<ResponseRuntimeStats>> {
+        self.state.as_ref().map(|state| state.take_unconsumed_stats()).unwrap_or_default()
     }
 }
 
@@ -443,8 +537,17 @@ impl<R: tidb_kv::Response> Drop for CopIterator<R> {
     }
 }
 
-/// A response or error, with the response's `checkRespOOM` charge.
-type Row = (Result<QueryResultSubset, QueryResponseError>, i64);
+/// A response, with the keys it read, or an error.
+type Received = Result<(QueryResultSubset, u64), QueryResponseError>;
+
+/// What a worker received, with the response's `checkRespOOM` charge.
+type Row = (Received, i64);
+
+/// What a source just answered, as its worker sends it.
+fn received<R: CopTaskSource>(source: &mut R, answer: Result<QueryResultSubset, QueryResponseError>) -> Row {
+    let keys_read = source.take_response_keys();
+    (answer.map(|response| (response, keys_read)), source.take_response_charge())
+}
 
 enum Event {
     Row(Row),
@@ -791,7 +894,7 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         }
     }
 
-    fn receive(&self) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
+    fn receive(&self) -> Option<Result<Option<(QueryResultSubset, u64)>, QueryResponseError>> {
         loop {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.closed.load(Ordering::Acquire) {
@@ -901,7 +1004,7 @@ fn run_worker<R: CopWorkerSource + Send + 'static>(mut exit: WorkerExit<R>, lane
                 Ok(Some(row)) if !group.ordered => {
                     // The responses the same RPC already brought (a store
                     // batch) go out under one lock and one wakeup.
-                    ready_batch.push((Ok(row), source.take_response_charge()));
+                    ready_batch.push(received(&mut source, Ok(row)));
                     let mut task_done = false;
                     while ready_batch.len() < 8 && !task_done {
                         let mut ready = true;
@@ -914,7 +1017,7 @@ fn run_worker<R: CopWorkerSource + Send + 'static>(mut exit: WorkerExit<R>, lane
                         }
                         task_done = !matches!(more, Ok(Some(_)));
                         if let Some(more) = more.transpose() {
-                            ready_batch.push((more, source.take_response_charge()));
+                            ready_batch.push(received(&mut source, more));
                         }
                     }
                     if task_done || !group.send_unordered(index, &mut ready_batch) {
@@ -922,13 +1025,14 @@ fn run_worker<R: CopWorkerSource + Send + 'static>(mut exit: WorkerExit<R>, lane
                     }
                 }
                 Ok(Some(row)) => {
-                    if !group.send_ordered(index, (Ok(row), source.take_response_charge())) {
+                    let row = received(&mut source, Ok(row));
+                    if !group.send_ordered(index, row) {
                         break;
                     }
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    let row = (Err(error), source.take_response_charge());
+                    let row = received(&mut source, Err(error));
                     if group.ordered {
                         group.send_ordered(index, row);
                     } else {
@@ -954,8 +1058,8 @@ struct ConcurrentResponse<R: CopTaskSource + Send + 'static> {
     group: Arc<WorkerGroup<R>>,
 }
 
-impl<R: CopTaskSource + Send + 'static> tidb_kv::Response for ConcurrentResponse<R> {
-    fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+impl<R: CopTaskSource + Send + 'static> ConcurrentRead for ConcurrentResponse<R> {
+    fn next(&mut self) -> Result<Option<(QueryResultSubset, u64)>, QueryResponseError> {
         let result = (|| loop {
             if let Some(result) = self.group.receive() {
                 return result;
@@ -972,9 +1076,8 @@ impl<R: CopTaskSource + Send + 'static> tidb_kv::Response for ConcurrentResponse
         result
     }
 
-    fn close(&mut self) -> Result<(), QueryResponseError> {
+    fn close(&mut self) {
         self.group.close();
-        Ok(())
     }
 
     fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
@@ -1014,7 +1117,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     source: R,
     lite_fallback: bool,
     action_on_exceed: Option<Arc<RateLimitAction>>,
-) -> Box<dyn tidb_kv::Response + Send> {
+) -> Box<dyn ConcurrentRead + Send> {
     let call = source.call();
     let cancel_scope = source.cancel_scope();
     let variables = source.variables();
@@ -1127,7 +1230,7 @@ pub(super) fn completion_error(
     match error {
         tidb_gocontext::CtxError::Canceled => crate::cop_client::cancelled_error(variables),
         tidb_gocontext::CtxError::DeadlineExceeded => {
-            QueryResponseError::Source(super::cop_config::QUERY_DEADLINE_EXCEEDED.to_owned())
+            super::native_transport::NativeCopError::max_execution_time().into()
         }
     }
 }
@@ -1141,6 +1244,16 @@ fn recover(
             .map(String::as_str)
             .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap_or("non-string panic payload");
+        tidb_logutil::bg_logger().warn(
+            "copIteratorWork meet panic",
+            &[
+                super::log_fields::text("r", message),
+                super::log_fields::text(
+                    "stack trace",
+                    std::backtrace::Backtrace::force_capture().to_string(),
+                ),
+            ],
+        );
         // Go `util.GetRecoverError(r)`: `errors.Errorf("%v", r)`.
         Err(QueryResponseError::Source(message.to_owned()))
     })
@@ -1198,7 +1311,7 @@ mod tests {
     }
 
     impl PagedTasks {
-        fn start(pages: &[usize], concurrency: usize) -> (Box<dyn tidb_kv::Response + Send>, Arc<Progress>) {
+        fn start(pages: &[usize], concurrency: usize) -> (Box<dyn ConcurrentRead + Send>, Arc<Progress>) {
             let progress = Arc::new(Progress::default());
             let tasks = Self {
                 pages: pages.to_vec(),
@@ -1300,7 +1413,7 @@ mod tests {
         }
     }
 
-    fn drain(mut response: Box<dyn tidb_kv::Response + Send>, progress: &Progress) -> usize {
+    fn drain(mut response: Box<dyn ConcurrentRead + Send>, progress: &Progress) -> usize {
         while response.next().unwrap().is_some() {
             progress.taken.fetch_add(1, Ordering::SeqCst);
         }

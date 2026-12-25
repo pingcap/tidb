@@ -304,7 +304,7 @@ fn go_field_name(json_name: &str) -> String {
 
 /// zap's `zap.Duration` value as TiDB's logger encodes it (Go
 /// `time.Duration.String()`), for structured log fields.
-pub(crate) fn go_duration(duration: std::time::Duration) -> String {
+pub fn go_duration(duration: std::time::Duration) -> String {
     crate::trace::format_go_duration(duration)
 }
 

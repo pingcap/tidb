@@ -386,9 +386,8 @@ impl Executor for MppGather {
                 plan_ids,
                 self.meta.id() as isize,
             ),
-            None,
         )
-        .with_runtime_stats_coll(self.ctx.executor_runtime_stats_source().cloned()));
+        .with_dist_sql_stats(self.ctx.dist_sql_stats()));
         self.exhausted = false;
         Ok(())
     }

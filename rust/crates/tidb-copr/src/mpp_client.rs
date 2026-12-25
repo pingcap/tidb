@@ -1269,6 +1269,14 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
                 completed,
                 closed: false,
                 packet_error: None,
+                detail: {
+                    let mut detail = tidb_kv::ResponseRuntimeStats {
+                        callee_address: target.address.clone(),
+                        ..Default::default()
+                    };
+                    detail.collect_backoff(bo);
+                    detail
+                },
             })
         }
         Err(error) => {
@@ -1356,6 +1364,9 @@ struct MppQueryResponse<S: tikv_client::PdClient> {
     closed: bool,
     /// Go `MPPDataPacket.Error.Msg` of the packet `pull` failed on.
     packet_error: Option<String>,
+    /// Go `mppResponse.detail` of every packet: the backoffs before the
+    /// stream was established and the store that answers.
+    detail: tidb_kv::ResponseRuntimeStats,
 }
 
 impl<S: tikv_client::PdClient> MppQueryResponse<S> {
@@ -1401,7 +1412,7 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
         self.packet_size = packet.encoded_len() as i64;
         Ok(Some(QueryResultSubset {
             data: packet.data.into(),
-            runtime: None,
+            runtime: Some(Box::new(self.detail.clone())),
         }))
     }
 }

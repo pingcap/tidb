@@ -19,7 +19,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
+use std::time::Duration;
+
 use prost::Message;
+use tidb_distsql::select_response::SelectResponseIter;
+use tidb_distsql::select_result_stats::DistSqlStats;
 use tidb_codec::encode_value_in_timezone;
 use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTimeZone, TimeType};
 use tidb_kv::QueryResponseError;
@@ -186,7 +190,7 @@ fn select_sends_the_built_request_and_returns_the_transport_iterator() {
             QueryResultContext::new(field_types(2), WarningCollector::new()),
         )
         .expect("select response");
-    let mut iter = result.into_select_iter(Vec::new());
+    let mut iter = result.into_select_iter(Vec::new()).with_dist_sql_stats(Some(dist_sql_stats()));
     assert!(iter.next_row().unwrap().is_none());
     let transport = runtime.into_transport();
     assert!(transport.request_was_bound);
@@ -273,17 +277,16 @@ fn select_with_runtime_stats_keeps_plan_identity_on_the_live_iterator() {
             QueryResultContext::new(field_types(2), WarningCollector::new()),
             vec![1, 2, beyond_i32],
             beyond_i32,
-            true,
         )
         .expect("runtime-stat response");
-    let mut iter = result.into_select_iter(Vec::new());
+    let mut iter = result.into_select_iter(Vec::new()).with_dist_sql_stats(Some(dist_sql_stats()));
     assert!(iter.next_row().unwrap().is_none());
     let transport = runtime.into_transport();
     assert_eq!(transport.operations[0], QueryOperation::SelectWithRuntimeStats);
     let metadata = iter.result_metadata().expect("runtime-stats metadata");
     assert_eq!(*metadata.cop_plan_ids, [1, 2, beyond_i32]);
     assert_eq!(metadata.root_plan_id, Some(beyond_i32));
-    assert_eq!(iter.runtime_stats().backoff_sleep_ns("regionMiss"), 9);
+    assert_eq!(iter.runtime_stats().unwrap().backoff_sleep()["regionMiss"], Duration::from_nanos(9));
 }
 
 #[test]
@@ -301,8 +304,8 @@ fn analyze_overrides_request_source_at_the_send_boundary() {
     assert_eq!(result.next_raw().unwrap(), Some(first));
     assert_eq!(result.next_raw().unwrap(), Some(second));
     assert_eq!(result.next_raw().unwrap(), None);
-    assert!(result.is_closed());
     result.close().unwrap();
+    assert!(result.is_closed());
     let transport = runtime.into_transport();
     assert_eq!(transport.operations[0], QueryOperation::Analyze);
     assert_eq!(metadata.label, ANALYZE_RESULT_LABEL);
@@ -458,34 +461,226 @@ fn raw_then_select_conversion_consumes_each_subset_once() {
     assert_eq!(result.next_raw().unwrap(), Some(vec![0xff, 0x00]));
     let mut iter = result.into_select_iter(Vec::new());
     assert!(iter.next_row().unwrap().is_none());
+    iter.close().unwrap();
     assert!(closed.load(Ordering::SeqCst));
 }
 
-#[test]
-fn select_conversion_transfers_limiter_wait_stats_to_the_result_iterator() {
-    let response = TrackingResponse {
-        subsets: VecDeque::from([QueryResultSubset {
-            data: Vec::new().into(),
-            runtime: None,
-        }]),
-        closed: Arc::new(AtomicBool::new(false)),
-        limiter_wait: tidb_kv::LimiterWaitStats {
-            total_ns: 17,
-            max_ns: 11,
-        },
-    };
-    let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
-    let result = runtime
-        .select(
-            &request(StoreType::TiKv),
-            input(),
-            QueryResultContext::new(field_types(2), WarningCollector::new()),
-        )
-        .expect("select response");
+/// Go `mockResponse`: a response that answers `subset`, then fails or ends,
+/// and knows its limiter waits and unconsumed statistics once closed.
+#[derive(Default)]
+struct MockResponse {
+    subsets: VecDeque<QueryResultSubset>,
+    failed: Option<Box<ResponseRuntimeStats>>,
+    err: Option<QueryResponseError>,
+    unconsumed: Vec<Box<ResponseRuntimeStats>>,
+    limiter_wait: tidb_kv::LimiterWaitStats,
+    cop_info: Option<tidb_kv::CopInfo>,
+    close_calls: Arc<std::sync::atomic::AtomicUsize>,
+    close_err: Option<QueryResponseError>,
+}
 
-    let iter = result.into_select_iter(Vec::new());
-    assert_eq!(iter.runtime_stats().limiter_wait.total_ns, 17);
-    assert_eq!(iter.runtime_stats().limiter_wait.max_ns, 11);
+impl MockResponse {
+    fn closed(&self) -> bool {
+        self.close_calls.load(Ordering::SeqCst) > 0
+    }
+}
+
+impl tidb_kv::Response for MockResponse {
+    fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+        match self.subsets.pop_front() {
+            Some(subset) => Ok(Some(subset)),
+            None => self.err.take().map_or(Ok(None), Err),
+        }
+    }
+
+    fn close(&mut self) -> Result<(), QueryResponseError> {
+        self.close_calls.fetch_add(1, Ordering::SeqCst);
+        self.close_err.take().map_or(Ok(()), Err)
+    }
+
+    fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
+        assert!(self.closed(), "the limiter waits are read after Close");
+        self.limiter_wait
+    }
+
+    fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
+        self.cop_info
+    }
+
+    fn take_failed_response_stats(&mut self) -> Option<Box<ResponseRuntimeStats>> {
+        self.failed.take()
+    }
+
+    fn collect_unconsumed_cop_runtime_stats(&mut self) -> Vec<Box<ResponseRuntimeStats>> {
+        assert!(self.closed(), "the unconsumed stats are collected after Close");
+        std::mem::take(&mut self.unconsumed)
+    }
+}
+
+/// Go `DistSQLContext` with a `RuntimeStatsColl` and `ExecDetails`.
+fn dist_sql_stats() -> Arc<DistSqlStats> {
+    Arc::new(DistSqlStats {
+        exec_details: Some(Arc::default()),
+        ..DistSqlStats::new(Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None)))
+    })
+}
+
+fn select_over(response: MockResponse, dctx: &Arc<DistSqlStats>, plan: isize, root: isize) -> SelectResponseIter {
+    SelectResponseIter::from_query_response(
+        Box::new(response),
+        field_types(1),
+        Vec::new(),
+        SessionTimeZone::utc(),
+        WarningCollector::new(),
+        tidb_distsql::select_with_runtime_stats(input(), vec![plan], root),
+    )
+    .with_dist_sql_stats(Some(Arc::clone(dctx)))
+}
+
+fn cop_stats(callee: &str, scan_detail: tikv_client::util::ScanDetail) -> Box<ResponseRuntimeStats> {
+    Box::new(ResponseRuntimeStats {
+        callee_address: callee.to_owned(),
+        scan_detail: Some(scan_detail),
+        ..ResponseRuntimeStats::default()
+    })
+}
+
+fn root_stats(dctx: &DistSqlStats, plan_id: i64) -> String {
+    dctx.runtime_stats_coll.root_group_runtime_info(plan_id).unwrap_or_default()
+}
+
+// pkg/distsql/select_result_test.go TestUpdateCopRuntimeStats "close collects
+// limiter wait stats once".
+#[test]
+fn close_collects_limiter_wait_stats_once() {
+    let one = tidb_proto::ExecutorExecutionSummary {
+        time_processed_ns: Some(1),
+        num_produced_rows: Some(1),
+        num_iterations: Some(1),
+        ..Default::default()
+    };
+    let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut late = cop_stats("late-callee", Default::default());
+    late.backoff_sleep_ns = vec![("RegionMiss".to_owned(), 1_000_000)];
+    late.resp_time = Duration::from_secs(9);
+    let mut consumed = cop_stats("callee", Default::default());
+    consumed.resp_time = Duration::from_micros(749);
+    let response = MockResponse {
+        subsets: VecDeque::from([QueryResultSubset {
+            data: SelectResponse { execution_summaries: vec![one], ..Default::default() }.encode_to_vec().into(),
+            runtime: Some(consumed),
+        }]),
+        unconsumed: vec![late],
+        limiter_wait: tidb_kv::LimiterWaitStats { total_ns: 5_000_000, max_ns: 3_000_000 },
+        cop_info: Some(tidb_kv::CopInfo {
+            concurrency: 1,
+            build_task_elapsed: Duration::from_nanos(3_540),
+            ..tidb_kv::CopInfo::default()
+        }),
+        close_calls: Arc::clone(&close_calls),
+        close_err: Some(QueryResponseError::Source("close failed".to_owned())),
+        ..MockResponse::default()
+    };
+    let dctx = dist_sql_stats();
+    let mut iter = select_over(response, &dctx, 1234, 1234);
+    // A stream read to its end still closes its response, once.
+    assert!(iter.next_row().unwrap().is_none());
+    for _ in 0..2 {
+        assert_eq!(iter.close().unwrap_err().to_string(), "close failed");
+        let text = root_stats(&dctx, 1234);
+        assert!(text.starts_with("cop_task: {num: 2, max: 749µs, min: 0s"), "{text}");
+        assert!(text.contains("backoff{RegionMiss: 1ms}"), "{text}");
+        assert!(text.contains(
+            "build_task_duration: 3.54µs, limiter_wait:{total:5ms, max:3ms}, max_distsql_concurrency: 1}"
+        ), "{text}");
+    }
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    let details = dctx.exec_details.as_ref().unwrap().exec_details();
+    assert_eq!(details.request_count, 2);
+    assert_eq!(dctx.runtime_stats_coll.get_cop_rows_snapshot(1234).expected_summaries, 1);
+}
+
+// pkg/distsql/select_result_test.go
+// TestCloseCollectsUnconsumedStatsAfterResponseClose.
+#[test]
+fn close_collects_unconsumed_stats_after_response_close() {
+    let dctx = dist_sql_stats();
+    let response = MockResponse {
+        unconsumed: vec![cop_stats("callee", scan_detail(2, 2, 20, 0))],
+        ..MockResponse::default()
+    };
+    let mut iter = select_over(response, &dctx, 1235, 1234);
+    iter.close().unwrap();
+    let coll = &dctx.runtime_stats_coll;
+    assert!(root_stats(&dctx, 1234).starts_with("cop_task: {num: 1"));
+    let snapshot = coll.get_cop_rows_snapshot(1235);
+    assert_eq!((snapshot.expected_summaries, snapshot.observed_summaries), (0, 0));
+    assert!(!snapshot.complete());
+    assert_eq!(coll.get_cop_scan_detail(1235).unwrap().processed_keys_size, 20);
+    // Request scans belong to the cop root, not the reader.
+    assert!(coll.get_cop_scan_detail(1234).is_none());
+    iter.close().unwrap();
+    // Close must collect scans only once.
+    assert_eq!(coll.get_cop_scan_detail(1235).unwrap().processed_keys_size, 20);
+
+    // "close without runtime stats"
+    let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let response = MockResponse {
+        limiter_wait: tidb_kv::LimiterWaitStats { total_ns: 1, max_ns: 1 },
+        close_calls: Arc::clone(&close_calls),
+        ..MockResponse::default()
+    };
+    select_over(response, &dctx, 1, 2).with_dist_sql_stats(None).close().unwrap();
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+}
+
+// Go `selectResult.fetchRespWithIntermediateResults`: a response beside
+// `Next`'s error (ErrMaxKeysReadExceeded) reaches the statement's details and
+// no operator; an error response reaches both, expecting no summaries.
+#[test]
+fn failed_responses_keep_their_stats() {
+    let dctx = dist_sql_stats();
+    let refused = QueryResponseError::Sql { code: 8274, message: "keys read".to_owned() };
+    let mut iter = select_over(
+        MockResponse {
+            failed: Some(cop_stats("callee", scan_detail(4, 2, 6, 0))),
+            err: Some(refused),
+            ..MockResponse::default()
+        },
+        &dctx,
+        1235,
+        1234,
+    );
+    assert!(iter.next_row().unwrap_err().to_string().ends_with("keys read"));
+    let details = dctx.exec_details.as_ref().unwrap().exec_details();
+    assert_eq!(details.request_count, 1);
+    assert_eq!(details.cop_exec_details.scan_detail.unwrap().processed_keys, 2);
+    assert!(details.cop_time > Duration::ZERO);
+    assert!(dctx.runtime_stats_coll.get_cop_scan_detail(1235).is_none());
+    assert_eq!(root_stats(&dctx, 1234), "");
+
+    let dctx = dist_sql_stats();
+    let response = SelectResponse {
+        error: Some(tidb_proto::tipb::Error { code: Some(8274), msg: Some("keys read".to_owned()) }),
+        ..Default::default()
+    };
+    let mut iter = select_over(
+        MockResponse {
+            subsets: VecDeque::from([QueryResultSubset {
+                data: response.encode_to_vec().into(),
+                runtime: Some(cop_stats("callee", scan_detail(4, 2, 6, 0))),
+            }]),
+            ..MockResponse::default()
+        },
+        &dctx,
+        1235,
+        1234,
+    );
+    iter.next_row().unwrap_err();
+    assert_eq!(dctx.exec_details.as_ref().unwrap().exec_details().request_count, 1);
+    assert_eq!(dctx.runtime_stats_coll.get_cop_scan_detail(1235).unwrap().processed_keys_size, 6);
+    assert_eq!(dctx.runtime_stats_coll.get_cop_rows_snapshot(1235).expected_summaries, 0);
+    assert!(root_stats(&dctx, 1234).starts_with("cop_task: {num: 1"));
 }
 
 #[test]
@@ -572,7 +767,6 @@ fn registered_storage_error_survives_row_and_chunk_decoding() {
             SessionTimeZone::utc(),
             WarningCollector::new(),
             tidb_distsql::select_result_metadata(input()),
-            None,
         );
         let error = if chunk {
             iter.next_chunk_with_required_rows(1).unwrap_err()
@@ -593,59 +787,95 @@ fn registered_storage_error_survives_row_and_chunk_decoding() {
 
 const ANALYZE_PLAN_ID: i64 = 7;
 
-/// One `distsql.Analyze` request over `dctx` whose single raw response
-/// carries `scan_detail`, read once and closed (twice: Go's `closeOnce`).
-fn analyze_raw_response(
-    dctx: &Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>,
-    scan_detail: tikv_client::util::ScanDetail,
-) {
-    let response = TrackingResponse {
+/// One `distsql.Analyze` request over `dctx`, read until it ends or fails,
+/// then closed twice (Go's `closeOnce`).
+fn analyze_response(dctx: &Arc<DistSqlStats>, response: MockResponse) -> Vec<Result<Vec<u8>, QueryResponseError>> {
+    struct Transport(Option<MockResponse>);
+    impl QueryTransport for Transport {
+        type Response = MockResponse;
+        fn send(&mut self, _: &TransportRequest, _: QueryOperation) -> Result<Option<MockResponse>, String> {
+            Ok(self.0.take())
+        }
+    }
+    let mut runtime = InjectedQueryRuntime::new(Transport(Some(response)));
+    let mut result = runtime
+        .analyze(&request(StoreType::TiKv), true, Some(Arc::clone(dctx)), ANALYZE_PLAN_ID)
+        .expect("analyze response");
+    let mut read = Vec::new();
+    while let Some(data) = result.next_raw().transpose() {
+        read.push(data);
+    }
+    result.close().unwrap();
+    result.close().unwrap();
+    read
+}
+
+/// [`analyze_response`] of a single response with `scan_detail`.
+fn analyze_raw_response(dctx: &Arc<DistSqlStats>, scan_detail: tikv_client::util::ScanDetail) {
+    let mut runtime = cop_stats("", scan_detail);
+    runtime.resp_time = Duration::from_millis(7);
+    let response = MockResponse {
         subsets: VecDeque::from([QueryResultSubset {
             data: b"analyze payload!".to_vec().into(),
-            runtime: Some(Box::new(ResponseRuntimeStats { scan_detail: Some(scan_detail), ..ResponseRuntimeStats::default() })),
+            runtime: Some(runtime),
         }]),
-        closed: Arc::default(),
-        limiter_wait: tidb_kv::LimiterWaitStats::default(),
+        ..MockResponse::default()
     };
-    let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
-    let source: Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource> = dctx.clone();
-    let mut result = runtime
-        .analyze(&request(StoreType::TiKv), true, Some(source), ANALYZE_PLAN_ID)
-        .expect("analyze response");
-    assert_eq!(result.next_raw().unwrap(), Some(b"analyze payload!".to_vec()));
-    result.close().unwrap();
-    result.close().unwrap();
+    assert_eq!(analyze_response(dctx, response), [Ok(b"analyze payload!".to_vec())]);
 }
 
 fn scan_detail(total_keys: i64, processed_keys: i64, processed_keys_size: i64, total_keys_size: i64) -> tikv_client::util::ScanDetail {
     tikv_client::util::ScanDetail { total_keys, processed_keys, processed_keys_size, total_keys_size, ..Default::default() }
 }
 
-// pkg/distsql/distsql_test.go TestAnalyze's raw-response statistics. Go's
-// "subset details survive a response error" and "close collects unconsumed
-// details" cases have no counterpart: `kv.Response.next` answers a subset or
-// an error, and the Rust response has no unconsumed-statistics hook.
+// pkg/distsql/distsql_test.go TestAnalyze's raw-response statistics.
 #[test]
 fn analyze_records_raw_cop_stats_and_scan_bytes() {
-    let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    let dctx = dist_sql_stats();
     analyze_raw_response(&dctx, scan_detail(17, 13, 19, 0));
-    assert!(dctx.exists_cop_stats(ANALYZE_PLAN_ID));
-    let scan_bytes = dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
+    assert!(dctx.runtime_stats_coll.exists_cop_stats(ANALYZE_PLAN_ID));
+    let scan_bytes = dctx.runtime_stats_coll.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
     assert!((scan_bytes - 19.0 / 13.0 * 17.0).abs() < 1e-9, "{scan_bytes}");
+    let details = dctx.exec_details.as_ref().unwrap().exec_details();
+    assert_eq!((details.request_count, details.cop_time), (1, Duration::ZERO));
+    let scan = details.cop_exec_details.scan_detail.unwrap();
+    assert_eq!((scan.processed_keys, scan.total_keys, scan.processed_keys_size), (13, 17, 19));
+    let text = root_stats(&dctx, ANALYZE_PLAN_ID);
+    assert!(text.starts_with("cop_task: {num: 1, max: 7ms"), "{text}");
 
     // "uses backend scan bytes"
     for detail in [scan_detail(10, 2, 6, 123), scan_detail(10, 0, 0, 123)] {
-        let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let dctx = dist_sql_stats();
         analyze_raw_response(&dctx, detail);
-        assert_eq!(dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID), Some(123.0));
+        assert_eq!(dctx.runtime_stats_coll.get_analyze_scan_bytes(ANALYZE_PLAN_ID), Some(123.0));
     }
 
     // "sums estimates before independent requests are flattened"
-    let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    let dctx = dist_sql_stats();
     analyze_raw_response(&dctx, scan_detail(10, 1, 100, 0));
     analyze_raw_response(&dctx, scan_detail(9, 9, 9, 0));
-    let scan_bytes = dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
+    let scan_bytes = dctx.runtime_stats_coll.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
     assert!((scan_bytes - 1009.0).abs() < 1e-9, "{scan_bytes}");
+
+    // "subset details survive a response error"
+    let dctx = dist_sql_stats();
+    let mut failed = cop_stats("", scan_detail(4, 2, 6, 0));
+    failed.resp_time = Duration::from_millis(11);
+    let error = QueryResponseError::Source("response error".to_owned());
+    let response = MockResponse { failed: Some(failed), err: Some(error.clone()), ..MockResponse::default() };
+    assert_eq!(analyze_response(&dctx, response), [Err(error)]);
+    let details = dctx.exec_details.as_ref().unwrap().exec_details();
+    assert_eq!((details.request_count, details.cop_time), (1, Duration::ZERO));
+    assert!(root_stats(&dctx, ANALYZE_PLAN_ID).starts_with("cop_task: {num: 1, max: 11ms"));
+    assert_eq!(dctx.runtime_stats_coll.get_analyze_scan_bytes(ANALYZE_PLAN_ID), Some(12.0));
+
+    // "close collects unconsumed details"
+    let dctx = dist_sql_stats();
+    let response =
+        MockResponse { unconsumed: vec![cop_stats("", scan_detail(5, 3, 12, 0))], ..MockResponse::default() };
+    assert_eq!(analyze_response(&dctx, response), []);
+    assert_eq!(dctx.exec_details.as_ref().unwrap().exec_details().request_count, 1);
+    assert_eq!(dctx.runtime_stats_coll.get_analyze_scan_bytes(ANALYZE_PLAN_ID), Some(20.0));
 }
 
 // TestAnalyze "collection disabled does not record details".
@@ -657,9 +887,9 @@ fn analyze_records_nothing_without_execution_info() {
         });
     };
     set_collect(false);
-    let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    let dctx = dist_sql_stats();
     analyze_raw_response(&dctx, scan_detail(3, 1, 2, 0));
     set_collect(true);
-    assert!(!dctx.exists_cop_stats(ANALYZE_PLAN_ID));
-    assert_eq!(dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID), None);
+    assert!(!dctx.runtime_stats_coll.exists_cop_stats(ANALYZE_PLAN_ID));
+    assert_eq!(dctx.runtime_stats_coll.get_analyze_scan_bytes(ANALYZE_PLAN_ID), None);
 }

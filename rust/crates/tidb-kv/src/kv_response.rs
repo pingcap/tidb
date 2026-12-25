@@ -178,14 +178,3 @@ pub struct CopInfo {
     /// back to their own requests.
     pub store_batched_fallback_num: u64,
 }
-
-/// Go `copIterator.storeBatchedNum` and `storeBatchedFallbackNum`: the
-/// iterator's counts, which each of its workers adds to and its result reads
-/// at close (`GetStoreBatchInfo`).
-#[derive(Debug, Default)]
-pub struct StoreBatchCounts {
-    /// Go `storeBatchedNum`.
-    pub batched: std::sync::atomic::AtomicU64,
-    /// Go `storeBatchedFallbackNum`.
-    pub fallback: std::sync::atomic::AtomicU64,
-}

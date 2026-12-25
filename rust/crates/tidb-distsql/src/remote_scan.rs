@@ -79,10 +79,10 @@ pub struct PushdownStatementContext {
     /// Go `DistSQLContext.MaxKeysRead`/`MaxKeysReadCounter`: the statement's
     /// `tidb_max_keys_read` budget and the counter `tidb_keys_examined` sums.
     pub keys_read: tidb_kv::keys_read::KeysReadBudget,
-    /// Go `selectResult`'s `ctx.ExecDetails`/`RuntimeStatsColl`: where each
-    /// response's `CopRuntimeStats` goes; `None` when the statement does not
-    /// collect execution info.
-    pub cop_response_sink: Option<Arc<dyn crate::select_response::CopResponseSink>>,
+    /// Go `DistSQLContext`'s statistics fields: where each response's
+    /// `CopRuntimeStats` goes; `None` when the statement does not collect
+    /// execution info.
+    pub dist_sql_stats: Option<Arc<crate::select_result_stats::DistSqlStats>>,
     /// Go `readReplicaScope` of the statement's readers.
     pub read_replica_scope: String,
     /// Go `isStaleness` of the statement's readers; not inferred from the

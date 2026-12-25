@@ -87,14 +87,14 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // bytes they record under it.
         let statement_context = self.analyze_statement_context();
         vars.runtime_stats = crate::analyze::AnalyzeRuntimeStats {
-            source: statement_context.executor_runtime_stats_source().cloned(),
+            dctx: statement_context.dist_sql_stats(),
             plan_id: i64::from(plan.id),
         };
         statement_context.record_statement_ru_plan(
             crate::StoredPlan::new(Arc::new(plan.clone())),
-            vars.runtime_stats
-                .source
-                .clone()
+            statement_context
+                .executor_runtime_stats_source()
+                .cloned()
                 .map(|source| crate::StoredPlan::of_any(source as _)),
         );
         // Go's session `InfoSchema` holds the LOCAL temporary tables beside

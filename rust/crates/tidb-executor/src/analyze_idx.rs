@@ -204,7 +204,7 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
             .analyze(
                 &transport_request,
                 self.in_restricted_sql,
-                self.runtime_stats.source.clone(),
+                self.runtime_stats.dctx.clone(),
                 self.runtime_stats.plan_id,
             )
             .map_err(|e| error(e.to_string()))?;
@@ -215,7 +215,7 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
             }
             Ok(())
         })();
-        let _ = result.close();
+        result.close().map_err(|e| error(e.to_string()))?;
         outcome
     }
 }

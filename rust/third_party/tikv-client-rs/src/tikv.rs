@@ -1299,7 +1299,7 @@ impl<PdC: PdClient> KvStore<PdC> {
     pub async fn send_req<Req>(
         &self,
         backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
-        mut request: Req,
+        request: Req,
         region: &crate::region::RegionVerId,
         timeout: Duration,
     ) -> Result<Req::Response>
@@ -1307,26 +1307,22 @@ impl<PdC: PdClient> KvStore<PdC> {
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
     {
-        request.pin_region(region);
-        crate::region_request::send_req(
-            self.pd_client(),
-            self.inner.keyspace(),
-            request,
-            backoffer,
-            timeout,
-        )
-        .await
+        let sent = self.send_req_ctx(backoffer, request, region, timeout, Default::default()).await;
+        crate::region_request::without_region_error(sent.result?)
     }
 
     /// client-go `RegionRequestSender.SendReqCtx` from the store:
-    /// [`Self::send_req`], with the address of the store that answered.
+    /// [`Self::send_req`] with the caller's `options`, its answer whole. The
+    /// store's oracle checks a read's timestamp unless `options` names
+    /// another validator.
     pub async fn send_req_ctx<Req>(
         &self,
         backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
         mut request: Req,
         region: &crate::region::RegionVerId,
         timeout: Duration,
-    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
+        options: crate::SendReqOptions,
+    ) -> crate::SentRequest<Req::Response>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
@@ -1338,70 +1334,40 @@ impl<PdC: PdClient> KvStore<PdC> {
             request,
             backoffer,
             timeout,
+            self.with_validator(options),
         )
         .await
     }
 
-    /// [`Self::send_req_ctx`] recording every physical RPC in `stats`
-    /// (client-go `RegionRequestSender.Stats`), with the caller's
-    /// `tikvrpc.Request.PredictedReadBytes` resource-control hint and
-    /// `RequestAttemptLimiter`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_req_ctx_with_stats<Req>(
+    /// [`Self::send_req_ctx`] on the caller's goroutine.
+    pub fn send_req_ctx_blocking<Req>(
         &self,
         backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
         mut request: Req,
         region: &crate::region::RegionVerId,
         timeout: Duration,
-        stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
-        predicted_read_bytes: u64,
-        limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
-    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
+        options: crate::SendReqOptions,
+    ) -> crate::SentRequest<Req::Response>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
     {
         request.pin_region(region);
-        crate::region_request::send_req_ctx_with_stats(
+        crate::region_request::send_req_ctx_blocking(
             self.pd_client(),
             self.inner.keyspace(),
             request,
             backoffer,
             timeout,
-            stats,
-            predicted_read_bytes,
-            limiter,
+            self.with_validator(options),
         )
-        .await
     }
 
-    /// [`Self::send_req_ctx_with_stats`] on the caller's goroutine.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_req_ctx_with_stats_blocking<Req>(
-        &self,
-        backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
-        mut request: Req,
-        region: &crate::region::RegionVerId,
-        timeout: Duration,
-        stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
-        predicted_read_bytes: u64,
-        limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
-    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
-    where
-        Req: crate::request::KvRequest + crate::request::RegionPinned,
-        Req::Response: crate::store::HasRegionError,
-    {
-        request.pin_region(region);
-        crate::region_request::send_req_ctx_with_stats_blocking(
-            self.pd_client(),
-            self.inner.keyspace(),
-            request,
-            backoffer,
-            timeout,
-            stats,
-            predicted_read_bytes,
-            limiter,
-        )
+    fn with_validator(&self, mut options: crate::SendReqOptions) -> crate::SendReqOptions {
+        if options.read_timestamp_validator.is_none() {
+            options.read_timestamp_validator = self.inner.read_timestamp_validator();
+        }
+        options
     }
 
     /// client-go `KVStore.GetTiKVClient().SendRequest(ctx, addr, req,
@@ -2864,10 +2830,10 @@ mod tests {
             .await
             .unwrap()
             .ver_id();
-        let (response, address) = store
-            .send_req_ctx(backoffer(), gc(), &region, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let sent = store
+            .send_req_ctx(backoffer(), gc(), &region, Duration::from_secs(5), Default::default())
+            .await;
+        let (response, address) = (sent.result.unwrap(), sent.store_addr);
         assert!(response.region_error.is_none() && response.error.is_none());
         // client-go `rpcCtx.Addr`: the store that answered.
         assert_eq!(address.as_deref(), Some("store1"));
@@ -3084,7 +3050,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn send_req_ctx_with_stats_carries_the_predicted_read_bytes_hint() {
+    async fn send_req_ctx_carries_the_predicted_read_bytes_hint() {
         // client-go `tikvrpc.Request.PredictedReadBytes` -> `MakeRequestInfo`:
         // resource control sees the caller's read-size hint for a read.
         struct RecordingController {
@@ -3149,9 +3115,11 @@ mod tests {
             crate::async_util::Cancellation::default(),
             1_000,
         )));
+        let options = crate::SendReqOptions { predicted_read_bytes: 4096, ..Default::default() };
         let result = store
-            .send_req_ctx_with_stats(backoffer, request, &region_id, Duration::from_secs(5), None, 4096, None)
-            .await;
+            .send_req_ctx(backoffer, request, &region_id, Duration::from_secs(5), options)
+            .await
+            .result;
         crate::disable_resource_control();
         crate::unset_resource_control_interceptor();
         assert!(result.is_err(), "admission was refused");

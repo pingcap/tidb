@@ -81,7 +81,7 @@ pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatement
         push_down_flags: ctx.push_down_flags(),
         div_precision_increment: ctx.div_precision_increment(),
         keys_read: ctx.keys_read().clone(),
-        cop_response_sink: ctx.cop_response_sink(),
+        dist_sql_stats: ctx.dist_sql_stats(),
         read_replica_scope: ctx.read_replica_scope(),
         is_staleness: ctx.is_staleness(),
         closest_read_threshold: ctx.coprocessor_read_policy().closest_read_threshold,

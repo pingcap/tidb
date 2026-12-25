@@ -527,6 +527,10 @@ impl HasRegionError for TxnResponse {
         with_command!(self, response => response.region_error())
     }
 
+    fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+        with_command!(self, response => response.set_region_error(error))
+    }
+
     fn has_region_error(&self) -> bool {
         with_command!(self, response => response.has_region_error())
     }

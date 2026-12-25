@@ -164,48 +164,6 @@ fn complete_summary(value: u64) -> ExecutorExecutionSummary {
 }
 
 #[test]
-fn update_cop_runtime_stats_preserves_source_gates_and_merge_order() {
-    let input = SelectInput {
-        store_type: StoreType::TiKv,
-        ..SelectInput::default()
-    };
-    let mut metadata = select_with_runtime_stats(input, Vec::new(), 1234);
-    let mut iter = response_source(Vec::<SelectResponse>::new()).into_select_iter(
-        Vec::new(),
-        Vec::new(),
-        WarningCollector::new(),
-    );
-
-    iter.update_runtime_stats(
-        &metadata,
-        false,
-        "a",
-        false,
-        [("RegionMiss".to_owned(), 100)],
-    );
-    assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 0);
-
-    iter.update_runtime_stats(
-        &metadata,
-        true,
-        "callee",
-        false,
-        [("RegionMiss".to_owned(), 200)],
-    );
-    assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 200);
-
-    metadata.cop_plan_ids = [1234].into();
-    iter.update_runtime_stats(
-        &metadata,
-        true,
-        "callee",
-        false,
-        [("RegionMiss".to_owned(), 300)],
-    );
-    assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 500);
-}
-
-#[test]
 fn new_sel_resp_channel_iter_uses_each_channel_schema() {
     let response = SelectResponse {
         encode_type: Some(EncodeType::TypeChunk as i32),
@@ -917,11 +875,15 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
     source.finish().unwrap();
     let mut iter = source
         .into_select_iter(Vec::new(), Vec::new(), WarningCollector::new())
-        .with_runtime_stats(metadata, true);
+        .with_result_metadata(metadata)
+        .with_dist_sql_stats(Some(std::sync::Arc::new(tidb_distsql::select_result_stats::DistSqlStats::new(
+            std::sync::Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None)),
+        ))));
 
     assert_eq!(iter.next_row().unwrap(), None);
-    assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 10);
-    assert_eq!(iter.runtime_stats().backoff_sleep_ns("Ignored"), 0);
+    let backoff_sleep = iter.runtime_stats().unwrap().backoff_sleep();
+    assert_eq!(backoff_sleep["RegionMiss"], std::time::Duration::from_nanos(10));
+    assert!(!backoff_sleep.contains_key("Ignored"));
 }
 
 #[test]

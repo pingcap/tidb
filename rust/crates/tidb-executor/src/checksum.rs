@@ -389,17 +389,21 @@ impl ChecksumTableExec {
         };
         let backend = |error: String| DriverError::from(StorageError::Backend(error));
         let mut result = tidb_distsql::checksum(client.as_ref(), request).map_err(backend)?;
-        while let Some(data) = result
-            .next_raw()
-            .map_err(|error| backend(error.to_string()))?
-        {
-            let checksum = tipb::ChecksumResponse::decode(data.as_slice()).map_err(|error| {
-                DriverError::Exec(ExecError::Internal(error.to_string().into()))
-            })?;
-            update_checksum_response(&mut response, &checksum);
-            self.handle_signal()?;
-        }
-        Ok(response)
+        let read = (|| {
+            while let Some(data) = result
+                .next_raw()
+                .map_err(|error| backend(error.to_string()))?
+            {
+                let checksum = tipb::ChecksumResponse::decode(data.as_slice()).map_err(|error| {
+                    DriverError::Exec(ExecError::Internal(error.to_string().into()))
+                })?;
+                update_checksum_response(&mut response, &checksum);
+                self.handle_signal()?;
+            }
+            Ok(())
+        })();
+        result.close().map_err(|error| backend(error.to_string()))?;
+        read.map(|()| response)
     }
 
     /// Go `SQLKiller.HandleSignal`.

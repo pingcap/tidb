@@ -384,7 +384,7 @@ pub use crate::raw::MAX_RAW_KV_SCAN_LIMIT;
 pub use crate::region::{RegionId, RegionVerId, RegionWithLeader, RegionWithLeaderData, StoreId};
 #[doc(inline)]
 pub use crate::region_request::{
-    load_shutting_down, store_shutting_down, AttemptAdmission, AttemptCapacity, AttemptToken,
+    load_shutting_down, store_shutting_down, SendReqOptions, SentRequest, AttemptAdmission, AttemptCapacity, AttemptToken,
     RegionRequestRuntimeStats, ReplicaAccessInfo, ReplicaAccessStats, RequestAttemptLimiter, RequestErrorStats, RequestReadType, RpcCanceller, RpcRuntimeStats,
 };
 #[doc(inline)]

@@ -196,7 +196,7 @@ pub fn broadcast(
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),
         // Go: `if sc.RuntimeStatsColl != nil`.
-        collect_execution_summaries: ctx.cop_response_sink().is_some().then_some(true),
+        collect_execution_summaries: ctx.dist_sql_stats().is_some().then_some(true),
         flags: Some(ctx.push_down_flags()),
         executors: vec![broadcast_exec],
         ..Default::default()

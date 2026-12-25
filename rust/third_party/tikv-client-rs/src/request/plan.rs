@@ -108,6 +108,14 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         None
     }
 
+    /// client-go `tikvrpc.Request.ReadType` after the send: the replica its
+    /// first attempt read, empty when nothing was sent or the request has no
+    /// `InputRequestSource`.
+    #[doc(hidden)]
+    fn read_type(&self) -> &'static str {
+        ""
+    }
+
     /// Attach the source snapshot's lock-resolution hints to an imminent
     /// physical read. Plans that do not end in a TiKV context request retain
     /// the no-op default.
@@ -243,10 +251,49 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) network_stale_read: bool,
     pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
     pub(crate) last_dispatched_target: Option<crate::store::StoreAddr>,
+    pub(crate) read_source: ReadSource,
     /// The plan-wide handles every shard of this request shares (Go: the
     /// `RegionRequestSender`'s and the request's pointers), one reference
     /// for a shard to clone; a shard that changes one copies the bundle.
     pub(crate) env: Arc<DispatchEnv<Req>>,
+}
+
+/// client-go `tikvrpc.Request`'s `InputRequestSource` and `ReadType`: a read's
+/// wire request source names the replica that serves it, and on a retry also
+/// the one that was read first.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReadSource {
+    /// Whether the caller gave its source as `InputRequestSource`.
+    pub(crate) input: bool,
+    /// The replica the first attempt read; empty before it.
+    pub(crate) read_type: &'static str,
+    /// How much of the wire source the last [`Self::patch`] put there.
+    prefix_len: u8,
+}
+
+impl ReadSource {
+    /// client-go `patchRequestSource` with `replicaSelector.replicaType`.
+    pub(crate) fn patch(&mut self, context: &mut kvrpcpb::Context, store: &RegionStore) {
+        let is_leader = match (&store.target_peer, &store.region_with_leader.leader) {
+            (Some(target), Some(leader)) => Some(target.id == leader.id),
+            (Some(_), None) => Some(false),
+            (None, _) => None,
+        };
+        let (replica_type, stale_replica_type) = match is_leader {
+            Some(true) => ("leader_", "stale_leader_"),
+            Some(false) => ("follower_", "stale_follower_"),
+            None => ("unknown_", "stale_unknown_"),
+        };
+        let prefix = if context.is_retry_request {
+            std::borrow::Cow::Owned(format!("retry_{}_{replica_type}", self.read_type))
+        } else {
+            let prefix = if context.stale_read { stale_replica_type } else { replica_type };
+            self.read_type = &prefix[..prefix.len() - 1];
+            std::borrow::Cow::Borrowed(prefix)
+        };
+        context.request_source.replace_range(..usize::from(self.prefix_len), &prefix);
+        self.prefix_len = prefix.len() as u8;
+    }
 }
 
 /// The timeouts of a snapshot read (client-go `KVSnapshot.Get`,
@@ -603,6 +650,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.last_dispatched_target.take()
+    }
+
+    fn read_type(&self) -> &'static str {
+        self.read_source.read_type
     }
 
     fn set_read_lock_context(&mut self, resolved_locks: Vec<u64>, committed_locks: Vec<u64>) {
@@ -3058,7 +3109,9 @@ where
         Box::pin(async move {
             if let Some((config, reason, error)) = region_miss {
                 match backoff.backoff(config, reason).await {
-                    Ok(true) => plan.mark_retry_request(),
+                    // Before the shards are cut: a retried prewrite's carry
+                    // no transaction size (`actionPrewrite.retry`).
+                    Ok(true) => plan.start_round(false),
                     Ok(false) => return Err(error),
                     Err(backoff_error) => return Err(backoff_error),
                 }
@@ -3462,9 +3515,7 @@ where
                         )),
                     });
                 }
-                return ControlFlow::Break(SendReqOutcome::Done(Err(Error::RegionError(
-                    Box::new(e),
-                ))));
+                return ControlFlow::Break(Self::region_error_outcome(backoff, resp, e));
             }
             // Whether the store that answered blames this request's own
             // resource group for its overload.
@@ -3490,7 +3541,7 @@ where
                     // a batched Cop response to its task owner. Retrying it as
                     // a single replica request would manufacture region misses.
                     pd_client.record_server_load(target_peer.store_id, busy.estimated_wait_ms);
-                    return ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Ok(resp)])));
+                    return ControlFlow::Break(Self::region_error_outcome(backoff, resp, e));
                 }
             }
             // client-go `onNoisyTenantServerIsBusy`: the store is not slow,
@@ -3660,6 +3711,9 @@ where
                         )),
                     });
                 }
+                Err(Error::RegionError(error)) => {
+                    return ControlFlow::Break(Self::region_error_outcome(backoff, resp, *error))
+                }
                 Err(error) => return ControlFlow::Break(SendReqOutcome::Done(Err(error))),
             };
             if source_fast_selector_retry(&e, fast_server_busy_retry)
@@ -3700,9 +3754,7 @@ where
                             return ControlFlow::Continue(region_store.region_with_leader);
                         }
                         Ok(false) => {
-                            return ControlFlow::Break(SendReqOutcome::Done(Err(
-                                Error::RegionError(Box::new(e)),
-                            )));
+                            return ControlFlow::Break(Self::region_error_outcome(backoff, resp, e));
                         }
                         Err(error) => return ControlFlow::Break(SendReqOutcome::Done(Err(error))),
                     }
@@ -3718,9 +3770,7 @@ where
                             return ControlFlow::Continue(region_store.region_with_leader);
                         }
                         Ok(false) | Err(_) => {
-                            return ControlFlow::Break(SendReqOutcome::Done(Err(
-                                Error::RegionError(Box::new(e)),
-                            )));
+                            return ControlFlow::Break(Self::region_error_outcome(backoff, resp, e));
                         }
                     }
                 }
@@ -3729,11 +3779,7 @@ where
                         .backoff(config, format!("region error: {e:?}"))
                         .await
                     {
-                        Ok(_) => {
-                            return ControlFlow::Break(SendReqOutcome::Done(Err(
-                                Error::RegionError(Box::new(e)),
-                            )))
-                        }
+                        Ok(_) => return ControlFlow::Break(Self::region_error_outcome(backoff, resp, e)),
                         Err(error) => return ControlFlow::Break(SendReqOutcome::Done(Err(error))),
                     }
                 }
@@ -3760,6 +3806,22 @@ where
                     .await;
             }
             ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Ok(resp)])))
+        }
+    }
+
+    /// A region error the sender leaves to its caller. client-go's `SendReqCtx`
+    /// answers with the response that carries it; the plans that re-split
+    /// their request themselves take it as their error.
+    fn region_error_outcome(
+        backoff: &R,
+        mut response: P::Result,
+        error: errorpb::Error,
+    ) -> SendReqOutcome<<Self as Plan>::Result> {
+        if backoff.answers_whole_response() {
+            response.set_region_error(error);
+            SendReqOutcome::Done(Ok(vec![Ok(response)]))
+        } else {
+            SendReqOutcome::Done(Err(Error::RegionError(Box::new(error))))
         }
     }
 
@@ -4355,8 +4417,7 @@ where
     pub(crate) fn execute_once(
         self,
     ) -> impl Future<Output = Result<Vec<Result<P::Result>>>> + Send {
-        self.execute_once_with_target()
-            .map(|result| result.map(|(responses, _)| responses))
+        self.execute_once_with_target().map(|(result, _)| result)
     }
 
     /// [`Self::execute_once`] for a point request whose first send its
@@ -4401,13 +4462,13 @@ where
     /// first pass is the caller's) and a reported Backoffer span (an async
     /// client span scope) run as the async call.
     pub(crate) fn execute_once_blocking(self) -> Result<Vec<Result<P::Result>>> {
-        self.execute_once_with_target_blocking().map(|(responses, _)| responses)
+        self.execute_once_with_target_blocking().0
     }
 
     /// [`Self::execute_once_with_target`] on the caller's goroutine.
     pub(crate) fn execute_once_with_target_blocking(
         mut self,
-    ) -> Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)> {
+    ) -> (Result<Vec<Result<P::Result>>>, SendEnd) {
         let slot = crate::go::block_on(Self::bo_span_slot(&self.backoff, &self.inner));
         if self.inner.point_key().is_some() || slot.is_traced() || crate::trace::client_span_scope_present() {
             return crate::go::block_on(self.execute_once_with_target());
@@ -4424,13 +4485,12 @@ where
             self.snapshot_async_batch_get,
         );
         crate::go::block_on(self.backoff.record_stats());
-        let target = self.inner.take_last_dispatched_target();
-        result.map(|responses| (responses, target))
+        (result, SendEnd::of(&mut self.inner))
     }
 
     pub(crate) fn execute_once_with_target(
         mut self,
-    ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)>> + Send {
+    ) -> impl Future<Output = (Result<Vec<Result<P::Result>>>, SendEnd)> + Send {
         // An `async move` block, not an `async fn`: the future keeps the
         // one `self` it captured and lends its plan and backoff below,
         // where an `async fn` would also hold a moved copy of its argument.
@@ -4485,8 +4545,7 @@ where
                 }
             };
             self.backoff.record_stats().await;
-            let target = self.inner.take_last_dispatched_target();
-            result.map(|responses| (responses, target))
+            (result, SendEnd::of(&mut self.inner))
         }
     }
 }
@@ -4518,7 +4577,9 @@ where
         )
         .await;
         match outcome {
-            SendReqOutcome::Done(result) => crate::region_request::only_response(result?),
+            SendReqOutcome::Done(result) => {
+                crate::region_request::without_region_error(crate::region_request::only_response(result?)?)
+            }
             // The send failure left the region without a route: client-go's
             // next pass finds no `RPCContext` and answers `EpochNotMatch`.
             SendReqOutcome::Resplit { .. } => Err(Error::RegionError(Box::new(errorpb::Error {
@@ -4526,6 +4587,20 @@ where
                 ..Default::default()
             }))),
         }
+    }
+}
+
+/// What the request itself remembers of a finished send.
+pub(crate) struct SendEnd {
+    /// The store that answered (client-go's `rpcCtx.Addr`).
+    pub(crate) target: Option<crate::store::StoreAddr>,
+    /// [`Plan::read_type`].
+    pub(crate) read_type: &'static str,
+}
+
+impl SendEnd {
+    fn of<P: Plan>(plan: &mut P) -> Self {
+        Self { target: plan.take_last_dispatched_target(), read_type: plan.read_type() }
     }
 }
 
@@ -5267,6 +5342,10 @@ where
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.inner.take_last_dispatched_target()
     }
+
+    fn read_type(&self) -> &'static str {
+        self.inner.read_type()
+    }
 }
 
 impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC>
@@ -5585,7 +5664,6 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
     async fn execute_inner_retry(&mut self) -> Result<(P::Result, Option<ReadLockHintsInRequest>)> {
         // A new client-go `SendReqCtx` on the caller loop's Backoffer.
         crate::trace::restart_send_req_span();
-        self.inner.mark_retry_request();
         self.inner.start_round(false);
         if let Some(region) = self.inner.lock_retry_region() {
             let ver_id = region.ver_id();
@@ -5757,6 +5835,10 @@ where
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.inner.take_last_dispatched_target()
     }
+
+    fn read_type(&self) -> &'static str {
+        self.inner.read_type()
+    }
 }
 
 // contains a response and the corresponding shards
@@ -5778,6 +5860,10 @@ impl<Resp: HasLocks, Shard> HasLocks for ResponseWithShard<Resp, Shard> {
 impl<Resp: HasRegionError, Shard> HasRegionError for ResponseWithShard<Resp, Shard> {
     fn region_error(&mut self) -> Option<errorpb::Error> {
         self.0.region_error()
+    }
+
+    fn set_region_error(&mut self, error: errorpb::Error) {
+        self.0.set_region_error(error);
     }
 
     fn has_region_error(&self) -> bool {
@@ -9285,20 +9371,32 @@ mod test {
         let _: Arc<dyn KvClient> = Arc::new(client);
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
+    #[test]
     #[allow(non_snake_case)]
-    async fn source_go_region_request3_TestRetryRequestSource() {
-        source_physical_dispatch_propagates_trace_context_and_emits_kv_events().await;
+    fn source_go_region_request3_TestRetryRequestSource() {
+        let store = |leader: bool| {
+            let region = MockPdClient::region1();
+            let peer = crate::proto::metapb::Peer { id: 99, store_id: 99, ..Default::default() };
+            let target = if leader { region.leader.clone().unwrap() } else { peer };
+            RegionStore::new(region, Arc::new(MockKvClient::default())).with_target_peer(target)
+        };
+        for first in ["leader", "follower", "stale_follower", "stale_leader"] {
+            for retry in ["leader", "follower"] {
+                let mut source = ReadSource { input: true, ..Default::default() };
+                let mut context = kvrpcpb::Context {
+                    request_source: "test".to_owned(),
+                    stale_read: first.starts_with("stale"),
+                    ..Default::default()
+                };
+                source.patch(&mut context, &store(first.ends_with("leader")));
+                assert_eq!(context.request_source, format!("{first}_test"));
 
-        assert_eq!(
-            crate::util::build_request_source(false, "test", ""),
-            "external_test"
-        );
-        assert_eq!(
-            crate::util::build_request_source(false, "retry_test", ""),
-            "external_retry_test"
-        );
+                context.stale_read = false;
+                context.is_retry_request = true;
+                source.patch(&mut context, &store(retry == "leader"));
+                assert_eq!(context.request_source, format!("retry_{first}_{retry}_test"));
+            }
+        }
     }
 
     #[tokio::test]

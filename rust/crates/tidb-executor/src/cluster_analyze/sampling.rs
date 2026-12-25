@@ -791,7 +791,7 @@ where
         .analyze(
             &request,
             statement.auto_analyze,
-            statement.runtime_stats.source.clone(),
+            statement.runtime_stats.dctx.clone(),
             statement.runtime_stats.plan_id,
         )
         .map_err(|e| error(e.to_string()))?;
@@ -805,7 +805,7 @@ where
         progress,
         mem_tracker,
     );
-    let _ = result.close();
+    result.close().map_err(|e| error(e.to_string()))?;
     outcome
 }
 

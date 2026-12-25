@@ -1059,6 +1059,12 @@ pub(crate) fn observe_snapshot_regions(internal: bool, regions: usize) {
     );
 }
 
+/// client-go `metrics.TxnRegionsNumHistogramWithCoprocessor`, whose type label
+/// is the batch coprocessor's in client-go too.
+pub fn observe_coprocessor_regions(regions: usize) {
+    TIKV_TXN_REGIONS_NUM.observe_with_label_values(&["batch_coprocessor", "general"], regions as f64);
+}
+
 pub(crate) fn increment_async_batch_get(result: &'static str) {
     TIKV_ASYNC_BATCH_GET_COUNTER
         .with_label_values(&[result])

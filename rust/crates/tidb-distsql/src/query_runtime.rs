@@ -137,7 +137,6 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
                 request_source_override: None,
             },
             result_context,
-            None,
         )
     }
 
@@ -150,7 +149,6 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
         result_context: QueryResultContext,
         cop_plan_ids: impl Into<std::sync::Arc<[isize]>>,
         root_plan_id: isize,
-        collector_enabled: bool,
     ) -> Result<QuerySelectResult<T::Response>, QueryRuntimeError> {
         // Go `SelectWithRuntimeStats` sends through `Select`.
         let _region = tidb_tracing::start_thread_region_ex("distsql.Select");
@@ -167,7 +165,6 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
                 request_source_override: None,
             },
             result_context,
-            Some(collector_enabled),
         )
     }
 
@@ -180,7 +177,7 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
         &mut self,
         request: &TransportRequest,
         in_restricted_sql: bool,
-        dctx: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+        dctx: Option<std::sync::Arc<crate::select_result_stats::DistSqlStats>>,
         plan_id: i64,
     ) -> Result<QuerySelectResult<T::Response>, QueryRuntimeError> {
         let collect_execution_info = tidb_config::config_tree::config::get_global_config()
@@ -195,7 +192,6 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
                 request_source_override: Some(analyze_request_source()),
             },
             QueryResultContext::new(Vec::new(), WarningCollector::new()),
-            None,
         )?;
         Ok(result.with_raw_runtime_stats(dctx.filter(|_| collect_execution_info), plan_id))
     }
@@ -213,7 +209,6 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
                 request_source_override: None,
             },
             QueryResultContext::new(Vec::new(), WarningCollector::new()),
-            None,
         )
     }
 
@@ -222,7 +217,6 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
         request: &TransportRequest,
         dispatch: QueryDispatch,
         result_context: QueryResultContext,
-        runtime_stats_collector_enabled: Option<bool>,
     ) -> Result<QuerySelectResult<T::Response>, QueryRuntimeError> {
         let response = send_request(
             &mut self.transport,
@@ -237,7 +231,6 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
             result_context.final_field_types,
             result_context.time_zone,
             result_context.warnings,
-            runtime_stats_collector_enabled,
         ))
     }
 }
@@ -253,7 +246,6 @@ pub fn select_with_runtime_stats_over_client(
     result_context: QueryResultContext,
     cop_plan_ids: impl Into<std::sync::Arc<[isize]>>,
     root_plan_id: isize,
-    collector_enabled: bool,
 ) -> Result<QuerySelectResult<Box<dyn tidb_kv::Response + Send>>, QueryRuntimeError> {
     let _region = tidb_tracing::start_thread_region_ex("distsql.Select");
     input.row_len = result_context.final_field_types.len();
@@ -269,7 +261,6 @@ pub fn select_with_runtime_stats_over_client(
         result_context.final_field_types,
         result_context.time_zone,
         result_context.warnings,
-        Some(collector_enabled),
     ))
 }
 
@@ -327,7 +318,6 @@ pub fn checksum(
         context.final_field_types,
         context.time_zone,
         context.warnings,
-        None,
     ))
 }
 

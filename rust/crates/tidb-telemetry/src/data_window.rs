@@ -23,6 +23,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use serde::{Serialize, Serializer};
+pub use tidb_metrics::telemetry::{
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE0_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE100_COUNT,
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE10_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE1_COUNT,
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE20_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE40_COUNT,
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE80_COUNT,
+};
 
 /// Go `CurrentExecuteCount`.
 pub static CURRENT_EXECUTE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -30,20 +36,6 @@ pub static CURRENT_EXECUTE_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static CURRENT_TIFLASH_PUSH_DOWN_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Go `CurrentTiFlashExchangePushDownCount`.
 pub static CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE0Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE0_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE1Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE1_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE10Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE10_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE20Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE20_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE40Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE40_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE80Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE80_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE100Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE100_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Go `CurrentTiflashTableScanCount`: TiFlash table and partition-table
 /// scans.
 pub static CURRENT_TIFLASH_TABLE_SCAN_COUNT: AtomicU64 = AtomicU64::new(0);

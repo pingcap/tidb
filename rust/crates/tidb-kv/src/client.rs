@@ -39,6 +39,18 @@ pub enum ClientReplicaReadType {
     PreferLeader = 4,
 }
 
+impl From<ClientReplicaReadType> for tikv_client::kv::ReplicaReadType {
+    fn from(read_type: ClientReplicaReadType) -> Self {
+        match read_type {
+            ClientReplicaReadType::Leader => Self::Leader,
+            ClientReplicaReadType::Follower => Self::Follower,
+            ClientReplicaReadType::Mixed => Self::Mixed,
+            ClientReplicaReadType::Learner => Self::Learner,
+            ClientReplicaReadType::PreferLeader => Self::PreferLeader,
+        }
+    }
+}
+
 /// Maps TiDB's `kv.ReplicaReadType` numeric contract to client-go.
 ///
 /// Closest and closest-adaptive both become mixed. An unknown source value

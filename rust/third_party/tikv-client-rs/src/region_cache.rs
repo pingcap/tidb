@@ -2887,6 +2887,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// Returns the exact cached version without applying TTL or reload flags,
     /// matching `GetCachedRegionWithRLock`'s diagnostic/internal contract.
     pub async fn get_cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
+        self.cached_region(ver_id)
+    }
+
+    /// Source `GetCachedRegionWithRLock`.
+    pub(crate) fn cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
         self.read_regions()
             .ver_id_to_region
             .get(ver_id)

@@ -227,6 +227,7 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
             };
             let sent = PlanBuilder::new(self.store.pd_client(), keyspace, request)
                 .keyspace_name_option(self.store.keyspace_name())
+                .validate_read_timestamp(self.store.read_timestamp_validator(), max_version, false, "".into())
                 .send_req(region, bo, READ_TIMEOUT_MEDIUM)
                 .await;
             let response: kvrpcpb::ScanLockResponse = match sent {

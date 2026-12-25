@@ -227,6 +227,10 @@ mod test {
                 self.region_error.clone()
             }
 
+            fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+                self.region_error = Some(error);
+            }
+
             fn has_region_error(&self) -> bool {
                 self.region_error.is_some()
             }
@@ -396,6 +400,8 @@ mod test {
             fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
                 None
             }
+
+            fn set_region_error(&mut self, _: crate::proto::errorpb::Error) {}
 
             fn has_region_error(&self) -> bool {
                 false
@@ -625,6 +631,8 @@ mod test {
             fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
                 None
             }
+
+            fn set_region_error(&mut self, _: crate::proto::errorpb::Error) {}
 
             fn has_region_error(&self) -> bool {
                 false

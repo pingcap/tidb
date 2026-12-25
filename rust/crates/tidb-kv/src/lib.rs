@@ -145,7 +145,7 @@ pub use kv_request::{
     AppendWarning, KvRequestMetadata, KvVars, TransportBinding, TransportRequest, TransportRequestError,
 };
 pub use kv_response::{
-    CopInfo, LimiterWaitStats, StoreBatchCounts, QueryResponseError, QueryResultSubset, RequestStatsSample,
+    CopInfo, LimiterWaitStats, QueryResponseError, QueryResultSubset, RequestStatsSample,
     ResponseRuntimeStats,
 };
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};

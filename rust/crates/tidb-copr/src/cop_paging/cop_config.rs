@@ -57,6 +57,3 @@ impl Default for CopRuntimeConfig {
         }
     }
 }
-
-/// The coprocessor read's deadline message.
-pub(crate) const QUERY_DEADLINE_EXCEEDED: &str = "query deadline exceeded";

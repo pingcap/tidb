@@ -98,6 +98,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 network_stale_read: false,
                 v1_response_codec,
                 last_dispatched_target: None,
+                read_source: Default::default(),
                 env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
                 request_shard_decorator: None,
                 request_preparer: None,
@@ -227,6 +228,37 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// moved (its plan is about a kilobyte) at every step.
     pub(crate) fn set_request_source(&mut self, request_source: impl Into<String>) {
         self.plan.request.set_request_source(request_source.into());
+    }
+
+    /// client-go `tikvrpc.Request.InputRequestSource`: a read's source, which
+    /// the sender sends with the replica that serves it put before it.
+    pub(crate) fn input_request_source(mut self, request_source: impl Into<String>) -> Self {
+        self.set_input_request_source(request_source);
+        self
+    }
+
+    /// The source the request was built with is its
+    /// [`Self::input_request_source`].
+    pub(crate) fn source_is_input(mut self) -> Self {
+        self.plan.read_source.input = true;
+        self
+    }
+
+    /// In place [`Self::input_request_source`].
+    pub(crate) fn set_input_request_source(&mut self, request_source: impl Into<String>) {
+        self.set_request_source(request_source);
+        self.plan.read_source.input = true;
+    }
+
+    /// client-go `tikvrpc.Request`'s `ReadType` with `IsRetryRequest`: this
+    /// request goes on with a read whose first request read `read_type`.
+    /// Empty leaves the request a first one.
+    pub(crate) fn first_read_type(mut self, read_type: &'static str) -> Self {
+        if !read_type.is_empty() {
+            self.plan.read_source.read_type = read_type;
+            self.plan.request.set_is_retry_request();
+        }
+        self
     }
 
     /// Select replicas for this read using client-go's region selector. The

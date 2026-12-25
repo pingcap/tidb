@@ -4836,7 +4836,7 @@ impl StatementHandles {
 /// statement reuses ([`StatementHandles::spent_observation`]).
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
-    pub(crate) cop_stats: std::sync::Arc<tidb_executor::statement_cop_stats::StatementCopStats>,
+    pub(crate) cop_stats: std::sync::Arc<tidb_execdetails::exec_details::SyncExecDetails>,
 }
 
 /// A statement's preprocessing done before the compile funnel, which takes

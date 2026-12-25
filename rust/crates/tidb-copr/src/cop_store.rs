@@ -21,25 +21,16 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_proto::{CoprocessorRequest, CoprocessorResponse};
+use tidb_proto::CoprocessorResponse;
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::lock::LockRecoveryResult;
+use tikv_client::{RegionWithLeader, SendReqOptions, SentRequest};
 
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
 
 /// One task's `Backoffer` (Go `bo`), shared with the store's sender and lock
 /// resolver.
 pub type CopBackoffer = Arc<tokio::sync::Mutex<tikv_client::tikv::Backoffer>>;
-
-/// What the store's sender answered for one task.
-#[derive(Debug)]
-pub enum NativeCopSend {
-    /// The native response and the address of the store that answered
-    /// (client-go `rpcCtx.Addr`).
-    Response(CoprocessorResponse, Option<tikv_client::StoreAddr>),
-    /// A region error the caller handles: the task's ranges are located again.
-    RegionError(String),
-}
 
 /// The client-go store surface Go's coprocessor uses: the region cache, the
 /// region sender, the lock resolver and the backoffer.
@@ -54,43 +45,24 @@ pub trait NativeCopStore: Send + Sync + 'static {
         &self,
         ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
         kv_context: &tidb_kv::StatementKvContext,
-    ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error>;
+    ) -> Result<Vec<RegionWithLeader>, tikv_client::Error>;
 
-    /// Go `KVStore.SendReq(bo, req, region, timeout)`.
+    /// Go `ClientHelper.SendReqCtx(bo, req, region, timeout, ...)`: `request`
+    /// under `context`, its answer whole.
     /// `kv_context` holds Go's `bo.GetCtx()` values: the
     /// `util.RUDetailsCtxKey` value the resource-control interceptor charges
     /// for each RPC and the `util.ExecDetailsKey` value.
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         backoffer: &CopBackoffer,
-        request: CoprocessorRequest,
-        region: (u64, u64, u64),
-        timeout: Duration,
-        kv_context: &tidb_kv::StatementKvContext,
-        stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
-    ) -> Result<NativeCopSend, tikv_client::Error>;
-
-    /// Sends a prepared envelope with the transport's final request context
-    /// and Go `req.PredictedReadBytes` (`copIteratorWorker.predictedReadBytes`);
-    /// Go `req.RequestAttemptLimiter` admits each of its RPC attempts.
-    #[allow(clippy::too_many_arguments)]
-    fn send_prepared(
-        &self,
-        backoffer: &CopBackoffer,
         request: &CoprocessorRequestEnvelope,
-        context: &tidb_proto::KvrpcContext,
+        context: tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
         kv_context: &tidb_kv::StatementKvContext,
-        stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
-        predicted_read_bytes: u64,
-        limiter: Option<Arc<dyn tikv_client::RequestAttemptLimiter>>,
-    ) -> Result<NativeCopSend, tikv_client::Error> {
-        let _ = (predicted_read_bytes, limiter);
-        let mut request = request.to_proto();
-        request.context = Some(context.clone());
-        self.send(backoffer, request, region, timeout, kv_context, stats)
-    }
+        options: SendReqOptions,
+    ) -> SentRequest<CoprocessorResponse>;
 
     /// Go `ResolveLocksWithOpts` for a read, from `handleLockErr`, under the
     /// same `bo` ctx as [`Self::send`].
@@ -127,8 +99,44 @@ pub trait NativeCopStore: Send + Sync + 'static {
         latest_version: u64,
     );
 
+    /// Go `RegionCache.OnBucketVersionNotMatch(ctx, version, keys)`: the
+    /// region's buckets are those TiKV reports, unless newer ones are cached.
+    fn on_bucket_version_not_match(&self, region: (u64, u64, u64), version: u64, keys: Vec<Vec<u8>>) {
+        let _ = (region, version, keys);
+    }
+
     /// Go `RegionCache.InvalidateCachedRegion(region)`.
     fn invalidate_region(&self, region: (u64, u64, u64));
+
+    /// Go `rpcCtx.Store.EstimatedWaitTime()`: how long the store would keep a
+    /// request sent to it now waiting.
+    fn estimated_wait(&self, store_id: u64) -> Duration {
+        let _ = store_id;
+        Duration::ZERO
+    }
+
+    /// Go `rpcCtx.Meta` of a request to `region`: the region as cached.
+    fn cached_region(&self, region: (u64, u64, u64)) -> Option<RegionWithLeader> {
+        let _ = region;
+        None
+    }
+
+    /// Go `RegionCache.TryLocateKey(key)`: the cached region of `key`.
+    fn try_locate_key(&self, key: &[u8]) -> Option<RegionWithLeader> {
+        let _ = key;
+        None
+    }
+
+    /// Go `RegionCache.LocateRegionByIDFromPD(bo, regionID)`: the region as PD
+    /// has it now.
+    fn locate_region_by_id_from_pd(
+        &self,
+        region_id: u64,
+        kv_context: &tidb_kv::StatementKvContext,
+    ) -> Result<RegionWithLeader, tikv_client::Error> {
+        let _ = kv_context;
+        Err(tikv_client::Error::StringError(format!("region {region_id} is not located from PD by this store")))
+    }
 
     /// Go `KVStore.CheckVisibility(startTS)`: whether data read at
     /// `start_ts` may be handed back, against the store's txn safe point.
@@ -179,54 +187,34 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn send_coprocessor_request<PdC: tikv_client::PdClient>(
+/// Go `codecV2.DecodeRegion`: a region whose bounds and bucket keys are the
+/// statement's logical keys.
+fn decode_region(
+    codec: Option<&tikv_client::request::ApiV2Codec>,
+    region: &mut RegionWithLeader,
+) -> Result<(), tikv_client::Error> {
+    let Some(codec) = codec else {
+        return Ok(());
+    };
+    (region.region.start_key, region.region.end_key) =
+        codec.decode_range(&region.region.start_key, &region.region.end_key)?;
+    if let Some(buckets) = &mut region.buckets {
+        let wire = tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn);
+        let encoded: Vec<_> = buckets.keys.iter().map(|key| wire.encode_region_key(key)).collect();
+        buckets.keys = codec.decode_bucket_keys(&encoded)?;
+    }
+    Ok(())
+}
+
+/// The API v2 codec of `store`'s keyspace, if it has one.
+fn keyspace_codec<PdC: tikv_client::PdClient>(
     store: &TikvStore<PdC>,
-    backoffer: &CopBackoffer,
-    request: CoprocessorRequest,
-    region: (u64, u64, u64),
-    timeout: Duration,
-    kv_context: &tidb_kv::StatementKvContext,
-    stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
-    predicted_read_bytes: u64,
-    limiter: Option<Arc<dyn tikv_client::RequestAttemptLimiter>>,
-) -> Result<NativeCopSend, tikv_client::Error> {
-    let region = tikv_client::RegionVerId {
-        id: region.0,
-        conf_ver: region.1,
-        ver: region.2,
-    };
-    // client-go's `SendReqCtx` runs on the copIterator worker's goroutine:
-    // without a trace span to carry into the client, the send is the
-    // synchronous sender, parking the goroutine on its reply.
-    let sent = if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
-        let send = || {
-            store.store().send_req_ctx_with_stats_blocking(
-                Arc::clone(backoffer),
-                request,
-                &region,
-                timeout,
-                stats,
-                predicted_read_bytes,
-                limiter,
-            )
-        };
-        match kv_context.trace_context() {
-            Some(context) => tikv_client::trace::with_trace_context_blocking(context, send),
-            None => send(),
-        }
-    } else {
-        let send = store
-            .store()
-            .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats, predicted_read_bytes, limiter);
-        store.block_on_client(with_statement_kv_context(kv_context, send))
-    };
-    match sent {
-        Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
-        Err(tikv_client::Error::RegionError(error)) => {
-            Ok(NativeCopSend::RegionError(format!("{error:?}")))
-        }
-        Err(error) => Err(error),
+) -> Result<Option<tikv_client::request::ApiV2Codec>, tikv_client::Error> {
+    match store.store().keyspace() {
+        tikv_client::request::Keyspace::Enable { keyspace_id } => Ok(Some(
+            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
+        )),
+        _ => Ok(None),
     }
 }
 
@@ -241,7 +229,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         &self,
         ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
         kv_context: &tidb_kv::StatementKvContext,
-    ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
+    ) -> Result<Vec<RegionWithLeader>, tikv_client::Error> {
         let bounds: Vec<(&[u8], &[u8])> = ranges.collect();
         let pd = self.store().pd_client();
         // Go `SplitKeyRangesByLocations` is a walk of the region cache: a
@@ -261,39 +249,33 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     fn send(
         &self,
         backoffer: &CopBackoffer,
-        request: CoprocessorRequest,
-        region: (u64, u64, u64),
-        timeout: Duration,
-        kv_context: &tidb_kv::StatementKvContext,
-        stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
-    ) -> Result<NativeCopSend, tikv_client::Error> {
-        // Go `codecV2.EncodeRequest(CmdCop)`: prefix every unary/batched
-        // range before dispatch. The native plan decodes response key fields.
-        let request = match self.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?
-                    .encode_owned_coprocessor_request(request)
-            }
-            _ => request,
-        };
-        send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats, 0, None)
-    }
-
-    fn send_prepared(
-        &self,
-        backoffer: &CopBackoffer,
         request: &CoprocessorRequestEnvelope,
-        context: &tidb_proto::KvrpcContext,
+        context: tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
         kv_context: &tidb_kv::StatementKvContext,
-        stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
-        predicted_read_bytes: u64,
-        limiter: Option<Arc<dyn tikv_client::RequestAttemptLimiter>>,
-    ) -> Result<NativeCopSend, tikv_client::Error> {
-        let mut request = request.to_proto_for_keyspace(self.store().keyspace())?;
-        request.context = Some(context.clone());
-        send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats, predicted_read_bytes, limiter)
+        options: SendReqOptions,
+    ) -> SentRequest<CoprocessorResponse> {
+        let mut request = match request.to_proto_for_keyspace(self.store().keyspace()) {
+            Ok(request) => request,
+            Err(error) => return SentRequest { result: Err(error), store_addr: None, read_type: "" },
+        };
+        request.context = Some(context);
+        let region = tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2);
+        let store = self.store();
+        // client-go's `SendReqCtx` runs on the copIterator worker's goroutine:
+        // without a trace span to carry into the client, the send is the
+        // synchronous sender, parking the goroutine on its reply.
+        if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
+            let send = || store.send_req_ctx_blocking(Arc::clone(backoffer), request, &region, timeout, options);
+            match kv_context.trace_context() {
+                Some(context) => tikv_client::trace::with_trace_context_blocking(context, send),
+                None => send(),
+            }
+        } else {
+            let send = store.send_req_ctx(Arc::clone(backoffer), request, &region, timeout, options);
+            self.block_on_client(with_statement_kv_context(kv_context, send))
+        }
     }
 
     fn resolve_lock(
@@ -369,6 +351,47 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             request_version,
             latest_version,
         );
+    }
+
+    fn on_bucket_version_not_match(&self, region: (u64, u64, u64), version: u64, keys: Vec<Vec<u8>>) {
+        let pd = self.store().pd_client();
+        self.block_on_client(async move {
+            pd.update_buckets(tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2), version, keys)
+                .await;
+        });
+    }
+
+    fn estimated_wait(&self, store_id: u64) -> Duration {
+        self.store().pd_client().store_estimated_wait(store_id)
+    }
+
+    fn cached_region(&self, region: (u64, u64, u64)) -> Option<RegionWithLeader> {
+        let mut region = self
+            .store()
+            .pd_client()
+            .cached_region(&tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2))?;
+        decode_region(keyspace_codec(self).ok()?.as_ref(), &mut region).ok()?;
+        Some(region)
+    }
+
+    fn try_locate_key(&self, key: &[u8]) -> Option<RegionWithLeader> {
+        let codec = keyspace_codec(self).ok()?;
+        let key = codec.as_ref().map_or_else(|| key.to_vec(), |codec| codec.encode_key(key));
+        let mut region = self.store().pd_client().cached_region_for_key(&key.into())?;
+        decode_region(codec.as_ref(), &mut region).ok()?;
+        Some(region)
+    }
+
+    fn locate_region_by_id_from_pd(
+        &self,
+        region_id: u64,
+        kv_context: &tidb_kv::StatementKvContext,
+    ) -> Result<RegionWithLeader, tikv_client::Error> {
+        let pd = self.store().pd_client();
+        let mut region =
+            self.block_on_client(with_statement_kv_context(kv_context, pd.region_for_id_from_pd(region_id)))?;
+        decode_region(keyspace_codec(self)?.as_ref(), &mut region)?;
+        Ok(region)
     }
 
     fn backoff_lock_fast(
@@ -463,19 +486,14 @@ mod location_tests {
 fn locate_bounds<PdC: tikv_client::PdClient>(
     store: &TikvStore<PdC>,
     bounds: &[(&[u8], &[u8])],
-    lookup: &mut dyn FnMut(&tikv_client::Key) -> Result<Option<tikv_client::RegionWithLeader>, tikv_client::Error>,
-) -> Result<Option<Vec<tikv_client::RegionWithLeader>>, tikv_client::Error> {
-    let codec = match store.store().keyspace() {
-        tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
-        ),
-        _ => None,
-    };
+    lookup: &mut dyn FnMut(&tikv_client::Key) -> Result<Option<RegionWithLeader>, tikv_client::Error>,
+) -> Result<Option<Vec<RegionWithLeader>>, tikv_client::Error> {
+    let codec = keyspace_codec(store)?;
     let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
     let prefix = prefix.as_ref().map(|prefix| prefix.as_slice());
-    let mut regions: Vec<tikv_client::RegionWithLeader> = Vec::new();
+    let mut regions: Vec<RegionWithLeader> = Vec::new();
     // The location in use (Go's `loc`), with its physical bounds.
-    let mut current: Option<tikv_client::RegionWithLeader> = None;
+    let mut current: Option<RegionWithLeader> = None;
     for &(start, end) in bounds {
         if current.as_ref().is_some_and(|loc| {
             location_covers_logical_range((&loc.region.start_key, &loc.region.end_key), start, end, prefix)
@@ -526,14 +544,7 @@ fn locate_bounds<PdC: tikv_client::PdClient>(
             }
             let loc = current.insert(region.clone());
             if regions.last().is_none_or(|last| last.region.id != region.region.id) {
-                if let Some(codec)=&codec {
-                    (region.region.start_key,region.region.end_key)=codec.decode_range(&region.region.start_key,&region.region.end_key)?;
-                    if let Some(buckets)=&mut region.buckets {
-                        let wire=tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn);
-                        let encoded=buckets.keys.iter().map(|key|wire.encode_region_key(key)).collect::<Vec<_>>();
-                        buckets.keys=codec.decode_bucket_keys(&encoded)?;
-                    }
-                }
+                decode_region(codec.as_ref(), &mut region)?;
                 regions.push(region);
             }
             let region_end = &loc.region.end_key;

@@ -178,8 +178,8 @@ fn mock_runtime(
 }
 
 /// Go `selectResult.Close` answers `r.resp.Close()`'s error, on every call
-/// (`closeErr`); here a drained response is closed by the fetch that drained
-/// it.
+/// (`closeErr`), also when every response was read: the fetch that finds the
+/// end closes nothing.
 #[test]
 fn a_responses_close_error_is_the_select_results() {
     let iter = |total| {
@@ -211,7 +211,7 @@ fn a_responses_close_error_is_the_select_results() {
     assert_eq!(abandoned.close(), Err(error.clone()));
     let mut drained = iter(1);
     assert!(drained.next_row().unwrap().is_some());
-    assert_eq!(drained.next_row().err(), Some(error.clone()));
+    assert!(drained.next_row().unwrap().is_none());
     assert_eq!(drained.close(), Err(error));
 }
 

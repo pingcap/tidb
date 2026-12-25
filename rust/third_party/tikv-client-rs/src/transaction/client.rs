@@ -565,6 +565,12 @@ impl<PdC: PdClient> Client<PdC> {
         self.lock_resolver_context.store_oracle().set(oracle);
     }
 
+    /// client-go `NewRegionRequestSender(regionCache, client, oracle)`'s
+    /// `readTSValidator`: the store's oracle, as the calling thread's handle.
+    pub(crate) fn read_timestamp_validator(&self) -> Option<Arc<dyn ReadTimestampValidator>> {
+        self.snapshot_stores.mine().store.read_timestamp_validator.clone()
+    }
+
     /// client-go `KVStore.GetOracle`: the installed oracle, or the store's PD
     /// oracle.
     pub fn get_oracle(&self) -> Arc<dyn crate::oracle::Oracle> {

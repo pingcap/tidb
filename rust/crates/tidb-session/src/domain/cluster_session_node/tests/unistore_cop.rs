@@ -6709,7 +6709,8 @@ fn wait_ttl_job_finished(session: &mut Session, table_id: i64) {
 /// Go `session.setRequestSource` with `SetTxnOption` and the DistSQL
 /// builder's `SetFromSessionVars`: a user statement's requests carry its
 /// label as their source (`external_<label>`), its coprocessor reads and
-/// its transaction's prewrites alike.
+/// its transaction's prewrites alike. A read's names the replica that serves it
+/// first (client-go `patchRequestSource`).
 #[test]
 fn a_statements_requests_carry_its_label_as_their_source() {
     use tikv_client::proto::{coprocessor, kvrpcpb};
@@ -6750,9 +6751,9 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     assert!(sent.contains(&("prewrite", "external_Insert".to_owned())), "{sent:?}");
     assert!(sent.contains(&("prewrite", "external_Update".to_owned())), "{sent:?}");
     assert!(!sent.iter().any(|(_, source)| source == "external_Execute"), "{sent:?}");
-    assert!(sent.contains(&("cop", "external_Select".to_owned())), "{sent:?}");
+    assert!(sent.contains(&("cop", "leader_external_Select".to_owned())), "{sent:?}");
     // Go `GetSnapshotWithTS`: the point read's snapshot carries it as well.
-    assert!(sent.contains(&("get", "external_Select".to_owned())), "{sent:?}");
+    assert!(sent.contains(&("get", "leader_external_Select".to_owned())), "{sent:?}");
 
     // Go's DDL worker: an ADD INDEX job's steps commit as `ddl_add_index`
     // (`prepareTxn`'s `setDDLSourceForDiagnosis`), and its backfill writes
@@ -6782,7 +6783,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     let sent = sent.lock().unwrap().clone();
     assert!(sent.contains(&"internal_ddl_add_index".to_owned()), "{sent:?}");
     assert!(sent.contains(&"internal_ddl_add_index_ddl".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(!sent.iter().any(|source| source.ends_with("unknown")), "{sent:?}");
     // The worker's pooled sessions write the job's rows as `ddl`, and the
     // submitter allocates the job's id as `ddl` (Go `ddl.Start`'s context).
     assert!(sent.contains(&"internal_ddl".to_owned()), "{sent:?}");
@@ -6790,7 +6791,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // sessions (`UpdateReorgMeta` on `sessPool`).
     let reorg_meta = reorg_meta.lock().unwrap().clone();
     assert!(
-        !reorg_meta.is_empty() && !reorg_meta.iter().any(|source| source == "unknown"),
+        !reorg_meta.is_empty() && !reorg_meta.iter().any(|source| source.ends_with("unknown")),
         "{reorg_meta:?}"
     );
     let submitted = submitted.lock().unwrap().clone();
@@ -6848,7 +6849,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     rows(&mut session, "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_others"), "{sent:?}");
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "leader_internal_others"), "{sent:?}");
     let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
@@ -6869,7 +6870,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // `kv.InternalTxnStats`, and the auto IDs under `kv.InternalTxnMeta`.
     let sent = sent.lock().unwrap().clone();
     assert!(sent.iter().any(|request| request.ends_with(" internal_StatsForegroundPriority")), "{sent:?}");
-    assert!(!sent.iter().any(|request| request.ends_with(" unknown")), "{sent:?}");
+    assert!(!sent.iter().any(|request| request.ends_with("unknown")), "{sent:?}");
 
     // Go bindinfo: the binding's rows are written under
     // `kv.InternalTxnBindInfo`.
@@ -6890,7 +6891,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
     assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(!sent.iter().any(|source| source.ends_with("unknown")), "{sent:?}");
 
     // Go `SQLBindExec.reloadBindings`: the reload reads `mysql.bind_info`
     // on the binding maintenance session, under `kv.InternalTxnBindInfo`.
@@ -6913,8 +6914,8 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     rows(&mut session, "ADMIN RELOAD BINDINGS");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(sent.contains(&"leader_internal_others".to_owned()), "{sent:?}");
+    assert!(!sent.iter().any(|source| source.ends_with("unknown")), "{sent:?}");
 }
 
 /// `tidb_enable_resource_control` reaches client-rust's resource-control
@@ -7472,7 +7473,7 @@ fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
         .expect("the range completes");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_ddl"), "{sent:?}");
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "leader_internal_ddl"), "{sent:?}");
 }
 
 /// The id of `mysql.<name>`.

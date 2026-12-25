@@ -1730,7 +1730,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             replica_read_config,
             request,
         );
-        plan.set_request_source(request_source);
+        plan.set_input_request_source(request_source);
         plan.set_priority(priority);
         plan.set_not_fill_cache(not_fill_cache);
         plan.set_isolation_level(isolation_level);
@@ -1839,7 +1839,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             replica_read_config,
             request,
         );
-        plan.set_request_source(request_source);
+        plan.set_input_request_source(request_source);
         plan.set_priority(priority);
         plan.set_not_fill_cache(not_fill_cache);
         plan.set_isolation_level(isolation_level);
@@ -1896,7 +1896,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             self.replica_read_config,
             request,
         );
-        plan.set_request_source(self.request_source);
+        plan.set_input_request_source(self.request_source);
         plan.set_priority(self.priority);
         plan.set_not_fill_cache(self.not_fill_cache);
         plan.set_isolation_level(self.isolation_level);
@@ -2022,7 +2022,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
                 replica_read_config.clone(),
                 request,
             )
-            .request_source(request_source.clone())
+            .input_request_source(request_source.clone())
             .priority(priority)
             .not_fill_cache(not_fill_cache)
             .isolation_level(isolation_level)
@@ -2112,7 +2112,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
                     get_replica_read_config.clone(),
                     request,
                 )
-                .request_source(request_source.clone())
+                .input_request_source(request_source.clone())
                 .priority(priority)
                 .not_fill_cache(not_fill_cache)
                 .isolation_level(isolation_level)
@@ -2255,7 +2255,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
             request,
         )
         .snapshot_replica_read_adjuster(self.replica_read_adjuster)
-        .request_source(settings.request_source)
+        .input_request_source(settings.request_source)
         .priority(settings.priority)
         .not_fill_cache(settings.not_fill_cache)
         .isolation_level(settings.isolation_level)
@@ -2336,7 +2336,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
             request,
         )
         .snapshot_replica_read_adjuster(self.replica_read_adjuster)
-        .request_source(settings.request_source)
+        .input_request_source(settings.request_source)
         .priority(settings.priority)
         .not_fill_cache(settings.not_fill_cache)
         .isolation_level(settings.isolation_level)
@@ -3337,7 +3337,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                         request,
                     )
                     .snapshot_replica_read_adjuster(replica_read_adjuster)
-                    .request_source(request_source)
+                    .input_request_source(request_source)
                     .priority(remote_priority)
                     .not_fill_cache(remote_not_fill_cache)
                     .isolation_level(remote_isolation_level)
@@ -3957,7 +3957,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             request,
         )
         .snapshot_replica_read_adjuster(replica_read_adjuster)
-        .request_source(request_source)
+        .input_request_source(request_source)
         .priority(priority)
         .not_fill_cache(not_fill_cache)
         .isolation_level(isolation_level)
@@ -6316,7 +6316,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 replica_read_config.clone(),
                 request,
             )
-            .request_source(request_source.clone())
+            .input_request_source(request_source.clone())
             .priority(priority)
             .not_fill_cache(not_fill_cache)
             .isolation_level(isolation_level)
@@ -6397,7 +6397,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     get_replica_read_config.clone(),
                     request,
                 )
-                .request_source(request_source.clone())
+                .input_request_source(request_source.clone())
                 .priority(priority)
                 .not_fill_cache(not_fill_cache)
                 .isolation_level(isolation_level)
@@ -18001,7 +18001,7 @@ mod tests {
                 assert_eq!(context.task_id, 42);
                 assert_eq!(context.max_execution_duration_ms, expected_timeout);
                 assert_eq!(context.resource_group_tag, b"snapshot-tag");
-                assert_eq!(context.request_source, "internal_snapshot_explicit");
+                assert_eq!(context.request_source, "leader_internal_snapshot_explicit");
 
                 if request.is::<kvrpcpb::GetRequest>() {
                     Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>)
@@ -18041,6 +18041,52 @@ mod tests {
             .collect();
 
         assert_eq!(*calls.lock().unwrap(), vec!["get", "batch-get", "scan"]);
+    }
+
+    /// client-go's snapshot reads give their source as `InputRequestSource`:
+    /// each request names the replica it reads, and one that goes on after
+    /// another also that one's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_reads_name_the_replica_in_their_source() {
+        let sources = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&sources);
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+            let busy = |context: &kvrpcpb::Context| {
+                let mut sources = record.lock().unwrap();
+                sources.push(context.request_source.clone());
+                (sources.len() % 2 == 1).then(|| {
+                    Box::new(crate::proto::errorpb::Error { stale_command: Some(Default::default()), ..Default::default() })
+                })
+            };
+            Ok(if let Some(get) = request.downcast_ref::<kvrpcpb::GetRequest>() {
+                let region_error = busy(get.context.as_ref().unwrap());
+                Box::new(kvrpcpb::GetResponse { region_error, ..Default::default() }) as Box<dyn Any>
+            } else if let Some(get) = request.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                let region_error = busy(get.context.as_ref().unwrap());
+                Box::new(kvrpcpb::BatchGetResponse { region_error, ..Default::default() })
+            } else {
+                let scan = request.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+                let region_error = busy(scan.context.as_ref().unwrap());
+                Box::new(kvrpcpb::ScanResponse { region_error, ..Default::default() })
+            })
+        })));
+        let mut snapshot = Transaction::new(
+            Timestamp::from_version(1),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        snapshot.set_request_source_type("test");
+        let expected = ["leader_external_test", "retry_leader_leader_external_test"];
+
+        snapshot.get("get".to_owned()).await.unwrap();
+        assert_eq!(*sources.lock().unwrap(), expected);
+        sources.lock().unwrap().clear();
+        let _: Vec<_> = snapshot.batch_get(vec!["batch".to_owned()]).await.unwrap().collect();
+        assert_eq!(*sources.lock().unwrap(), expected);
+        sources.lock().unwrap().clear();
+        let _: Vec<_> = snapshot.scan(b"scan-a".to_vec()..b"scan-b".to_vec(), 1).await.unwrap().collect();
+        assert_eq!(*sources.lock().unwrap(), expected);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -18133,7 +18179,10 @@ mod tests {
                         }) as Box<dyn Any>);
                     }
                     assert_eq!(context.max_execution_duration_ms, 30_000);
-                    assert!(context.is_retry_request);
+                    // `KVSnapshot.get` sends its one request again with a new
+                    // sender, which marks only its own resends; the source of
+                    // a read of the leader stays "leader_...".
+                    assert!(!context.is_retry_request);
                     return Ok(Box::new(kvrpcpb::GetResponse {
                         not_found: true,
                         ..Default::default()
@@ -18370,8 +18419,8 @@ mod tests {
             move |request: &dyn Any| {
                 let mut groups = captured.lock().unwrap();
                 if let Some(request) = request.downcast_ref::<kvrpcpb::GetRequest>() {
+                    let retry = !groups.is_empty();
                     groups.push(("get", group(&request.context)));
-                    let retry = request.context.as_ref().unwrap().is_retry_request;
                     return Ok(Box::new(kvrpcpb::GetResponse {
                         error: (!retry).then(|| locked(b"get", 2)),
                         not_found: retry,

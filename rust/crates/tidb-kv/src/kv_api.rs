@@ -510,11 +510,17 @@ pub trait Response {
         None
     }
 
-    /// Go `copIterator`'s store-batch counts, which its workers add to while
-    /// it runs; `None` for owners that are not a coprocessor iterator.
-    #[must_use]
-    fn store_batch_counts(&self) -> Option<Arc<crate::StoreBatchCounts>> {
+    /// Go `copIterator.Next` answers a response beside
+    /// `ErrMaxKeysReadExceeded`, whose runtime stats the reader still merges:
+    /// those of the last error, where it had any.
+    fn take_failed_response_stats(&mut self) -> Option<Box<crate::ResponseRuntimeStats>> {
         None
+    }
+
+    /// Go `CollectUnconsumedCopRuntimeStats`, read once the response is
+    /// closed: the runtime stats no response carried to the reader.
+    fn collect_unconsumed_cop_runtime_stats(&mut self) -> Vec<Box<crate::ResponseRuntimeStats>> {
+        Vec::new()
     }
 
     /// Go `ExecutorWithRetry.ReportsExecutionSummariesDirectly`, the
@@ -552,8 +558,12 @@ impl<R: Response + ?Sized> Response for Box<R> {
         (**self).cop_info()
     }
 
-    fn store_batch_counts(&self) -> Option<Arc<crate::StoreBatchCounts>> {
-        (**self).store_batch_counts()
+    fn take_failed_response_stats(&mut self) -> Option<Box<crate::ResponseRuntimeStats>> {
+        (**self).take_failed_response_stats()
+    }
+
+    fn collect_unconsumed_cop_runtime_stats(&mut self) -> Vec<Box<crate::ResponseRuntimeStats>> {
+        (**self).collect_unconsumed_cop_runtime_stats()
     }
 
     fn reports_execution_summaries_directly(&self) -> Option<bool> {

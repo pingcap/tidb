@@ -29,6 +29,7 @@ fn kr(start: &str, end: &str) -> KeyRange {
 fn kl(start: &str, end: &str, region_id: u64) -> Option<RegionTaskLocation> {
     Some(RegionTaskLocation {
         region_id,
+        region_version: 1,
         start_key: start.as_bytes().to_vec(),
         end_key: end.as_bytes().to_vec(),
     })

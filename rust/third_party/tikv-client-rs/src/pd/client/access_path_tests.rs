@@ -362,8 +362,10 @@ where
         .replica_read(read)
         .retry_region_request(SenderBackoffer::new(backoffer.clone(), cancellation))
         .plan();
-    let (responses, _) = plan.execute_once_with_target().await?;
-    responses.into_iter().try_for_each(|response| response.map(|_| ()))
+    let (responses, _) = plan.execute_once_with_target().await;
+    responses?
+        .into_iter()
+        .try_for_each(|response| crate::region_request::without_region_error(response?).map(|_| ()))
 }
 
 #[test]

@@ -938,16 +938,17 @@ pub(crate) fn explain_analyze_context(ctx: &crate::StmtContext) -> crate::StmtCo
         return ctx.clone();
     }
     let coll = std::sync::Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
-    let sink: std::sync::Arc<dyn crate::CopResponseSink> = std::sync::Arc::new(
-        crate::statement_cop_stats::RuntimeStatsCollSink::new(
-            std::sync::Arc::clone(&coll),
-            ctx.cop_response_sink(),
-        )
-        .with_resource_group_name(ctx.resource_group_name().into()),
-    );
+    let dist_sql_stats = tidb_distsql::select_result_stats::DistSqlStats {
+        cpu_usage: ctx.sql_cpu_usages().cloned(),
+        ru_details: ctx.ru_details(),
+        ruv2_metrics: ctx.ruv2_metrics().cloned(),
+        resource_group_name: ctx.resource_group_name().into(),
+        report_ru_consumption: crate::table_reader::report_ru_consumption,
+        ..tidb_distsql::select_result_stats::DistSqlStats::new(std::sync::Arc::clone(&coll))
+    };
     ctx.clone()
         .with_executor_runtime_stats_source(Some(coll))
-        .with_cop_response_sink(Some(sink))
+        .with_dist_sql_stats(Some(std::sync::Arc::new(dist_sql_stats)))
 }
 
 /// `EXPLAIN ANALYZE FORMAT = 'plan_cache'` over the plan the non-prepared

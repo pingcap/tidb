@@ -372,12 +372,8 @@ impl Session {
             kv_exec_counter: Default::default(),
             cop_stats: {
                 match std::sync::Arc::get_mut(&mut spent_cop_stats) {
-                    Some(slot) => slot.reset(Arc::clone(&ru_details)),
-                    None => {
-                        spent_cop_stats = Arc::new(tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(
-                            Arc::clone(&ru_details),
-                        ));
-                    }
+                    Some(slot) => slot.reset(),
+                    None => spent_cop_stats = Arc::default(),
                 }
                 spent_cop_stats
             },
@@ -980,10 +976,13 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            observation.cop_stats.merge_commit_details(commit_details);
+            observation.cop_stats.merge_owned_commit_details(commit_details);
         }
         if let Some(details) = self.statement_kv_context.take_lock_details() {
-            observation.cop_stats.merge_lock_details(details);
+            // Go `StmtCtx.MergeLockKeysExecDetails` and
+            // `MergeSharedLockKeysExecDetails`.
+            observation.cop_stats.merge_lock_keys_exec_details(details.exclusive);
+            observation.cop_stats.merge_shared_lock_keys_exec_details(details.shared);
         }
         observation.cop_stats.with_exec_details(|details| match details {
             Some(details) => {

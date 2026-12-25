@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 mod shortcuts;
 pub use shortcuts::{ShortcutKind, ShortcutSpec, CLIENT_GO_SHORTCUT_SPECS};
 
+pub use crate::stats::observe_coprocessor_regions;
+
 /// The default namespace used by client-go.
 pub const DEFAULT_NAMESPACE: &str = "tikv";
 /// The default subsystem used by client-go.

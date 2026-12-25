@@ -6666,7 +6666,7 @@ fn point_snapshot_registration(
 ) -> Option<crate::runtime_stats_groups::PointSnapshotRegistration> {
     let stats = Arc::clone(snapshot_stats?);
     let source = ctx.executor_runtime_stats_source()?.clone();
-    Some(crate::runtime_stats_groups::PointSnapshotRegistration { source, sink: ctx.cop_response_sink(), stats })
+    Some(crate::runtime_stats_groups::PointSnapshotRegistration { source, dist_sql_stats: ctx.dist_sql_stats(), stats })
 }
 
 /// Go `executorBuilder.getSnapshotTS` / `getSnapshot`: building a reader
