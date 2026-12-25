@@ -876,6 +876,30 @@ func TestShowEscape(t *testing.T) {
 
 	tk.MustExec("rename table \"t`abl\"\"e\" to t")
 	tk.MustExec("set sql_mode=@old_sql_mode")
+
+	// The COMPRESSION table option must be escaped so that the output can be replayed. See #74632.
+	tk.MustExec("drop table if exists t_compression")
+	tk.MustExec(`create table t_compression (a int) compression='it''s a\\b'`)
+	createCompression := "CREATE TABLE `t_compression` (\n" +
+		"  `a` int(11) DEFAULT NULL\n" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMPRESSION='it''s a\\\\b'"
+	tk.MustQuery("show create table t_compression").Check(testkit.RowsWithSep("|", "t_compression "+createCompression))
+	tk.MustExec("drop table t_compression")
+	tk.MustExec(createCompression)
+	tk.MustQuery("show create table t_compression").Check(testkit.RowsWithSep("|", "t_compression "+createCompression))
+
+	// With NO_BACKSLASH_ESCAPES, a backslash is not an escape character, so only quotes are doubled.
+	tk.MustExec("set sql_mode='NO_BACKSLASH_ESCAPES'")
+	tk.MustExec("drop table t_compression")
+	tk.MustExec(`create table t_compression (a int) compression='it''s a\b'`)
+	createCompression = "CREATE TABLE `t_compression` (\n" +
+		"  `a` int(11) DEFAULT NULL\n" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMPRESSION='it''s a\\b'"
+	tk.MustQuery("show create table t_compression").Check(testkit.RowsWithSep("|", "t_compression "+createCompression))
+	tk.MustExec("drop table t_compression")
+	tk.MustExec(createCompression)
+	tk.MustQuery("show create table t_compression").Check(testkit.RowsWithSep("|", "t_compression "+createCompression))
+	tk.MustExec("set sql_mode=@old_sql_mode")
 }
 
 func TestShowClusterConfig(t *testing.T) {
